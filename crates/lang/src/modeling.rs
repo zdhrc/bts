@@ -538,8 +538,8 @@ impl Modeler {
                     name: header.name.clone(),
                     primitive: self.resolved(Construct::Edge, &header.kind),
                     kind: header.kind.clone(),
-                    source: NodeId(usize::MAX),
-                    target: NodeId(usize::MAX),
+                    source: NodeId(usize::MAX).into(),
+                    target: NodeId(usize::MAX).into(),
                     props: Vec::new(),
                     cycle: step.cycle,
                     direction: step.direction,
@@ -567,7 +567,7 @@ impl Modeler {
             kind: junction.kind.clone(),
             inputs: Vec::new(),
             props: Vec::new(),
-            target: NodeId(usize::MAX),
+            target: NodeId(usize::MAX).into(),
             fork,
             range: junction.range,
         });
@@ -620,7 +620,7 @@ impl Modeler {
                         name: fork.header.name.clone(),
                         primitive: self.resolved(Construct::Fork, &fork.header.kind),
                         kind: fork.header.kind.clone(),
-                        source: NodeId(usize::MAX),
+                        source: NodeId(usize::MAX).into(),
                         props: Vec::new(),
                         branches: Vec::new(),
                         continuations: Vec::new(),
@@ -694,8 +694,8 @@ impl Modeler {
         let target = self.endpoint(&raw.target);
         match both(source, target) {
             Ok((source, target)) => {
-                self.model.edges[id.0].source = source;
-                self.model.edges[id.0].target = target;
+                self.model.edges[id.0].source = source.into();
+                self.model.edges[id.0].target = target.into();
                 self.edge_state[id.0] = RESOLVED;
                 Ok(())
             }
@@ -715,7 +715,7 @@ impl Modeler {
         let mut diags = Vec::new();
         let mut failed = false;
         match self.endpoint(&raw.source) {
-            Ok(source) => self.model.forks[id.0].source = source,
+            Ok(source) => self.model.forks[id.0].source = source.into(),
             Err(more) => {
                 failed = true;
                 diags.extend(more);
@@ -770,7 +770,7 @@ impl Modeler {
             }
         }
         match self.endpoint(&raw.target) {
-            Ok(target) => self.model.junctions[id.0].target = target,
+            Ok(target) => self.model.junctions[id.0].target = target.into(),
             Err(more) => {
                 failed = true;
                 diags.extend(more);
@@ -796,7 +796,7 @@ impl Modeler {
                     .branches
                     .iter()
                     .flatten()
-                    .any(|edge| self.model.edges[edge.0].target == target)
+                    .any(|edge| self.model.edges[edge.0].target == ElementId::Node(target))
                 {
                     return Err(error(range, "selector target does not belong to the attached fork"));
                 }
@@ -993,10 +993,7 @@ impl Modeler {
             let Cursor::Slot(destination) = self.cursor(&expr, Some(slot.owner))? else {
                 return Err(error(expr.range, "into must reference a target input field"));
             };
-            if destination.owner != ElementId::Node(self.model.edges[edge.0].target)
-                || destination.property
-                || destination.path.len() != 1
-            {
+            if destination.owner != self.model.edges[edge.0].target || destination.property || destination.path.len() != 1 {
                 return Err(error(
                     expr.range,
                     "into must reference a direct content field on the edge target",
@@ -1127,7 +1124,7 @@ impl Modeler {
                 }
                 "target" | "right" if (name == "target") == (self.model.edges[edge.0].direction == Direction::Directed) => {
                     self.resolve_edge(edge)?;
-                    Ok(Cursor::Element(ElementId::Node(self.model.edges[edge.0].target)))
+                    Ok(Cursor::Element(self.model.edges[edge.0].target))
                 }
                 "scope" => Ok(Cursor::Context(ElementId::Edge(edge), Vec::new())),
                 _ => Err(error(range, format!("unknown edge accessor `{name}`"))),
@@ -1376,10 +1373,10 @@ impl Modeler {
                     let left = self.endpoint(&anchor)?;
                     if left == source {
                         self.resolve_edge(EdgeId(i))?;
-                        targets.insert(self.model.edges[i].target);
+                        targets.insert(self.model.edges[i].target.node_end());
                     } else if step.direction == Direction::Undirected {
                         self.resolve_edge(EdgeId(i))?;
-                        if self.model.edges[i].target == source {
+                        if self.model.edges[i].target == ElementId::Node(source) {
                             targets.insert(left);
                         }
                     }
@@ -1398,8 +1395,9 @@ impl Modeler {
                         let mut matched = Vec::new();
                         for i in 0..self.model.edges.len() {
                             let edge = &self.model.edges[i];
-                            if ((edge.source == source && edge.target == target)
-                                || (edge.direction == Direction::Undirected && edge.source == target && edge.target == source))
+                            let (left, right) = (ElementId::Node(source), ElementId::Node(target));
+                            if ((edge.source == left && edge.target == right)
+                                || (edge.direction == Direction::Undirected && edge.source == right && edge.target == left))
                                 && edge.direction == step.direction
                                 && edge.cycle == step.cycle
                                 && self.matches_constraint(ElementId::Edge(EdgeId(i)), constraint, owner)?
@@ -1570,7 +1568,7 @@ impl Modeler {
         };
         // what an edge sees at its source
         let seen = |reach: &[Keys], edge: &Edge| {
-            let mut keys = leaving(reach, edge.source);
+            let mut keys = leaving(reach, edge.source.node_end());
             if let Some(fork) = edge.fork {
                 provide(&mut keys, ElementId::Fork(fork));
             }
@@ -1587,7 +1585,7 @@ impl Modeler {
             for (index, edge) in model.edges.iter().enumerate() {
                 // keys that reach a node travel along next edges only
                 let mut keys = if primitive(model, ElementId::Edge(EdgeId(index))) == Primitive::Next {
-                    leaving(&reach, edge.source)
+                    leaving(&reach, edge.source.node_end())
                 } else {
                     Keys::new()
                 };
@@ -1598,12 +1596,12 @@ impl Modeler {
                     } else {
                         let mut branch = Keys::new();
                         provide(&mut branch, ElementId::Fork(fork));
-                        arriving.push((edge.source, branch));
+                        arriving.push((edge.source.node_end(), branch));
                     }
                 }
                 // an edge kind's keys reach its target
                 provide(&mut keys, ElementId::Edge(EdgeId(index)));
-                arriving.push((edge.target, keys));
+                arriving.push((edge.target.node_end(), keys));
             }
             for (index, junction) in model.junctions.iter().enumerate() {
                 let mut keys = Keys::new();
@@ -1613,7 +1611,7 @@ impl Modeler {
                     }
                 }
                 provide(&mut keys, ElementId::Junction(JunctionId(index)));
-                arriving.push((junction.target, keys));
+                arriving.push((junction.target.node_end(), keys));
             }
             let mut changed = false;
             for (node, keys) in arriving {
@@ -1655,7 +1653,7 @@ impl Modeler {
                     }
                 }
                 ElementId::Edge(edge) => available.extend(seen(&reach, &model.edges[edge.0]).into_keys()),
-                ElementId::Fork(fork) => available.extend(leaving(&reach, model.forks[fork.0].source).into_keys()),
+                ElementId::Fork(fork) => available.extend(leaving(&reach, model.forks[fork.0].source.node_end()).into_keys()),
                 ElementId::Junction(junction) => {
                     for input in &model.junctions[junction.0].inputs {
                         available.extend(carried(&reach, input.0).into_keys());
@@ -3308,7 +3306,7 @@ impl<'a> GraphCheck<'a> {
         let members: HashSet<_> = nodes.iter().copied().collect();
         for id in &edges {
             let edge = &self.model.edges[id.0];
-            if !members.contains(&edge.source) || !members.contains(&edge.target) {
+            if !members.contains(&edge.source.node_end()) || !members.contains(&edge.target.node_end()) {
                 return self.error("selected edge endpoints must be explicitly included in network nodes");
             }
         }
@@ -3366,8 +3364,8 @@ impl<'a> GraphCheck<'a> {
         }
         for id in &network.edges {
             let edge = &self.model.edges[id.0];
-            let a = positions[&edge.source];
-            let b = positions[&edge.target];
+            let a = positions[&edge.source.node_end()];
+            let b = positions[&edge.target.node_end()];
             if !network.self_loops && a == b {
                 return self.error("network prohibits self-connections");
             }
@@ -3558,8 +3556,8 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
                 incidences_complete = false;
                 continue;
             }
-            let left = primitive(model, ElementId::Node(edge.source)) == Primitive::Relation;
-            let right = primitive(model, ElementId::Node(edge.target)) == Primitive::Relation;
+            let left = primitive(model, edge.source) == Primitive::Relation;
+            let right = primitive(model, edge.target) == Primitive::Relation;
             let role = if left == right {
                 check.error("incidence requires exactly one relation endpoint")
             } else {
@@ -3568,9 +3566,9 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
             match role {
                 Ok(role) => {
                     let (relation, participant) = if left {
-                        (edge.source, edge.target)
+                        (edge.source.node_end(), edge.target.node_end())
                     } else {
-                        (edge.target, edge.source)
+                        (edge.target.node_end(), edge.source.node_end())
                     };
                     incidences.entry(relation).or_default().push((participant, role.to_owned()));
                 }

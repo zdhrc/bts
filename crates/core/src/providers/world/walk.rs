@@ -105,13 +105,13 @@ fn inner(model: &Model, walk: NodeId) -> Vec<NodeId> {
     let mut pending = vec![walk];
     while let Some(node) = pending.pop() {
         for edge in &model.edges {
-            if edge.source != node || edge.primitive != Primitive::Next || !seen.insert(edge.target) {
+            if edge.source.node_end() != node || edge.primitive != Primitive::Next || !seen.insert(edge.target.node_end()) {
                 continue;
             }
-            if model.derives(&model.nodes[edge.target.0].kind, WALK) {
-                found.push(edge.target);
+            if model.derives(&model.nodes[edge.target.node_end().0].kind, WALK) {
+                found.push(edge.target.node_end());
             } else {
-                pending.push(edge.target);
+                pending.push(edge.target.node_end());
             }
         }
     }
@@ -179,12 +179,12 @@ fn each_series(model: &Model) -> impl Iterator<Item = NodeId> + '_ {
 fn leaving(model: &Model, node: NodeId) -> Vec<Leaving> {
     let mut found: Vec<(SrcRange, Leaving)> = Vec::new();
     for (index, edge) in model.edges.iter().enumerate() {
-        if edge.source == node && edge.fork.is_none() && edge.primitive == Primitive::Next {
+        if edge.source.node_end() == node && edge.fork.is_none() && edge.primitive == Primitive::Next {
             found.push((edge.range, Leaving::Edge(EdgeId(index))));
         }
     }
     for (index, fork) in model.forks.iter().enumerate() {
-        if fork.source == node {
+        if fork.source.node_end() == node {
             found.push((fork.range, Leaving::Fork(ForkId(index))));
         }
     }
@@ -221,15 +221,15 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
         }
         elements.insert(ElementId::Node(node));
         for (index, edge) in model.edges.iter().enumerate() {
-            if edge.source == node {
+            if edge.source.node_end() == node {
                 elements.insert(ElementId::Edge(EdgeId(index)));
                 if edge.primitive == Primitive::Next {
-                    pending.push(edge.target);
+                    pending.push(edge.target.node_end());
                 }
             }
         }
         for (index, fork) in model.forks.iter().enumerate() {
-            if fork.source == node {
+            if fork.source.node_end() == node {
                 elements.insert(ElementId::Fork(ForkId(index)));
             }
         }
@@ -244,8 +244,8 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
         elements.extend(joined.into_iter().map(|(edge, _)| ElementId::Edge(edge)));
     }
     for (index, junction) in model.junctions.iter().enumerate() {
-        let joins = nodes.contains(&junction.target)
-            || (junction.inputs.iter()).any(|input| nodes.contains(&model.edges[input.0].source));
+        let joins = nodes.contains(&junction.target.node_end())
+            || (junction.inputs.iter()).any(|input| nodes.contains(&model.edges[input.0].source.node_end()));
         if joins {
             elements.insert(ElementId::Junction(bts_lang::JunctionId(index)));
         }
@@ -305,15 +305,18 @@ pub fn samples(model: &Model) -> Diags {
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
             for (index, edge) in model.edges.iter().enumerate() {
-                if edge.source == node && edge.primitive == Primitive::Next && owners.insert(ElementId::Edge(EdgeId(index))) {
-                    let target = ElementId::Node(edge.target);
-                    if !model.derives(&model.nodes[edge.target.0].kind, WALK) && owners.insert(target) {
-                        pending.push(edge.target);
+                if edge.source.node_end() == node
+                    && edge.primitive == Primitive::Next
+                    && owners.insert(ElementId::Edge(EdgeId(index)))
+                {
+                    let target = edge.target;
+                    if !model.derives(&model.nodes[edge.target.node_end().0].kind, WALK) && owners.insert(target) {
+                        pending.push(edge.target.node_end());
                     }
                 }
             }
             for (index, fork) in model.forks.iter().enumerate() {
-                if fork.source == node {
+                if fork.source.node_end() == node {
                     owners.insert(ElementId::Fork(ForkId(index)));
                 }
             }
@@ -538,7 +541,7 @@ impl Walker<'_> {
         if edge.direction != Direction::Directed {
             return Err(fail(edge.range, "a walk follows directed edges"));
         }
-        if edge.cycle || self.path.contains(&edge.target) || self.root == edge.target {
+        if edge.cycle || self.path.contains(&edge.target.node_end()) || self.root == edge.target.node_end() {
             return Err(fail(edge.range, "a walk cannot return to a step it has visited yet"));
         }
         if edge.fork.is_none()
@@ -549,7 +552,7 @@ impl Walker<'_> {
                 "a step outside a fork is always taken, so its edge takes no properties",
             ));
         }
-        let target = edge.target;
+        let target = edge.target.node_end();
         // a step that gives null adds nothing, which is how a step holds a fork and no value
         let mut steps = match self.gives(target)? {
             Graph::Null => vec![],
@@ -584,7 +587,7 @@ impl Walker<'_> {
         self.path.pop();
         // an edge of another primitive leaves the walk without saying where it goes
         if let Some(edge) = (self.model.edges.iter())
-            .find(|edge| edge.source == node && edge.fork.is_none() && edge.primitive != Primitive::Next)
+            .find(|edge| edge.source.node_end() == node && edge.fork.is_none() && edge.primitive != Primitive::Next)
         {
             return Err(fail(edge.range, format!("a walk follows `next` edges, not `{}`", edge.kind)));
         }
@@ -736,11 +739,13 @@ fn relations(model: &Model) -> Vec<(NodeId, Vec<(EdgeId, NodeId)>)> {
         let relation = NodeId(index);
         let joined: Vec<_> = (model.edges.iter().enumerate())
             .filter(|(_, edge)| edge.primitive == Primitive::Incidence)
-            .filter_map(|(edge, joins)| match (joins.source == relation, joins.target == relation) {
-                (true, false) => Some((EdgeId(edge), joins.target)),
-                (false, true) => Some((EdgeId(edge), joins.source)),
-                _ => None,
-            })
+            .filter_map(
+                |(edge, joins)| match (joins.source.node_end() == relation, joins.target.node_end() == relation) {
+                    (true, false) => Some((EdgeId(edge), joins.target.node_end())),
+                    (false, true) => Some((EdgeId(edge), joins.source.node_end())),
+                    _ => None,
+                },
+            )
             .collect();
         if joined
             .iter()
@@ -816,10 +821,10 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
     // a series has no steps, and its identifier is drawn for its number
     for series in each_series(model) {
         let node = &model.nodes[series.0];
-        if let Some(edge) = model.edges.iter().find(|edge| edge.source == series) {
+        if let Some(edge) = model.edges.iter().find(|edge| edge.source.node_end() == series) {
             return Err(fail(edge.range, "a series has no steps, so nothing leaves it"));
         }
-        if let Some(fork) = model.forks.iter().find(|fork| fork.source == series) {
+        if let Some(fork) = model.forks.iter().find(|fork| fork.source.node_end() == series) {
             return Err(fail(fork.range, "a series has no steps, so nothing leaves it"));
         }
         let number = (model.bindings.iter())

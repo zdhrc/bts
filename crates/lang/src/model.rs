@@ -473,6 +473,31 @@ pub enum ElementId {
     Junction(JunctionId),
 }
 
+impl ElementId {
+    /// The node this identity names, or nothing when it names another sort of element.
+    pub fn node(self) -> Option<NodeId> {
+        match self {
+            Self::Node(node) => Some(node),
+            _ => None,
+        }
+    }
+
+    /// The node at an end of a connection, for a reader that only makes sense of nodes.
+    ///
+    /// # Panics
+    ///
+    /// When the end is not a node, which nothing in the language can author yet.
+    pub fn node_end(self) -> NodeId {
+        self.node().expect("every end of a connection is a node")
+    }
+}
+
+impl From<NodeId> for ElementId {
+    fn from(node: NodeId) -> Self {
+        Self::Node(node)
+    }
+}
+
 /// An authored node with no domain-specific schema.
 #[derive(Debug, Clone)]
 pub struct Node {
@@ -490,7 +515,7 @@ pub struct Node {
     pub range: SrcRange,
 }
 
-/// A connection between two existing node identities.
+/// A connection between two existing endpoints.
 #[derive(Debug, Clone)]
 pub struct Edge {
     /// Optional authored name.
@@ -501,10 +526,10 @@ pub struct Edge {
     pub primitive: Primitive,
     /// Instance orientation.
     pub direction: Direction,
-    /// Source or authored left node.
-    pub source: NodeId,
-    /// Target or authored right node.
-    pub target: NodeId,
+    /// Source or authored left endpoint.
+    pub source: ElementId,
+    /// Target or authored right endpoint.
+    pub target: ElementId,
     /// Configuration properties.
     pub props: Vec<BindingId>,
     /// Explicit cycle marker, without an inferred retry policy.
@@ -515,7 +540,7 @@ pub struct Edge {
     pub range: SrcRange,
 }
 
-/// A typed graph split from one node.
+/// A typed graph split from one endpoint.
 #[derive(Debug, Clone)]
 pub struct Fork {
     /// Optional authored name.
@@ -524,8 +549,8 @@ pub struct Fork {
     pub kind: String,
     /// The language primitive the kind resolves to.
     pub primitive: Primitive,
-    /// Source node.
-    pub source: NodeId,
+    /// Source endpoint.
+    pub source: ElementId,
     /// Configuration properties.
     pub props: Vec<BindingId>,
     /// Edge identities for each single-step branch.
@@ -547,8 +572,8 @@ pub struct Junction {
     pub inputs: Vec<EdgeId>,
     /// Configuration properties without an implied arrival policy.
     pub props: Vec<BindingId>,
-    /// Destination node.
-    pub target: NodeId,
+    /// Destination endpoint.
+    pub target: ElementId,
     /// Owning fork for an attached junction.
     pub fork: Option<ForkId>,
     /// Source location.

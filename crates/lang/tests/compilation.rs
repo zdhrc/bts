@@ -76,21 +76,21 @@ fn braintrust_agent_keeps_entry_and_dataflow_separate() {
     };
     let intake = node("intake");
     // the entry edge is the agent's only edge, membership is not authored
-    assert_eq!(model.edges.iter().filter(|edge| edge.source.0 == intake).count(), 1);
+    assert_eq!(
+        model.edges.iter().filter(|edge| edge.source.node_end().0 == intake).count(),
+        1
+    );
     let entries: Vec<_> = model
         .edges
         .iter()
-        .filter(|edge| edge.source.0 == intake && edge.kind == "next")
+        .filter(|edge| edge.source.node_end().0 == intake && edge.kind == "next")
         .collect();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].target.0, node("request"));
+    assert_eq!(entries[0].target.node_end().0, node("request"));
     for kind in ["calls", "feeds"] {
-        assert!(
-            model
-                .edges
-                .iter()
-                .any(|edge| edge.source.0 == node("request") && edge.target.0 == node("lookup") && edge.kind == kind)
-        );
+        assert!(model.edges.iter().any(|edge| edge.source.node_end().0 == node("request")
+            && edge.target.node_end().0 == node("lookup")
+            && edge.kind == kind));
     }
     compile_braintrust("+(special_agent:node)-|:extends|->(agent); (a:special_agent) {input: 1, output: self.input};").unwrap();
 }
@@ -109,7 +109,7 @@ fn braintrust_calls_supplies_parents_and_keeps_its_direction() {
             .map(|supplier| match supplier {
                 bts_lang::ElementId::Edge(edge) => {
                     assert_eq!(model.edges[edge.0].kind, "calls");
-                    model.nodes[model.edges[edge.0].source.0].name.as_deref().unwrap()
+                    model.nodes[model.edges[edge.0].source.node_end().0].name.as_deref().unwrap()
                 }
                 other => panic!("{other:?}"),
             })
@@ -988,7 +988,7 @@ fn endpoints(source: &str) -> Vec<(String, String)> {
     model
         .edges
         .iter()
-        .map(|edge| (name(edge.source), name(edge.target)))
+        .map(|edge| (name(edge.source.node_end()), name(edge.target.node_end())))
         .collect()
 }
 
@@ -1064,7 +1064,7 @@ fn a_fork_is_an_arm_beside_aligned_edges() {
     assert_eq!(arms.len(), 3);
     assert_eq!(fork(&arms[1][0]).continuations.len(), 1);
     let model = compiled(source);
-    assert_eq!(model.nodes[model.forks[0].source.0].name.as_deref(), Some("a"));
+    assert_eq!(model.nodes[model.forks[0].source.node_end().0].name.as_deref(), Some("a"));
     assert_eq!(
         endpoints(source),
         pairs(&[("a", "b"), ("a", "c"), ("a", "d"), ("c", "e"), ("a", "g")])
@@ -1372,8 +1372,8 @@ fn lowers_open_kinds_forward_references_and_identity_aliases() {
     let bts_lang::ElementId::Node(b) = model.names["b"] else {
         panic!()
     };
-    assert_eq!(model.edges[0].source, a);
-    assert_eq!(model.edges[0].target, b);
+    assert_eq!(model.edges[0].source.node_end(), a);
+    assert_eq!(model.edges[0].target.node_end(), b);
     let Value::GraphRef { ref_id, .. } = binding(&model, "a", "destination").value else {
         panic!()
     };
@@ -1763,10 +1763,10 @@ fn resolves_graph_identities_through_collections_and_static_expressions() {
         (true ? refs.nodes[0] : refs.nodes[1])-|:next|->([(b)][0]);"#,
     );
     let a = model.names["a"];
-    assert_eq!(bts_lang::ElementId::Node(model.edges[0].source), a);
-    assert_eq!(bts_lang::ElementId::Node(model.edges[0].target), a);
-    assert_eq!(bts_lang::ElementId::Node(model.edges[1].source), a);
-    assert_eq!(bts_lang::ElementId::Node(model.edges[1].target), model.names["b"]);
+    assert_eq!(model.edges[0].source, a);
+    assert_eq!(model.edges[0].target, a);
+    assert_eq!(model.edges[1].source, a);
+    assert_eq!(model.edges[1].target, model.names["b"]);
     assert!(matches!(
         binding(&model, "refs", "selected").value,
         Value::Num(bts_lang::Number::Int(7))
@@ -1831,7 +1831,7 @@ fn keeps_junction_properties_separate_from_destination_properties() {
     assert!(
         matches!(&model.bindings[props[1].0].value, Value::Context {owner: bts_lang::ElementId::Junction(id), path} if id.0 == 0 && path == &["request_id"])
     );
-    let target = &model.nodes[model.junctions[0].target.0];
+    let target = &model.nodes[model.junctions[0].target.node_end().0];
     assert!(matches!(&model.bindings[target.props[0].0].value, Value::Str(value) if value == "each"));
     assert_eq!(model.junctions[1].props.len(), 1);
     for props in [

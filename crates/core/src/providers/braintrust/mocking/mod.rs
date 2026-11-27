@@ -68,17 +68,17 @@ pub fn elements(model: &graph::Model) -> Vec<graph::ElementId> {
         elements.extend(members.iter().map(|member| graph::ElementId::Node(*member)));
         elements.extend(
             (model.edges.iter().enumerate())
-                .filter(|(_, edge)| walked(&edge.source))
+                .filter(|(_, edge)| walked(&edge.source.node_end()))
                 .map(|(edge, _)| graph::ElementId::Edge(graph::EdgeId(edge))),
         );
         elements.extend(
             (model.forks.iter().enumerate())
-                .filter(|(_, fork)| walked(&fork.source))
+                .filter(|(_, fork)| walked(&fork.source.node_end()))
                 .map(|(fork, _)| graph::ElementId::Fork(graph::ForkId(fork))),
         );
         elements.extend(
             (model.junctions.iter().enumerate())
-                .filter(|(_, junction)| members.contains(&junction.target))
+                .filter(|(_, junction)| members.contains(&junction.target.node_end()))
                 .map(|(junction, _)| graph::ElementId::Junction(graph::JunctionId(junction))),
         );
     }
@@ -646,7 +646,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         Some(name) => format!("`{name}`"),
         None => "this step".to_owned(),
     };
-    for edge in graph.edges.iter().filter(|edge| edge.source == agent) {
+    for edge in graph.edges.iter().filter(|edge| edge.source.node_end() == agent) {
         if edge.primitive == graph::Primitive::Contains {
             return Err(located(
                 edge.range,
@@ -663,8 +663,8 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     let entries: Vec<_> = graph
         .edges
         .iter()
-        .filter(|edge| edge.source == agent && edge.primitive == graph::Primitive::Next)
-        .map(|edge| edge.target)
+        .filter(|edge| edge.source.node_end() == agent && edge.primitive == graph::Primitive::Next)
+        .map(|edge| edge.target.node_end())
         .collect();
     // members are the nodes the entry leads to along next edges and through junctions
     let mut members = HashSet::new();
@@ -675,13 +675,18 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         }
         pending.extend(
             (graph.edges.iter())
-                .filter(|edge| edge.source == node && edge.primitive == graph::Primitive::Next)
-                .map(|edge| edge.target),
+                .filter(|edge| edge.source.node_end() == node && edge.primitive == graph::Primitive::Next)
+                .map(|edge| edge.target.node_end()),
         );
         pending.extend(
             (graph.junctions.iter())
-                .filter(|junction| junction.inputs.iter().any(|input| graph.edges[input.0].source == node))
-                .map(|junction| junction.target),
+                .filter(|junction| {
+                    junction
+                        .inputs
+                        .iter()
+                        .any(|input| graph.edges[input.0].source.node_end() == node)
+                })
+                .map(|junction| junction.target.node_end()),
         );
     }
     // a member's parent is the source of the calls edge that supplies its parent key
@@ -696,7 +701,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
             .filter(|supply| supply.key == "parent")
             .flat_map(|supply| &supply.suppliers)
             .filter_map(|supplier| match supplier {
-                graph::ElementId::Edge(edge) => Some(graph.edges[edge.0].source),
+                graph::ElementId::Edge(edge) => Some(graph.edges[edge.0].source.node_end()),
                 _ => None,
             })
             .filter(|source| members.contains(source))
@@ -708,7 +713,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
                 parents.insert(node, *parent);
             }
             [first, second, ..] => {
-                if let Some(junction) = graph.junctions.iter().find(|junction| junction.target == node) {
+                if let Some(junction) = graph.junctions.iter().find(|junction| junction.target.node_end() == node) {
                     let inputs: Option<Vec<_>> = (junction.inputs.iter())
                         .map(|input| graph.edges[input.0].name.as_ref().map(|name| format!("`{name}`")))
                         .collect();
@@ -738,14 +743,14 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     // without a calls edge out of the entry, its first step would be a second root
     if let [entry] = entries.as_slice() {
         let missing = |node: &graph::NodeId| node != entry && !parents.contains_key(node);
-        if let Some(edge) = (graph.edges.iter())
-            .find(|edge| edge.source == *entry && edge.primitive == graph::Primitive::Next && missing(&edge.target))
-        {
+        if let Some(edge) = (graph.edges.iter()).find(|edge| {
+            edge.source.node_end() == *entry && edge.primitive == graph::Primitive::Next && missing(&edge.target.node_end())
+        }) {
             return Err(located(
                 edge.range,
                 format!(
                     "{} has no parent span, go down from {} with a `calls` edge, or indent this line under the step it follows",
-                    named(edge.target),
+                    named(edge.target.node_end()),
                     named(*entry)
                 ),
             ));
@@ -888,10 +893,10 @@ impl<'a> AgentLowering<'a> {
         let iterates =
             |fork: &graph::Fork| fork.primitive == graph::Primitive::Each || fork.primitive == graph::Primitive::Repeat;
         for fork in &graph.forks {
-            if fork.source != agent && !members.contains(&fork.source) {
+            if fork.source.node_end() != agent && !members.contains(&fork.source.node_end()) {
                 continue;
             }
-            if fork.source == agent && fork.primitive == graph::Primitive::Weighted {
+            if fork.source.node_end() == agent && fork.primitive == graph::Primitive::Weighted {
                 return Err(located(
                     fork.range,
                     "agent entry must be unconditional, not a weighted selection",
@@ -916,13 +921,13 @@ impl<'a> AgentLowering<'a> {
         let mut carried = HashMap::new();
         let mut loops: HashMap<graph::NodeId, LoopBack> = HashMap::new();
         for (index, edge) in graph.edges.iter().enumerate() {
-            if edge.source != agent && !members.contains(&edge.source) {
+            if edge.source.node_end() != agent && !members.contains(&edge.source.node_end()) {
                 continue;
             }
             if edge.direction != graph::Direction::Directed {
                 return Err(located(edge.range, "mocking requires directed paths"));
             }
-            if !members.contains(&edge.target) {
+            if !members.contains(&edge.target.node_end()) {
                 return Err(located(edge.range, "agent edges must target a member of the same agent"));
             }
             if edge.primitive == graph::Primitive::Next {
@@ -950,9 +955,9 @@ impl<'a> AgentLowering<'a> {
                     }
                     let back = LoopBack {
                         edge: graph::EdgeId(index),
-                        source: edge.source,
+                        source: edge.source.node_end(),
                     };
-                    if loops.insert(edge.target, back).is_some() {
+                    if loops.insert(edge.target.node_end(), back).is_some() {
                         return Err(located(
                             edge.range,
                             "more than one loop-back to one step is not supported by mocking yet",
@@ -960,14 +965,14 @@ impl<'a> AgentLowering<'a> {
                     }
                     continue;
                 }
-                let targets = next.entry(edge.source).or_default();
-                if targets.iter().any(|(target, _)| *target == edge.target) {
+                let targets = next.entry(edge.source.node_end()).or_default();
+                if targets.iter().any(|(target, _)| *target == edge.target.node_end()) {
                     return Err(located(
                         edge.range,
                         "multiple next edges to one target require occurrence policies",
                     ));
                 }
-                targets.push((edge.target, guards));
+                targets.push((edge.target.node_end(), guards));
             } else if edge.primitive == graph::Primitive::Feeds {
                 let mut value = None;
                 let mut into = None;
@@ -993,7 +998,7 @@ impl<'a> AgentLowering<'a> {
                 }
                 let value = value.ok_or("feeds needs a value").at(edge.range)?;
                 let Some(into) = into else { continue };
-                if graph.bindings[into.0].owner != graph::ElementId::Node(edge.target) {
+                if graph.bindings[into.0].owner != edge.target {
                     return Err(located(edge.range, "feeds destination must belong to its target"));
                 }
                 if !matches!(graph.bindings[into.0].value, graph::Value::Input { .. }) {
@@ -1015,10 +1020,10 @@ impl<'a> AgentLowering<'a> {
         }
         let mut joined = HashSet::new();
         for junction in &graph.junctions {
-            if !members.contains(&junction.target) {
+            if !members.contains(&junction.target.node_end()) {
                 continue;
             }
-            if !joined.insert(junction.target) {
+            if !joined.insert(junction.target.node_end()) {
                 return Err(located(
                     junction.range,
                     "multiple junction groups to one target require occurrence policies",
@@ -1026,9 +1031,9 @@ impl<'a> AgentLowering<'a> {
             }
             // a junction without a fork joins the edges of one step
             let source = match junction.fork {
-                Some(fork) => graph.forks[fork.0].source,
+                Some(fork) => graph.forks[fork.0].source.node_end(),
                 None => {
-                    let mut sources = junction.inputs.iter().map(|input| graph.edges[input.0].source);
+                    let mut sources = junction.inputs.iter().map(|input| graph.edges[input.0].source.node_end());
                     let first = sources.next().ok_or("a junction needs an input").at(junction.range)?;
                     if sources.any(|source| source != first) {
                         return Err(located(
@@ -1061,7 +1066,7 @@ impl<'a> AgentLowering<'a> {
                     ));
                 }
             }
-            next.entry(source).or_default().push((junction.target, vec![]));
+            next.entry(source).or_default().push((junction.target.node_end(), vec![]));
         }
         let entries = next.get(&agent).ok_or("agent needs one next entry edge")?;
         if entries.len() != 1 || !entries[0].1.is_empty() {
@@ -1098,9 +1103,9 @@ impl<'a> AgentLowering<'a> {
         }
         walk(graph, root, vec![], &next, &mut order, &mut guards, &mut ranges)?;
         for edge in &graph.edges {
-            if members.contains(&edge.source) && edge.primitive == graph::Primitive::Feeds && !edge.cycle {
-                let source = order.iter().position(|node| *node == edge.source);
-                let target = order.iter().position(|node| *node == edge.target);
+            if members.contains(&edge.source.node_end()) && edge.primitive == graph::Primitive::Feeds && !edge.cycle {
+                let source = order.iter().position(|node| *node == edge.source.node_end());
+                let target = order.iter().position(|node| *node == edge.target.node_end());
                 if source >= target {
                     return Err(located(
                         edge.range,
@@ -1277,7 +1282,7 @@ impl<'a> AgentLowering<'a> {
             }
         }
         for edge in &self.graph.edges {
-            if !self.order.contains(&edge.source) || self.enclosing(edge.source).is_some() {
+            if !self.order.contains(&edge.source.node_end()) || self.enclosing(edge.source.node_end()).is_some() {
                 continue;
             }
             for id in &edge.props {
@@ -1302,7 +1307,7 @@ impl<'a> AgentLowering<'a> {
                 self.graph
                     .forks
                     .iter()
-                    .filter(|fork| self.order.contains(&fork.source) && fork.primitive == graph::Primitive::Weighted)
+                    .filter(|fork| self.order.contains(&fork.source.node_end()) && fork.primitive == graph::Primitive::Weighted)
                     .flat_map(|fork| fork.branches.iter().flatten())
                     .flat_map(|edge| self.graph.edges[edge.0].props.iter().copied())
                     .filter(|id| self.graph.bindings[id.0].path == ["when"]),
@@ -1313,7 +1318,7 @@ impl<'a> AgentLowering<'a> {
                 continue;
             }
             if let graph::ElementId::Edge(edge) = self.graph.bindings[id.0].owner
-                && self.enclosing(self.graph.edges[edge.0].source).is_some()
+                && self.enclosing(self.graph.edges[edge.0].source.node_end()).is_some()
             {
                 continue;
             }
@@ -1438,7 +1443,11 @@ impl<'a> AgentLowering<'a> {
                     }
                     ("guard", graph::ElementId::Edge(edge)) => {
                         let edge = &self.graph.edges[edge.0];
-                        Some(edge.name.clone().unwrap_or_else(|| format!("runs_{}", node(edge.target))))
+                        Some(
+                            edge.name
+                                .clone()
+                                .unwrap_or_else(|| format!("runs_{}", node(edge.target.node_end()))),
+                        )
                     }
                     ("edge_value", graph::ElementId::Edge(edge)) => {
                         let edge = &self.graph.edges[edge.0];
@@ -1450,15 +1459,15 @@ impl<'a> AgentLowering<'a> {
                         });
                         Some(match (into, &edge.name) {
                             // what a loop-back sends is the value for the round after this one
-                            (Some(into), _) if edge.cycle => format!("next_{}_{into}", node(edge.target)),
-                            (Some(into), _) => format!("{}_{into}", node(edge.target)),
+                            (Some(into), _) if edge.cycle => format!("next_{}_{into}", node(edge.target.node_end())),
+                            (Some(into), _) => format!("{}_{into}", node(edge.target.node_end())),
                             (None, Some(name)) => format!("{name}_value"),
-                            (None, None) => format!("{}_value", node(edge.target)),
+                            (None, None) => format!("{}_value", node(edge.target.node_end())),
                         })
                     }
                     ("fork_input", graph::ElementId::Fork(fork)) => {
                         let fork = &self.graph.forks[fork.0];
-                        let stem = fork.name.clone().unwrap_or_else(|| node(fork.source));
+                        let stem = fork.name.clone().unwrap_or_else(|| node(fork.source.node_end()));
                         Some(format!("{stem}_{}", binding.path[0]))
                     }
                     _ => None,
@@ -1466,10 +1475,16 @@ impl<'a> AgentLowering<'a> {
             }
             "fork_pick" => {
                 let fork = self.graph.forks.get(index)?;
-                Some(format!("{}_route", fork.name.clone().unwrap_or_else(|| node(fork.source))))
+                Some(format!(
+                    "{}_route",
+                    fork.name.clone().unwrap_or_else(|| node(fork.source.node_end()))
+                ))
             }
-            "emissions" => Some(format!("{}_arrivals", node(self.graph.junctions.get(index)?.target))),
-            "correlate" => Some(format!("{}_key", node(self.graph.junctions.get(index)?.target))),
+            "emissions" => Some(format!(
+                "{}_arrivals",
+                node(self.graph.junctions.get(index)?.target.node_end())
+            )),
+            "correlate" => Some(format!("{}_key", node(self.graph.junctions.get(index)?.target.node_end()))),
             _ => None,
         }
     }
@@ -1501,8 +1516,9 @@ impl<'a> AgentLowering<'a> {
                 return None;
             }
             at = (self.graph.edges.iter())
-                .find(|edge| edge.target == at && edge.primitive == graph::Primitive::Next)?
-                .source;
+                .find(|edge| edge.target.node_end() == at && edge.primitive == graph::Primitive::Next)?
+                .source
+                .node_end();
         }
     }
 
@@ -1557,7 +1573,12 @@ impl<'a> AgentLowering<'a> {
             return None;
         }
         let direct = self.graph.forks.iter().enumerate().find(|(_, fork)| {
-            self.iterates(fork) && fork.branches.iter().flatten().any(|id| self.graph.edges[id.0].target == node)
+            self.iterates(fork)
+                && fork
+                    .branches
+                    .iter()
+                    .flatten()
+                    .any(|id| self.graph.edges[id.0].target.node_end() == node)
         });
         if direct.is_some() {
             return direct;
@@ -1565,22 +1586,27 @@ impl<'a> AgentLowering<'a> {
         // a step that follows a round's step on the same level belongs to that round
         let level = self.parents.get(&node)?;
         for edge in &self.graph.edges {
-            if edge.target == node
+            if edge.target.node_end() == node
                 && !edge.cycle
                 && edge.primitive == graph::Primitive::Next
-                && self.parents.get(&edge.source) == Some(level)
-                && let Some(found) = self.round(edge.source, seen)
+                && self.parents.get(&edge.source.node_end()) == Some(level)
+                && let Some(found) = self.round(edge.source.node_end(), seen)
             {
                 return Some(found);
             }
         }
         // so does the target of a junction on a fork inside the round
-        for junction in self.graph.junctions.iter().filter(|junction| junction.target == node) {
+        for junction in self
+            .graph
+            .junctions
+            .iter()
+            .filter(|junction| junction.target.node_end() == node)
+        {
             let Some(fork) = junction.fork else { continue };
             let fork = &self.graph.forks[fork.0];
             if !self.iterates(fork)
-                && self.parents.get(&fork.source) == Some(level)
-                && let Some(found) = self.round(fork.source, seen)
+                && self.parents.get(&fork.source.node_end()) == Some(level)
+                && let Some(found) = self.round(fork.source.node_end(), seen)
             {
                 return Some(found);
             }
@@ -1599,7 +1625,10 @@ impl<'a> AgentLowering<'a> {
     }
 
     fn junction_index(&self, node: graph::NodeId) -> Option<usize> {
-        self.graph.junctions.iter().position(|junction| junction.target == node)
+        self.graph
+            .junctions
+            .iter()
+            .position(|junction| junction.target.node_end() == node)
     }
 
     fn junction_kind(&self, junction: &graph::Junction) -> execution::EmissionKind {
@@ -1642,8 +1671,8 @@ impl<'a> AgentLowering<'a> {
         };
         let mut inner = Vec::new();
         for (index, junction) in self.graph.junctions.iter().enumerate() {
-            if self.order.contains(&junction.target) && self.emits(index) && holds(junction.target) {
-                inner.push((self.ranges[&junction.target].0, 0, Group::Emit(index)));
+            if self.order.contains(&junction.target.node_end()) && self.emits(index) && holds(junction.target.node_end()) {
+                inner.push((self.ranges[&junction.target.node_end()].0, 0, Group::Emit(index)));
             }
         }
         for target in self.loops.keys() {
@@ -1690,9 +1719,9 @@ impl<'a> AgentLowering<'a> {
         let Some(first) = self.building.first() else { return vec![] };
         let node = match self.graph.bindings[first.0].owner {
             graph::ElementId::Node(node) => node,
-            graph::ElementId::Edge(edge) => self.graph.edges[edge.0].source,
-            graph::ElementId::Fork(fork) => self.graph.forks[fork.0].source,
-            graph::ElementId::Junction(junction) => self.graph.junctions[junction.0].target,
+            graph::ElementId::Edge(edge) => self.graph.edges[edge.0].source.node_end(),
+            graph::ElementId::Fork(fork) => self.graph.forks[fork.0].source.node_end(),
+            graph::ElementId::Junction(junction) => self.graph.junctions[junction.0].target.node_end(),
         };
         self.all_groups(node)
     }
@@ -1756,7 +1785,7 @@ impl<'a> AgentLowering<'a> {
             .graph
             .forks
             .iter()
-            .filter(|fork| fork.source == node)
+            .filter(|fork| fork.source.node_end() == node)
             .flat_map(|fork| fork.props.iter().copied())
             .filter(|id| matches!(self.graph.bindings[id.0].path[0].as_str(), "count" | "items"))
             .collect();
@@ -1788,7 +1817,7 @@ impl<'a> AgentLowering<'a> {
                 // a loop-back branch starts a new round, it does not lead to its target
                 let mut pending: Vec<_> = (edges.iter().map(|id| &self.graph.edges[id.0]))
                     .filter(|edge| !edge.cycle)
-                    .map(|edge| edge.target)
+                    .map(|edge| edge.target.node_end())
                     .collect();
                 let mut seen = HashSet::new();
                 while let Some(current) = pending.pop() {
@@ -1803,8 +1832,10 @@ impl<'a> AgentLowering<'a> {
                         self.graph
                             .edges
                             .iter()
-                            .filter(|edge| edge.source == current && !edge.cycle && edge.primitive == graph::Primitive::Next)
-                            .map(|edge| edge.target),
+                            .filter(|edge| {
+                                edge.source.node_end() == current && !edge.cycle && edge.primitive == graph::Primitive::Next
+                            })
+                            .map(|edge| edge.target.node_end()),
                     );
                 }
             }
@@ -1870,7 +1901,7 @@ impl<'a> AgentLowering<'a> {
     // the innermost scope that holds a weighted fork and every step it may select
     fn weighted_owner(&self, fork: &graph::Fork) -> Scope {
         let targets: Vec<_> = (fork.branches.iter().flatten())
-            .map(|id| self.graph.edges[id.0].target)
+            .map(|id| self.graph.edges[id.0].target.node_end())
             .collect();
         let under = |scope: Scope, node: graph::NodeId| match scope {
             Scope::Group(group) => self.all_groups(node).contains(&group),
@@ -1887,7 +1918,7 @@ impl<'a> AgentLowering<'a> {
                 }
             }
         };
-        let mut node = fork.source;
+        let mut node = fork.source.node_end();
         loop {
             let mut scopes = vec![Scope::Span(node)];
             scopes.extend(self.level_groups(node).into_iter().rev().map(Scope::Group));
@@ -1908,7 +1939,7 @@ impl<'a> AgentLowering<'a> {
             .iter()
             .enumerate()
             .filter(|(_, fork)| {
-                self.order.contains(&fork.source)
+                self.order.contains(&fork.source.node_end())
                     && fork.primitive == graph::Primitive::Weighted
                     && self.weighted_owner(fork) == owner
             })
@@ -1999,14 +2030,18 @@ impl<'a> AgentLowering<'a> {
                     let edge = &self.graph.edges[edge.0];
                     let carried = edge.cycle && edge.primitive == graph::Primitive::Feeds;
                     match binding.path[0].as_str() {
-                        "when" if !self.weighted_guard(graph::BindingId(id)) && self.within(edge.source, group) => {
+                        "when" if !self.weighted_guard(graph::BindingId(id)) && self.within(edge.source.node_end(), group) => {
                             (format!("guard_{id}"), None)
                         }
                         // a value fed along a loop-back is kept by the round that sends it
-                        "value" if carried && group == Group::Loop(edge.target) && self.order.contains(&edge.source) => {
-                            (format!("edge_value_{id}"), Some(self.all_groups(edge.target)))
+                        "value"
+                            if carried
+                                && group == Group::Loop(edge.target.node_end())
+                                && self.order.contains(&edge.source.node_end()) =>
+                        {
+                            (format!("edge_value_{id}"), Some(self.all_groups(edge.target.node_end())))
                         }
-                        "value" if !carried && self.within(edge.source, group) => (format!("edge_value_{id}"), None),
+                        "value" if !carried && self.within(edge.source.node_end(), group) => (format!("edge_value_{id}"), None),
                         _ => continue,
                     }
                 }
@@ -2038,12 +2073,12 @@ impl<'a> AgentLowering<'a> {
             // a correlation key is read in the round whose arrivals it groups
             for index in 0..self.graph.junctions.len() {
                 let junction = &self.graph.junctions[index];
-                if !self.order.contains(&junction.target) || junction.fork.map(|fork| fork.0) != Some(fork) {
+                if !self.order.contains(&junction.target.node_end()) || junction.fork.map(|fork| fork.0) != Some(fork) {
                     continue;
                 }
                 if let Some(id) = self.junction_prop(junction, "correlate") {
                     let member = self.graph.forks[fork].branches.iter().flatten().next();
-                    let member = member.map(|edge| self.graph.edges[edge.0].target);
+                    let member = member.map(|edge| self.graph.edges[edge.0].target.node_end());
                     self.readers
                         .push(member.map(|member| self.all_groups(member)).unwrap_or_default());
                     let value = self.binding_value(id);
@@ -2064,7 +2099,7 @@ impl<'a> AgentLowering<'a> {
 
     // the scope that holds the repeat a junction's emissions run in
     fn emission_scope(&self, index: usize) -> Scope {
-        let target = self.graph.junctions[index].target;
+        let target = self.graph.junctions[index].target.node_end();
         let groups = self.level_groups(target);
         match groups.iter().position(|group| *group == Group::Emit(index)) {
             Some(position) if position > 0 => Scope::Group(groups[position - 1]),
@@ -2075,7 +2110,7 @@ impl<'a> AgentLowering<'a> {
     fn emission_bindings(&mut self, scope: Scope) -> Result<Vec<execution::Binding>, Error> {
         let mut bindings = Vec::new();
         for index in 0..self.graph.junctions.len() {
-            let target = self.graph.junctions[index].target;
+            let target = self.graph.junctions[index].target.node_end();
             if !self.order.contains(&target) || !self.emits(index) || self.emission_scope(index) != scope {
                 continue;
             }
@@ -2246,11 +2281,11 @@ impl<'a> AgentLowering<'a> {
         let result = (junction.props.iter())
             .any(|id| matches!(&self.graph.bindings[id.0].value, graph::Value::Str(value) if value == "result"));
         if result {
-            return (self.binding(edge.target, "output"))
+            return (self.binding(edge.target.node_end(), "output"))
                 .map(|binding| self.reference(binding))
                 .transpose();
         }
-        let source = edge.source;
+        let source = edge.source.node_end();
         let range = edge.range;
         match edge.props.iter().find(|id| self.graph.bindings[id.0].path == ["value"]) {
             Some(id) => Ok(Some(self.scoped(format!("edge_value_{}", id.0), source, range)?)),
@@ -2280,7 +2315,7 @@ impl<'a> AgentLowering<'a> {
         let mut inputs = Vec::new();
         let mut failure = None;
         for id in &junction.inputs {
-            let target = self.graph.edges[id.0].target;
+            let target = self.graph.edges[id.0].target.node_end();
             let arrived = if !self.gated(target) {
                 Ok(None)
             } else if round.is_some() {
@@ -2307,7 +2342,7 @@ impl<'a> AgentLowering<'a> {
             (Some(group), Some(_)) if failure.is_none() => {
                 let Group::Round(fork) = group else { unreachable!() };
                 let member = (self.graph.forks[fork].branches.iter().flatten().next())
-                    .map(|edge| self.graph.edges[edge.0].target)
+                    .map(|edge| self.graph.edges[edge.0].target.node_end())
                     .ok_or("a correlated junction needs a fork branch");
                 match member.at(range).and_then(|member| self.route(member, End::Iteration(group))) {
                     Ok(steps) => Some(self.block(
@@ -2381,7 +2416,7 @@ impl<'a> AgentLowering<'a> {
         let mut records = Vec::new();
         for position in positions {
             let id = junction.inputs[position];
-            let target = self.graph.edges[id.0].target;
+            let target = self.graph.edges[id.0].target.node_end();
             let condition = self.gated(target).then(|| self.node_condition(target));
             let value = self.observed(&junction, id)?.unwrap_or(V::Null);
             records.push((condition, Self::arrival(self.edge_name(id), value)));
@@ -2463,7 +2498,7 @@ impl<'a> AgentLowering<'a> {
         let result = (junction.props.iter())
             .any(|id| matches!(&self.graph.bindings[id.0].value, graph::Value::Str(value) if value == "result"));
         let output = match junction.inputs.as_slice() {
-            [input] if result => self.binding(self.graph.edges[input.0].target, "output"),
+            [input] if result => self.binding(self.graph.edges[input.0].target.node_end(), "output"),
             _ => None,
         };
         // one step observed across the rounds of its fork folds its results directly
@@ -2597,7 +2632,7 @@ impl<'a> AgentLowering<'a> {
             }
             Group::Emit(index) => {
                 let junction = &self.graph.junctions[index];
-                let target = junction.target;
+                let target = junction.target.node_end();
                 let range = junction.range;
                 let mut count = V::Func {
                     func: execution::Func::Len {
@@ -2692,7 +2727,7 @@ impl<'a> AgentLowering<'a> {
                     (junction.inputs.iter()).fold(V::Bool(all), |ready, id| V::Binary {
                         op: if all { execution::BinOp::And } else { execution::BinOp::Or },
                         lhs: Box::new(ready),
-                        rhs: Box::new(this.node_condition(this.graph.edges[id.0].target)),
+                        rhs: Box::new(this.node_condition(this.graph.edges[id.0].target.node_end())),
                         range: junction.range,
                     })
                 };
@@ -2744,7 +2779,7 @@ impl<'a> AgentLowering<'a> {
         for node in nodes {
             let groups = self.level_groups(node);
             if let Some(Group::Round(index)) = groups.first()
-                && self.graph.forks[*index].source != parent
+                && self.graph.forks[*index].source.node_end() != parent
             {
                 return Err(located(
                     self.graph.nodes[node.0].range,
@@ -2913,11 +2948,13 @@ impl<'a> AgentLowering<'a> {
                 graph::ElementId::Fork(_) if matches!(binding.path[0].as_str(), "items" | "count") => {
                     Ok(execution::Value::VarRef(format!("fork_input_{}", id.0)))
                 }
-                graph::ElementId::Edge(edge) if binding.path == ["value"] => {
-                    self.scoped(format!("edge_value_{}", id.0), self.graph.edges[edge.0].source, range)
-                }
+                graph::ElementId::Edge(edge) if binding.path == ["value"] => self.scoped(
+                    format!("edge_value_{}", id.0),
+                    self.graph.edges[edge.0].source.node_end(),
+                    range,
+                ),
                 graph::ElementId::Edge(edge) if binding.path == ["when"] => {
-                    self.scoped(format!("guard_{}", id.0), self.graph.edges[edge.0].source, range)
+                    self.scoped(format!("guard_{}", id.0), self.graph.edges[edge.0].source.node_end(), range)
                 }
                 _ => self.binding_value(id),
             };
