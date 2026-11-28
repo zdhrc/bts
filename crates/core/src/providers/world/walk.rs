@@ -26,7 +26,7 @@ use crate::mocking::{EvaluateError, Evaluation, Known};
 use crate::providers::{Supplied, Supply};
 use bts_lang::{
     Array, ArrayElem, BindingId, Diag, DiagPhase, Diags, Direction, EdgeId, ElementId, FieldType, ForkId, Func, Model, NodeId,
-    Object, Primitive, SrcRange, Value as Graph,
+    Object, SrcRange, Value as Graph,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -105,7 +105,7 @@ fn inner(model: &Model, walk: NodeId) -> Vec<NodeId> {
     let mut pending = vec![walk];
     while let Some(node) = pending.pop() {
         for edge in &model.edges {
-            if edge.source.node_end() != node || edge.primitive != Primitive::Next || !seen.insert(edge.target.node_end()) {
+            if edge.source.node_end() != node || !model.derives(&edge.kind, "next") || !seen.insert(edge.target.node_end()) {
                 continue;
             }
             if model.derives(&model.nodes[edge.target.node_end().0].kind, WALK) {
@@ -179,7 +179,7 @@ fn each_series(model: &Model) -> impl Iterator<Item = NodeId> + '_ {
 fn leaving(model: &Model, node: NodeId) -> Vec<Leaving> {
     let mut found: Vec<(SrcRange, Leaving)> = Vec::new();
     for (index, edge) in model.edges.iter().enumerate() {
-        if edge.source.node_end() == node && edge.fork.is_none() && edge.primitive == Primitive::Next {
+        if edge.source.node_end() == node && edge.fork.is_none() && model.derives(&edge.kind, "next") {
             found.push((edge.range, Leaving::Edge(EdgeId(index))));
         }
     }
@@ -201,7 +201,7 @@ pub fn checked(model: &Model) -> Vec<ElementId> {
         .filter(|element| match element {
             ElementId::Node(node) => {
                 let kind = &model.nodes[node.0].kind;
-                model.derives(kind, SERIES) || matches!(model.nodes[node.0].primitive, Primitive::Relation | Primitive::Network)
+                model.derives(kind, SERIES) || model.derives(kind, "relation") || model.derives(kind, "network")
             }
             _ => true,
         })
@@ -223,7 +223,7 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
         for (index, edge) in model.edges.iter().enumerate() {
             if edge.source.node_end() == node {
                 elements.insert(ElementId::Edge(EdgeId(index)));
-                if edge.primitive == Primitive::Next {
+                if model.derives(&edge.kind, "next") {
                     pending.push(edge.target.node_end());
                 }
             }
@@ -306,7 +306,7 @@ pub fn samples(model: &Model) -> Diags {
         while let Some(node) = pending.pop() {
             for (index, edge) in model.edges.iter().enumerate() {
                 if edge.source.node_end() == node
-                    && edge.primitive == Primitive::Next
+                    && model.derives(&edge.kind, "next")
                     && owners.insert(ElementId::Edge(EdgeId(index)))
                 {
                     let target = edge.target;
@@ -535,7 +535,7 @@ impl Walker<'_> {
     // one step and everything it leads to
     fn step(&mut self, edge: EdgeId) -> Result<Vec<ArrayElem>, Diag> {
         let edge = &self.model.edges[edge.0];
-        if edge.kind != "next" || edge.primitive != Primitive::Next {
+        if edge.kind != "next" {
             return Err(fail(edge.range, format!("a walk follows `next` edges, not `{}`", edge.kind)));
         }
         if edge.direction != Direction::Directed {
@@ -587,7 +587,7 @@ impl Walker<'_> {
         self.path.pop();
         // an edge of another primitive leaves the walk without saying where it goes
         if let Some(edge) = (self.model.edges.iter())
-            .find(|edge| edge.source.node_end() == node && edge.fork.is_none() && edge.primitive != Primitive::Next)
+            .find(|edge| edge.source.node_end() == node && edge.fork.is_none() && !self.model.derives(&edge.kind, "next"))
         {
             return Err(fail(edge.range, format!("a walk follows `next` edges, not `{}`", edge.kind)));
         }
@@ -633,7 +633,7 @@ impl Walker<'_> {
     // the steps of whichever branch the fork takes
     fn fork(&mut self, id: ForkId) -> Result<Graph, Diag> {
         let fork = &self.model.forks[id.0];
-        if fork.primitive == Primitive::Repeat {
+        if self.model.derives(&fork.kind, "repeat") {
             return self.repeat(id);
         }
         if let Some(prop) = fork.props.first() {
@@ -659,8 +659,8 @@ impl Walker<'_> {
             branches.push((first, Graph::Array(Array { elem: steps })));
         }
         let value = |binding: BindingId| self.model.bindings[binding.0].value.clone();
-        match fork.primitive {
-            Primitive::Weighted => {
+        match () {
+            () if self.model.derives(&fork.kind, "weighted") => {
                 let mut weights = Vec::new();
                 for (edge, _) in &branches {
                     if let Some(guard) = self.prop(*edge, "when") {
@@ -691,7 +691,7 @@ impl Walker<'_> {
                     range: fork.range,
                 })
             }
-            Primitive::Exclusive => {
+            () if self.model.derives(&fork.kind, "exclusive") => {
                 // the language proves the guards disjoint, so their order decides nothing
                 let mut taken = Graph::Array(Array { elem: vec![] });
                 for (edge, steps) in branches.into_iter().rev() {
@@ -733,12 +733,12 @@ fn role(model: &Model, edge: EdgeId) -> &str {
 fn relations(model: &Model) -> Vec<(NodeId, Vec<(EdgeId, NodeId)>)> {
     let mut found = Vec::new();
     for (index, node) in model.nodes.iter().enumerate() {
-        if node.primitive != Primitive::Relation {
+        if !model.derives(&node.kind, "relation") {
             continue;
         }
         let relation = NodeId(index);
         let joined: Vec<_> = (model.edges.iter().enumerate())
-            .filter(|(_, edge)| edge.primitive == Primitive::Incidence)
+            .filter(|(_, edge)| model.derives(&edge.kind, "incidence"))
             .filter_map(
                 |(edge, joins)| match (joins.source.node_end() == relation, joins.target.node_end() == relation) {
                     (true, false) => Some((EdgeId(edge), joins.target.node_end())),
