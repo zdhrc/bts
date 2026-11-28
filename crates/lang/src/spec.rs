@@ -68,9 +68,6 @@ pub struct ContextDesc {
     #[serde(rename = "type")]
     pub ty: &'static str,
 }
-const fn key(name: &'static str, ty: &'static str) -> ContextDesc {
-    ContextDesc { name, ty }
-}
 /// A stable textual identifier for an entry in the language reference.
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
@@ -1055,148 +1052,40 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
         summary: "An interpolated variable must be a string, number, or boolean; a dynamic variable must have one of those types known before evaluation.",
     },
 ];
-const PRIMITIVES: &[PrimitiveDesc] = &[
-    PrimitiveDesc {
-        name: "network",
-        construct: "node",
-        summary: "An explicit selection of nodes and edges with structural constraints. Definition checks run during compilation. Materialized checks are mandatory consumer obligations within each materialization group.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "relation",
-        construct: "node",
-        summary: "One multi-party relationship represented by incidence edges. Member incidences form an undirected relationship. Input and output incidences form a directed relationship with at least one of each. Membership does not imply execution.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "incidence",
-        construct: "edge",
-        summary: "Undirected membership between one relation node and one participant. The role property is member, input or output. Input and output roles describe the direction of the relationship, not execution along the incidence edge.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "weighted",
-        construct: "fork",
-        summary: "Select one eligible branch using explicit nonnegative relative weights and seeded randomness. All edges in a branch must agree on weight and all their guards must pass. No positive eligible weight means no selection. Each activation samples again.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "repeat",
-        construct: "fork",
-        summary: "Instantiate every listed branch count times with distinct destination occurrences. Count is a nonnegative integer evaluated once when the fork activates. Zero creates no occurrences. With nested forks the innermost one supplies index and count. context.history.<node_name> exposes payload records from completed earlier occurrences in the same repetition group. Consumers supply the payload fields and preserve group identity when evaluating history. The group closes after every contributing occurrence settles.",
-        provides: &[key("index", "number"), key("count", "number")],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "each",
-        construct: "fork",
-        summary: "For each array item, instantiate every listed branch with a distinct destination occurrence. Preserve definition identity separately from occurrence identity and group ancestry. The group closes after every contributing occurrence settles.",
-        provides: &[key("item", "any"), key("index", "number")],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "reduce",
-        construct: "junction",
-        summary: "Fold repeated observations within one group using initial and combine. The combine expression reads context.accumulator and context.arrival.value. Emit once at group closure, or initial for an empty group. The target reads the folded value through context.accumulator and all consumed arrivals through context.arrivals in processing order. Observation mode selects edge arrivals or destination occurrence results.",
-        provides: &[key("accumulator", "any"), key("arrivals", "array")],
-        requires: &[key("accumulator", "any"), key("arrival", "object")],
-    },
-    PrimitiveDesc {
-        name: "accumulate",
-        construct: "junction",
-        summary: "Queue arrivals separately for each listed input within a correlation group. Repeatedly consume one arrival from each queue and create a fresh target occurrence. context.arrivals contains edge and value records in declared input order. Missing inputs or unmatched leftovers fail at group closure. Arrivals are consumed once per junction, independently of overlapping junctions.",
-        provides: &[key("arrivals", "array")],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "merge",
-        construct: "junction",
-        summary: "Forward each incoming arrival independently to a fresh target occurrence with its input identity and data preserved. context.arrivals contains that single arrival. Do not wait for other inputs or combine their scopes.",
-        provides: &[key("arrivals", "array")],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "first",
-        construct: "junction",
-        summary: "Emit the earliest arrival within a correlation group to the target, preserving its input identity and data. Emit at most once per group and ignore later arrivals. No arrivals means no emission. context.arrivals contains the winning arrival. This does not implicitly cancel upstream work.",
-        provides: &[key("arrivals", "array")],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "quorum",
-        construct: "junction",
-        summary: "Emit one grouped arrival after count distinct listed inputs have arrived within a correlation group. Preserve the contributing input identities and data. count is a required constant integer from one through the number of listed inputs. Repeated arrivals from one input count once. Select once per group and ignore later arrivals. An unmet quorum fails at closure. context.arrivals lists contributing inputs in declared input order.",
-        provides: &[key("arrivals", "array")],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "link",
-        construct: "edge",
-        summary: "Directed or undirected adjacency between nodes. Establishes a relationship without prescribing activation or data transfer.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "next",
-        construct: "edge",
-        summary: "Directed progression from source to target. An eligible traversal advances behavior to the target. It does not imply copying source fields into the target.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "requires",
-        construct: "edge",
-        summary: "The source depends on the target as a prerequisite. This direction expresses dependency rather than progression. The consumer defines how a prerequisite is satisfied.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "contains",
-        construct: "edge",
-        summary: "The source structurally contains the target. Membership alone does not activate the target, merge scopes, or impose single-parent tree constraints.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "feeds",
-        construct: "edge",
-        summary: "Directed data transfer from source to target. The value property specifies the payload when supplied. With into, the destination is a field reference to a direct content field on this edge's target that declares <-. A destination requires value, whose known type must match the destination schema. Data transfer does not itself imply progression or automatic copying of all source fields.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "parallel",
-        construct: "fork",
-        summary: "All branches participate. Edge guards are prohibited.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "conditional",
-        construct: "fork",
-        summary: "Matching branches participate. Conditions are boolean, overlap is permitted, and no default is required.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "exclusive",
-        construct: "fork",
-        summary: "At most one branch participates. Branch predicates must be provably disjoint, without requiring exhaustive coverage.",
-        provides: &[],
-        requires: &[],
-    },
-    PrimitiveDesc {
-        name: "vars",
-        construct: "node",
-        summary: "A node of named expression bindings. The evaluate property accepts lazy or eager. Evaluation lifetime is a consumer concern.",
-        provides: &[],
-        requires: &[],
-    },
-];
+// the table of built-in kinds, read from the kinds themselves so a kind is described in one place
+fn primitives() -> &'static [PrimitiveDesc] {
+    fn keys(schemas: &[crate::FieldSchema]) -> &'static [ContextDesc] {
+        (schemas.iter())
+            .map(|schema| ContextDesc {
+                name: schema.name.clone().leak(),
+                ty: match schema.ty {
+                    crate::FieldType::Any => "any",
+                    crate::FieldType::String => "string",
+                    crate::FieldType::Number => "number",
+                    crate::FieldType::Boolean => "boolean",
+                    crate::FieldType::Array => "array",
+                    crate::FieldType::Object => "object",
+                },
+            })
+            .collect::<Vec<_>>()
+            .leak()
+    }
+    // a construct root has no contract of its own to describe
+    (crate::kinds::all().iter())
+        .filter(|kind| kind.base().is_some())
+        .map(|kind| {
+            let description = kind.description();
+            PrimitiveDesc {
+                name: description.name.clone().leak(),
+                construct: description.construct.name(),
+                summary: description.summary.clone().leak(),
+                provides: keys(&description.provides),
+                requires: keys(&description.requires),
+            }
+        })
+        .collect::<Vec<_>>()
+        .leak()
+}
 const EXPRESSIONS: &[ExprDesc] = &[
     ExprDesc {
         tags: &[],
@@ -1460,7 +1349,7 @@ const EXAMPLES: &[Example] = &[
     },
 ];
 /// The supported graph language and default expression contracts.
-pub static SPEC: Spec = Spec {
+pub static SPEC: std::sync::LazyLock<Spec> = std::sync::LazyLock::new(|| Spec {
     schema_version: 2,
     language_version: 2,
     name: "bts",
@@ -1533,7 +1422,7 @@ reference_expression = expression
     },
     expressions: EXPRESSIONS,
     functions: FUNCS,
-    primitives: PRIMITIVES,
+    primitives: primitives(),
     rules: LANGUAGE_RULES,
     examples: EXAMPLES,
-};
+});

@@ -289,15 +289,11 @@ impl Modeler {
         self.model.kind_names.get(name).map(|id| &self.model.kinds[id.0])
     }
 
-    fn primitive(&self, owner: ElementId) -> Primitive {
-        primitive(&self.model, owner)
-    }
-
     // kinds are declared before any element, so an element's primitive is known when it is created
     fn resolved(&self, construct: Construct, kind: &str) -> Primitive {
         match self.model.kind_names.get(kind) {
             Some(id) => self.model.kinds[id.0].primitive,
-            None => builtin(construct, kind),
+            None => legacy_primitive(construct, kind),
         }
     }
 
@@ -313,8 +309,8 @@ impl Modeler {
                     return None;
                 }
                 let (name, construct) = self.element_kind(slot.owner);
-                primitive_properties(builtin(construct, name), self.element_range(slot.owner))
-                    .into_iter()
+                let kind = kinds::named(construct, name).unwrap_or_else(|| kinds::root(construct));
+                (kind.description().properties.iter())
                     .find(|field| field.name == slot.path[0])
                     .map(|field| field.ty)
             })
@@ -376,11 +372,10 @@ impl Modeler {
             self.unchecked.insert(owner);
             return;
         } else {
-            let known = crate::spec::SPEC
-                .primitives
-                .iter()
-                .filter(|primitive| primitive.construct == construct.name())
-                .map(|primitive| primitive.name)
+            let built_in = kinds::all();
+            let known = (built_in.iter())
+                .filter(|kind| kind.description().construct == construct && kind.base().is_some())
+                .map(|kind| kind.name())
                 .chain([construct.name()])
                 .chain(
                     self.model
@@ -402,7 +397,9 @@ impl Modeler {
         let schema = self.kind_schema(owner).cloned();
         // the root node kind takes any property, every other built-in has a fixed set
         if property && schema.is_none() && name != "node" && builtin_construct(&name) == Some(construct) {
-            let known = primitive_properties(builtin(construct, &name), self.element_range(owner));
+            let known = kinds::named(construct, &name)
+                .map(|kind| kind.description().properties.clone())
+                .unwrap_or_default();
             for field in &fields {
                 if !known.iter().any(|entry| entry.name == field.key) {
                     let hint = suggestion(&field.key, known.iter().map(|entry| entry.name.as_str()));
@@ -986,7 +983,7 @@ impl Modeler {
                 ty: self.field_type(slot),
             });
         }
-        if slot.property && slot.path == ["into"] && self.primitive(slot.owner) == Primitive::Feeds {
+        if slot.property && slot.path == ["into"] && self.model.kind_of(slot.owner).data().is_some() {
             let ElementId::Edge(edge) = slot.owner else {
                 return Err(error(expr.range, "destination requires an edge"));
             };
@@ -1504,16 +1501,6 @@ impl Modeler {
         }
     }
 
-    fn property(&self, owner: ElementId, name: &str) -> Option<BindingId> {
-        self.slots
-            .get(&Slot {
-                owner,
-                property: true,
-                path: vec![name.to_owned()],
-            })
-            .copied()
-    }
-
     fn reference_value(&self, value: Value) -> ReferenceValue {
         let mut pending = expr::dependencies(&value);
         let mut seen = HashSet::new();
@@ -1541,13 +1528,14 @@ impl Modeler {
 
     // the context keys an element's kind provides (true) or requires (false)
     fn declared_context(&self, owner: ElementId, provides: bool) -> Vec<String> {
-        let names = |keys: &[FieldSchema]| keys.iter().map(|key| key.name.clone()).collect();
-        if let Some(kind) = self.kind_schema(owner) {
-            return names(if provides { &kind.provides } else { &kind.requires });
-        }
-        let (name, construct) = self.element_kind(owner);
-        let (provided, required) = primitive_context(builtin(construct, name), SrcRange::new(0, 0));
-        names(if provides { &provided } else { &required })
+        let kind = self.model.kind_of(owner);
+        let description = kind.description();
+        let keys = if provides {
+            &description.provides
+        } else {
+            &description.requires
+        };
+        keys.iter().map(|key| key.name.clone()).collect()
     }
 
     // a read names a key its element's kind requires, or one a provider upstream supplies
@@ -1584,8 +1572,8 @@ impl Modeler {
         loop {
             let mut arriving: Vec<(NodeId, Keys)> = Vec::new();
             for (index, edge) in model.edges.iter().enumerate() {
-                // keys that reach a node travel along next edges only
-                let mut keys = if primitive(model, ElementId::Edge(EdgeId(index))) == Primitive::Next {
+                // keys that reach a node travel along edges of the control flow graph only
+                let mut keys = if model.kind_of(ElementId::Edge(EdgeId(index))).control().is_some() {
                     leaving(&reach, edge.source.node_end())
                 } else {
                     Keys::new()
@@ -1697,146 +1685,6 @@ impl Modeler {
             })
             .collect();
     }
-
-    fn validate_primitives(&self) -> Result<()> {
-        let mut errors = Vec::new();
-        for (i, junction) in self.model.junctions.iter().enumerate() {
-            // these checks read the junction's inputs and properties
-            if self.junction_state[i] != RESOLVED || self.unchecked.contains(&ElementId::Junction(JunctionId(i))) {
-                continue;
-            }
-            if !self.primitive(ElementId::Junction(JunctionId(i))).is_root() {
-                let distinct: HashSet<_> = junction.inputs.iter().copied().collect();
-                if distinct.len() != junction.inputs.len() {
-                    errors.extend(error(
-                        junction.range,
-                        "built-in junction inputs must reference distinct edges",
-                    ));
-                }
-            }
-            if self.primitive(ElementId::Junction(JunctionId(i))) == Primitive::Quorum {
-                match self.property(ElementId::Junction(JunctionId(i)), "count") {
-                    Some(id) => {
-                        let binding = &self.model.bindings[id.0];
-                        if !matches!(&binding.value, Value::Num(Number::Int(count)) if *count >= 1 && usize::try_from(*count).is_ok_and(|count| count <= junction.inputs.len()))
-                        {
-                            errors.extend(error(
-                                binding.range,
-                                "quorum count must be a constant integer from one through the number of inputs",
-                            ));
-                        }
-                    }
-                    None => errors.extend(error(junction.range, "quorum junction requires a count property")),
-                }
-            }
-        }
-        for (i, _node) in self.model.nodes.iter().enumerate() {
-            if !self.unchecked.contains(&ElementId::Node(NodeId(i)))
-                && self.primitive(ElementId::Node(NodeId(i))) == Primitive::Vars
-                && let Some(id) = self.property(ElementId::Node(NodeId(i)), "evaluate")
-            {
-                let binding = &self.model.bindings[id.0];
-                if !matches!(&binding.value,Value::Str(value) if value=="lazy"||value=="eager") {
-                    errors.extend(error(binding.range, "vars evaluate must be `lazy` or `eager`"));
-                }
-            }
-        }
-        for i in 0..self.model.edges.len() {
-            let owner = ElementId::Edge(EdgeId(i));
-            let direction = self
-                .kind_schema(owner)
-                .and_then(|kind| kind.direction)
-                .unwrap_or_else(|| primitive_direction(self.primitive(owner)));
-            if !direction.allows(self.model.edges[i].direction) {
-                errors.extend(error(
-                    self.model.edges[i].range,
-                    "edge direction is not permitted by its kind",
-                ));
-            }
-            if self.unchecked.contains(&owner) {
-                continue;
-            }
-            if self.primitive(owner) == Primitive::Feeds
-                && let Some(into) = self.property(owner, "into")
-            {
-                let destination = &self.model.bindings[into.0];
-                if let Value::FieldRef(target) = destination.value {
-                    if let Some(value) = self.property(owner, "value") {
-                        let target = &self.model.bindings[target.0];
-                        let Value::Input { ty, .. } = target.value else {
-                            unreachable!()
-                        };
-                        let payload = &self.model.bindings[value.0];
-                        if let Err(diags) = expr::schema_type(self.reference_value(payload.value.clone()), ty, payload.range) {
-                            errors.extend(diags);
-                        }
-                    } else {
-                        errors.extend(error(destination.range, "feeds with a destination requires a value property"));
-                    }
-                } else {
-                    errors.extend(error(destination.range, "feeds destination must be a field reference"));
-                }
-            }
-            if let Some(id) = self.property(ElementId::Edge(EdgeId(i)), "when") {
-                let binding = &self.model.bindings[id.0];
-                if let Err(diags) = expr::boolean(self.reference_value(binding.value.clone()), binding.range) {
-                    errors.extend(diags)
-                }
-            }
-        }
-        let mut predicate_bindings = self.model.bindings.clone();
-        for (index, binding) in predicate_bindings.iter_mut().enumerate() {
-            if self.input_role(binding.owner, binding.property, &binding.path)
-                || self.output_role(binding.owner, binding.property, &binding.path)
-            {
-                binding.value = Value::Input {
-                    binding: BindingId(index),
-                    ty: binding.ty,
-                };
-            }
-        }
-        for (fork_index, fork) in self.model.forks.iter().enumerate() {
-            if self.primitive(ElementId::Fork(ForkId(fork_index))) == Primitive::Parallel {
-                for edge in fork.branches.iter().flatten() {
-                    if let Some(id) = self.property(ElementId::Edge(*edge), "when") {
-                        errors.extend(error(
-                            self.model.bindings[id.0].range,
-                            "parallel fork branches cannot have guards",
-                        ));
-                    }
-                }
-            }
-            if self.primitive(ElementId::Fork(ForkId(fork_index))) == Primitive::Exclusive {
-                for i in 0..fork.branches.len() {
-                    for j in i + 1..fork.branches.len() {
-                        for left in &fork.branches[i] {
-                            for right in &fork.branches[j] {
-                                // a guard that failed to lower cannot be compared
-                                if [left, right]
-                                    .iter()
-                                    .any(|edge| self.unchecked.contains(&ElementId::Edge(**edge)))
-                                {
-                                    continue;
-                                }
-                                let guard = |edge| {
-                                    self.property(ElementId::Edge(edge), "when")
-                                        .map(|id| self.model.bindings[id.0].value.clone())
-                                        .unwrap_or(Value::Bool(true))
-                                };
-                                if !disjoint(&guard(*left), &guard(*right), &predicate_bindings) {
-                                    errors.extend(error(
-                                        self.model.edges[right.0].range,
-                                        "exclusive fork guards overlap or cannot be proven disjoint",
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if errors.is_empty() { Ok(()) } else { Err(errors) }
-    }
 }
 
 fn reserved_name(name: &str) -> bool {
@@ -1847,9 +1695,9 @@ fn reserved_name(name: &str) -> bool {
 }
 
 fn builtin_construct(name: &str) -> Option<Construct> {
-    [Construct::Node, Construct::Edge, Construct::Fork, Construct::Junction]
-        .into_iter()
-        .find(|construct| name == construct.name() || crate::spec::SPEC.primitive(construct.name(), name).is_some())
+    (kinds::all().iter())
+        .find(|kind| kind.name() == name)
+        .map(|kind| kind.description().construct)
 }
 
 fn schema_entries(expr: &ast::Expr) -> Result<Vec<ast::Attr>> {
@@ -1959,27 +1807,6 @@ fn context_key(attr: &ast::Attr, inherited: &mut Vec<FieldSchema>, provides: boo
         None => inherited.push(schema),
     }
     Ok(())
-}
-
-// the context a built-in kind declares in the language reference
-fn primitive_context(primitive: Primitive, range: SrcRange) -> (Vec<FieldSchema>, Vec<FieldSchema>) {
-    let schemas = |keys: &[crate::spec::ContextDesc]| {
-        keys.iter()
-            .map(|key| FieldSchema {
-                name: key.name.to_owned(),
-                ty: type_named(key.ty).unwrap_or(FieldType::Any),
-                required: false,
-                default: None,
-                role: None,
-                value: None,
-                range,
-            })
-            .collect()
-    };
-    match crate::spec::SPEC.primitive(primitive.construct().name(), primitive.name()) {
-        Some(found) => (schemas(found.provides), schemas(found.requires)),
-        None => (Vec::new(), Vec::new()),
-    }
 }
 
 // the keys of an object literal, when it has no spread
@@ -2140,81 +1967,9 @@ fn schema_field(
     Ok(())
 }
 
-fn primitive_direction(primitive: Primitive) -> Directions {
-    match primitive {
-        Primitive::Next | Primitive::Requires | Primitive::Contains | Primitive::Feeds => Directions::Directed,
-        Primitive::Incidence => Directions::Undirected,
-        _ => Directions::Either,
-    }
-}
-
-// the primitive a kind name means when no definition declares it, an unknown name installs nothing
-fn builtin(construct: Construct, name: &str) -> Primitive {
+// the primitive recorded on the model for the providers that still read it
+fn legacy_primitive(construct: Construct, name: &str) -> Primitive {
     Primitive::named(construct, name).unwrap_or(construct.root())
-}
-
-fn primitive_properties(primitive: Primitive, range: SrcRange) -> Vec<FieldSchema> {
-    let construct = primitive.construct();
-    let mut names = Vec::new();
-    if construct == Construct::Edge {
-        names.push(("when", FieldType::Boolean, false));
-        names.push(("weight", FieldType::Number, false));
-        names.push(("max_traversals", FieldType::Number, false));
-    }
-    match primitive {
-        Primitive::Feeds => names.extend([("value", FieldType::Any, false), ("into", FieldType::Any, false)]),
-        Primitive::Accumulate | Primitive::First => names.push(("correlate", FieldType::Any, false)),
-        Primitive::Quorum => names.extend([("correlate", FieldType::Any, false), ("count", FieldType::Number, true)]),
-        Primitive::Vars => names.push(("evaluate", FieldType::String, false)),
-        Primitive::Network => names.extend([
-            ("nodes", FieldType::Array, true),
-            ("edges", FieldType::Array, true),
-            ("validate", FieldType::String, false),
-            ("acyclic", FieldType::String, false),
-            ("connected", FieldType::String, false),
-            ("self_loops", FieldType::Boolean, false),
-            ("max_parallel", FieldType::Number, false),
-            ("incoming", FieldType::Object, false),
-            ("outgoing", FieldType::Object, false),
-            ("degree", FieldType::Object, false),
-        ]),
-        Primitive::Relation => names.extend([
-            ("participants", FieldType::Object, false),
-            ("inputs", FieldType::Object, false),
-            ("outputs", FieldType::Object, false),
-            ("unique", FieldType::Boolean, false),
-        ]),
-        Primitive::Incidence => names.push(("role", FieldType::String, false)),
-
-        Primitive::Repeat => names.push(("count", FieldType::Number, true)),
-        Primitive::Each => names.extend([("items", FieldType::Array, true), ("concurrency", FieldType::Number, false)]),
-        Primitive::Reduce => names.extend([
-            ("correlate", FieldType::Any, false),
-            ("initial", FieldType::Any, true),
-            ("combine", FieldType::Any, true),
-            ("order", FieldType::String, false),
-        ]),
-        _ => {}
-    }
-    if construct == Construct::Junction && !primitive.is_root() {
-        names.extend([
-            ("observe", FieldType::String, false),
-            ("on_failure", FieldType::String, false),
-            ("on_cancel", FieldType::String, false),
-        ]);
-    }
-    names
-        .into_iter()
-        .map(|(name, ty, required)| FieldSchema {
-            name: name.to_owned(),
-            ty,
-            required,
-            default: None,
-            role: None,
-            value: None,
-            range,
-        })
-        .collect()
 }
 
 // the key of a property or field, without its value
@@ -2518,23 +2273,32 @@ impl<'a> Definitions<'a> {
         }
         let crosses = |at: SrcRange| error(at, "kind extension crosses graph construct categories");
         let root = |base: &str, at: SrcRange| {
-            let primitive = builtin(construct, base);
-            let (provides, requires) = primitive_context(primitive, at);
+            let def = kinds::named(construct, base).unwrap_or_else(|| kinds::root(construct));
+            let description = def.description();
+            // what a built-in declares is reported at the kind that inherits it
+            let placed = |schemas: &[FieldSchema]| -> Vec<FieldSchema> {
+                (schemas.iter().cloned())
+                    .map(|mut schema| {
+                        schema.range = at;
+                        schema
+                    })
+                    .collect()
+            };
             Kind {
                 name: String::new(),
                 base: base.to_owned(),
                 base_kind: None,
                 construct,
-                primitive,
-                direction: (construct == Construct::Edge).then(|| primitive_direction(primitive)),
-                props: primitive_properties(primitive, at),
+                primitive: legacy_primitive(construct, base),
+                direction: description.direction,
+                props: placed(&description.properties),
                 fields: Vec::new(),
                 // the built-in node kinds take any content field
                 open: true,
-                provides,
-                requires,
+                provides: placed(&description.provides),
+                requires: placed(&description.requires),
                 traits: Vec::new(),
-                def: kinds::named(construct, base).unwrap_or_else(|| kinds::root(construct)),
+                def: def.clone(),
                 range: at,
             }
         };
@@ -3166,9 +2930,6 @@ pub(super) fn model(ast: ast::GraphDocument, functions: &[FunctionDesc]) -> Resu
     }
     modeler.model.paths = resolved;
     modeler.lower_fields();
-    if let Err(diags) = modeler.validate_primitives() {
-        modeler.errors.extend(diags);
-    }
     let states = [&modeler.edge_state, &modeler.fork_state, &modeler.junction_state];
     let unresolved: HashSet<_> = (states[0].iter().enumerate())
         .filter_map(|(i, state)| (*state != RESOLVED).then_some(ElementId::Edge(EdgeId(i))))
@@ -3185,7 +2946,7 @@ pub(super) fn model(ast: ast::GraphDocument, functions: &[FunctionDesc]) -> Resu
     if unresolved.is_empty() && modeler.unchecked.is_empty() {
         modeler.check_context();
     }
-    if let Err(diags) = validate_graph(&mut modeler.model, &modeler.unchecked, &unresolved) {
+    if let Err(diags) = check_kinds(&mut modeler.model, &modeler.unchecked, &unresolved) {
         modeler.errors.extend(diags);
     }
     if modeler.errors.is_empty() {
@@ -3197,59 +2958,171 @@ pub(super) fn model(ast: ast::GraphDocument, functions: &[FunctionDesc]) -> Resu
 
 /// One element under check, with read access to the model it is in.
 ///
-/// A kind's [`Element::check`](crate::traits::Element::check) receives one for each element of the kind.
+/// A kind's [`Element::check`](crate::traits::Element::check) receives one for each
+/// element of the kind whose properties fit their schema. A check reads the element,
+/// its properties and its neighbors, and reports what the kind rejects. It changes nothing.
 pub struct Check<'a> {
     model: &'a Model,
     owner: ElementId,
     range: SrcRange,
+    scope: &'a Scope,
 }
+
+// what every check of one compilation shares
+struct Scope {
+    // elements whose own mistakes are already reported
+    unchecked: HashSet<ElementId>,
+    // connections whose ends did not resolve
+    unresolved: HashSet<ElementId>,
+    // every binding, with a field that has an input or output role read as supplied at run time
+    predicates: Vec<Binding>,
+}
+
+// whether a binding is a content field its kind gives an input or output role
+fn has_role(model: &Model, binding: &Binding) -> bool {
+    !binding.property
+        && (model.kind_of(binding.owner).description().fields.iter()).any(|field| {
+            binding.path.first() == Some(&field.name)
+                && match field.role.as_deref() {
+                    Some("input") => true,
+                    Some("output") => binding.path.len() == 1,
+                    _ => false,
+                }
+        })
+}
+
+impl Scope {
+    fn new(model: &Model, unchecked: HashSet<ElementId>, unresolved: HashSet<ElementId>) -> Self {
+        let mut predicates = model.bindings.clone();
+        for (index, binding) in predicates.iter_mut().enumerate() {
+            if has_role(model, binding) {
+                binding.value = Value::Input {
+                    binding: BindingId(index),
+                    ty: binding.ty,
+                };
+            }
+        }
+        Self {
+            unchecked,
+            unresolved,
+            predicates,
+        }
+    }
+}
+
+fn element_range(model: &Model, owner: ElementId) -> SrcRange {
+    match owner {
+        ElementId::Node(id) => model.nodes[id.0].range,
+        ElementId::Edge(id) => model.edges[id.0].range,
+        ElementId::Fork(id) => model.forks[id.0].range,
+        ElementId::Junction(id) => model.junctions[id.0].range,
+    }
+}
+
 impl<'a> Check<'a> {
-    fn error<T>(&self, message: impl Into<String>) -> Result<T> {
+    fn new(model: &'a Model, scope: &'a Scope, owner: ElementId) -> Self {
+        Self {
+            model,
+            owner,
+            range: element_range(model, owner),
+            scope,
+        }
+    }
+
+    /// The element under check.
+    pub fn element(&self) -> ElementId {
+        self.owner
+    }
+
+    /// The model the element is in.
+    pub fn model(&self) -> &'a Model {
+        self.model
+    }
+
+    /// The kind of the element under check.
+    pub fn kind(&self) -> KindDef {
+        self.model.kind_of(self.owner)
+    }
+
+    /// The same view of another element, such as a branch of a split or an end of an edge.
+    pub fn at(&self, element: ElementId) -> Check<'a> {
+        Check::new(self.model, self.scope, element)
+    }
+
+    /// Whether an element has no mistake of its own reported so far.
+    ///
+    /// A check that reads a neighbor skips one that did not pass, since its mistake is already reported.
+    pub fn passed(&self, element: ElementId) -> bool {
+        !self.scope.unchecked.contains(&element)
+    }
+
+    /// Whether the ends of a connection resolved.
+    pub fn resolved(&self, element: ElementId) -> bool {
+        !self.scope.unresolved.contains(&element)
+    }
+
+    /// An error located at the element under check.
+    pub fn error<T>(&self, message: impl Into<String>) -> Result<T> {
+        self.error_at(self.range, message)
+    }
+
+    /// An error located somewhere else, such as at one property.
+    pub fn error_at<T>(&self, range: SrcRange, message: impl Into<String>) -> Result<T> {
         Err(vec![Diag {
             when: DiagPhase::Validation,
             what: message.into(),
-            r#where: self.range,
+            r#where: range,
         }])
     }
 
-    fn value(&self, mut value: &'a Value) -> &'a Value {
+    /// The value a value stands for, read through any reference to another field.
+    pub fn follow(&self, mut value: &'a Value) -> &'a Value {
         while let Value::BindingRef(id, _) = value {
             value = &self.model.bindings[id.0].value;
         }
         value
     }
 
-    fn prop(&self, name: &str) -> Option<&'a Value> {
+    /// A property of the element as written, with its location.
+    pub fn binding(&self, name: &str) -> Option<&'a Binding> {
         properties(self.model, self.owner)
             .iter()
             .map(|id| &self.model.bindings[id.0])
             .find(|binding| binding.path == [name])
-            .map(|binding| self.value(&binding.value))
     }
 
-    fn required(&self, name: &str) -> Result<&'a Value> {
-        self.prop(name)
+    /// The value of a property of the element, read through any reference to another field.
+    pub fn property(&self, name: &str) -> Option<&'a Value> {
+        self.binding(name).map(|binding| self.follow(&binding.value))
+    }
+
+    /// A property the element must have, with an error at the element when it is missing.
+    pub fn required(&self, name: &str) -> Result<&'a Value> {
+        self.property(name)
             .map(Ok)
             .unwrap_or_else(|| self.error(format!("missing required property `{name}`")))
     }
 
-    fn choice(&self, name: &str, default: &'a str, allowed: &[&str]) -> Result<&'a str> {
-        match self.prop(name) {
+    /// A property that is one of a set of constant strings, or the default when it is left out.
+    pub fn choice(&self, name: &str, default: &'a str, allowed: &[&str]) -> Result<&'a str> {
+        match self.property(name) {
             None => Ok(default),
             Some(Value::Str(value)) if allowed.contains(&value.as_str()) => Ok(value),
             _ => self.error(format!("{name} must be a constant value from {}", allowed.join(", "))),
         }
     }
 
-    fn boolean(&self, name: &str, default: bool) -> Result<bool> {
-        match self.prop(name) {
+    /// A property that is a constant boolean, or the default when it is left out.
+    pub fn boolean(&self, name: &str, default: bool) -> Result<bool> {
+        match self.property(name) {
             None => Ok(default),
             Some(Value::Bool(value)) => Ok(*value),
             _ => self.error(format!("{name} must be a constant boolean")),
         }
     }
 
-    fn count(&self, value: &Value, name: &str) -> Result<usize> {
+    /// A value as a constant nonnegative integer, with `name` saying what it is in the error.
+    pub fn count(&self, value: &Value, name: &str) -> Result<usize> {
         if let Value::Num(Number::Int(value)) = value
             && let Ok(value) = usize::try_from(*value)
         {
@@ -3258,8 +3131,11 @@ impl<'a> Check<'a> {
         self.error(format!("{name} must be a constant nonnegative integer"))
     }
 
-    fn positive_count(&self, name: &str, default: Option<usize>) -> Result<Option<usize>> {
-        let Some(value) = self.prop(name) else { return Ok(default) };
+    /// A property that is a positive count: the default when left out, and nothing when it is known only on evaluation.
+    pub fn positive_count(&self, name: &str, default: Option<usize>) -> Result<Option<usize>> {
+        let Some(value) = self.property(name) else {
+            return Ok(default);
+        };
         self.typed(value, FieldType::Number)?;
         if !expr::constant(value) {
             return Ok(None);
@@ -3271,8 +3147,9 @@ impl<'a> Check<'a> {
         Ok(Some(count))
     }
 
-    fn bounds(&self, name: &str) -> Result<DegreeBounds> {
-        let Some(value) = self.prop(name) else {
+    /// A property holding `min` and `max` counts.
+    pub fn bounds(&self, name: &str) -> Result<DegreeBounds> {
+        let Some(value) = self.property(name) else {
             return Ok(DegreeBounds::default());
         };
         let Value::Object(object) = value else {
@@ -3280,7 +3157,7 @@ impl<'a> Check<'a> {
         };
         let mut bounds = DegreeBounds::default();
         for field in &object.elem {
-            let value = self.count(self.value(&field.value), name)?;
+            let value = self.count(self.follow(&field.value), name)?;
             match field.key.as_str() {
                 "min" => bounds.min = Some(value),
                 "max" => bounds.max = Some(value),
@@ -3293,32 +3170,8 @@ impl<'a> Check<'a> {
         Ok(bounds)
     }
 
-    fn references(&self, name: &str, node: bool) -> Result<Vec<ElementId>> {
-        let Value::Array(array) = self.required(name)? else {
-            return self.error(format!("{name} must be an array of references"));
-        };
-        let mut selected = Vec::new();
-        let mut seen = HashSet::new();
-        for item in &array.elem {
-            let ArrayElem::Item(value) = item else {
-                return self.error("network membership must resolve statically");
-            };
-            let Value::GraphRef { ref_id, .. } = self.value(value) else {
-                return self.error("network membership requires graph references");
-            };
-            let id = self.model.refs[ref_id.0].target;
-            if !matches!((node, id), (true, ElementId::Node(_)) | (false, ElementId::Edge(_))) {
-                return self.error(format!("wrong reference category in {name}"));
-            }
-            if !seen.insert(id) {
-                return self.error(format!("duplicate reference in {name}"));
-            }
-            selected.push(id);
-        }
-        Ok(selected)
-    }
-
-    fn typed(&self, value: &Value, ty: FieldType) -> Result<()> {
+    /// Whether a value can have a type, as far as that is known before evaluation.
+    pub fn typed(&self, value: &Value, ty: FieldType) -> Result<()> {
         let mut pending = expr::dependencies(value);
         let mut bindings = Vec::new();
         let mut seen = HashSet::new();
@@ -3339,11 +3192,51 @@ impl<'a> Check<'a> {
         )
     }
 
+    /// Whether a value is known before evaluation.
+    pub fn constant(&self, value: &Value) -> bool {
+        expr::constant(value)
+    }
+
+    // a value with the bindings it reads, where a field with a role is supplied at run time
+    fn reference(&self, value: &Value) -> ReferenceValue {
+        let mut pending = expr::dependencies(value);
+        let mut seen = HashSet::new();
+        let mut bindings = Vec::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let binding = &self.scope.predicates[id.0];
+            pending.extend(expr::dependencies(&binding.value));
+            bindings.push((id, binding.value.clone(), binding.ty));
+        }
+        ReferenceValue {
+            value: value.clone(),
+            bindings,
+        }
+    }
+
+    /// Whether a property as written can be a condition, with an error at the property when it cannot.
+    pub fn condition(&self, binding: &Binding) -> Result<()> {
+        expr::boolean(self.reference(&binding.value), binding.range)
+    }
+
+    /// Whether a property as written can have a type, with an error at the property when it cannot.
+    pub fn fits(&self, binding: &Binding, ty: FieldType) -> Result<()> {
+        expr::schema_type(self.reference(&binding.value), ty, binding.range)
+    }
+
+    /// Whether two conditions can be proven never to hold together.
+    pub fn disjoint(&self, a: &Value, b: &Value) -> bool {
+        disjoint(a, b, &self.scope.predicates)
+    }
+
+    // the property schema of the built-in kind the element's kind is or extends
     fn properties(&self) -> Result<()> {
-        let descriptors = primitive_properties(primitive(self.model, self.owner), self.range);
+        let kind = kinds::built_in(&self.kind());
         let mut errors = Vec::new();
-        for descriptor in &descriptors {
-            let checked = match self.prop(&descriptor.name) {
+        for descriptor in &kind.description().properties {
+            let checked = match self.property(&descriptor.name) {
                 Some(value) => self.typed(value, descriptor.ty),
                 None if descriptor.required => self.error(format!("missing required property `{}`", descriptor.name)),
                 None => Ok(()),
@@ -3353,196 +3246,6 @@ impl<'a> Check<'a> {
             }
         }
         if errors.is_empty() { Ok(()) } else { Err(errors) }
-    }
-
-    // `None` when a selected edge has no resolved endpoints to validate against
-    fn network(&self, node: NodeId, unresolved: &HashSet<ElementId>) -> Result<Option<Network>> {
-        let nodes: Vec<_> = self
-            .references("nodes", true)?
-            .into_iter()
-            .map(|id| match id {
-                ElementId::Node(id) => id,
-                _ => unreachable!(),
-            })
-            .collect();
-        let edges: Vec<_> = self
-            .references("edges", false)?
-            .into_iter()
-            .map(|id| match id {
-                ElementId::Edge(id) => id,
-                _ => unreachable!(),
-            })
-            .collect();
-        if edges.iter().any(|id| unresolved.contains(&ElementId::Edge(*id))) {
-            return Ok(None);
-        }
-        let members: HashSet<_> = nodes.iter().copied().collect();
-        for id in &edges {
-            let edge = &self.model.edges[id.0];
-            if !members.contains(&edge.source.node_end()) || !members.contains(&edge.target.node_end()) {
-                return self.error("selected edge endpoints must be explicitly included in network nodes");
-            }
-        }
-        let network = Network {
-            node,
-            nodes,
-            edges,
-            validate: match self.choice("validate", "definition", &["definition", "materialized", "both"])? {
-                "definition" => ValidationStage::Definition,
-                "materialized" => ValidationStage::Materialized,
-                _ => ValidationStage::Both,
-            },
-            acyclic: match self.choice("acyclic", "none", &["none", "directed", "underlying"])? {
-                "directed" => Acyclic::Directed,
-                "underlying" => Acyclic::Underlying,
-                _ => Acyclic::None,
-            },
-            connected: match self.choice("connected", "none", &["none", "weak", "strong"])? {
-                "weak" => Connectivity::Weak,
-                "strong" => Connectivity::Strong,
-                _ => Connectivity::None,
-            },
-            self_loops: self.boolean("self_loops", true)?,
-            max_parallel: self
-                .prop("max_parallel")
-                .map(|value| self.count(value, "max_parallel"))
-                .transpose()?,
-            incoming: self.bounds("incoming")?,
-            outgoing: self.bounds("outgoing")?,
-            degree: self.bounds("degree")?,
-        };
-        if network.validate != ValidationStage::Materialized {
-            self.structure(&network)?;
-        }
-        Ok(Some(network))
-    }
-
-    fn structure(&self, network: &Network) -> Result<()> {
-        let positions: HashMap<_, _> = network.nodes.iter().enumerate().map(|(i, id)| (*id, i)).collect();
-        let n = positions.len();
-        let mut outgoing = vec![0; n];
-        let mut incoming = vec![0; n];
-        let mut degree = vec![0; n];
-        let mut forward = vec![Vec::new(); n];
-        let mut reverse = vec![Vec::new(); n];
-        let mut weak = vec![Vec::new(); n];
-        let mut pairs = BTreeMap::new();
-        let mut parents: Vec<_> = (0..n).collect();
-        fn root(parents: &mut [usize], mut i: usize) -> usize {
-            while parents[i] != i {
-                parents[i] = parents[parents[i]];
-                i = parents[i];
-            }
-            i
-        }
-        for id in &network.edges {
-            let edge = &self.model.edges[id.0];
-            let a = positions[&edge.source.node_end()];
-            let b = positions[&edge.target.node_end()];
-            if !network.self_loops && a == b {
-                return self.error("network prohibits self-connections");
-            }
-            let pair = if edge.direction == Direction::Undirected && a > b {
-                (b, a)
-            } else {
-                (a, b)
-            };
-            let count = pairs.entry((edge.direction, pair)).or_insert(0);
-            *count += 1;
-            if network.max_parallel.is_some_and(|max| *count > max) {
-                return self.error("network exceeds max_parallel");
-            }
-            forward[a].push(b);
-            reverse[b].push(a);
-            weak[a].push(b);
-            weak[b].push(a);
-            if edge.direction == Direction::Directed {
-                outgoing[a] += 1;
-                incoming[b] += 1;
-            } else {
-                if network.acyclic == Acyclic::Directed {
-                    return self.error("directed acyclicity requires directed selected edges");
-                }
-                degree[a] += 1;
-                degree[b] += 1;
-                forward[b].push(a);
-                reverse[a].push(b);
-            }
-            if network.acyclic == Acyclic::Underlying {
-                let a = root(&mut parents, a);
-                let b = root(&mut parents, b);
-                if a == b {
-                    return self.error("network contains an underlying cycle");
-                }
-                parents[a] = b;
-            }
-        }
-        for (name, values, bounds) in [
-            ("incoming", &incoming, network.incoming),
-            ("outgoing", &outgoing, network.outgoing),
-            ("degree", &degree, network.degree),
-        ] {
-            if values.iter().any(|value| !within(*value, bounds)) {
-                return self.error(format!("network violates {name} bounds"));
-            }
-        }
-        if network.acyclic == Acyclic::Directed {
-            let mut remaining = incoming;
-            let mut pending: Vec<_> = remaining
-                .iter()
-                .enumerate()
-                .filter_map(|(i, count)| (*count == 0).then_some(i))
-                .collect();
-            let mut visited = 0;
-            while let Some(i) = pending.pop() {
-                visited += 1;
-                for next in &forward[i] {
-                    remaining[*next] -= 1;
-                    if remaining[*next] == 0 {
-                        pending.push(*next);
-                    }
-                }
-            }
-            if visited != n {
-                return self.error("network contains a directed cycle");
-            }
-        }
-        fn connected(adj: &[Vec<usize>]) -> bool {
-            if adj.is_empty() {
-                return false;
-            }
-            let mut seen = vec![false; adj.len()];
-            let mut pending = vec![0];
-            while let Some(i) = pending.pop() {
-                if !seen[i] {
-                    seen[i] = true;
-                    pending.extend(&adj[i]);
-                }
-            }
-            seen.into_iter().all(|seen| seen)
-        }
-        let valid = match network.connected {
-            Connectivity::None => true,
-            Connectivity::Weak => connected(&weak),
-            Connectivity::Strong => connected(&forward) && connected(&reverse),
-        };
-        if !valid {
-            return self.error("network does not satisfy connected policy");
-        }
-        Ok(())
-    }
-}
-
-fn within(count: usize, bounds: DegreeBounds) -> bool {
-    bounds.min.is_none_or(|min| count >= min) && bounds.max.is_none_or(|max| count <= max)
-}
-
-fn primitive(model: &Model, owner: ElementId) -> Primitive {
-    match owner {
-        ElementId::Node(id) => model.nodes[id.0].primitive,
-        ElementId::Edge(id) => model.edges[id.0].primitive,
-        ElementId::Fork(id) => model.forks[id.0].primitive,
-        ElementId::Junction(id) => model.junctions[id.0].primitive,
     }
 }
 
@@ -3555,247 +3258,51 @@ fn properties(model: &Model, owner: ElementId) -> &[BindingId] {
     }
 }
 
-// each check reports its own failure and the rest still run, checks that read an
-// unresolved or unchecked element are skipped because its mistake is already reported
-fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved: &HashSet<ElementId>) -> Result<()> {
-    let mut unchecked = unchecked.clone();
+// each check reports its own failure and the rest still run, an element whose own
+// mistake is already reported is not checked again
+fn check_kinds(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved: &HashSet<ElementId>) -> Result<()> {
+    let elements: Vec<_> = (0..model.nodes.len())
+        .map(|i| ElementId::Node(NodeId(i)))
+        .chain((0..model.edges.len()).map(|i| ElementId::Edge(EdgeId(i))))
+        .chain((0..model.forks.len()).map(|i| ElementId::Fork(ForkId(i))))
+        .chain((0..model.junctions.len()).map(|i| ElementId::Junction(JunctionId(i))))
+        .collect();
+    let mut scope = Scope::new(model, unchecked.clone(), unresolved.clone());
     let mut errors = Vec::new();
-    let mut keep = |result: Result<()>| {
-        if let Err(diags) = result {
+    // an edge's orientation is judged whatever else is wrong with it
+    for (index, edge) in model.edges.iter().enumerate() {
+        let allowed = model.kind_of(ElementId::Edge(EdgeId(index))).description().direction;
+        if !allowed.unwrap_or(Directions::Either).allows(edge.direction) {
+            errors.extend(error(edge.range, "edge direction is not permitted by its kind"));
+        }
+    }
+    // a kind's own check would describe a property mistake a second time
+    let mut failed = Vec::new();
+    for owner in &elements {
+        if !scope.unchecked.contains(owner)
+            && let Err(diags) = Check::new(model, &scope, *owner).properties()
+        {
+            failed.push(*owner);
             errors.extend(diags);
         }
-    };
-    for (owner, range) in model
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(i, node)| (ElementId::Node(NodeId(i)), node.range))
-        .chain(
-            model
-                .edges
-                .iter()
-                .enumerate()
-                .map(|(i, edge)| (ElementId::Edge(EdgeId(i)), edge.range)),
-        )
-        .chain(
-            model
-                .forks
-                .iter()
-                .enumerate()
-                .map(|(i, fork)| (ElementId::Fork(ForkId(i)), fork.range)),
-        )
-        .chain(
-            model
-                .junctions
-                .iter()
-                .enumerate()
-                .map(|(i, junction)| (ElementId::Junction(JunctionId(i)), junction.range)),
-        )
-    {
-        if !unchecked.contains(&owner)
-            && let Err(diags) = (Check { model, owner, range }).properties()
-        {
-            // the kind-specific checks below would describe the same property mistakes again
-            unchecked.insert(owner);
-            keep(Err(diags));
-        }
     }
+    scope.unchecked.extend(failed);
     let mut networks = Vec::new();
-    let mut incidences: HashMap<NodeId, Vec<(NodeId, String)>> = HashMap::new();
-    // false once an incidence could not be attributed, relation counts would then be wrong
-    let mut incidences_complete = true;
-    for (i, edge) in model.edges.iter().enumerate() {
-        let owner = ElementId::Edge(EdgeId(i));
-        let check = Check {
-            model,
-            owner,
-            range: edge.range,
-        };
-        let known = !unchecked.contains(&owner);
-        if known && let Some(limit) = check.prop("max_traversals") {
-            keep((|| {
-                if !edge.cycle {
-                    return check.error("max_traversals requires a cycle edge");
-                }
-                check.typed(limit, FieldType::Number)?;
-                if expr::constant(limit) {
-                    check.count(limit, "max_traversals")?;
-                }
-                Ok(())
-            })());
-        }
-        if primitive(model, owner) == Primitive::Incidence {
-            if !known || unresolved.contains(&owner) {
-                incidences_complete = false;
-                continue;
-            }
-            let left = primitive(model, edge.source) == Primitive::Relation;
-            let right = primitive(model, edge.target) == Primitive::Relation;
-            let role = if left == right {
-                check.error("incidence requires exactly one relation endpoint")
-            } else {
-                check.choice("role", "member", &["member", "input", "output"])
-            };
-            match role {
-                Ok(role) => {
-                    let (relation, participant) = if left {
-                        (edge.source.node_end(), edge.target.node_end())
-                    } else {
-                        (edge.target.node_end(), edge.source.node_end())
-                    };
-                    incidences.entry(relation).or_default().push((participant, role.to_owned()));
-                }
-                Err(diags) => {
-                    incidences_complete = false;
-                    keep(Err(diags));
-                }
-            }
-        }
-    }
-    for (i, node) in model.nodes.iter().enumerate() {
-        let id = NodeId(i);
-        let owner = ElementId::Node(id);
-        if unchecked.contains(&owner) {
+    for owner in &elements {
+        if scope.unchecked.contains(owner) {
             continue;
         }
-        let check = Check {
-            model,
-            owner,
-            range: node.range,
-        };
-        match primitive(model, owner) {
-            Primitive::Network => match check.network(id, unresolved) {
-                Ok(network) => networks.extend(network),
-                Err(diags) => keep(Err(diags)),
-            },
-            Primitive::Relation if incidences_complete => {
-                let entries = incidences.get(&id).map(Vec::as_slice).unwrap_or_default();
-                let inputs = entries.iter().filter(|(_, role)| role == "input").count();
-                let outputs = entries.iter().filter(|(_, role)| role == "output").count();
-                if inputs + outputs > 0 && (inputs == 0 || outputs == 0 || inputs + outputs != entries.len()) {
-                    keep(check.error("directed relations require input and output incidences without member roles"));
+        let cx = Check::new(model, &scope, *owner);
+        let kind = cx.kind();
+        match kind.check(&cx) {
+            Err(diags) => errors.extend(diags),
+            // the record of a selection that the providers still read
+            Ok(()) => {
+                if let (Some(_), ElementId::Node(node)) = (kind.selection(), *owner)
+                    && let Ok(Some(network)) = kinds::network(&cx, node)
+                {
+                    networks.push(network);
                 }
-                keep(check.boolean("unique", true).and_then(|unique| {
-                    let mut seen = HashSet::new();
-                    if unique && entries.iter().any(|entry| !seen.insert(entry)) {
-                        return check.error("duplicate relation participant in the same role");
-                    }
-                    Ok(())
-                }));
-                for (name, count) in [("participants", entries.len()), ("inputs", inputs), ("outputs", outputs)] {
-                    keep(check.bounds(name).and_then(|bounds| {
-                        if !within(count, bounds) {
-                            return check.error(format!("relation violates {name} bounds"));
-                        }
-                        Ok(())
-                    }));
-                }
-            }
-            _ => {}
-        }
-    }
-    for (i, fork) in model.forks.iter().enumerate() {
-        let owner = ElementId::Fork(ForkId(i));
-        let check = Check {
-            model,
-            owner,
-            range: fork.range,
-        };
-        let known = !unchecked.contains(&owner);
-        let branch_checks = || {
-            fork.branches
-                .iter()
-                .flatten()
-                .filter(|edge| !unchecked.contains(&ElementId::Edge(**edge)))
-                .map(|edge| Check {
-                    model,
-                    owner: ElementId::Edge(*edge),
-                    range: model.edges[edge.0].range,
-                })
-        };
-        match primitive(model, owner) {
-            Primitive::Each | Primitive::Repeat => {
-                if known {
-                    keep((|| {
-                        if primitive(model, owner) == Primitive::Repeat {
-                            let count = check.required("count")?;
-                            check.typed(count, FieldType::Number)?;
-                            if expr::constant(count) {
-                                check.count(count, "count")?;
-                            }
-                        } else {
-                            check.typed(check.required("items")?, FieldType::Array)?;
-                            check.positive_count("concurrency", None)?;
-                        }
-                        Ok(())
-                    })());
-                }
-                for edge_check in branch_checks() {
-                    if edge_check.prop("when").is_some() {
-                        keep(edge_check.error("each and repeat run every listed branch and do not allow branch guards"));
-                    }
-                }
-            }
-            Primitive::Weighted => {
-                if known && check.prop("count").is_some() {
-                    keep(check.error("weighted selects exactly one branch and does not accept count"));
-                }
-                for branch in &fork.branches {
-                    let mut branch_weight = None;
-                    for edge in branch {
-                        if unchecked.contains(&ElementId::Edge(*edge)) {
-                            continue;
-                        }
-                        let edge_check = Check {
-                            model,
-                            owner: ElementId::Edge(*edge),
-                            range: model.edges[edge.0].range,
-                        };
-                        let weight = match edge_check.prop("weight") {
-                            None => {
-                                keep(edge_check.error("weighted branches require an explicit weight"));
-                                continue;
-                            }
-                            Some(Value::Num(Number::Int(value))) => Some(*value as f64),
-                            Some(Value::Num(Number::Float(value))) => Some(*value),
-                            Some(value) if !expr::constant(value) => None,
-                            _ => {
-                                keep(edge_check.error("weighted branch weight must be a nonnegative number"));
-                                continue;
-                            }
-                        };
-                        if let Some(weight) = weight {
-                            if !weight.is_finite() || weight < 0.0 {
-                                keep(edge_check.error("weighted branch weight must be finite and nonnegative"));
-                                continue;
-                            }
-                            if branch_weight.is_some_and(|previous| previous != weight) {
-                                keep(edge_check.error("all edges in a weighted branch must have the same weight"));
-                                continue;
-                            }
-                            branch_weight = Some(weight);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    for (i, junction) in model.junctions.iter().enumerate() {
-        let owner = ElementId::Junction(JunctionId(i));
-        if !unchecked.contains(&owner) && !primitive(model, owner).is_root() {
-            let check = Check {
-                model,
-                owner,
-                range: junction.range,
-            };
-            keep(check.choice("observe", "arrival", &["arrival", "result"]).map(drop));
-            keep(check.choice("on_failure", "fail", &["fail", "skip"]).map(drop));
-            keep(check.choice("on_cancel", "fail", &["fail", "skip"]).map(drop));
-            if primitive(model, owner) == Primitive::Reduce {
-                keep(check.required("initial").map(drop));
-                keep(check.required("combine").map(drop));
-                keep(check.choice("order", "source", &["source", "arrival"]).map(drop));
             }
         }
     }
@@ -3810,7 +3317,12 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
 /// [`KindDef`](crate::KindDef) through `into`.
 pub mod kinds {
     use crate::ext::{JoinBuilder, edge, join, split, vertex};
-    use crate::model::{Construct, EdgeKind, FieldType, Flow, JoinKind, KindDef, KindParts, SplitKind, VertexKind, traits};
+    use crate::model::{
+        Acyclic, ArrayElem, Connectivity, Construct, Direction, EdgeId, EdgeKind, ElementId, FieldType, Flow, JoinKind,
+        KindDef, KindParts, Members, Network, NodeId, Number, SplitKind, ValidationStage, Value, VertexKind, traits,
+    };
+    use crate::{Check, Diags};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::{Arc, LazyLock};
 
     // declares a built-in kind as a type, the traits it implements, and how it is made
@@ -3853,13 +3365,14 @@ pub mod kinds {
 
     built_in!(
         /// The root edge kind: an edge with no meaning of its own.
-        Edge: Element, Endpoint, Connector => EdgeKind,
+        Edge: Endpoint, Connector => EdgeKind,
         {
             let mut parts = KindParts::root(Construct::Edge);
             parts.property("when", FieldType::Boolean);
             parts.property("weight", FieldType::Number);
             parts.property("max_traversals", FieldType::Number);
             parts.rejects(Flow::Data);
+            parts.element = Some(Arc::new(Edge));
             parts.endpoint = Some(Arc::new(Edge));
             parts.connector = Some(Arc::new(Edge));
             EdgeKind::new(parts)
@@ -3894,7 +3407,7 @@ pub mod kinds {
 
     built_in!(
         /// A vertex that selects vertices and edges and constrains their structure.
-        Subgraph: Element, Endpoint => VertexKind,
+        Subgraph: Endpoint => VertexKind,
         vertex("network")
             .extends(Node)
             .summary("An explicit selection of nodes and edges with structural constraints. Definition checks run during compilation. Materialized checks are mandatory consumer obligations within each materialization group.")
@@ -3911,12 +3424,14 @@ pub mod kinds {
             .property("outgoing", FieldType::Object)
             .property("degree", FieldType::Object)
             .rejects(Flow::Data)
-            .build()
+            .element(Subgraph)
+        .selection(Subgraph)
+        .build()
     );
 
     built_in!(
         /// A vertex that stands for one relationship among several participants.
-        Hyperedge: Element, Endpoint => VertexKind,
+        Hyperedge: Endpoint => VertexKind,
         vertex("relation")
             .extends(Node)
             .summary("One multi-party relationship represented by incidence edges. Member incidences form an undirected relationship. Input and output incidences form a directed relationship with at least one of each. Membership does not imply execution.")
@@ -3924,32 +3439,35 @@ pub mod kinds {
             .property("inputs", FieldType::Object)
             .property("outputs", FieldType::Object)
             .property("unique", FieldType::Boolean)
-            .build()
+            .element(Hyperedge)
+        .build()
     );
 
     built_in!(
         /// An edge that attaches a participant to a hyperedge.
-        Incidence: Element, Endpoint, Connector => EdgeKind,
+        Incidence: Endpoint, Connector => EdgeKind,
         edge("incidence")
             .extends(Edge)
             .summary("Undirected membership between one relation node and one participant. The role property is member, input or output. Input and output roles describe the direction of the relationship, not execution along the incidence edge.")
             .property("role", FieldType::String)
             .undirected()
-            .build()
+            .element(Incidence)
+        .build()
     );
 
     built_in!(
         /// A split that takes one branch by weight.
-        Weighted: Element, Endpoint, Connector, Junction => SplitKind,
+        Weighted: Endpoint, Connector, Junction => SplitKind,
         split("weighted")
             .extends(Split)
             .summary("Select one eligible branch using explicit nonnegative relative weights and seeded randomness. All edges in a branch must agree on weight and all their guards must pass. No positive eligible weight means no selection. Each activation samples again.")
-            .build()
+            .element(Weighted)
+        .build()
     );
 
     built_in!(
         /// A split that takes its branches a number of times.
-        Repeat: Element, Endpoint, Connector, Junction => SplitKind,
+        Repeat: Endpoint, Connector, Junction => SplitKind,
         split("repeat")
             .extends(Split)
             .summary("Instantiate every listed branch count times with distinct destination occurrences. Count is a nonnegative integer evaluated once when the fork activates. Zero creates no occurrences. With nested forks the innermost one supplies index and count. context.history.<node_name> exposes payload records from completed earlier occurrences in the same repetition group. Consumers supply the payload fields and preserve group identity when evaluating history. The group closes after every contributing occurrence settles.")
@@ -3957,12 +3475,13 @@ pub mod kinds {
             .required()
             .provides("index", FieldType::Number)
             .provides("count", FieldType::Number)
-            .build()
+            .element(Repeat)
+        .build()
     );
 
     built_in!(
         /// A split that takes its branches once for each item.
-        Each: Element, Endpoint, Connector, Junction => SplitKind,
+        Each: Endpoint, Connector, Junction => SplitKind,
         split("each")
             .extends(Split)
             .summary("For each array item, instantiate every listed branch with a distinct destination occurrence. Preserve definition identity separately from occurrence identity and group ancestry. The group closes after every contributing occurrence settles.")
@@ -3971,12 +3490,13 @@ pub mod kinds {
             .property("concurrency", FieldType::Number)
             .provides("item", FieldType::Any)
             .provides("index", FieldType::Number)
-            .build()
+            .element(Each)
+        .build()
     );
 
     built_in!(
         /// A join that folds its arrivals into one value.
-        Reduce: Element, Endpoint, Connector, Junction => JoinKind,
+        Reduce: Endpoint, Connector, Junction => JoinKind,
         settling(
             join("reduce")
                 .extends(Join)
@@ -3992,12 +3512,13 @@ pub mod kinds {
                 .requires("accumulator", FieldType::Any)
                 .requires("arrival", FieldType::Object)
         )
+        .element(Reduce)
         .build()
     );
 
     built_in!(
         /// A join that waits for one arrival from every input.
-        Synchronize: Element, Endpoint, Connector, Junction => JoinKind,
+        Synchronize: Endpoint, Connector, Junction => JoinKind,
         settling(
             join("accumulate")
                 .extends(Join)
@@ -4005,24 +3526,26 @@ pub mod kinds {
                 .property("correlate", FieldType::Any)
                 .provides("arrivals", FieldType::Array)
         )
+        .element(Synchronize)
         .build()
     );
 
     built_in!(
         /// A join that passes each arrival on by itself.
-        Multimerge: Element, Endpoint, Connector, Junction => JoinKind,
+        Multimerge: Endpoint, Connector, Junction => JoinKind,
         settling(
             join("merge")
                 .extends(Join)
                 .summary("Forward each incoming arrival independently to a fresh target occurrence with its input identity and data preserved. context.arrivals contains that single arrival. Do not wait for other inputs or combine their scopes.")
                 .provides("arrivals", FieldType::Array)
         )
+        .element(Multimerge)
         .build()
     );
 
     built_in!(
         /// A join that passes the earliest arrival on and ignores the rest.
-        Discriminator: Element, Endpoint, Connector, Junction => JoinKind,
+        Discriminator: Endpoint, Connector, Junction => JoinKind,
         settling(
             join("first")
                 .extends(Join)
@@ -4030,12 +3553,13 @@ pub mod kinds {
                 .property("correlate", FieldType::Any)
                 .provides("arrivals", FieldType::Array)
         )
+        .element(Discriminator)
         .build()
     );
 
     built_in!(
         /// A join that waits for a number of its inputs.
-        Quorum: Element, Endpoint, Connector, Junction => JoinKind,
+        Quorum: Endpoint, Connector, Junction => JoinKind,
         settling(
             join("quorum")
                 .extends(Join)
@@ -4045,6 +3569,7 @@ pub mod kinds {
                 .required()
                 .provides("arrivals", FieldType::Array)
         )
+        .element(Quorum)
         .build()
     );
 
@@ -4090,7 +3615,7 @@ pub mod kinds {
 
     built_in!(
         /// An edge of the data flow graph.
-        Data: Element, Endpoint, Connector, Data => EdgeKind,
+        Data: Endpoint, Connector, Data => EdgeKind,
         edge("feeds")
             .extends(Edge)
             .summary("Directed data transfer from source to target. The value property specifies the payload when supplied. With into, the destination is a field reference to a direct content field on this edge's target that declares <-. A destination requires value, whose known type must match the destination schema. Data transfer does not itself imply progression or automatic copying of all source fields.")
@@ -4098,16 +3623,18 @@ pub mod kinds {
             .property("into", FieldType::Any)
             .directed()
             .data(Data)
-            .build()
+            .element(Data)
+        .build()
     );
 
     built_in!(
         /// A split that takes every branch.
-        Parallel: Element, Endpoint, Connector, Junction => SplitKind,
+        Parallel: Endpoint, Connector, Junction => SplitKind,
         split("parallel")
             .extends(Split)
             .summary("All branches participate. Edge guards are prohibited.")
-            .build()
+            .element(Parallel)
+        .build()
     );
 
     built_in!(
@@ -4121,22 +3648,580 @@ pub mod kinds {
 
     built_in!(
         /// A split that takes the one branch whose condition holds.
-        Exclusive: Element, Endpoint, Connector, Junction => SplitKind,
+        Exclusive: Endpoint, Connector, Junction => SplitKind,
         split("exclusive")
             .extends(Split)
             .summary("At most one branch participates. Branch predicates must be provably disjoint, without requiring exhaustive coverage.")
-            .build()
+            .element(Exclusive)
+        .build()
     );
 
     built_in!(
         /// A vertex that holds named values.
-        Vars: Element, Endpoint => VertexKind,
+        Vars: Endpoint => VertexKind,
         vertex("vars")
             .extends(Node)
             .summary("A node of named expression bindings. The evaluate property accepts lazy or eager. Evaluation lifetime is a consumer concern.")
             .property("evaluate", FieldType::String)
-            .build()
+            .element(Vars)
+        .build()
     );
+
+    // every check runs, and what each rejects is reported together
+    fn every(checks: impl IntoIterator<Item = Result<(), Diags>>) -> Result<(), Diags> {
+        let errors: Diags = checks.into_iter().filter_map(Result::err).flatten().collect();
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+
+    impl traits::Element for Edge {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let ElementId::Edge(id) = cx.element() else { return Ok(()) };
+            let guard = match cx.binding("when") {
+                Some(when) => cx.condition(when),
+                None => Ok(()),
+            };
+            let limit = match cx.property("max_traversals") {
+                Some(_) if !cx.model().edges[id.0].cycle => cx.error("max_traversals requires a cycle edge"),
+                Some(limit) => cx.typed(limit, FieldType::Number).and_then(|()| {
+                    if cx.constant(limit) {
+                        cx.count(limit, "max_traversals")?;
+                    }
+                    Ok(())
+                }),
+                None => Ok(()),
+            };
+            every([guard, limit])
+        }
+    }
+
+    impl traits::Element for Data {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let Some(destination) = cx.binding("into") else {
+                return Ok(());
+            };
+            let Value::FieldRef(target) = destination.value else {
+                return cx.error_at(destination.range, "feeds destination must be a field reference");
+            };
+            let Some(payload) = cx.binding("value") else {
+                return cx.error_at(destination.range, "feeds with a destination requires a value property");
+            };
+            // a destination is an input field, which is how it lowered to a field reference
+            let Value::Input { ty, .. } = cx.model().bindings[target.0].value else {
+                unreachable!()
+            };
+            cx.fits(payload, ty)
+        }
+    }
+
+    // the hyperedge an incidence attaches to, its participant, and the role it gives
+    fn incidence<'a>(cx: &Check<'a>) -> Result<(NodeId, NodeId, &'a str), Diags> {
+        let ElementId::Edge(id) = cx.element() else {
+            return cx.error("incidence is an edge");
+        };
+        let edge = &cx.model().edges[id.0];
+        let attaches = |end: ElementId| cx.model().kind_of(end).derives(Hyperedge);
+        let (left, right) = (attaches(edge.source), attaches(edge.target));
+        if left == right {
+            return cx.error("incidence requires exactly one relation endpoint");
+        }
+        let role = cx.choice("role", "member", &["member", "input", "output"])?;
+        Ok(if left {
+            (edge.source.node_end(), edge.target.node_end(), role)
+        } else {
+            (edge.target.node_end(), edge.source.node_end(), role)
+        })
+    }
+
+    impl traits::Element for Incidence {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            // an incidence with an unresolved end already reported it
+            if !cx.resolved(cx.element()) {
+                return Ok(());
+            }
+            incidence(cx).map(drop)
+        }
+    }
+
+    impl traits::Element for Hyperedge {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let ElementId::Node(id) = cx.element() else { return Ok(()) };
+            let model = cx.model();
+            let mut entries = Vec::new();
+            for index in 0..model.edges.len() {
+                let edge = ElementId::Edge(EdgeId(index));
+                if !model.kind_of(edge).derives(Incidence) {
+                    continue;
+                }
+                // one incidence that cannot be attributed would make every count wrong
+                if !cx.passed(edge) || !cx.resolved(edge) {
+                    return Ok(());
+                }
+                let Ok((hyperedge, participant, role)) = incidence(&cx.at(edge)) else {
+                    return Ok(());
+                };
+                if hyperedge == id {
+                    entries.push((participant, role));
+                }
+            }
+            let inputs = entries.iter().filter(|(_, role)| *role == "input").count();
+            let outputs = entries.iter().filter(|(_, role)| *role == "output").count();
+            let directed = if inputs + outputs > 0 && (inputs == 0 || outputs == 0 || inputs + outputs != entries.len()) {
+                cx.error("directed relations require input and output incidences without member roles")
+            } else {
+                Ok(())
+            };
+            let unique = cx.boolean("unique", true).and_then(|unique| {
+                let mut seen = HashSet::new();
+                if unique && entries.iter().any(|entry| !seen.insert(entry)) {
+                    return cx.error("duplicate relation participant in the same role");
+                }
+                Ok(())
+            });
+            let bounded = [("participants", entries.len()), ("inputs", inputs), ("outputs", outputs)].map(|(name, count)| {
+                cx.bounds(name).and_then(|bounds| {
+                    if !bounds.allows(count) {
+                        return cx.error(format!("relation violates {name} bounds"));
+                    }
+                    Ok(())
+                })
+            });
+            every([directed, unique].into_iter().chain(bounded))
+        }
+    }
+
+    impl traits::Element for Subgraph {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let ElementId::Node(id) = cx.element() else { return Ok(()) };
+            network(cx, id).map(drop)
+        }
+    }
+
+    impl traits::Selection for Subgraph {
+        fn members(&self, cx: &Check<'_>) -> Result<Members, Diags> {
+            members(cx)
+        }
+    }
+
+    impl traits::Element for Vars {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            match cx.binding("evaluate") {
+                Some(binding) if !matches!(&binding.value, Value::Str(value) if value == "lazy" || value == "eager") => {
+                    cx.error_at(binding.range, "vars evaluate must be `lazy` or `eager`")
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+
+    // the branches of the split under check, each a list of edges
+    fn branches<'a>(cx: &Check<'a>) -> &'a [Vec<EdgeId>] {
+        match cx.element() {
+            ElementId::Fork(id) => &cx.model().forks[id.0].branches,
+            _ => &[],
+        }
+    }
+
+    // a split that takes every branch each time has no use for a condition on one
+    fn unguarded(cx: &Check<'_>) -> Result<(), Diags> {
+        every(branches(cx).iter().flatten().map(|edge| {
+            let branch = cx.at(ElementId::Edge(*edge));
+            if cx.passed(branch.element()) && branch.property("when").is_some() {
+                return branch.error("each and repeat run every listed branch and do not allow branch guards");
+            }
+            Ok(())
+        }))
+    }
+
+    impl traits::Element for Parallel {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            every(
+                branches(cx)
+                    .iter()
+                    .flatten()
+                    .map(|edge| match cx.at(ElementId::Edge(*edge)).binding("when") {
+                        Some(when) => cx.error_at(when.range, "parallel fork branches cannot have guards"),
+                        None => Ok(()),
+                    }),
+            )
+        }
+    }
+
+    impl traits::Element for Exclusive {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let branches = branches(cx);
+            let guard = |edge: EdgeId| {
+                (cx.at(ElementId::Edge(edge)).binding("when"))
+                    .map(|binding| binding.value.clone())
+                    .unwrap_or(Value::Bool(true))
+            };
+            let mut checks = Vec::new();
+            for i in 0..branches.len() {
+                for j in i + 1..branches.len() {
+                    for left in &branches[i] {
+                        for right in &branches[j] {
+                            // a guard that failed to lower cannot be compared
+                            if [left, right].iter().any(|edge| !cx.passed(ElementId::Edge(**edge))) {
+                                continue;
+                            }
+                            if !cx.disjoint(&guard(*left), &guard(*right)) {
+                                checks.push(cx.error_at(
+                                    cx.model().edges[right.0].range,
+                                    "exclusive fork guards overlap or cannot be proven disjoint",
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            every(checks)
+        }
+    }
+
+    impl traits::Element for Repeat {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let count = cx.required("count").and_then(|count| {
+                cx.typed(count, FieldType::Number)?;
+                if cx.constant(count) {
+                    cx.count(count, "count")?;
+                }
+                Ok(())
+            });
+            every([count, unguarded(cx)])
+        }
+    }
+
+    impl traits::Element for Each {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let items = cx.required("items").and_then(|items| {
+                cx.typed(items, FieldType::Array)?;
+                cx.positive_count("concurrency", None)?;
+                Ok(())
+            });
+            every([items, unguarded(cx)])
+        }
+    }
+
+    impl traits::Element for Weighted {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let mut checks = Vec::new();
+            if cx.property("count").is_some() {
+                checks.push(cx.error("weighted selects exactly one branch and does not accept count"));
+            }
+            for branch in branches(cx) {
+                let mut branch_weight = None;
+                for edge in branch {
+                    let edge = cx.at(ElementId::Edge(*edge));
+                    if !cx.passed(edge.element()) {
+                        continue;
+                    }
+                    let weight = match edge.property("weight") {
+                        None => {
+                            checks.push(edge.error("weighted branches require an explicit weight"));
+                            continue;
+                        }
+                        Some(Value::Num(Number::Int(value))) => Some(*value as f64),
+                        Some(Value::Num(Number::Float(value))) => Some(*value),
+                        Some(value) if !cx.constant(value) => None,
+                        _ => {
+                            checks.push(edge.error("weighted branch weight must be a nonnegative number"));
+                            continue;
+                        }
+                    };
+                    if let Some(weight) = weight {
+                        if !weight.is_finite() || weight < 0.0 {
+                            checks.push(edge.error("weighted branch weight must be finite and nonnegative"));
+                            continue;
+                        }
+                        if branch_weight.is_some_and(|previous| previous != weight) {
+                            checks.push(edge.error("all edges in a weighted branch must have the same weight"));
+                            continue;
+                        }
+                        branch_weight = Some(weight);
+                    }
+                }
+            }
+            every(checks)
+        }
+    }
+
+    // what every join but the root holds to: distinct inputs, and how it observes and settles
+    fn settles(cx: &Check<'_>) -> Result<(), Diags> {
+        let distinct = match cx.element() {
+            ElementId::Junction(id) if cx.resolved(cx.element()) => {
+                let inputs = &cx.model().junctions[id.0].inputs;
+                let distinct: HashSet<_> = inputs.iter().collect();
+                if distinct.len() == inputs.len() {
+                    Ok(())
+                } else {
+                    cx.error("built-in junction inputs must reference distinct edges")
+                }
+            }
+            _ => Ok(()),
+        };
+        every([
+            distinct,
+            cx.choice("observe", "arrival", &["arrival", "result"]).map(drop),
+            cx.choice("on_failure", "fail", &["fail", "skip"]).map(drop),
+            cx.choice("on_cancel", "fail", &["fail", "skip"]).map(drop),
+        ])
+    }
+
+    impl traits::Element for Synchronize {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            settles(cx)
+        }
+    }
+
+    impl traits::Element for Multimerge {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            settles(cx)
+        }
+    }
+
+    impl traits::Element for Discriminator {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            settles(cx)
+        }
+    }
+
+    impl traits::Element for Quorum {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let inputs = match cx.element() {
+                ElementId::Junction(id) => cx.model().junctions[id.0].inputs.len(),
+                _ => 0,
+            };
+            let count = match cx.binding("count") {
+                // an unresolved join has no inputs to count against
+                _ if !cx.resolved(cx.element()) => Ok(()),
+                Some(binding) => match &binding.value {
+                    Value::Num(Number::Int(count))
+                        if *count >= 1 && usize::try_from(*count).is_ok_and(|count| count <= inputs) =>
+                    {
+                        Ok(())
+                    }
+                    _ => cx.error_at(
+                        binding.range,
+                        "quorum count must be a constant integer from one through the number of inputs",
+                    ),
+                },
+                None => cx.error("quorum junction requires a count property"),
+            };
+            every([settles(cx), count])
+        }
+    }
+
+    impl traits::Element for Reduce {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            every([
+                settles(cx),
+                cx.required("initial").map(drop),
+                cx.required("combine").map(drop),
+                cx.choice("order", "source", &["source", "arrival"]).map(drop),
+            ])
+        }
+    }
+
+    fn references(cx: &Check<'_>, name: &str, node: bool) -> Result<Vec<ElementId>, Diags> {
+        let Value::Array(array) = cx.required(name)? else {
+            return cx.error(format!("{name} must be an array of references"));
+        };
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for item in &array.elem {
+            let ArrayElem::Item(value) = item else {
+                return cx.error("network membership must resolve statically");
+            };
+            let Value::GraphRef { ref_id, .. } = cx.follow(value) else {
+                return cx.error("network membership requires graph references");
+            };
+            let id = cx.model().refs[ref_id.0].target;
+            if !matches!((node, id), (true, ElementId::Node(_)) | (false, ElementId::Edge(_))) {
+                return cx.error(format!("wrong reference category in {name}"));
+            }
+            if !seen.insert(id) {
+                return cx.error(format!("duplicate reference in {name}"));
+            }
+            selected.push(id);
+        }
+        Ok(selected)
+    }
+
+    fn members(cx: &Check<'_>) -> Result<Members, Diags> {
+        let nodes = references(cx, "nodes", true)?;
+        let edges = references(cx, "edges", false)?;
+        Ok(Members {
+            nodes: nodes.into_iter().filter_map(ElementId::node).collect(),
+            edges: (edges.into_iter())
+                .filter_map(|id| match id {
+                    ElementId::Edge(id) => Some(id),
+                    _ => None,
+                })
+                .collect(),
+        })
+    }
+
+    // the record of one selection with its constraints, checked unless they are left to materialization.
+    // `None` when a selected edge has no resolved ends to check against
+    pub(super) fn network(cx: &Check<'_>, node: NodeId) -> Result<Option<Network>, Diags> {
+        let Members { nodes, edges } = members(cx)?;
+        if edges.iter().any(|id| !cx.resolved(ElementId::Edge(*id))) {
+            return Ok(None);
+        }
+        let members: HashSet<_> = nodes.iter().copied().collect();
+        for id in &edges {
+            let edge = &cx.model().edges[id.0];
+            if !members.contains(&edge.source.node_end()) || !members.contains(&edge.target.node_end()) {
+                return cx.error("selected edge endpoints must be explicitly included in network nodes");
+            }
+        }
+        let network = Network {
+            node,
+            nodes,
+            edges,
+            validate: match cx.choice("validate", "definition", &["definition", "materialized", "both"])? {
+                "definition" => ValidationStage::Definition,
+                "materialized" => ValidationStage::Materialized,
+                _ => ValidationStage::Both,
+            },
+            acyclic: match cx.choice("acyclic", "none", &["none", "directed", "underlying"])? {
+                "directed" => Acyclic::Directed,
+                "underlying" => Acyclic::Underlying,
+                _ => Acyclic::None,
+            },
+            connected: match cx.choice("connected", "none", &["none", "weak", "strong"])? {
+                "weak" => Connectivity::Weak,
+                "strong" => Connectivity::Strong,
+                _ => Connectivity::None,
+            },
+            self_loops: cx.boolean("self_loops", true)?,
+            max_parallel: cx
+                .property("max_parallel")
+                .map(|value| cx.count(value, "max_parallel"))
+                .transpose()?,
+            incoming: cx.bounds("incoming")?,
+            outgoing: cx.bounds("outgoing")?,
+            degree: cx.bounds("degree")?,
+        };
+        if network.validate != ValidationStage::Materialized {
+            structure(cx, &network)?;
+        }
+        Ok(Some(network))
+    }
+
+    fn structure(cx: &Check<'_>, network: &Network) -> Result<(), Diags> {
+        let positions: HashMap<_, _> = network.nodes.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let n = positions.len();
+        let mut outgoing = vec![0; n];
+        let mut incoming = vec![0; n];
+        let mut degree = vec![0; n];
+        let mut forward = vec![Vec::new(); n];
+        let mut reverse = vec![Vec::new(); n];
+        let mut weak = vec![Vec::new(); n];
+        let mut pairs = BTreeMap::new();
+        let mut parents: Vec<_> = (0..n).collect();
+        fn root(parents: &mut [usize], mut i: usize) -> usize {
+            while parents[i] != i {
+                parents[i] = parents[parents[i]];
+                i = parents[i];
+            }
+            i
+        }
+        for id in &network.edges {
+            let edge = &cx.model().edges[id.0];
+            let a = positions[&edge.source.node_end()];
+            let b = positions[&edge.target.node_end()];
+            if !network.self_loops && a == b {
+                return cx.error("network prohibits self-connections");
+            }
+            let pair = if edge.direction == Direction::Undirected && a > b {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            let count = pairs.entry((edge.direction, pair)).or_insert(0);
+            *count += 1;
+            if network.max_parallel.is_some_and(|max| *count > max) {
+                return cx.error("network exceeds max_parallel");
+            }
+            forward[a].push(b);
+            reverse[b].push(a);
+            weak[a].push(b);
+            weak[b].push(a);
+            if edge.direction == Direction::Directed {
+                outgoing[a] += 1;
+                incoming[b] += 1;
+            } else {
+                if network.acyclic == Acyclic::Directed {
+                    return cx.error("directed acyclicity requires directed selected edges");
+                }
+                degree[a] += 1;
+                degree[b] += 1;
+                forward[b].push(a);
+                reverse[a].push(b);
+            }
+            if network.acyclic == Acyclic::Underlying {
+                let a = root(&mut parents, a);
+                let b = root(&mut parents, b);
+                if a == b {
+                    return cx.error("network contains an underlying cycle");
+                }
+                parents[a] = b;
+            }
+        }
+        for (name, values, bounds) in [
+            ("incoming", &incoming, network.incoming),
+            ("outgoing", &outgoing, network.outgoing),
+            ("degree", &degree, network.degree),
+        ] {
+            if values.iter().any(|value| !bounds.allows(*value)) {
+                return cx.error(format!("network violates {name} bounds"));
+            }
+        }
+        if network.acyclic == Acyclic::Directed {
+            let mut remaining = incoming;
+            let mut pending: Vec<_> = remaining
+                .iter()
+                .enumerate()
+                .filter_map(|(i, count)| (*count == 0).then_some(i))
+                .collect();
+            let mut visited = 0;
+            while let Some(i) = pending.pop() {
+                visited += 1;
+                for next in &forward[i] {
+                    remaining[*next] -= 1;
+                    if remaining[*next] == 0 {
+                        pending.push(*next);
+                    }
+                }
+            }
+            if visited != n {
+                return cx.error("network contains a directed cycle");
+            }
+        }
+        fn connected(adj: &[Vec<usize>]) -> bool {
+            if adj.is_empty() {
+                return false;
+            }
+            let mut seen = vec![false; adj.len()];
+            let mut pending = vec![0];
+            while let Some(i) = pending.pop() {
+                if !seen[i] {
+                    seen[i] = true;
+                    pending.extend(&adj[i]);
+                }
+            }
+            seen.into_iter().all(|seen| seen)
+        }
+        let valid = match network.connected {
+            Connectivity::None => true,
+            Connectivity::Weak => connected(&weak),
+            Connectivity::Strong => connected(&forward) && connected(&reverse),
+        };
+        if !valid {
+            return cx.error("network does not satisfy connected policy");
+        }
+        Ok(())
+    }
 
     static ALL: LazyLock<Vec<KindDef>> = LazyLock::new(|| {
         vec![
@@ -4179,6 +4264,18 @@ pub mod kinds {
             .cloned()
     }
 
+    /// The built-in kind a kind is or extends: the nearest one the language defines.
+    pub fn built_in(kind: &KindDef) -> KindDef {
+        let mut kind = kind;
+        while !ALL.contains(kind) {
+            match kind.base() {
+                Some(base) => kind = base,
+                None => break,
+            }
+        }
+        kind.clone()
+    }
+
     /// The root kind of a construct.
     pub fn root(construct: Construct) -> KindDef {
         match construct {
@@ -4214,43 +4311,21 @@ mod tests {
     #[test]
     fn every_primitive_has_a_kind_that_agrees_with_it() {
         assert_eq!(kinds::all().len(), Primitive::ALL.len());
-        let at = SrcRange::new(0, 0);
         for primitive in Primitive::ALL {
             let kind = kind_of(primitive);
             let description = kind.description();
             let name = primitive.name();
             assert_eq!(
-                description.direction,
-                (primitive.construct() == Construct::Edge).then(|| primitive_direction(primitive)),
+                description.direction.is_some(),
+                primitive.construct() == Construct::Edge,
                 "{name}"
             );
-            assert_eq!(
-                entries(&description.properties),
-                entries(&primitive_properties(primitive, at)),
-                "{name}"
-            );
-            let (provides, requires) = primitive_context(primitive, at);
-            assert_eq!(entries(&description.provides), entries(&provides), "{name}");
-            assert_eq!(entries(&description.requires), entries(&requires), "{name}");
             assert!(description.fields.is_empty() && description.open, "{name}");
             // a root has no base, and every other built-in extends the root of its construct
             let root = kind_of(primitive.construct().root());
             assert_eq!(kind.base().is_none(), primitive.is_root(), "{name}");
             assert!(kind.derives(root), "{name}");
-        }
-    }
-
-    #[test]
-    fn kinds_match_the_language_reference() {
-        let described: Vec<_> = kinds::all().into_iter().filter(|kind| kind.base().is_some()).collect();
-        let reference = crate::spec::SPEC.primitives;
-        assert_eq!(described.len(), reference.len());
-        // the same order, so a table generated from the kinds is the table written today
-        for (kind, entry) in described.iter().zip(reference) {
-            let description = kind.description();
-            assert_eq!(description.name, entry.name);
-            assert_eq!(description.construct.name(), entry.construct);
-            assert_eq!(description.summary, entry.summary);
+            assert_eq!(kinds::built_in(&kind), kind, "{name}");
         }
     }
 

@@ -602,7 +602,7 @@ fn rejects_negative_and_noninteger_slice_bounds() {
 #[wasm_bindgen_test]
 fn exposes_shared_reference_and_browser_authoring_guidance() {
     let reference: Value = serde_wasm_bindgen::from_value(bts_wasm::spec().unwrap()).unwrap();
-    assert_eq!(reference, serde_json::to_value(bts_lang::spec::SPEC).unwrap());
+    assert_eq!(reference, serde_json::to_value(*bts_lang::spec::SPEC).unwrap());
     let skill = bts_wasm::skill();
     // the providers the browser interface selects
     assert!(skill.starts_with(&bts_core::skill::render(

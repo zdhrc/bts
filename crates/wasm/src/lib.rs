@@ -157,7 +157,7 @@ fn compile_source(source: &str) -> Result<bts_core::mocking::Model, OperationErr
 /// Returns the shared language reference, including rules, examples, and versions.
 #[wasm_bindgen(unchecked_return_type = "JsonValue")]
 pub fn spec() -> Result<JsValue, JsValue> {
-    serialize(&bts_lang::spec::SPEC)
+    serialize(&*bts_lang::spec::SPEC)
 }
 
 /// Returns shared authoring guidance with instructions for this browser interface.
