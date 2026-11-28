@@ -43,13 +43,13 @@ fn lower(source: &str) -> Result<bts_core::mocking::Model, String> {
     )
     .unwrap_or_else(|errors| panic!("{errors:#?}"));
     let lowered = SELECTED.lower(&graph, SELECTED.functions()).map_err(|diag| diag.what)?;
-    // every agent these tests lower also unfolds to the structure the lowering derived
-    plan::compare("agent.rs", &graph, &lowered);
+    // every read of every agent these tests lower resolves where a run finds it
+    reads::agree("agent.rs", &graph);
     Ok(lowered)
 }
 
-#[path = "support/plan.rs"]
-mod plan;
+#[path = "support/reads.rs"]
+mod reads;
 
 #[test]
 fn intake_fixture_routes_known_and_unknown_patients() {
@@ -3824,5 +3824,81 @@ fn a_value_that_can_fail_on_two_branches_is_computed_on_each() {
             assert!(note.starts_with("N-") && note.ends_with(&format!(". {input}")), "{details}");
             assert!(read["ticket"].as_str().unwrap().starts_with("T-"), "{details}");
         }
+    }
+}
+
+// the names of the spans one trace of data and one run of each generated agent emit
+fn span_names(source: &str, agent: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let model = lower(source).unwrap();
+    let data = (one_trace(source).events.iter()).map(|event| event.name.clone()).collect();
+    let code = (generated_runs(&model, agent).iter())
+        .map(|details| {
+            (details["spans"].as_array().unwrap().iter())
+                .map(|span| span["name"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect();
+    (data, code)
+}
+
+#[test]
+fn a_step_after_a_join_target_runs_only_when_the_join_went_on() {
+    let source = r#"
+(waiting:agent) {input: true, output: "done"};
+(waiting)-|:next|->(root:task) {input: waiting.input, local: {on: true}};
+(root) =|:conditional|=>[
+    -|a:calls {when: source.local.on}|->(west:tool) {output: 1},
+    -|b:calls {when: source.local.on}|->(east:tool) {output: 2},
+]
+    >|:first |a|, |b||>>(finish:task) {output: "joined"};
+(finish)-|:next|->(after:task) {output: "after"};
+"#;
+    // the join goes on, so its target runs and so does the step after it
+    let (data, code) = span_names(source, "waiting");
+    assert_eq!(data, ["root", "west", "east", "finish", "after"]);
+    for names in code {
+        assert_eq!(names, data);
+    }
+    // nothing arrives, so the join does not go on, and neither its target nor the step after it runs
+    let (data, code) = span_names(&source.replace("on: true", "on: false"), "waiting");
+    assert_eq!(data, ["root"]);
+    for names in code {
+        assert_eq!(names, data);
+    }
+}
+
+#[test]
+fn a_join_inside_a_weighted_branch_is_decided_by_the_pick() {
+    let source = r#"
+(picking:agent) {input: true, output: "done"};
+(picking)-|:next|->(root:task) {input: picking.input};
+(root)-|:calls|->(start:tool) {output: 0};
+(start) =|:weighted|=>[
+    -|:next {weight: 1}|->(plain:tool) {output: 1},
+    -|:next {weight: 0}|->(fan:tool) {output: 2},
+];
+(fan) =|:parallel|=>[
+    -|c:next|->(one:tool) {output: 1},
+    -|d:next|->(two:tool) {output: 2},
+]
+    >|:reduce {initial: 0, combine: context.accumulator + 1} |c|, |d||>>(total:task) {output: context.accumulator};
+"#;
+    // the branch with the join is never picked, so the join's target does not run, though a reduce always goes on
+    let (data, code) = span_names(source, "picking");
+    assert_eq!(data, ["root", "start", "plain"]);
+    for names in code {
+        assert_eq!(names, data);
+    }
+    // picked, it folds what arrived
+    let (data, code) = span_names(
+        &source
+            .replace("weight: 1", "weight: 9")
+            .replace("weight: 0", "weight: 1")
+            .replace("weight: 9", "weight: 0"),
+        "picking",
+    );
+    assert_eq!(data, ["root", "start", "fan", "one", "two", "total"]);
+    for names in code {
+        assert_eq!(names, data);
     }
 }

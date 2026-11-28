@@ -1,5 +1,5 @@
 use super::super::{Event, EventBatch, EventKind};
-use super::evaluation::{EventFields, EventPlan, EventRef, Plan};
+use super::output::{EventFields, EventPlan, EventRef, Plan};
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -319,7 +319,7 @@ impl Error {
 
 #[cfg(test)]
 mod tests {
-    use super::super::evaluation::plan;
+    use super::super::output::plan;
     use super::*;
     use crate::mocking::data::Value;
     use crate::providers::braintrust::mocking::compile;

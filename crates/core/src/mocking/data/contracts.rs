@@ -71,6 +71,30 @@ pub struct Model {
     pub experiments: Vec<Experiment>,
     /// The functions the provider supplies, which calls in the model refer to.
     pub functions: &'static [crate::mocking::Function],
+    /// The language's own model with the plan of each agent, which data generation runs.
+    pub walked: Option<std::sync::Arc<Walked>>,
+}
+
+/// The model as the language compiled it, and what a walk of it needs.
+#[derive(Debug, Clone)]
+pub struct Walked {
+    /// The compiled model.
+    pub graph: bts_lang::Model,
+    /// What contributors built beside the agents, and the context values they supply.
+    pub supplied: crate::providers::Supplied,
+    /// The agents, in declaration order.
+    pub agents: Vec<WalkedAgent>,
+}
+
+/// One agent, laid out as a plan.
+#[derive(Debug, Clone)]
+pub struct WalkedAgent {
+    /// The agent node, the root of the plan.
+    pub node: bts_lang::NodeId,
+    /// The step the agent enters, whose span is the root of each trace.
+    pub entry: bts_lang::NodeId,
+    /// The agent unfolded from its node.
+    pub plan: bts_lang::walking::Plan,
 }
 
 /// Identifies a block within one compiled model.

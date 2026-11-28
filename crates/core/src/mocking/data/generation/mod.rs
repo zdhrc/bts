@@ -1,8 +1,8 @@
-mod evaluation;
 mod materialization;
+mod output;
 
-pub use evaluation::{Error as EvaluationError, ErrorKind as EvaluationErrorKind};
 pub use materialization::{Distribution, Error as MaterializationError, ErrorKind as MaterializationErrorKind};
+pub use output::{Error as EvaluationError, ErrorKind as EvaluationErrorKind};
 
 use super::{AttachmentFormat, EventBatch, Request};
 use crate::dsl::Model;
@@ -103,7 +103,7 @@ pub fn generate_filtered(
     }
 
     let plan = tracing::info_span!("plan")
-        .in_scope(|| evaluation::plan_with_filter(model, count, seed, filter, format))
+        .in_scope(|| output::plan_with_filter(&model, count, seed, filter, format))
         .map_err(Error::Plan)?;
     tracing::info_span!("materialize")
         .in_scope(|| materialization::materialize(plan, over, distribution, now))
@@ -125,7 +125,7 @@ pub fn experiment_result(
     now: SystemTime,
     format: &dyn AttachmentFormat,
 ) -> Result<EventBatch, Error> {
-    let plan = evaluation::plan_experiment(model, task, row, index, seed, format).map_err(Error::Plan)?;
+    let plan = output::plan_experiment(model, task, row, index, seed, format).map_err(Error::Plan)?;
     // one trace is placed so that it ends now, whatever the window, and the window only has to hold it
     materialization::materialize(plan, Duration::from_secs(86_400), Distribution::Linear, now).map_err(Error::Materialize)
 }
@@ -170,112 +170,19 @@ pub fn case_data(
     seed: u64,
     format: &dyn AttachmentFormat,
 ) -> Result<EventBatch, Error> {
-    let plan = evaluation::plan_case_data(model, case_input(case), seed, format).map_err(Error::Plan)?;
+    let plan = output::plan_case_data(model, case, seed, format).map_err(Error::Plan)?;
     materialization::materialize(plan, Duration::from_secs(3600), Distribution::Linear, SystemTime::now())
         .map_err(Error::Materialize)
-}
-
-fn case_input(case: &crate::dsl::DatasetCase) -> crate::dsl::Value {
-    use crate::dsl::{DatasetSource, Object, ObjectField, Value};
-    let mut fields = Vec::new();
-    if let DatasetSource::Inline(input) = &case.source {
-        fields.push(ObjectField {
-            key: "input".to_owned(),
-            value: input.clone(),
-        });
-    }
-    for (key, value) in [
-        ("expected", &case.expected),
-        ("metadata", &case.metadata),
-        ("tags", &case.tags),
-    ] {
-        if let Some(value) = value {
-            fields.push(ObjectField {
-                key: key.to_owned(),
-                value: value.clone(),
-            });
-        }
-    }
-    Value::Object(Object { elem: fields })
 }
 
 /// Snapshots an eval case without reading the clock or accessing external services.
 ///
 /// Trace and span sources supply their input and, unless overridden, output as
 /// expected. Groups preserve source order as arrays. References within one case
-/// share an instance, so sampled inputs and expected values stay consistent.
+/// share one reading, so sampled inputs and expected values stay consistent.
 pub fn case_snapshot(model: &Model, case: &crate::dsl::DatasetCase, seed: u64) -> Result<super::Value, Error> {
-    use crate::dsl::{Accessor, Array, ArrayElem, Child, DatasetSource, Field, NodeId, RefId, SpanFields, Value};
-
-    fn child_fields(children: &[Child], node: NodeId) -> Option<&SpanFields> {
-        children.iter().find_map(|child| match child {
-            Child::Span(span) if span.node == node => Some(&span.fields),
-            Child::Span(span) => child_fields(&span.children, node),
-            Child::Repeat(block) => child_fields(&block.children, node),
-            Child::Choice(block) => child_fields(&block.children, node),
-            Child::Maybe(block) => child_fields(&block.children, node),
-            Child::Scorer(_) => None,
-        })
-    }
-
-    fn field(model: &mut Model, id: RefId, field: Field) -> Option<Value> {
-        let mut reference = model.refs[id.0 as usize].clone();
-        let Accessor::Block { node, .. } = reference.accessor else {
-            return None;
-        };
-        let fields = model.traces.iter().find_map(|trace| {
-            if trace.node == node {
-                Some(&trace.fields)
-            } else {
-                child_fields(&trace.children, node)
-            }
-        })?;
-        match field {
-            Field::Input => fields.input.as_ref()?,
-            Field::Output => fields.output.as_ref()?,
-            _ => unreachable!("snapshots only read source input and output"),
-        };
-        reference.accessor = Accessor::Field(field);
-        let range = reference.range;
-        let ref_id = RefId(model.refs.len() as u32);
-        model.refs.push(reference);
-        Some(Value::BlockRef { ref_id, range })
-    }
-
-    let mut model = model.clone();
-    let mut case = case.clone();
-    match &case.source {
-        DatasetSource::Inline(_) => {}
-        DatasetSource::Trace(id) | DatasetSource::Span(id) => {
-            let input = field(&mut model, *id, Field::Input).unwrap_or(Value::Null);
-            if case.expected.is_none() {
-                case.expected = field(&mut model, *id, Field::Output);
-            }
-            case.source = DatasetSource::Inline(input);
-        }
-        DatasetSource::Group(ids) => {
-            let inputs = ids
-                .iter()
-                .map(|id| ArrayElem::Item(field(&mut model, *id, Field::Input).unwrap_or(Value::Null)))
-                .collect();
-            if case.expected.is_none() {
-                let outputs = ids
-                    .iter()
-                    .map(|id| ArrayElem::Item(field(&mut model, *id, Field::Output).unwrap_or(Value::Null)))
-                    .collect();
-                case.expected = Some(Value::Array(Array { elem: outputs }));
-            }
-            case.source = DatasetSource::Inline(Value::Array(Array { elem: inputs }));
-        }
-    }
-    let plan = evaluation::plan_case_data(&model, case_input(&case), seed, &()).map_err(Error::Plan)?;
-    Ok(plan
-        .events
-        .into_vec()
-        .remove(0)
-        .fields
-        .input
-        .expect("case input is always present"))
+    let (fields, _) = output::case_fields(model, case, true, seed, &()).map_err(Error::Plan)?;
+    Ok(super::Value::Object(fields))
 }
 
 #[cfg(test)]

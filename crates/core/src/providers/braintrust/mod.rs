@@ -185,6 +185,8 @@ pub struct Experiment {
 /// One named input case, optionally derived from modeled traces or spans.
 #[derive(Debug, Clone)]
 pub struct DatasetCase {
+    /// The case node in the compiled model.
+    pub node: bts_lang::NodeId,
     /// The name written in source.
     pub name: String,
     /// The source used to create the case.

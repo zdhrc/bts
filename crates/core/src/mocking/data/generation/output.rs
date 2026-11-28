@@ -1,0 +1,2658 @@
+//! The output step: what a run of an agent's plan did, as the events of a trace.
+//!
+//! The language unfolds an agent into a plan and runs it. This module asks for the
+//! runs and reads each one: a step whose kind is a span becomes an event under the
+//! span it ran inside, a scorer step scores that span, and a step of any other kind
+//! holds values and emits nothing.
+use super::super::{Attachment, AttachmentFormat, EventKind, Value as JsonValue};
+use crate::dsl::{Accessor, DatasetCase, DatasetSource, Model, RefId, SrcRange, Walked, WalkedAgent};
+use crate::providers::braintrust::mocking::walk::{Mocking, json};
+use crate::selection::filter::WriteFilter;
+use bts_lang::walking::{Datum, Failure, FailureKind, Occurred, Outcome, Part, Plan as Walk, Rounds, Routing, run, unfold};
+use bts_lang::{ArrayElem, BindingId, ElementId, NodeId, Object, ObjectField, Value};
+use std::collections::BTreeMap as JsonMap;
+use std::fmt;
+use std::ops::Range;
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Plan {
+    pub(super) events: Box<[EventPlan]>,
+    pub(super) traces: Box<[Range<usize>]>,
+    pub(super) attachments: Box<[Attachment]>,
+    // keep application times the same with or without scorer spans
+    pub(super) scorer_postlude: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct EventRef(pub(super) usize);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct EventPlan {
+    pub(super) root: EventRef,
+    pub(super) parent: Option<EventRef>,
+    pub(super) name: String,
+    pub(super) kind: EventKind,
+    pub(super) fields: EventFields,
+    pub(super) scores: Option<JsonMap<String, JsonValue>>,
+    // total span duration; none takes the materializer's default slot
+    pub(super) duration: Option<Duration>,
+    // the time that passes before the span starts, after the step before it
+    pub(super) wait: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(super) struct EventFields {
+    pub(super) input: Option<JsonValue>,
+    pub(super) output: Option<JsonValue>,
+    pub(super) expected: Option<JsonValue>,
+    pub(super) error: Option<JsonValue>,
+    pub(super) metadata: Option<JsonMap<String, JsonValue>>,
+    pub(super) metrics: Option<JsonMap<String, JsonValue>>,
+    pub(super) tags: Box<[String]>,
+}
+
+fn walked(model: &Model) -> &Walked {
+    (model.walked.as_deref()).expect("a lowered model carries the model it was lowered from")
+}
+
+fn field(graph: &bts_lang::Model, node: NodeId, name: &str) -> Option<BindingId> {
+    (graph.nodes[node.0].fields.iter().copied()).find(|id| graph.bindings[id.0].path == [name])
+}
+
+/// The name a step's span is written under: its `name` property, or the name it is declared by.
+fn span_name(graph: &bts_lang::Model, node: NodeId) -> String {
+    let declared = &graph.nodes[node.0];
+    let named = (declared.props.iter()).find_map(|id| match &graph.bindings[id.0] {
+        binding if binding.path == ["name"] => match &binding.value {
+            Value::Str(name) => Some(name.clone()),
+            _ => None,
+        },
+        _ => None,
+    });
+    named
+        .or_else(|| declared.name.clone())
+        .unwrap_or_else(|| format!("{}_{}", declared.kind, node.0))
+}
+
+// what a step is to a trace
+enum Emits {
+    // holds values and emits no span
+    Nothing,
+    Scorer,
+    Span(EventKind),
+}
+
+fn emits(graph: &bts_lang::Model, node: NodeId) -> Emits {
+    let kind = &graph.nodes[node.0].kind;
+    if !graph.derives(kind, "span") {
+        Emits::Nothing
+    } else if graph.derives(kind, "scorer") {
+        Emits::Scorer
+    } else if graph.derives(kind, "tool") {
+        Emits::Span(EventKind::Tool)
+    } else if graph.derives(kind, "llm") {
+        Emits::Span(EventKind::Llm)
+    } else if graph.derives(kind, "function") {
+        Emits::Span(EventKind::Function)
+    } else {
+        Emits::Span(EventKind::Task)
+    }
+}
+
+// the part of a plan an occurrence is
+fn part<'p>(plan: &'p Walk, address: &[usize]) -> Option<&'p Part> {
+    let mut parts = &plan.root.parts[..];
+    let mut indexes = address.iter();
+    let mut found = None;
+    while let Some(index) = indexes.next() {
+        let part = parts.get(*index)?;
+        found = Some(part);
+        parts = match part {
+            Part::Step(step) => step.inside.as_ref().map_or(&[][..], |inside| &inside.parts),
+            Part::Scope(scope) => &scope.parts,
+            Part::Repeat(repeat) => &repeat.parts,
+            Part::Gate(gate) => &gate.parts,
+            Part::Choice(choice) => match indexes.next() {
+                Some(index) => &choice.branches.get(*index)?.parts,
+                None => return found,
+            },
+            _ => return None,
+        };
+    }
+    found
+}
+
+fn has_scorer(graph: &bts_lang::Model, plan: &Walk) -> bool {
+    plan.steps().iter().any(|step| match step.element {
+        ElementId::Node(node) => matches!(emits(graph, node), Emits::Scorer),
+        _ => false,
+    })
+}
+
+// one run of one agent, read into events
+struct Reader<'a> {
+    graph: &'a bts_lang::Model,
+    plan: &'a Walk,
+    outcome: &'a Outcome,
+    filter: &'a WriteFilter,
+    // the step a dataset row is fed to, with the row
+    row: Option<(NodeId, &'a serde_json::Value)>,
+    // the occurrence whose span is the root of the trace
+    entry: usize,
+    root: EventRef,
+    events: &'a mut Vec<EventPlan>,
+    attachments: &'a mut Vec<Attachment>,
+}
+
+impl Reader<'_> {
+    fn json(&mut self, value: &Datum) -> JsonValue {
+        fn gather(value: &JsonValue, found: &mut Vec<Attachment>) {
+            match value {
+                JsonValue::Attachment(attachment) => {
+                    if !found.iter().any(|existing| existing.key == attachment.key) {
+                        found.push(attachment.clone());
+                    }
+                }
+                JsonValue::Array(values) => values.iter().for_each(|value| gather(value, found)),
+                JsonValue::Object(entries) => entries.values().for_each(|value| gather(value, found)),
+                _ => {}
+            }
+        }
+        let value = json(value);
+        gather(&value, self.attachments);
+        value
+    }
+
+    fn range(&self, node: NodeId, name: &str) -> SrcRange {
+        field(self.graph, node, name).map_or(self.graph.nodes[node.0].range, |id| self.graph.bindings[id.0].range)
+    }
+
+    fn seconds(
+        &self,
+        occurrence: usize,
+        node: NodeId,
+        name: &str,
+        zero: bool,
+        kind: ErrorKind,
+    ) -> Result<Option<Duration>, Error> {
+        let Some(value) = self.outcome.yielded(occurrence, name) else {
+            return Ok(None);
+        };
+        let failed = || Error::new(kind, self.range(node, name));
+        let seconds = match value {
+            Datum::Int(value) => *value as f64,
+            Datum::Float(value) => *value,
+            _ => return Err(failed()),
+        };
+        if seconds > 0.0 || (zero && seconds == 0.0) {
+            Duration::try_from_secs_f64(seconds).map(Some).map_err(|_| failed())
+        } else {
+            Err(failed())
+        }
+    }
+
+    fn fields(&mut self, occurrence: usize, node: NodeId) -> Result<EventFields, Error> {
+        let outcome = self.outcome;
+        let scalar = |this: &mut Self, name: &str| outcome.yielded(occurrence, name).map(|value| this.json(value));
+        let input = scalar(self, "input");
+        let output = scalar(self, "output");
+        let expected = scalar(self, "expected");
+        let error = scalar(self, "error");
+        let keyed = |this: &mut Self, name: &str| -> Result<Option<JsonMap<String, JsonValue>>, Error> {
+            match outcome.yielded(occurrence, name) {
+                None => Ok(None),
+                Some(Datum::Object(entries)) => Ok(Some(
+                    (entries.iter()).map(|(key, value)| (key.clone(), this.json(value))).collect(),
+                )),
+                Some(_) => Err(Error::new(ErrorKind::RefShapeMismatch, this.range(node, name))),
+            }
+        };
+        let metadata = keyed(self, "metadata")?;
+        let metrics = keyed(self, "metrics")?;
+        let mut tags = Vec::new();
+        match outcome.yielded(occurrence, "tags") {
+            None => {}
+            Some(Datum::Array(items)) => {
+                for item in items {
+                    tags.push(match item {
+                        Datum::Str(tag) => tag.clone(),
+                        Datum::Int(tag) => tag.to_string(),
+                        Datum::Float(tag) => bts_lang::walking::float_text(*tag),
+                        Datum::Bool(tag) => tag.to_string(),
+                        _ => return Err(Error::new(ErrorKind::RefShapeMismatch, self.range(node, "tags"))),
+                    });
+                }
+            }
+            Some(_) => return Err(Error::new(ErrorKind::RefShapeMismatch, self.range(node, "tags"))),
+        }
+        let mut fields = EventFields {
+            input,
+            output,
+            expected,
+            error,
+            metadata,
+            metrics,
+            tags: tags.into_boxed_slice(),
+        };
+        // a dataset row stands for the input and the expected value of the task it is fed to, and adds to the rest
+        if let Some((task, row)) = self.row
+            && task == node
+        {
+            fields.input = Some(row.get("input").cloned().unwrap_or(serde_json::Value::Null).into());
+            fields.expected = Some(row.get("expected").cloned().unwrap_or(serde_json::Value::Null).into());
+            if let Some(metadata) = row.get("metadata").and_then(serde_json::Value::as_object) {
+                let keys = fields.metadata.get_or_insert_with(JsonMap::new);
+                keys.extend(metadata.iter().map(|(key, value)| (key.clone(), value.clone().into())));
+            }
+            if let Some(more) = row.get("tags").and_then(serde_json::Value::as_array) {
+                let mut tags = std::mem::take(&mut fields.tags).into_vec();
+                tags.extend(more.iter().filter_map(serde_json::Value::as_str).map(str::to_owned));
+                fields.tags = tags.into_boxed_slice();
+            }
+        }
+        Ok(fields)
+    }
+
+    // a scorer step: its own span, and its score on the span it ran inside
+    fn scorer(&mut self, occurrence: usize, node: NodeId, name: &str, parent: Option<EventRef>) -> Result<EventFields, Error> {
+        let score = match self.outcome.yielded(occurrence, "score") {
+            Some(Datum::Int(value)) => *value as f64,
+            Some(Datum::Float(value)) => *value,
+            _ => return Err(Error::new(ErrorKind::ScoreOutOfRange, self.range(node, "score"))),
+        };
+        if !(0.0..=1.0).contains(&score) {
+            return Err(Error::new(ErrorKind::ScoreOutOfRange, self.range(node, "score")));
+        }
+        let score = JsonValue::from(score);
+        let target = parent.expect("a scorer step runs inside a span").0;
+        let scored = &self.events[target].fields;
+        let mut input = JsonMap::new();
+        for (key, value) in [
+            ("input", &scored.input),
+            ("output", &scored.output),
+            ("expected", &scored.expected),
+        ] {
+            if let Some(value) = value {
+                input.insert(key.to_owned(), value.clone());
+            }
+        }
+        if let Some(value) = &scored.metadata {
+            input.insert("metadata".to_owned(), JsonValue::Object(value.clone()));
+        }
+        let mut fields = EventFields {
+            input: Some(JsonValue::Object(input)),
+            output: Some(JsonValue::Object(JsonMap::from_iter([("score".to_owned(), score.clone())]))),
+            ..EventFields::default()
+        };
+        (self.events[target].scores.get_or_insert_with(JsonMap::new)).insert(name.to_owned(), score);
+        match self.outcome.yielded(occurrence, "reason") {
+            None => {}
+            Some(reason @ Datum::Str(_)) => {
+                let reason = self.json(reason);
+                fields
+                    .metadata
+                    .get_or_insert_with(JsonMap::new)
+                    .insert("reason".to_owned(), reason);
+            }
+            Some(_) => return Err(Error::new(ErrorKind::ScorerReasonNotString, self.range(node, "reason"))),
+        }
+        Ok(fields)
+    }
+
+    // emission stays strictly pre-order: the materializer's timing and
+    // last-descendant scans depend on parents preceding children
+    fn emit(&mut self, occurrence: usize, parent: Option<EventRef>) -> Result<(), Error> {
+        let outcome = self.outcome;
+        let happened = &outcome.occurrences[occurrence];
+        let named = |node: NodeId, role: &str| {
+            let step = &self.graph.nodes[node.0];
+            format!("{}_{role}", step.name.clone().unwrap_or_else(|| step.kind.clone()))
+        };
+        let parent = match &happened.what {
+            Occurred::Step {
+                element: ElementId::Node(node),
+                ..
+            } => {
+                let node = *node;
+                let name = span_name(self.graph, node);
+                match emits(self.graph, node) {
+                    Emits::Nothing => {
+                        if !self.filter.matches("maybe", self.graph.nodes[node.0].name.as_deref()) {
+                            return Ok(());
+                        }
+                        parent
+                    }
+                    shape => {
+                        let (block, kind) = match shape {
+                            Emits::Scorer => ("scorer", EventKind::Scorer),
+                            Emits::Span(kind) if occurrence == self.entry => ("trace", kind),
+                            Emits::Span(kind) => (kind.as_str(), kind),
+                            Emits::Nothing => unreachable!("handled above"),
+                        };
+                        if !self.filter.matches(block, Some(&name)) {
+                            return Ok(());
+                        }
+                        // a field of the span that could not be computed fails the trace, any other field is not read
+                        let read: &[&str] = match kind {
+                            EventKind::Scorer => &["score", "reason", "duration", "wait"],
+                            _ => &[
+                                "input", "output", "expected", "error", "metadata", "metrics", "tags", "duration", "wait",
+                            ],
+                        };
+                        if let Some((_, failure)) = happened.failed.iter().find(|(field, _)| read.contains(&field.as_str())) {
+                            return Err(failed(self.graph, self.plan, &outcome.failures[*failure]));
+                        }
+                        let event = EventRef(self.events.len());
+                        let (fields, scores) = if kind == EventKind::Scorer {
+                            let fields = self.scorer(occurrence, node, &name, parent)?;
+                            let score = fields.output.as_ref().and_then(|output| match output {
+                                JsonValue::Object(output) => output.get("score").cloned(),
+                                _ => None,
+                            });
+                            (fields, score.map(|score| JsonMap::from_iter([(name.clone(), score)])))
+                        } else {
+                            (self.fields(occurrence, node)?, None)
+                        };
+                        let duration = self.seconds(occurrence, node, "duration", false, ErrorKind::DurationOutOfRange)?;
+                        let wait = self.seconds(occurrence, node, "wait", true, ErrorKind::WaitOutOfRange)?;
+                        self.events.push(EventPlan {
+                            root: self.root,
+                            parent,
+                            name,
+                            kind,
+                            fields,
+                            scores,
+                            duration,
+                            wait,
+                        });
+                        Some(event)
+                    }
+                }
+            }
+            // the rounds of a split are named by the split, and those of a loop by the step it returns to
+            Occurred::Repeat => {
+                let name = match part(self.plan, happened.address.indexes()) {
+                    Some(Part::Repeat(repeat)) => match (repeat.by, &repeat.rounds) {
+                        (ElementId::Node(head), Rounds::Loop(_)) => Some(named(head, "round")),
+                        (ElementId::Fork(fork), _) => self.graph.forks[fork.0].name.clone(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if !self.filter.matches("repeat", name.as_deref()) {
+                    return Ok(());
+                }
+                parent
+            }
+            Occurred::Gate => {
+                let allowed = match part(self.plan, happened.address.indexes()) {
+                    Some(Part::Gate(gate)) if gate.repeats(self.plan) => {
+                        let target = self.graph.junctions[gate.join.0].target;
+                        let name = target.node().map(|target| named(target, "arrival"));
+                        self.filter.matches("repeat", name.as_deref())
+                    }
+                    _ => self.filter.matches("maybe", None),
+                };
+                if !allowed {
+                    return Ok(());
+                }
+                parent
+            }
+            Occurred::Choice => {
+                let always = matches!(
+                    part(self.plan, happened.address.indexes()),
+                    Some(Part::Choice(choice)) if choice.routing == Routing::All
+                );
+                if !always && !self.filter.matches("maybe", None) {
+                    return Ok(());
+                }
+                parent
+            }
+            _ => parent,
+        };
+        for child in &happened.children {
+            self.emit(*child, parent)?;
+        }
+        Ok(())
+    }
+}
+
+// the failure of a run as the error generation reports, located where the author can change it
+fn failed(graph: &bts_lang::Model, plan: &Walk, failure: &Failure) -> Error {
+    let kind = match failure.kind {
+        FailureKind::InvalidWeight => ErrorKind::InvalidForkWeight,
+        FailureKind::MissingArrival => ErrorKind::MissingArrival,
+        FailureKind::QuorumUnmet => ErrorKind::QuorumUnmet,
+        FailureKind::LoopLimit => ErrorKind::LoopLimit,
+        FailureKind::LoopBudget => ErrorKind::LoopBudget,
+        FailureKind::TypeMismatch => ErrorKind::SchemaTypeMismatch,
+        FailureKind::Unfed => ErrorKind::Unfed,
+        FailureKind::DivisionByZero => ErrorKind::DivisionByZero,
+        FailureKind::NonFinite => ErrorKind::NonFiniteResult,
+        FailureKind::IndexOutOfBounds => ErrorKind::IndexOutOfBounds,
+        FailureKind::NonIntegerIndex => ErrorKind::NonIntegerIndex,
+        FailureKind::MissingKey => ErrorKind::MissingObjectKey,
+        FailureKind::NonIntegerSliceBound => ErrorKind::NonIntegerSliceBound,
+        FailureKind::NegativeSliceBound => ErrorKind::NegativeSliceBound,
+        FailureKind::NegativeCount => ErrorKind::NegativeRepeatCount,
+        FailureKind::NonIntegerCount => ErrorKind::NonIntegerRepeatCount,
+        FailureKind::ClampBounds => ErrorKind::ClampBoundsOutOfOrder,
+        FailureKind::EmptySeparator => ErrorKind::EmptySplitSeparator,
+        FailureKind::JoinElement => ErrorKind::JoinElementNotScalar,
+        FailureKind::InvalidRender => ErrorKind::InvalidRender,
+        FailureKind::InvalidCompose => ErrorKind::InvalidCompose,
+        FailureKind::InvalidSample => ErrorKind::InvalidSample,
+        FailureKind::Circular => ErrorKind::CircularReference,
+        FailureKind::Shape => ErrorKind::RefShapeMismatch,
+        FailureKind::Ambiguous => ErrorKind::AmbiguousRead,
+        FailureKind::Unsupplied => ErrorKind::Unsupplied,
+        FailureKind::Environment => match failure.detail.as_deref() {
+            Some("the selected format does not support attachments") => ErrorKind::UnsupportedAttachment,
+            _ => ErrorKind::InvalidCall,
+        },
+        _ => ErrorKind::Unsupported,
+    };
+    // a failure inside a definition is reported where the author wrote the element, since the definition is not theirs to change
+    let mut range = failure.range;
+    if range.source != 0 {
+        let step = (plan.steps().into_iter())
+            .find(|step| step.address == failure.at)
+            .map(|step| step.element);
+        let written = (failure.owner.into_iter().chain(step).chain([plan.root.holder]))
+            .map(|element| match element {
+                ElementId::Node(node) => graph.nodes[node.0].range,
+                ElementId::Edge(edge) => graph.edges[edge.0].range,
+                ElementId::Fork(fork) => graph.forks[fork.0].range,
+                ElementId::Junction(junction) => graph.junctions[junction.0].range,
+            })
+            .find(|written| written.source == 0);
+        if let Some(written) = written {
+            range = written;
+        }
+    }
+    Error {
+        kind,
+        range,
+        detail: match kind {
+            ErrorKind::UnsupportedAttachment => None,
+            _ => failure.detail.clone(),
+        },
+    }
+}
+
+fn ran(model: &Model, plan: &Walk, environment: &Mocking<'_>, index: usize) -> Result<Outcome, Error> {
+    let graph = &walked(model).graph;
+    let outcome = run(graph, plan, environment, index);
+    // a failure that stopped a part of the plan fails the run, one in a field fails it when the field is read
+    match outcome.failures[..outcome.halted].first() {
+        Some(failure) => Err(failed(graph, plan, failure)),
+        None => Ok(outcome),
+    }
+}
+
+// the occurrence of an agent's entry step, whose span is the root of a trace
+fn entry(outcome: &Outcome, agent: &WalkedAgent) -> Option<usize> {
+    (outcome.steps())
+        .find(|(_, step)| matches!(step.what, Occurred::Step { element, .. } if element == ElementId::Node(agent.entry)))
+        .map(|(index, _)| index)
+}
+
+pub(super) fn plan_with_filter(
+    model: &Model,
+    count: usize,
+    seed: u64,
+    filter: &WriteFilter,
+    format: &dyn AttachmentFormat,
+) -> Result<Plan, Error> {
+    let walked = walked(model);
+    let graph = &walked.graph;
+    // the agents the model still declares, since a selection may have pruned some
+    let declared = |agent: &&WalkedAgent| model.traces.iter().any(|trace| trace.node.0 as usize == agent.entry.0);
+    let selected: Vec<&WalkedAgent> = (walked.agents.iter())
+        .filter(declared)
+        .filter(|agent| filter.matches("trace", Some(&span_name(graph, agent.entry))))
+        .collect();
+    debug_assert!(!selected.is_empty());
+    let scorer_postlude = walked
+        .agents
+        .iter()
+        .filter(declared)
+        .any(|agent| has_scorer(graph, &agent.plan));
+    let mut events = Vec::new();
+    let mut traces = Vec::with_capacity(count);
+    let mut attachments = Vec::new();
+    for index in 0..count {
+        // every draw is addressed by the seed, the trace index and its place in the plan,
+        // so a trace's values depend on nothing generated before it
+        let agent = selected[index % selected.len()];
+        let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, format, seed);
+        let outcome = ran(model, &agent.plan, &environment, index)?;
+        let start = events.len();
+        if let Some(entry) = entry(&outcome, agent) {
+            let mut reader = Reader {
+                graph,
+                plan: &agent.plan,
+                outcome: &outcome,
+                filter,
+                row: None,
+                entry,
+                root: EventRef(start),
+                events: &mut events,
+                attachments: &mut attachments,
+            };
+            reader.emit(0, None)?;
+        }
+        traces.push(start..events.len());
+    }
+    Ok(Plan {
+        events: events.into_boxed_slice(),
+        traces: traces.into_boxed_slice(),
+        attachments: attachments.into_boxed_slice(),
+        scorer_postlude,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn plan(model: Model, count: usize, seed: u64) -> Result<Plan, Error> {
+    plan_with_filter(&model, count, seed, &WriteFilter::default(), &())
+}
+
+/// The node a reference to a whole trace or to one of its steps names.
+fn referenced(model: &Model, id: RefId) -> (NodeId, Option<NodeId>) {
+    let reference = &model.refs[id.0 as usize];
+    let Accessor::Block { node, .. } = reference.accessor else {
+        unreachable!("a validated reference names a block")
+    };
+    (
+        NodeId(node.0 as usize),
+        reference.module.map(|module| NodeId(module.0 as usize)),
+    )
+}
+
+pub(super) fn plan_experiment(
+    model: &Model,
+    task: RefId,
+    row: &serde_json::Value,
+    index: usize,
+    seed: u64,
+    format: &dyn AttachmentFormat,
+) -> Result<Plan, Error> {
+    let walked = walked(model);
+    let graph = &walked.graph;
+    let (task, module) = referenced(model, task);
+    let agent = (walked.agents.iter())
+        .find(|agent| Some(agent.entry) == module)
+        .expect("a validated experiment task belongs to an agent");
+    let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, format, seed).fed(task, row);
+    let outcome = run(graph, &agent.plan, &environment, index);
+    let filter = "block.kind != \"scorer\"".parse().expect("valid scorer filter");
+    let mut events = Vec::new();
+    let mut attachments = Vec::new();
+    let from = (outcome.steps())
+        .find(|(_, step)| matches!(step.what, Occurred::Step { element, .. } if element == ElementId::Node(task)))
+        .map(|(index, _)| index);
+    // only what the task and the steps inside it need has to hold, the rest of the agent is not the experiment's
+    let stopped = &outcome.failures[..outcome.halted];
+    let needed = match from {
+        Some(from) => stopped
+            .iter()
+            .find(|failure| failure.at.within(&outcome.occurrences[from].address)),
+        None => stopped.first(),
+    };
+    if let Some(failure) = needed {
+        return Err(failed(graph, &agent.plan, failure));
+    }
+    if let Some(from) = from {
+        let mut reader = Reader {
+            graph,
+            plan: &agent.plan,
+            outcome: &outcome,
+            filter: &filter,
+            row: Some((task, row)),
+            entry: from,
+            root: EventRef(0),
+            events: &mut events,
+            attachments: &mut attachments,
+        };
+        reader.emit(from, None)?;
+    }
+    let traces = std::iter::once(0..events.len()).collect::<Vec<_>>();
+    Ok(Plan {
+        events: events.into_boxed_slice(),
+        traces: traces.into_boxed_slice(),
+        attachments: attachments.into_boxed_slice(),
+        scorer_postlude: false,
+    })
+}
+
+// an expression that reads a field of a step, or null when the step does not set it
+fn reads(graph: &bts_lang::Model, node: NodeId, name: &str) -> Option<Value> {
+    field(graph, node, name).map(|id| Value::BindingRef(id, graph.bindings[id.0].range))
+}
+
+/// The fields of a dataset case as one object: its input, and what is expected, its metadata and its tags when it has them.
+///
+/// A case that takes its input from a trace or a span reads that step's input, and
+/// its output as what is expected unless the case says otherwise, when `sources` is
+/// set. The steps are read as written, once, so every reference in one case sees
+/// the same draws.
+pub(super) fn case_fields(
+    model: &Model,
+    case: &DatasetCase,
+    sources: bool,
+    seed: u64,
+    format: &dyn AttachmentFormat,
+) -> Result<(JsonMap<String, JsonValue>, Vec<Attachment>), Error> {
+    let walked = walked(model);
+    let graph = &walked.graph;
+    let plan = unfold(graph, ElementId::Node(case.node)).map_err(|diags| Error {
+        kind: ErrorKind::Unsupported,
+        range: diags.first().map_or(graph.nodes[case.node.0].range, |diag| diag.r#where),
+        detail: diags.first().map(|diag| diag.what.clone()),
+    })?;
+    let mut environment = Mocking::new(graph, &plan, model.functions, &walked.supplied, format, seed);
+    // the step a source names, as an expression over its fields
+    let step = |id: &RefId| {
+        let (node, _) = referenced(model, *id);
+        let mut fields = vec![ObjectField {
+            key: "input".to_owned(),
+            value: reads(graph, node, "input").unwrap_or(Value::Null),
+        }];
+        if case.expected.is_none()
+            && let Some(output) = reads(graph, node, "output")
+        {
+            fields.push(ObjectField {
+                key: "output".to_owned(),
+                value: output,
+            });
+        }
+        Value::Object(Object { elem: fields })
+    };
+    let source = match &case.source {
+        DatasetSource::Inline(_) => None,
+        DatasetSource::Trace(id) | DatasetSource::Span(id) => Some(("source", step(id))),
+        DatasetSource::Group(ids) => Some((
+            "traces",
+            Value::Array(bts_lang::Array {
+                elem: ids.iter().map(|id| ArrayElem::Item(step(id))).collect(),
+            }),
+        )),
+    };
+    if sources
+        && let Some((name, value)) = &source
+        && let Some(binding) = field(graph, case.node, name)
+    {
+        environment = environment.supplying(binding, value.clone());
+    }
+    let outcome = ran(model, &plan, &environment, 0)?;
+    let mut events = Vec::new();
+    let mut attachments = Vec::new();
+    let mut reader = Reader {
+        graph,
+        plan: &plan,
+        outcome: &outcome,
+        filter: &WriteFilter::default(),
+        row: None,
+        entry: 0,
+        root: EventRef(0),
+        events: &mut events,
+        attachments: &mut attachments,
+    };
+    if let Some((_, failure)) = outcome.occurrences[0].failed.first() {
+        return Err(failed(graph, &plan, &outcome.failures[*failure]));
+    }
+    let mut fields = JsonMap::new();
+    for name in ["input", "expected", "metadata", "tags"] {
+        if let Some(value) = outcome.yielded(0, name) {
+            fields.insert(name.to_owned(), reader.json(value));
+        }
+    }
+    if sources && let Some((name, _)) = source {
+        let read = outcome.yielded(0, name);
+        let pick = |reader: &mut Reader<'_>, key: &str| -> Option<JsonValue> {
+            match read? {
+                Datum::Object(_) => read?.get(key).map(|value| reader.json(value)),
+                // a group gives its inputs and its outputs in the order of its sources
+                Datum::Array(steps) => {
+                    let values: Vec<_> = (steps.iter())
+                        .map(|step| step.get(key).map_or(JsonValue::Null, |value| reader.json(value)))
+                        .collect();
+                    (key == "input" || steps.iter().any(|step| step.get(key).is_some())).then_some(JsonValue::Array(values))
+                }
+                _ => None,
+            }
+        };
+        fields.insert("input".to_owned(), pick(&mut reader, "input").unwrap_or(JsonValue::Null));
+        if case.expected.is_none()
+            && let Some(output) = pick(&mut reader, "output")
+        {
+            fields.insert("expected".to_owned(), output);
+        }
+    }
+    Ok((fields, attachments))
+}
+
+/// The fields of a dataset case as the one event of a trace, with the fields in its input.
+pub(super) fn plan_case_data(
+    model: &Model,
+    case: &DatasetCase,
+    seed: u64,
+    format: &dyn AttachmentFormat,
+) -> Result<Plan, Error> {
+    let (fields, attachments) = case_fields(model, case, false, seed, format)?;
+    let event = EventPlan {
+        root: EventRef(0),
+        parent: None,
+        name: "dataset case".to_owned(),
+        kind: EventKind::Task,
+        fields: EventFields {
+            input: Some(JsonValue::Object(fields)),
+            ..EventFields::default()
+        },
+        scores: None,
+        duration: None,
+        wait: None,
+    };
+    Ok(Plan {
+        events: vec![event].into_boxed_slice(),
+        traces: std::iter::once(0..1).collect(),
+        attachments: attachments.into_boxed_slice(),
+        scorer_postlude: false,
+    })
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct Error {
+    kind: ErrorKind,
+    pub range: SrcRange,
+    detail: Option<String>,
+}
+
+impl Error {
+    /// Returns the kind of evaluation failure without formatting it.
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    fn new(kind: ErrorKind, range: SrcRange) -> Self {
+        Self {
+            kind,
+            range,
+            detail: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ErrorKind {
+    InvalidForkWeight,
+    MissingArrival,
+    QuorumUnmet,
+    LoopLimit,
+    LoopBudget,
+    SchemaTypeMismatch,
+    Unfed,
+    UnsupportedAttachment,
+    DivisionByZero,
+    NonFiniteResult,
+    IndexOutOfBounds,
+    NonIntegerIndex,
+    MissingObjectKey,
+    NonIntegerSliceBound,
+    NegativeSliceBound,
+    NegativeRepeatCount,
+    NonIntegerRepeatCount,
+    ScoreOutOfRange,
+    ScorerReasonNotString,
+    DurationOutOfRange,
+    WaitOutOfRange,
+    InvalidCall,
+    ClampBoundsOutOfOrder,
+    EmptySplitSeparator,
+    JoinElementNotScalar,
+    InvalidRender,
+    InvalidCompose,
+    InvalidSample,
+    CircularReference,
+    RefShapeMismatch,
+    AmbiguousRead,
+    Unsupplied,
+    Unsupported,
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidForkWeight => "weighted branch weights must agree and be finite nonnegative numbers",
+            Self::MissingArrival => "accumulate group closed with a missing listed input",
+            Self::QuorumUnmet => "quorum group closed without enough distinct inputs",
+            Self::LoopLimit => "cycle max_traversals exceeded",
+            Self::LoopBudget => "graph execution budget exceeded (10000 traversals)",
+            Self::SchemaTypeMismatch => "upstream value does not satisfy its field schema",
+            Self::Unfed => "a field that takes an upstream value has no edge that feeds it",
+            Self::UnsupportedAttachment => "the selected format does not support attachments",
+            Self::DivisionByZero => "expression divides by zero",
+            Self::NonFiniteResult => "expression result overflowed or is not finite",
+            Self::IndexOutOfBounds => "array index is out of bounds",
+            Self::NonIntegerIndex => "array index is not an integer",
+            Self::MissingObjectKey => "object key is not present",
+            Self::NonIntegerSliceBound => "slice bound is not an integer",
+            Self::NegativeSliceBound => "slice bound is negative",
+            Self::NegativeRepeatCount => "repeat count is negative",
+            Self::NonIntegerRepeatCount => "repeat count is not an integer",
+            Self::ScoreOutOfRange => "synthetic scorer score is not a number between 0 and 1",
+            Self::ScorerReasonNotString => "synthetic scorer reason is not a string",
+            Self::DurationOutOfRange => "duration is not a positive number of seconds",
+            Self::WaitOutOfRange => "wait is not a number of seconds from zero up",
+            Self::InvalidCall => "invalid provider function call",
+            Self::ClampBoundsOutOfOrder => "clamp bounds are out of order",
+            Self::EmptySplitSeparator => "split separator is empty",
+            Self::InvalidRender => "render requires balanced braces and named string, number, or boolean values",
+            Self::InvalidCompose => "compose parts must be strings or null",
+            Self::InvalidSample => "sample count must be an integer between zero and the array length",
+            Self::JoinElementNotScalar => "join element is not a string, number, or boolean",
+            Self::CircularReference => "references form a cycle",
+            Self::RefShapeMismatch => "referenced value has the wrong shape for this position",
+            Self::AmbiguousRead => "a step that runs several times is read from outside the rounds it runs in",
+            Self::Unsupplied => "nothing supplies this context key",
+            Self::Unsupported => "mocking gives no meaning to this",
+        })
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Some(detail) => formatter.write_str(detail),
+            None => self.kind.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<Error> for crate::dsl::Diag {
+    fn from(error: Error) -> Self {
+        Self {
+            when: crate::dsl::DiagPhase::Generation,
+            what: error.to_string(),
+            r#where: error.range,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::braintrust::functions::count_tokens;
+    use serde_json::Value as InputValue;
+
+    fn plan_with_filter(
+        model: Model,
+        count: usize,
+        seed: u64,
+        filter: &WriteFilter,
+        format: &dyn AttachmentFormat,
+    ) -> Result<Plan, Error> {
+        super::plan_with_filter(&model, count, seed, filter, format)
+    }
+
+    use crate::providers::braintrust::mocking::compile;
+
+    // the English functions belong to the world provider
+    fn compile_with_world(source: &str) -> Result<Model, String> {
+        use crate::providers::{Provider, With, braintrust, world};
+        With(braintrust::Bundle, world::Bundle).compile(source)
+    }
+
+    macro_rules! value {
+        ($($tokens:tt)*) => { JsonValue::from(serde_json::json!($($tokens)*)) };
+    }
+
+    struct AttachmentView;
+
+    impl AttachmentFormat for AttachmentView {
+        fn attachment(&self, attachment: &Attachment) -> Option<InputValue> {
+            Some(serde_json::json!({"name": attachment.filename, "reference": attachment.key}))
+        }
+    }
+
+    struct ProjectedAttachment(InputValue);
+
+    impl AttachmentFormat for ProjectedAttachment {
+        fn attachment(&self, _: &Attachment) -> Option<InputValue> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn plan_with_projection(source: &str, projection: InputValue) -> Result<Plan, Error> {
+        plan_with_filter(
+            compile(source).unwrap(),
+            1,
+            0,
+            &WriteFilter::default(),
+            &ProjectedAttachment(projection),
+        )
+    }
+
+    #[test]
+    fn preserves_typed_attachments_through_references_and_bindings() {
+        let model = compile(
+            r#"(source_root:task {name: "source"}) {input: source_node.input, output: self.input ["files"][0]};
+(copy:tool {name: "copy"}) {input: {nested: [copy.local.picked]}, output: source_root.output, local: {picked: source_root.output}};
+(source_node:agent) {input: {files: [attachment("report.txt", "text/plain")]}, output: source_root.output};
+(source_node)-|:next|->(source_root)-|:calls|->(copy);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 0).unwrap();
+        let attachment = &plan.events[0].fields.input.as_ref().unwrap()["files"][0];
+        assert!(matches!(attachment, JsonValue::Attachment(_)));
+        assert_eq!(plan.events[0].fields.output.as_ref(), Some(attachment));
+        assert_eq!(&plan.events[1].fields.input.as_ref().unwrap()["nested"][0], attachment);
+        assert_eq!(plan.events[1].fields.output.as_ref(), Some(attachment));
+        assert_eq!(plan.attachments.len(), 1);
+    }
+
+    #[test]
+    fn uses_the_selected_attachment_projection_for_fields_and_tokens() {
+        let model = compile(
+            r#"(source_root:task {name: "source"}) {input: source_node.input, output: self.input ["name"], metrics: {count: tokens([self.input])}};
+(source_node:agent) {input: attachment("report.txt", "text/plain"), output: source_root.output};
+(source_node)-|:next|->(source_root);"#,
+        )
+        .unwrap();
+        let plan = plan_with_filter(model, 1, 0, &WriteFilter::default(), &AttachmentView).unwrap();
+        assert_eq!(plan.events[0].fields.output, Some("report.txt".into()));
+        let rendered = InputValue::Array(vec![AttachmentView.attachment(&plan.attachments[0]).unwrap()]).to_string();
+        assert_eq!(
+            plan.events[0].fields.metrics.as_ref().unwrap()["count"].as_u64(),
+            Some(count_tokens(&rendered) as u64)
+        );
+        assert!(matches!(plan.events[0].fields.input, Some(JsonValue::Attachment(_))));
+    }
+
+    #[test]
+    fn unsupported_attachment_projection_keeps_the_expression_range() {
+        let source = r#"(source_root:task {name: "source"}) {input: source_node.input, metrics: {count: tokens(self.input)}};
+(source_node:agent) {input: attachment("report.txt", "text/plain"), output: null};
+(source_node)-|:next|->(source_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnsupportedAttachment);
+        assert_eq!(&source[error.range.start..error.range.end], "tokens(self.input)");
+    }
+
+    #[test]
+    fn attachment_projection_shape_errors_point_to_the_consuming_selection() {
+        for (projection, expression) in [
+            (serde_json::json!(["value"]), r#"source_root.local.file["key"]"#),
+            (serde_json::json!("value"), r#"source_root.local.file["key"]"#),
+            (serde_json::json!(false), r#"source_root.local.file["key"]"#),
+            (InputValue::Null, r#"source_root.local.file["key"]"#),
+            (serde_json::json!(42), r#"attachment("report.txt", "text/plain")["key"]"#),
+            (serde_json::json!({"nested": "value"}), r#"self.input["nested"]["key"]"#),
+            (
+                serde_json::json!({"nested": "value"}),
+                r#"source_root.local.selected["nested"]["key"]"#,
+            ),
+            (serde_json::json!({}), r#"source_root.local.selected[:]"#),
+            (serde_json::json!("value"), r#"source_root.local.selected[:]"#),
+            (serde_json::json!(["value"]), r#"source_root.local.selected[true]"#),
+        ] {
+            let source = format!(
+                r#"(source_root:task {{name: "source"}}) {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}};
+(source_node:agent) {{input: source_root.local.file, output: source_root.output}};
+(source_node)-|:next|->(source_root);"#
+            );
+            let error = plan_with_projection(&source, projection).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::RefShapeMismatch, "{expression}");
+            assert_eq!(&source[error.range.start..error.range.end], expression);
+        }
+    }
+
+    #[test]
+    fn attachment_projection_arrays_and_objects_support_compatible_selections() {
+        for (projection, expression, expected) in [
+            (
+                serde_json::json!({"name": "report.txt"}),
+                r#"source_root.local.file["name"]"#,
+                value!("report.txt"),
+            ),
+            (serde_json::json!(["first", "second"]), "self.input[1]", value!("second")),
+            (
+                serde_json::json!(["first", "second"]),
+                "source_root.local.selected[1:]",
+                value!(["second"]),
+            ),
+            (
+                serde_json::json!(["first", "second"]),
+                "[...source_root.local.selected]",
+                value!(["first", "second"]),
+            ),
+        ] {
+            let source = format!(
+                r#"(source_root:task {{name: "source"}}) {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}};
+(source_node:agent) {{input: source_root.local.file, output: source_root.output}};
+(source_node)-|:next|->(source_root);"#
+            );
+            let plan = plan_with_projection(&source, projection).unwrap();
+            assert_eq!(plan.events[0].fields.output.as_ref(), Some(&expected), "{expression}");
+        }
+    }
+
+    #[test]
+    fn attachment_projection_navigation_preserves_specific_errors() {
+        for (projection, expression, kind) in [
+            (
+                serde_json::json!({}),
+                r#"source_root.local.file["missing"]"#,
+                ErrorKind::MissingObjectKey,
+            ),
+            (
+                serde_json::json!(["value"]),
+                "source_root.local.selected[3]",
+                ErrorKind::IndexOutOfBounds,
+            ),
+            (
+                serde_json::json!(["value"]),
+                "source_root.local.selected[0.5]",
+                ErrorKind::NonIntegerIndex,
+            ),
+            (
+                serde_json::json!({"items": ["value"], "bound": -1}),
+                r#"self.input["items"][self.input["bound"]:]"#,
+                ErrorKind::NegativeSliceBound,
+            ),
+            (
+                serde_json::json!({"items": ["value"], "bound": 0.5}),
+                r#"self.input["items"][self.input["bound"]:]"#,
+                ErrorKind::NonIntegerSliceBound,
+            ),
+            (
+                serde_json::json!({"items": ["value"], "bound": "wrong"}),
+                r#"self.input["items"][self.input["bound"]:]"#,
+                ErrorKind::RefShapeMismatch,
+            ),
+            (
+                serde_json::json!({"items": ["value"], "bound": false}),
+                r#"self.input["items"][:self.input["bound"]]"#,
+                ErrorKind::RefShapeMismatch,
+            ),
+        ] {
+            let source = format!(
+                r#"(source_root:task {{name: "source"}}) {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}};
+(source_node:agent) {{input: source_root.local.file, output: source_root.output}};
+(source_node)-|:next|->(source_root);"#
+            );
+            let error = plan_with_projection(&source, projection).unwrap_err();
+            assert_eq!(error.kind(), kind, "{expression}");
+            assert_eq!(&source[error.range.start..error.range.end], expression);
+        }
+    }
+
+    #[test]
+    fn attachment_projection_rejects_non_array_spreads_without_panicking() {
+        let source = r#"(source_root:task {name: "source"}) {input: source_node.input, output: [... self.input]};
+(source_node:agent) {input: attachment("report.txt", "text/plain"), output: source_root.output};
+(source_node)-|:next|->(source_root);"#;
+        for projection in [serde_json::json!({}), serde_json::json!("value"), InputValue::Null] {
+            let error = plan_with_projection(source, projection).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::RefShapeMismatch);
+            assert_eq!(&source[error.range.start..error.range.end], "self.input");
+        }
+    }
+
+    #[test]
+    fn attachment_projection_spreads_report_the_current_expression() {
+        for (projection, expression, expected) in [
+            (serde_json::json!("value"), "[...self.expected, ...self.input]", "self.input"),
+            (
+                serde_json::json!({"nested": "value"}),
+                r#"[...self.expected, ...source_root.local.selected["nested"]]"#,
+                r#"source_root.local.selected["nested"]"#,
+            ),
+            (
+                serde_json::json!({"nested": "value"}),
+                r#"[...source_root.local.selected["nested"]]"#,
+                r#"source_root.local.selected["nested"]"#,
+            ),
+            (
+                serde_json::json!("value"),
+                "[...self.expected, ...choice(self.input, self.input)]",
+                "choice(self.input, self.input)",
+            ),
+        ] {
+            let source = format!(
+                r#"(source_root:task {{name: "source"}}) {{input: source_node.input, expected: ["seed"], output: {expression}, local: {{selected: source_root.input}}}};
+(source_node:agent) {{input: attachment("report.txt", "text/plain"), output: source_root.output}};
+(source_node)-|:next|->(source_root);"#
+            );
+            let error = plan_with_projection(&source, projection).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::RefShapeMismatch, "{expression}");
+            assert_eq!(&source[error.range.start..error.range.end], expected);
+        }
+    }
+
+    #[test]
+    fn attachment_projection_accepts_any_json_for_projection_and_token_counting() {
+        let source = r#"(source_root:task {name: "source"}) {input: source_node.input, metrics: {count: tokens(self.input)}};
+(source_node:agent) {input: attachment("report.txt", "text/plain"), output: null};
+(source_node)-|:next|->(source_root);"#;
+        for projection in [
+            serde_json::json!({"name": "report.txt"}),
+            serde_json::json!(["value"]),
+            serde_json::json!("value"),
+            serde_json::json!(42),
+            serde_json::json!(false),
+            InputValue::Null,
+        ] {
+            let plan = plan_with_projection(source, projection.clone()).unwrap();
+            let fields = &plan.events[0].fields;
+            assert_eq!(
+                fields
+                    .input
+                    .as_ref()
+                    .unwrap()
+                    .project(&ProjectedAttachment(projection.clone()))
+                    .unwrap(),
+                projection,
+            );
+            assert_eq!(
+                fields.metrics.as_ref().unwrap()["count"].as_u64(),
+                Some(count_tokens(&projection.to_string()) as u64),
+            );
+        }
+    }
+
+    #[test]
+    fn lowers_null_and_negative_numbers_to_json() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input, metrics: {delta: - 0.5}};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 0).unwrap();
+
+        let fields = &plan.events[0].fields;
+        assert_eq!(fields.input, Some(JsonValue::Null));
+        assert_eq!(fields.metrics.as_ref().unwrap()["delta"], JsonValue::from(-0.5));
+    }
+
+    #[test]
+    fn resolves_trace_index_per_generated_trace() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input, tags: ["t-${context.trace_index}"]};
+(t:agent) {input: "q ${context.trace_index}", output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 3, 0).unwrap();
+
+        let inputs = plan
+            .events
+            .iter()
+            .map(|event| event.fields.input.clone().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            inputs,
+            [JsonValue::from("q 0"), JsonValue::from("q 1"), JsonValue::from("q 2")]
+        );
+        assert_eq!(plan.events[2].fields.tags.as_ref(), ["t-2"]);
+    }
+
+    #[test]
+    fn evaluates_context_references_in_expressions() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(turn:task {name: "turn"}) {metrics: {turn: context.index + 1, of: context.count}};
+(t:agent) {input: context.trace_index, output: null};
+
+(t_root)=|:repeat {count: 3}|=>[-|:calls|->(turn)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 2, 0).unwrap();
+
+        assert_eq!(plan.events[0].fields.input, Some(JsonValue::from(0)));
+        assert_eq!(plan.events[4].fields.input, Some(JsonValue::from(1)));
+        for (offset, event) in plan.events[1..4].iter().enumerate() {
+            let metrics = event.fields.metrics.as_ref().unwrap();
+            assert_eq!(metrics["turn"], JsonValue::from(offset as i64 + 1));
+            assert_eq!(metrics["of"], JsonValue::from(3));
+        }
+    }
+
+    #[test]
+    fn slices_trace_scope_vars_by_repeat_index() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {local: {messages: ["q0" , "a0" , "q1" , "a1"]}, input: t.input};
+(turn:task {name: "turn"}) {input: t_root.local.messages [: ${context.index * 2} + 1]};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:repeat {count: 2}|=>[-|:calls|->(turn)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 0).unwrap();
+
+        assert_eq!(plan.events[1].fields.input, Some(JsonValue::from(vec!["q0"])));
+        assert_eq!(plan.events[2].fields.input, Some(JsonValue::from(vec!["q0", "a0", "q1"])));
+    }
+
+    #[test]
+    fn resolves_repeat_refs_against_the_innermost_repeat() {
+        let model = compile(
+            r#"
+(t:agent) {input: null, output: null};
+(t)-|:next|->(root:task) {input: t.input};
+(root)=|:repeat {count: 2}|=>[-|:calls|->(iteration:node) {index: context.index}];
+(iteration)=|:repeat {count: iteration.index + 1}|=>[-|:calls|->(step:task) {metrics: {inner: context.index, of: context.count}}];
+"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 0).unwrap();
+
+        // outer iteration 0 runs the inner repeat once, iteration 1 twice
+        let metrics = plan
+            .events
+            .iter()
+            .skip(1)
+            .map(|event| {
+                let metrics = event.fields.metrics.as_ref().unwrap();
+                (metrics["inner"].as_i64().unwrap(), metrics["of"].as_i64().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(metrics, [(0, 1), (0, 2), (1, 2)]);
+    }
+
+    #[test]
+    fn cycles_templates_to_the_requested_trace_count() {
+        let model = compile(
+            r#"(first_root:task {name: "first"}) {input: first.input};
+(first:agent) {input: null, output: null};
+(first)-|:next|->(first_root);
+(second_root:task {name: "second"}) {input: second.input};
+(second:agent) {input: null, output: null};
+(second)-|:next|->(second_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 5, 0).unwrap();
+
+        assert_eq!(plan.traces.len(), 5);
+        assert_eq!(
+            plan.events.iter().map(|event| event.name.as_str()).collect::<Vec<_>>(),
+            ["first", "second", "first", "second", "first"]
+        );
+    }
+
+    #[test]
+    fn evaluates_choice_within_its_alternatives() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: choice("a", "b"), output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 20, 7).unwrap();
+
+        for event in plan.events.iter() {
+            let input = event.fields.input.as_ref().unwrap().as_str().unwrap();
+            assert!(matches!(input, "a" | "b"), "unexpected choice {input}");
+        }
+    }
+
+    #[test]
+    fn evaluates_ranges_within_bounds_and_keeps_integer_bounds_integral() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {metrics: {tokens: range(80, 400), temp: range(0.0, 1.0)}, input: t.input};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 20, 7).unwrap();
+
+        for event in plan.events.iter() {
+            let metrics = event.fields.metrics.as_ref().unwrap();
+            let tokens = metrics["tokens"].as_i64().unwrap();
+            assert!((80..=400).contains(&tokens));
+            let temp = metrics["temp"].as_f64().unwrap();
+            assert!((0.0..=1.0).contains(&temp));
+        }
+    }
+
+    #[test]
+    fn evaluates_weighted_picks_proportionally_to_their_weights() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: weighted(["common", 9], ["rare", 1], ["never", 0]), output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 200, 7).unwrap();
+
+        let mut counts = std::collections::HashMap::new();
+        for event in plan.events.iter() {
+            let input = event.fields.input.as_ref().unwrap().as_str().unwrap();
+            *counts.entry(input.to_owned()).or_insert(0) += 1;
+        }
+        assert!(!counts.contains_key("never"), "zero weights must never be picked");
+        assert!(counts["common"] > counts["rare"], "weights must skew the distribution");
+        assert!(counts["rare"] > 0, "positive weights must appear over 200 traces");
+    }
+
+    #[test]
+    fn evaluates_weighted_picks_with_dynamic_values() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: weighted([range(1, 3), 1], [10, 1]), output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 40, 7).unwrap();
+
+        for event in plan.events.iter() {
+            let input = event.fields.input.as_ref().unwrap().as_i64().unwrap();
+            assert!((1..=3).contains(&input) || input == 10, "unexpected pick {input}");
+        }
+    }
+
+    #[test]
+    fn evaluates_distributions_within_their_supports() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {metrics: {normal: normal(100, 10), lognormal: lognormal(300, 0.5), exponential: exponential(250), pareto: pareto(100, 1.5), beta: beta(2, 5), poisson: poisson(3)}, input: t.input};
+(t:agent) {input: chance(0.5), output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan_a = plan(model, 50, 7).unwrap();
+
+        for event in plan_a.events.iter() {
+            let metrics = event.fields.metrics.as_ref().unwrap();
+            assert!(metrics["lognormal"].as_f64().unwrap() > 0.0);
+            assert!(metrics["exponential"].as_f64().unwrap() > 0.0);
+            assert!(metrics["pareto"].as_f64().unwrap() >= 100.0);
+            let beta = metrics["beta"].as_f64().unwrap();
+            assert!((0.0..=1.0).contains(&beta));
+            let poisson = metrics["poisson"].as_i64().unwrap();
+            assert!(poisson >= 0, "poisson must be a non-negative integer");
+            assert!(event.fields.input.as_ref().unwrap().as_bool().is_some());
+        }
+
+        // samples vary across traces and reproduce by seed
+        let normals: std::collections::HashSet<_> = plan_a
+            .events
+            .iter()
+            .map(|event| {
+                event.fields.metrics.as_ref().unwrap()["normal"]
+                    .project(&())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert!(normals.len() > 1, "expected varying samples over 50 traces");
+
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {metrics: {normal: normal(100, 10), lognormal: lognormal(300, 0.5), exponential: exponential(250), pareto: pareto(100, 1.5), beta: beta(2, 5), poisson: poisson(3)}, input: t.input};
+(t:agent) {input: chance(0.5), output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan_b = plan(model, 50, 7).unwrap();
+        assert_eq!(plan_a, plan_b);
+    }
+
+    #[test]
+    fn evaluates_chance_bounds_deterministically() {
+        let always = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: chance(1), output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan_a = plan(always, 10, 7).unwrap();
+        assert!(
+            plan_a
+                .events
+                .iter()
+                .all(|event| event.fields.input == Some(JsonValue::Bool(true)))
+        );
+
+        let never = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: chance(0), output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan_b = plan(never, 10, 7).unwrap();
+        assert!(
+            plan_b
+                .events
+                .iter()
+                .all(|event| event.fields.input == Some(JsonValue::Bool(false)))
+        );
+    }
+
+    #[test]
+    fn evaluates_string_funcs() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input, output: split("a,b,c", ","), metadata: {sub: contains("gpt-4o-mini", "mini"), missing: contains("gpt-4o", "mini"), elem: contains(t_root.tags, "beta"), absent: contains(t_root.tags, "gamma"), prefix: starts_with("gpt-4o", "gpt"), suffix: ends_with("gpt-4o", "4o"), chars: len("hello"), elems: len(t_root.tags)}, tags: ["alpha", "beta"]};
+(t:agent) {input: [upper("get"), lower("WARN"), trim("  padded  "), replace("a b c", " ", "-"), replace("keep", "", "x"), join(t_root.tags, ", "), join([1, 2.5, true], "-"), format("model={} n={}", "gpt", 4),], output: t_root.output};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 0).unwrap();
+
+        let fields = &plan.events[0].fields;
+        assert_eq!(
+            fields.input,
+            Some(value!([
+                "GET",
+                "warn",
+                "padded",
+                "a-b-c",
+                "keep",
+                "alpha, beta",
+                "1-2.5-true",
+                "model=gpt n=4",
+            ]))
+        );
+        assert_eq!(fields.output, Some(value!(["a", "b", "c"])));
+        assert_eq!(
+            fields.metadata,
+            Some(
+                value!({
+                    "sub": true,
+                    "missing": false,
+                    "elem": true,
+                    "absent": false,
+                    "prefix": true,
+                    "suffix": true,
+                    "chars": 5,
+                    "elems": 2,
+                })
+                .as_object()
+                .unwrap()
+                .clone()
+            )
+        );
+    }
+
+    #[test]
+    fn evaluates_token_counts() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {metrics: {text: tokens("What is the weather in Tokyo?"), empty: tokens(""), messages: tokens([{role: "user", content: "hi"}])}, input: t.input};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 0).unwrap();
+
+        let metrics = plan.events[0].fields.metrics.as_ref().unwrap();
+        assert_eq!(metrics["text"], JsonValue::from(7));
+        assert_eq!(metrics["empty"], JsonValue::from(0));
+        // containers count their compact json serialization
+        let serialized = r#"[{"content":"hi","role":"user"}]"#;
+        assert_eq!(metrics["messages"], JsonValue::from(count_tokens(serialized)));
+    }
+
+    #[test]
+    fn evaluates_string_funcs_over_dynamic_args() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: upper(choice("get", "post")), output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let planned = plan(model, 20, 7).unwrap();
+
+        let mut seen = std::collections::HashSet::new();
+        for event in planned.events.iter() {
+            let input = event.fields.input.as_ref().unwrap().as_str().unwrap();
+            assert!(matches!(input, "GET" | "POST"), "unexpected value {input}");
+            seen.insert(input.to_owned());
+        }
+        assert_eq!(seen.len(), 2, "expected both alternatives over 20 traces");
+
+        // split results behave as arrays for indexing and lens
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input, output: len(split("a,b", ","))};
+(t:agent) {input: split("a,b,c", ",") [range(0, 2)], output: t_root.output};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let planned = plan(model, 10, 7).unwrap();
+        for event in planned.events.iter() {
+            let input = event.fields.input.as_ref().unwrap().as_str().unwrap();
+            assert!(matches!(input, "a" | "b" | "c"));
+            assert_eq!(event.fields.output, Some(JsonValue::from(2)));
+        }
+    }
+
+    #[test]
+    fn evaluates_format_with_dynamic_args() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: format("n={} f={} b={}", range(1, 1), 0.5, chance(1)), output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 0).unwrap();
+
+        assert_eq!(plan.events[0].fields.input, Some(JsonValue::from("n=1 f=0.5 b=true")));
+    }
+
+    #[test]
+    fn english_functions_materialize_composable_grammar_and_explicit_context() {
+        let source = r#"(t_root:task {name: "t"}) {output: {sentence: realize(t_root.local.arrival), combined: combine([t_root.local.arrival, t_root.local.checkin], "and"), first: refer(t_root.local.guest, {}), later: refer(t_root.local.guest, t_root.local.context), reset: refer(t_root.local.guest, {}), context: t_root.local.context, details: unmentioned([{id: "arrival", text: "The arrival is recorded."}, {id: "key", text: "Your key is at reception."}], t_root.local.context), amount: format_number("1234567.125", {locale: "en-IN", fraction_digits: 2}), date: format_date("2026-11-10", {locale: "en-GB"}), time: format_time("17:30", {locale: "en-US"}), composed: compose([render("Hello {name}.", {name: t_root.local.guest.label}), realize(t_root.local.checkin)])}, local: {guest: {id: "guest_1", label: "Maya", pronouns: {subject: "she", object: "her", possessive_determiner: "her", possessive: "hers"}}, arrival: {clause: {subject: {text: "the guest"}, predicate: {verb: "arrive"}, tense: "future"}}, checkin: {clause: {subject: {text: "the guest"}, predicate: {verb: "check", complement: "in"}, modal: "can"}}, context: remember({}, [t_root.local.guest], ["arrival"])}, input: t.input};
+(t:agent) {input: null, output: t_root.output};
+(t)-|:next|->(t_root);"#;
+        let generated = plan(compile_with_world(source).unwrap(), 2, 42).unwrap();
+        for event in generated.events.iter() {
+            let output = event.fields.output.as_ref().unwrap();
+            assert_eq!(output["sentence"], JsonValue::from("The guest will arrive."));
+            assert_eq!(
+                output["combined"],
+                JsonValue::from("The guest will arrive, and the guest can check in.")
+            );
+            assert_eq!(output["first"], JsonValue::from("Maya"));
+            assert_eq!(output["later"], JsonValue::from("she"));
+            assert_eq!(output["reset"], JsonValue::from("Maya"));
+            assert_eq!(
+                output["details"],
+                value!([{ "id": "key", "text": "Your key is at reception." }])
+            );
+            assert_eq!(output["amount"], JsonValue::from("12,34,567.13"));
+            assert_eq!(output["date"], JsonValue::from("10 November 2026"));
+            assert_eq!(output["time"], JsonValue::from("5:30 PM"));
+            assert_eq!(output["composed"], JsonValue::from("Hello Maya. The guest can check in."));
+        }
+    }
+
+    #[test]
+    fn a_failure_inside_a_definition_is_reported_where_the_author_wrote_the_element() {
+        // a verb that is not a constant is looked up when a trace reads the sentence, inside the provider's definitions
+        // the author cannot change those, so the failure is reported at the sentence they wrote
+        let source = r#"(action:fact) -|:next|->(:given {value: "defenestrate"});
+(ask:sentence)
+    -|:next|->(:part {subject: "I", person: "first", verb: action.value, complement: "the case"});
+(a:agent) {input: "hi", output: t.output};
+(a)-|:next|->(t:task {name: "t"}) {input: a.input, output: ask.text};
+"#;
+        let error = plan(compile_with_world(source).unwrap(), 1, 1).unwrap_err();
+        assert!(
+            error.to_string().contains(r#"unknown English verb "defenestrate""#),
+            "{error}"
+        );
+        assert_eq!(error.range.source, 0);
+        assert_eq!(&source[error.range.start..error.range.end], "(ask:sentence)");
+        // a failure in what the author wrote stays where it is
+        let source = r#"(a:agent) {input: "hi", output: t.output};
+(a)-|:next|->(t:task {name: "t"}) {input: a.input, output: realize({clause: {subject: {text: "I", person: "first"}, predicate: {verb: a.input}}})};
+"#;
+        let error = plan(compile_with_world(source).unwrap(), 1, 1).unwrap_err();
+        assert!(source[error.range.start..error.range.end].starts_with("realize("), "{error}");
+    }
+
+    #[test]
+    fn english_variation_uses_scoped_randomness_and_binding_caching() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input, output: t_root.local.reply, local: {reply: vary("The guest cannot check in.")}};
+(t:agent) {input: t_root.local.reply, output: t_root.output};
+(t)-|:next|->(t_root);"#;
+        let first = plan(compile_with_world(source).unwrap(), 32, 7).unwrap();
+        assert_eq!(first, plan(compile_with_world(source).unwrap(), 32, 7).unwrap());
+        let outputs = first
+            .events
+            .iter()
+            .map(|event| {
+                assert_eq!(event.fields.input, event.fields.output);
+                event.fields.output.as_ref().unwrap().as_str().unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(outputs.contains(&"The guest cannot check in."));
+        assert!(outputs.contains(&"The guest can't check in."));
+        let with_unrelated = source.replace(
+            "output = turn.reply",
+            "output = turn.reply metadata = { other = choice(1, 2) }",
+        );
+        let changed = plan(compile_with_world(&with_unrelated).unwrap(), 32, 7).unwrap();
+        for (before, after) in first.events.iter().zip(changed.events.iter()) {
+            assert_eq!(before.fields.output, after.fields.output);
+        }
+    }
+
+    #[test]
+    fn english_argument_errors_keep_the_function_range_and_detail() {
+        for (expression, detail) in [
+            (r#"realize({})"#, "clause"),
+            (r#"vary("The guest cannot leave.", { negation: "yes" })"#, "boolean"),
+            (r#"vary("The guest cannot leave.", { unknown: true })"#, "unknown field"),
+            (r#"format_date("2026-02-30")"#, "date"),
+            (r#"format_time("25:30")"#, "time"),
+            (r#"format_number("12", { locale: "fr-FR" })"#, "en-US"),
+            (r#"combine([], "and")"#, "propositions"),
+        ] {
+            let source = format!(
+                "(t_root:task {{name: \"t\"}}) {{output: {expression}, input: t.input}};\n(t:agent) {{input: null, output: t_root.output}};\n(t)-|:next|->(t_root);"
+            );
+            let error = plan(compile_with_world(&source).unwrap(), 1, 0).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidCall);
+            assert_eq!(&source[error.range.start..error.range.end], expression);
+            assert!(error.to_string().contains(detail), "{error}");
+            let diagnostic: crate::dsl::Diag = error.into();
+            assert_eq!(diagnostic.when, crate::dsl::DiagPhase::Generation);
+            assert!(diagnostic.what.contains(detail));
+        }
+    }
+
+    #[test]
+    fn evaluates_numeric_funcs() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {metrics: {low: clamp(1, 5, 10), high: clamp(50, 5, 10), inside: clamp(7, 5, 10), promoted: clamp(7, 5.0, 10), round: round(2.5), down: floor(2.9), up: ceil(2.1), int: round(3), abs: abs(0 - 4), fabs: abs(0.0 - 4.5), min: min(3, 1, 2), max: max(3, 1, 2), fmin: min(3, 1.5)}, input: t.input};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 0).unwrap();
+
+        let metrics = plan.events[0].fields.metrics.as_ref().unwrap();
+        assert_eq!(metrics["low"], JsonValue::from(5));
+        assert_eq!(metrics["high"], JsonValue::from(10));
+        assert_eq!(metrics["inside"], JsonValue::from(7));
+        assert_eq!(metrics["promoted"], JsonValue::from(7.0));
+        assert_eq!(metrics["round"], JsonValue::from(3));
+        assert_eq!(metrics["down"], JsonValue::from(2));
+        assert_eq!(metrics["up"], JsonValue::from(3));
+        assert_eq!(metrics["int"], JsonValue::from(3));
+        assert_eq!(metrics["abs"], JsonValue::from(4));
+        assert_eq!(metrics["fabs"], JsonValue::from(4.5));
+        assert_eq!(metrics["min"], JsonValue::from(1));
+        assert_eq!(metrics["max"], JsonValue::from(3));
+        assert_eq!(metrics["fmin"], JsonValue::from(1.5));
+    }
+
+    #[test]
+    fn clamps_distribution_samples_within_bounds() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {metrics: {latency: clamp(lognormal(300, 1.5), 20, 1000)}, input: t.input};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 50, 7).unwrap();
+
+        for event in plan.events.iter() {
+            let latency = event.fields.metrics.as_ref().unwrap()["latency"].as_f64().unwrap();
+            assert!((20.0..=1000.0).contains(&latency), "unexpected latency {latency}");
+        }
+    }
+
+    #[test]
+    fn fails_on_invalid_dynamic_func_values() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: clamp(1, range(5, 5), 2), output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "clamp bounds are out of order");
+        assert_eq!(&source[error.range.start..error.range.end], "clamp(1, range(5, 5), 2)");
+
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: split("a,b", choice(",", "")), output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 20, 7).unwrap_err();
+        assert_eq!(error.to_string(), "split separator is empty");
+
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: join([{}], ","), output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "join element is not a string, number, or boolean");
+
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: round(99999999999999999999.0 * range(1.0, 1.0)), output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "expression result overflowed or is not finite");
+    }
+
+    #[test]
+    fn evaluates_id_funcs_reproducibly() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: [uuid(), hex(16), alphanum(12), hex(0)], output: null};
+(t)-|:next|->(t_root);"#;
+        let plan_a = plan(compile(source).unwrap(), 5, 7).unwrap();
+
+        let mut uuids = std::collections::HashSet::new();
+        for event in plan_a.events.iter() {
+            let JsonValue::Array(values) = event.fields.input.as_ref().unwrap() else {
+                panic!("expected an array");
+            };
+
+            let uuid = values[0].as_str().unwrap();
+            assert_eq!(uuid.len(), 36);
+            assert_eq!(uuid.as_bytes()[14], b'4', "expected a version-4 uuid");
+            uuids.insert(uuid.to_owned());
+
+            let hex = values[1].as_str().unwrap();
+            assert_eq!(hex.len(), 16);
+            assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+            let alphanum = values[2].as_str().unwrap();
+            assert_eq!(alphanum.len(), 12);
+            assert!(alphanum.chars().all(|c| c.is_ascii_alphanumeric()));
+
+            assert_eq!(values[3].as_str().unwrap(), "");
+        }
+        assert_eq!(uuids.len(), 5, "each trace draws its own uuid");
+
+        let plan_b = plan(compile(source).unwrap(), 5, 7).unwrap();
+        assert_eq!(plan_a, plan_b);
+    }
+
+    #[test]
+    fn evaluates_noise_reproducibly_and_rejects_bad_sizes() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: [noise(64), noise(round(range(10, 20))), noise(0)], output: null};
+(t)-|:next|->(t_root);"#;
+        let plan_a = plan(compile(source).unwrap(), 3, 7).unwrap();
+        for event in plan_a.events.iter() {
+            let JsonValue::Array(values) = event.fields.input.as_ref().unwrap() else {
+                panic!("expected an array");
+            };
+
+            let noise = values[0].as_str().unwrap();
+            assert_eq!(noise.len(), 64);
+            assert!(noise.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/'));
+
+            let sized = values[1].as_str().unwrap();
+            assert!((10..=20).contains(&sized.len()));
+
+            assert_eq!(values[2].as_str().unwrap(), "");
+        }
+        let plan_b = plan(compile(source).unwrap(), 3, 7).unwrap();
+        assert_eq!(plan_a, plan_b);
+
+        for source in [
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: noise(range(1, 1) - 2), output: null};
+(t)-|:next|->(t_root);"#,
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: noise(range(1.5, 1.5)), output: null};
+(t)-|:next|->(t_root);"#,
+        ] {
+            let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+            assert_eq!(error.to_string(), "noise size is not an integer between 0 and 8388608");
+        }
+    }
+
+    #[test]
+    fn evaluates_nested_funcs_and_funcs_from_vars() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input, local: {style: choice("clear", "vague")}};
+(t:agent) {input: [choice(range(1, 3), "x"), t_root.local.style], output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 20, 7).unwrap();
+
+        for event in plan.events.iter() {
+            let JsonValue::Array(input) = event.fields.input.as_ref().unwrap() else {
+                panic!("expected an array");
+            };
+            match &input[0] {
+                JsonValue::Number(number) => assert!((1..=3).contains(&number.as_i64().unwrap())),
+                JsonValue::String(value) => assert_eq!(value, "x"),
+                other => panic!("unexpected value {other:?}"),
+            }
+            assert!(matches!(input[1].as_str().unwrap(), "clear" | "vague"));
+        }
+    }
+
+    #[test]
+    fn reproduces_the_same_plan_for_the_same_seed() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input, metrics: {n: range(0, 1000000)}};
+(t:agent) {input: choice("a", "b", "c"), output: null};
+(t)-|:next|->(t_root);"#;
+        let first = plan(compile(source).unwrap(), 10, 42).unwrap();
+        let second = plan(compile(source).unwrap(), 10, 42).unwrap();
+
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn samples_traces_independently_of_earlier_traces() {
+        // trace 3 of a 5-trace run must match trace 3 of a 4-trace run
+        let source = r#"(t_root:task {name: "t"}) {metrics: {n: range(0, 1000000)}, input: t.input};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root);"#;
+        let longer = plan(compile(source).unwrap(), 5, 42).unwrap();
+        let shorter = plan(compile(source).unwrap(), 4, 42).unwrap();
+
+        assert_eq!(longer.events[3], shorter.events[3]);
+    }
+
+    #[test]
+    fn evaluates_dynamic_arithmetic_within_bounds() {
+        let source = r#"(t_root:task {name: "t"}) {metrics: {n: range(1, 5) * 100, m: - range(1, 5)}, input: t.input};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root);"#;
+        let plan_a = plan(compile(source).unwrap(), 20, 7).unwrap();
+
+        for event in plan_a.events.iter() {
+            let metrics = event.fields.metrics.as_ref().unwrap();
+            let n = metrics["n"].as_i64().unwrap();
+            assert!((100..=500).contains(&n) && n % 100 == 0, "unexpected n {n}");
+            let m = metrics["m"].as_i64().unwrap();
+            assert!((-5..=-1).contains(&m), "unexpected m {m}");
+        }
+
+        // same seed, same values
+        let plan_b = plan(compile(source).unwrap(), 20, 7).unwrap();
+        assert_eq!(plan_a, plan_b);
+    }
+
+    #[test]
+    fn evaluates_dynamic_ternaries_per_trace() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: choice(true, false) ? "a": "b", output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 20, 7).unwrap();
+
+        let mut seen = std::collections::HashSet::new();
+        for event in plan.events.iter() {
+            seen.insert(event.fields.input.as_ref().unwrap().as_str().unwrap().to_owned());
+        }
+        assert_eq!(seen.len(), 2, "expected both branches over 20 traces");
+    }
+
+    #[test]
+    fn compares_resolved_templates_per_trace() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: "i ${context.trace_index}" == "i 1" ? 1: 0, output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 3, 0).unwrap();
+
+        let inputs: Vec<_> = plan
+            .events
+            .iter()
+            .map(|event| event.fields.input.as_ref().unwrap().as_i64().unwrap())
+            .collect();
+        assert_eq!(inputs, [0, 1, 0]);
+    }
+
+    #[test]
+    fn short_circuits_guarded_divisions() {
+        // the zero divisor is never evaluated, so neither shape fails
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: range(0, 0) == 0 ? 0: 100 / range(0, 0), output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let planned = plan(model, 5, 7).unwrap();
+        assert_eq!(planned.events[0].fields.input, Some(JsonValue::from(0)));
+
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: range(0, 0) != 0 && 100 / range(0, 0) > 1, output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let planned = plan(model, 5, 7).unwrap();
+        assert_eq!(planned.events[0].fields.input, Some(JsonValue::from(false)));
+    }
+
+    #[test]
+    fn evaluates_dynamic_indexes_within_their_containers() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input, output: t_root.local.user [choice("a", "b")], local: {user: {a: 1, b: 2}}};
+(t:agent) {input: ["a", "b", "c"][range(0, 2)], output: t_root.output};
+(t)-|:next|->(t_root);"#;
+        let plan_a = plan(compile(source).unwrap(), 20, 7).unwrap();
+
+        let mut inputs = std::collections::HashSet::new();
+        for event in plan_a.events.iter() {
+            let input = event.fields.input.as_ref().unwrap().as_str().unwrap();
+            assert!(matches!(input, "a" | "b" | "c"), "unexpected element {input}");
+            inputs.insert(input.to_owned());
+            let output = event.fields.output.as_ref().unwrap().as_i64().unwrap();
+            assert!(matches!(output, 1 | 2), "unexpected value {output}");
+        }
+        assert!(inputs.len() > 1, "expected multiple elements over 20 traces");
+
+        // same seed, same selections
+        let plan_b = plan(compile(source).unwrap(), 20, 7).unwrap();
+        assert_eq!(plan_a, plan_b);
+    }
+
+    #[test]
+    fn evaluates_nested_dynamic_indexes() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input, local: {matrix: [[1, 2], [3, 4]]}};
+(t:agent) {input: t_root.local.matrix [range(0, 1)][range(0, 1)], output: null};
+(t)-|:next|->(t_root);"#;
+        let plan = plan(compile(source).unwrap(), 20, 7).unwrap();
+
+        for event in plan.events.iter() {
+            let input = event.fields.input.as_ref().unwrap().as_i64().unwrap();
+            assert!((1..=4).contains(&input), "unexpected element {input}");
+        }
+    }
+
+    #[test]
+    fn evaluates_only_the_selected_element() {
+        // the division by zero sits in an unselected element, so nothing fails
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: [0, 100 / range(0, 0)][range(0, 0)], output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let planned = plan(model, 5, 7).unwrap();
+
+        assert_eq!(planned.events[0].fields.input, Some(JsonValue::from(0)));
+    }
+
+    #[test]
+    fn fails_on_invalid_dynamic_indexes() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: [1][range(1, 1)], output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "array index is out of bounds");
+        assert_eq!(&source[error.range.start..error.range.end], "[1][range(1, 1)]");
+
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: [1, 2][range(0.0, 0.0)], output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "array index is not an integer");
+
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: {a: 1}[choice("b")], output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "object key is not present");
+    }
+
+    #[test]
+    fn evaluates_dynamic_slices_with_clamped_bounds() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input, output: [1, 2][0: range(5, 5)], metadata: {empty: [1, 2][range(1, 1): 0], large_end: [1, 2][: range(4294967296, 4294967296)], large_start: [1, 2][range(9223372036854775807, 9223372036854775807):]}};
+(t:agent) {input: [1, 2, 3, 4][range(1, 1): range(3, 3)], output: t_root.output};
+(t)-|:next|->(t_root);"#;
+        let plan_a = plan(compile(source).unwrap(), 3, 7).unwrap();
+
+        for event in plan_a.events.iter() {
+            assert_eq!(event.fields.input, Some(value!([2, 3])));
+            assert_eq!(event.fields.output, Some(value!([1, 2])));
+            assert_eq!(event.fields.metadata.as_ref().unwrap()["empty"], value!([]));
+            assert_eq!(event.fields.metadata.as_ref().unwrap()["large_end"], value!([1, 2]));
+            assert_eq!(event.fields.metadata.as_ref().unwrap()["large_start"], value!([]));
+        }
+
+        // same seed, same selections
+        let plan_b = plan(compile(source).unwrap(), 3, 7).unwrap();
+        assert_eq!(plan_a, plan_b);
+    }
+
+    #[test]
+    fn evaluates_indexes_into_sliced_targets() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: [1, 2, 3][range(1, 1):][0], output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let planned = plan(model, 1, 0).unwrap();
+
+        assert_eq!(planned.events[0].fields.input, Some(JsonValue::from(2)));
+    }
+
+    #[test]
+    fn fails_on_invalid_dynamic_slice_bounds() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: [1, 2][0 - range(1, 1):], output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "slice bound is negative");
+        assert_eq!(&source[error.range.start..error.range.end], "[1, 2][0 - range(1, 1):]");
+
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: [1, 2][range(0.5, 0.5):], output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "slice bound is not an integer");
+    }
+
+    #[test]
+    fn evaluates_unrolled_for_bodies_per_trace() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: [for x in [1, 2]: x * range(1, 3)], output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 20, 7).unwrap();
+
+        for event in plan.events.iter() {
+            let JsonValue::Array(input) = event.fields.input.as_ref().unwrap() else {
+                panic!("expected an array");
+            };
+            assert!((1..=3).contains(&input[0].as_i64().unwrap()));
+            assert!((2..=6).contains(&input[1].as_i64().unwrap()));
+        }
+    }
+
+    #[test]
+    fn fails_on_dynamic_division_by_zero() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(t:agent) {input: 100 / range(0, 0), output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+
+        assert_eq!(error.to_string(), "expression divides by zero");
+        assert_eq!(&source[error.range.start..error.range.end], "100 / range(0, 0)");
+    }
+
+    #[test]
+    fn fails_on_dynamic_overflow_and_non_finite_results() {
+        let source = r#"(t_root:task {name: "t"}) {metrics: {n: 9223372036854775807 + range(1, 1)}, input: t.input};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "expression result overflowed or is not finite");
+
+        // ~9.99e307 is finite on its own, doubling it overflows f64
+        let big = format!("{}.0", "9".repeat(308));
+        let source = format!(
+            r#"(t_root:task {{name: "t"}}) {{input: t.input}};
+(t:agent) {{input: {big} * range(2.0, 2.0), output: null}};
+(t)-|:next|->(t_root);"#
+        );
+        let error = plan(compile(&source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "expression result overflowed or is not finite");
+    }
+
+    #[test]
+    fn repeats_children_a_constant_number_of_times() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(turn:task {name: "turn"}) {};
+(reply:llm {name: "reply"}) {};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:repeat {count: 3}|=>[-|:calls|->(turn)];
+(t)-|:next|->(t_root);
+(turn)-|:calls|->(reply);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 2, 0).unwrap();
+
+        // per trace: root + 3 * (task + llm)
+        assert_eq!(plan.events.len(), 14);
+        for range in plan.traces.iter() {
+            let root = EventRef(range.start);
+            let events = &plan.events[range.clone()];
+            assert_eq!(events.len(), 7);
+            assert_eq!(events.iter().filter(|event| event.kind == EventKind::Llm).count(), 3);
+            assert!(events.iter().skip(1).all(|event| event.root == root));
+        }
+    }
+
+    #[test]
+    fn skips_repeats_with_a_zero_count() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(turn:task {name: "turn"}) {};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:repeat {count: 0}|=>[-|:calls|->(turn)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 3, 0).unwrap();
+
+        assert_eq!(plan.events.len(), 3);
+    }
+
+    #[test]
+    fn varies_repeat_counts_per_trace_and_reproduces_them_by_seed() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(turn:task {name: "turn"}) {};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:repeat {count: range (1 , 4)}|=>[-|:calls|->(turn)];
+(t)-|:next|->(t_root);"#;
+        let plan_a = plan(compile(source).unwrap(), 20, 7).unwrap();
+
+        let mut lengths = std::collections::HashSet::new();
+        for range in plan_a.traces.iter() {
+            let turns = range.len() - 1;
+            assert!((1..=4).contains(&turns), "unexpected turn count {turns}");
+            lengths.insert(turns);
+        }
+        assert!(lengths.len() > 1, "expected varying trace shapes over 20 traces");
+
+        let plan_b = plan(compile(source).unwrap(), 20, 7).unwrap();
+        assert_eq!(plan_a, plan_b);
+    }
+
+    #[test]
+    fn resolves_repeat_index_per_iteration_with_the_innermost_repeat_winning() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(outer:task {name: "outer"}) {input: "o ${context.index}"};
+(inner:task {name: "inner"}) {input: "i ${context.index}"};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:repeat {count: 2}|=>[-|:calls|->(outer)];
+(outer)=|:repeat {count: 2}|=>[-|:calls|->(inner)];
+(t)-|:next|->(t_root);"#;
+        let plan = plan(compile(source).unwrap(), 1, 0).unwrap();
+
+        let inputs: Vec<_> = plan
+            .events
+            .iter()
+            .filter_map(|event| event.fields.input.as_ref().and_then(|input| input.as_str()))
+            .collect();
+        assert_eq!(inputs, ["o 0", "i 0", "i 1", "o 1", "i 0", "i 1"]);
+    }
+
+    #[test]
+    fn plans_exactly_one_choice_child() {
+        let source = r#"(t_root:task {name: "t"}) {local: {branch_0_selection: range(0, 1)}, input: t.input};
+(a:tool {name: "a"}) {};
+(b:function {name: "b"}) {};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:conditional|=>[-|:calls {when: t_root.local.branch_0_selection == 0}|->(a), -|:calls {when: t_root.local.branch_0_selection == 1}|->(b)];
+(t)-|:next|->(t_root);"#;
+        let plan = plan(compile(source).unwrap(), 20, 7).unwrap();
+
+        let mut picked = std::collections::HashSet::new();
+        for range in plan.traces.iter() {
+            let events = &plan.events[range.clone()];
+            assert_eq!(events.len(), 2, "choice must plan exactly one child");
+            picked.insert(events[1].name.clone());
+        }
+        assert_eq!(picked.len(), 2, "expected both alternatives over 20 traces");
+    }
+
+    #[test]
+    fn includes_maybe_children_probabilistically() {
+        let source = r#"(t_root:task {name: "t"}) {local: {branch_0_selection: chance(0.5)}, input: t.input};
+(extra:task {name: "extra"}) {};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:conditional|=>[-|:calls {when: t_root.local.branch_0_selection}|->(extra)];
+(t)-|:next|->(t_root);"#;
+        let plan_a = plan(compile(source).unwrap(), 40, 7).unwrap();
+
+        let lengths: Vec<_> = plan_a.traces.iter().map(std::ops::Range::len).collect();
+        assert!(
+            lengths.contains(&1) && lengths.contains(&2),
+            "expected both outcomes over 40 traces"
+        );
+
+        // the bounds always include or always skip
+        let always = plan(
+            compile(
+                r#"(t_root:task {name: "t"}) {local: {branch_0_selection: chance(1)}, input: t.input};
+(extra:task {name: "extra"}) {};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:conditional|=>[-|:calls {when: t_root.local.branch_0_selection}|->(extra)];
+(t)-|:next|->(t_root);"#,
+            )
+            .unwrap(),
+            10,
+            7,
+        )
+        .unwrap();
+        assert!(always.traces.iter().all(|range| range.len() == 2));
+        let never = plan(
+            compile(
+                r#"(t_root:task {name: "t"}) {local: {branch_0_selection: chance(0)}, input: t.input};
+(extra:task {name: "extra"}) {};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:conditional|=>[-|:calls {when: t_root.local.branch_0_selection}|->(extra)];
+(t)-|:next|->(t_root);"#,
+            )
+            .unwrap(),
+            10,
+            7,
+        )
+        .unwrap();
+        assert!(never.traces.iter().all(|range| range.len() == 1));
+    }
+
+    #[test]
+    fn redraws_nested_dynamic_blocks_per_iteration() {
+        let source = r#"
+(t:agent) {input: null, output: null};
+(t)-|:next|->(root:task) {input: t.input};
+(root)=|:repeat {count: 8}|=>[-|:calls|->(iteration:node) {pick: range(0, 1)}];
+(iteration)=|:exclusive|=>[
+    -|:calls {when: iteration.pick == 0}|->(a:tool),
+    -|:calls {when: iteration.pick == 1}|->(b:function),
+];
+"#;
+        let plan = plan(compile(source).unwrap(), 5, 7).unwrap();
+
+        let names: std::collections::HashSet<_> = plan
+            .events
+            .iter()
+            .filter(|event| event.parent.is_some())
+            .map(|event| event.name.clone())
+            .collect();
+        assert_eq!(names.len(), 2, "expected the choice to redraw across iterations");
+    }
+
+    #[test]
+    fn varies_durations_per_trace_and_reproduces_them_by_seed() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(turn:task {name: "turn"}) {duration: range(0.2, 5.0)};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root)-|:calls|->(turn);"#;
+        let plan_a = plan(compile(source).unwrap(), 20, 7).unwrap();
+
+        let durations: std::collections::HashSet<_> = plan_a
+            .events
+            .iter()
+            .filter(|event| event.name == "turn")
+            .map(|event| event.duration.expect("the span sets a duration"))
+            .collect();
+        assert!(durations.len() > 1, "expected varying durations over 20 traces");
+
+        let plan_b = plan(compile(source).unwrap(), 20, 7).unwrap();
+        assert_eq!(plan_a, plan_b);
+    }
+
+    #[test]
+    fn fails_on_invalid_dynamic_durations() {
+        let source = r#"(t_root:task {name: "t"}) {input: t.input};
+(turn:task {name: "turn"}) {duration: 0.0 - range(1.0, 1.0)};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root)-|:calls|->(turn);"#;
+        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "duration is not a positive number of seconds");
+        assert_eq!(&source[error.range.start..error.range.end], "0.0 - range(1.0, 1.0)");
+    }
+
+    #[test]
+    fn plans_dynamic_blocks_reproducibly() {
+        let source = r#"(session_root:task {name: "session"}) {local: {branch_2_selection: chance(0.25), branch_1_selection: range(0, 1)}, input: session.input};
+(turn:task {name: "turn"}) {input: "question ${context.index}"};
+(draft:llm {name: "draft"}) {};
+(get_order_status:tool {name: "get_order_status"}) {};
+(summarize_session:function {name: "summarize_session"}) {};
+(escalation:task {name: "escalation"}) {};
+(session:agent) {input: null, output: null};
+
+(session_root)=|"turns":repeat {count: range (1 , 4)}|=>[-|:calls|->(turn)];
+(session_root)=|:conditional|=>[-|:calls {when: session_root.local.branch_1_selection == 0}|->(get_order_status), -|:calls {when: session_root.local.branch_1_selection == 1}|->(summarize_session)];
+(session_root)=|:conditional|=>[-|:calls {when: session_root.local.branch_2_selection}|->(escalation)];
+(session)-|:next|->(session_root);
+(turn)-|:calls|->(draft);"#;
+        let model = compile(source).unwrap();
+        let plan_a = plan(model, 10, 42).unwrap();
+
+        for range in plan_a.traces.iter() {
+            let events = &plan_a.events[range.clone()];
+            // root + 1..4 turns of (task + llm) + one choice pick + maybe an escalation
+            assert!((4..=11).contains(&events.len()), "unexpected trace size {}", events.len());
+            let picks = events
+                .iter()
+                .filter(|event| matches!(event.name.as_str(), "get_order_status" | "summarize_session"))
+                .count();
+            assert_eq!(picks, 1);
+        }
+
+        let model = compile(source).unwrap();
+        let plan_b = plan(model, 10, 42).unwrap();
+        assert_eq!(plan_a, plan_b);
+    }
+
+    #[test]
+    fn evaluates_root_bindings_once_per_trace() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input, output: t_root.local.x, local: {x: range(0, 1000000)}};
+(t:agent) {input: t_root.local.x, output: t_root.output};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 4, 7).unwrap();
+
+        let values: Vec<JsonValue> = plan
+            .events
+            .iter()
+            .map(|event| {
+                let input = event.fields.input.clone().unwrap();
+                assert_eq!(Some(&input), event.fields.output.as_ref());
+                input
+            })
+            .collect();
+        // the binding re-samples across traces
+        assert!(values.windows(2).any(|pair| pair[0] != pair[1]));
+    }
+
+    #[test]
+    fn evaluates_repeat_bindings_once_per_iteration() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(turn:task {name: "turn"}) {input: turn.local.r, output: turn.local.r, local: {r: range (0 , 1000000)}};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:repeat {count: 3}|=>[-|:calls|->(turn)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 3).unwrap();
+
+        let turns = &plan.events[1..];
+        assert_eq!(turns.len(), 3);
+        let mut values = Vec::new();
+        for event in turns {
+            let input = event.fields.input.clone().unwrap();
+            assert_eq!(Some(&input), event.fields.output.as_ref());
+            values.push(input);
+        }
+        // the binding re-samples across iterations
+        assert!(values.windows(2).any(|pair| pair[0] != pair[1]));
+    }
+
+    #[test]
+    fn sums_span_bindings_exactly() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(Chat_Completion:llm {name: "Chat Completion"}) {metrics: {prompt_tokens: Chat_Completion.local.pt, completion_tokens: Chat_Completion.local.ct, tokens: Chat_Completion.local.pt + Chat_Completion.local.ct}, local: {pt: round(lognormal(600, 0.4)), ct: round(lognormal(90, 0.7))}};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root)-|:calls|->(Chat_Completion);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 5, 11).unwrap();
+
+        let llms = plan.events.iter().filter(|event| matches!(event.kind, EventKind::Llm));
+        for event in llms {
+            let metrics = event.fields.metrics.as_ref().unwrap();
+            let pt = metrics["prompt_tokens"].as_i64().unwrap();
+            let ct = metrics["completion_tokens"].as_i64().unwrap();
+            assert_eq!(metrics["tokens"].as_i64().unwrap(), pt + ct);
+        }
+    }
+
+    #[test]
+    fn interpolates_bindings_consistently_with_value_references() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input, metadata: {model: t_root.local.m}, local: {m: choice("gpt-4o", "gpt-4o-mini")}};
+(t:agent) {input: "model: ${t_root.local.m}", output: null};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 6, 5).unwrap();
+
+        for event in plan.events.iter() {
+            let name = event.fields.metadata.as_ref().unwrap()["model"].as_str().unwrap().to_owned();
+            assert_eq!(event.fields.input, Some(JsonValue::from(format!("model: {name}"))));
+        }
+    }
+
+    #[test]
+    fn a_branch_not_taken_leaves_nothing_for_the_other_to_read() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {local: {branch_0_selection: range(0, 1)}, input: t.input};
+(a:task {name: "a"}) {input: a.local.c, output: a.local.c, local: {c: range (0 , 1000000)}};
+(b:task {name: "b"}) {input: a.local.c, output: a.local.c};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:conditional|=>[-|:calls {when: t_root.local.branch_0_selection == 0}|->(a), -|:calls {when: t_root.local.branch_0_selection == 1}|->(b)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 5, 13).unwrap();
+
+        // a step that did not run has no values, so the other branch reads nothing
+        let mut names = std::collections::BTreeSet::new();
+        for event in plan.events.iter().filter(|event| event.parent.is_some()) {
+            assert_eq!(event.fields.input, event.fields.output);
+            let input = event.fields.input.as_ref().unwrap();
+            match event.name.as_str() {
+                "a" => assert!(input.as_i64().is_some()),
+                _ => assert_eq!(input, &JsonValue::Null),
+            }
+            names.insert(event.name.clone());
+        }
+        assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn evaluates_maybe_bindings_only_on_inclusion() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {local: {branch_0_selection: chance(0.5)}, input: t.input};
+(escalation:task {name: "escalation"}) {input: escalation.local.e, local: {e: range (0 , 1000000)}};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:conditional|=>[-|:calls {when: t_root.local.branch_0_selection}|->(escalation)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 32, 17).unwrap();
+
+        let included = plan.events.iter().filter(|event| event.parent.is_some()).count();
+        assert!((1..32).contains(&included), "expected a mix of inclusions, got {included}");
+    }
+
+    #[test]
+    fn threads_referenced_values_across_spans() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {output: chat.output.content, metadata: {echoed: "${chat.output.content}"}, input: t.input};
+(plan:task {name: "plan"}) {output: "planned"};
+(chat:llm {name: "chat"}) {input: [{role: "user", content: plan.output}], output: {role: "assistant", content: choice("alpha", "beta")}};
+(t:agent) {input: null, output: t_root.output};
+(t)-|:next|->(t_root)-|:calls|->(plan)-|:next|->(chat);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 4, 11).unwrap();
+
+        for range in plan.traces.iter() {
+            let trace = &plan.events[range.start];
+            let llm = &plan.events[range.start + 2];
+            let content = &llm.fields.output.as_ref().unwrap()["content"];
+
+            // the sampled content flows to the trace output and its template
+            assert_eq!(trace.fields.output.as_ref().unwrap(), content);
+            let echoed = &trace.fields.metadata.as_ref().unwrap()["echoed"];
+            assert_eq!(echoed, content);
+
+            // and the task output flows into the llm input
+            let input = llm.fields.input.as_ref().unwrap();
+            assert_eq!(input[0]["content"], JsonValue::String("planned".to_owned()));
+        }
+    }
+
+    #[test]
+    fn sums_sibling_metric_keys_exactly() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(chat:llm {name: "chat"}) {output: "brief answer", metrics: {prompt_tokens: round(lognormal(600, 0.4)), completion_tokens: round(lognormal(90, 0.7)), tokens: self.metrics.prompt_tokens + self.metrics.completion_tokens, exact: tokens(self.output)}};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root)-|:calls|->(chat);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 3, 5).unwrap();
+
+        for range in plan.traces.iter() {
+            let metrics = plan.events[range.start + 1].fields.metrics.as_ref().unwrap();
+            let total = metrics["prompt_tokens"].as_i64().unwrap() + metrics["completion_tokens"].as_i64().unwrap();
+            assert_eq!(metrics["tokens"].as_i64().unwrap(), total);
+            assert!(metrics["exact"].as_i64().unwrap() > 0);
+        }
+    }
+
+    #[test]
+    fn correlates_same_iteration_references_inside_repeats() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(gen:llm {name: "gen"}) {output: choice ("a" , "b" , "c")};
+(use:tool {name: "use"}) {input: gen.output};
+(t:agent) {input: null, output: null};
+
+(t_root)=|:repeat {count: 4}|=>[-|:calls|->(gen), -|:calls|->(use)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 2, 23).unwrap();
+
+        let mut distinct = std::collections::HashSet::new();
+        for range in plan.traces.iter() {
+            // events: trace, then (llm, tool) pairs per iteration
+            for pair in plan.events[range.start + 1..range.end].chunks(2) {
+                let output = pair[0].fields.output.as_ref().unwrap();
+                let input = pair[1].fields.input.as_ref().unwrap();
+                assert_eq!(input, output, "each round's tool reads its own llm");
+                distinct.insert(output.as_str().unwrap().to_owned());
+            }
+        }
+        assert!(distinct.len() > 1, "iterations draw independently");
+    }
+
+    #[test]
+    fn draws_a_referenced_field_once() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(roll:task {name: "roll"}) {output: range(0, 1000000)};
+(a:task {name: "a"}) {input: roll.output};
+(b:task {name: "b"}) {input: roll.output};
+(t:agent) {input: null, output: null};
+(t)-|:next|->(t_root)-|:calls|->(roll)-|:next|->(a)-|:next|->(b);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 3).unwrap();
+
+        let rolled = plan.events[1].fields.output.as_ref().unwrap();
+        assert_eq!(plan.events[2].fields.input.as_ref().unwrap(), rolled);
+        assert_eq!(plan.events[3].fields.input.as_ref().unwrap(), rolled);
+    }
+
+    #[test]
+    fn accumulates_history_across_iterations() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(chat:llm {name: "chat"}) {input: [{role: "user", content: t_root.input} , ... context.history.chat], output: {role: "assistant", content: "reply ${context.index}"}};
+(t:agent) {input: "q", output: null};
+
+(t_root)=|"rounds":repeat {count: 3}|=>[-|:calls|->(chat)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 7).unwrap();
+
+        // round i replays the user turn plus i earlier assistant turns
+        for (round, event) in plan.events[1..].iter().enumerate() {
+            let input = event.fields.input.as_ref().unwrap().as_array().unwrap();
+            assert_eq!(input.len(), 1 + round);
+            for (earlier, message) in input[1..].iter().enumerate() {
+                assert_eq!(message["output"]["content"], JsonValue::String(format!("reply {earlier}")));
+            }
+        }
+    }
+
+    #[test]
+    fn reads_previous_iterations_with_guards() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(step:task {name: "step"}) {output: range (0 , 1000), input: context.index > 0 ? context.history.step[context.index - 1].output : - 1};
+(t:agent) {input: null, output: null};
+
+(t_root)=|"r":repeat {count: 3}|=>[-|:calls|->(step)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 1, 13).unwrap();
+
+        assert_eq!(plan.events[1].fields.input.as_ref().unwrap().as_i64().unwrap(), -1);
+        for pair in plan.events[1..].windows(2) {
+            assert_eq!(pair[1].fields.input, pair[0].fields.output);
+        }
+    }
+
+    #[test]
+    fn fails_generation_on_out_of_range_iterations() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input};
+(step:task {name: "step"}) {input: context.history.step[context.index + 2].output, output: 1};
+(t:agent) {input: null, output: null};
+
+(t_root)=|"r":repeat {count: 2}|=>[-|:calls|->(step)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let error = plan(model, 1, 0).unwrap_err();
+        assert_eq!(error.to_string(), "array index is out of bounds");
+    }
+
+    #[test]
+    fn reports_branch_outcomes_and_nulls() {
+        let model = compile(
+            r#"(t_root:task {name: "t"}) {local: {branch_1_selection: chance(0.5), branch_0_selection: range(0, 1)}, metadata: {picked: t_root.local.branch_0_selection, resolved: resolved.output != null, retried: t_root.local.branch_1_selection}, input: t.input};
+(resolved:task {name: "resolved"}) {output: "ok"};
+(escalated:task {name: "escalated"}) {output: "paged"};
+(again:task {name: "again"}) {output: 1};
+(t:agent) {input: null, output: null};
+
+(t_root)=|"outcome":conditional|=>[-|:calls {when: t_root.local.branch_0_selection == 0}|->(resolved), -|:calls {when: t_root.local.branch_0_selection == 1}|->(escalated)];
+(t_root)=|"retry":conditional|=>[-|:calls {when: t_root.local.branch_1_selection}|->(again)];
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let plan = plan(model, 16, 29).unwrap();
+
+        let mut picks = std::collections::HashSet::new();
+        let mut retries = std::collections::HashSet::new();
+        for range in plan.traces.iter() {
+            let trace = &plan.events[range.start];
+            let metadata = trace.fields.metadata.as_ref().unwrap();
+            let picked = metadata["picked"].as_i64().unwrap();
+            picks.insert(picked);
+            retries.insert(metadata["retried"].as_bool().unwrap());
+
+            // the null probe agrees with the recorded pick
+            assert_eq!(metadata["resolved"].as_bool().unwrap(), picked == 0);
+
+            // the picked branch's span is the one that emitted
+            let branch = &plan.events[range.start + 1];
+            let expected = if picked == 0 { "resolved" } else { "escalated" };
+            assert_eq!(branch.name, expected);
+        }
+        assert_eq!(picks.len(), 2, "both branches occur across traces");
+        assert_eq!(retries.len(), 2, "both maybe outcomes occur across traces");
+    }
+
+    #[test]
+    fn keeps_unrelated_draws_stable_across_edits() {
+        // path-addressed rngs: editing one field must not reshuffle another's draws
+        let before = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input, output: "x"};
+(t:agent) {input: range(0, 1000000), output: t_root.output};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+        let after = compile(
+            r#"(t_root:task {name: "t"}) {input: t.input, output: "y ${context.trace_index}"};
+(t:agent) {input: range(0, 1000000), output: t_root.output};
+(t)-|:next|->(t_root);"#,
+        )
+        .unwrap();
+
+        let before = plan(before, 5, 99).unwrap();
+        let after = plan(after, 5, 99).unwrap();
+
+        for (before, after) in before.events.iter().zip(after.events.iter()) {
+            assert_eq!(before.fields.input, after.fields.input);
+        }
+    }
+}

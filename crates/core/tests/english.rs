@@ -623,7 +623,7 @@ mod parity {
     use bts_core::mocking::{ScorerKind, ScorerLang};
     use bts_core::mocking::{
         code::{Emitter, Item, languages::Languages},
-        data::{self, Distribution},
+        data,
     };
     use serde_json::{Value, json};
     use std::{collections::BTreeSet, fs, io::Write, process::Stdio, time::Duration};
@@ -1430,33 +1430,6 @@ mod parity {
         cases
     }
 
-    fn input_value(value: &Value) -> bts_core::mocking::Value {
-        use bts_core::mocking::{Array, ArrayElem, Number, Object, ObjectField, Value as ModelValue};
-        match value {
-            Value::Array(values) => ModelValue::Array(Array {
-                elem: values.iter().map(|value| ArrayElem::Item(input_value(value))).collect(),
-            }),
-            Value::Object(fields) => ModelValue::Object(Object {
-                elem: fields
-                    .iter()
-                    .map(|(key, value)| ObjectField {
-                        key: key.clone(),
-                        value: input_value(value),
-                    })
-                    .collect(),
-            }),
-            Value::String(value) => ModelValue::Str(value.clone()),
-            Value::Bool(value) => ModelValue::Bool(*value),
-            Value::Null => ModelValue::Null,
-            Value::Number(value) => ModelValue::Num(
-                value
-                    .as_i64()
-                    .map(Number::Int)
-                    .unwrap_or_else(|| Number::Float(value.as_f64().unwrap())),
-            ),
-        }
-    }
-
     fn native(case: &Case) -> BTreeSet<String> {
         let args = case.args.as_array().unwrap();
         let call = format!(
@@ -1468,19 +1441,19 @@ mod parity {
                 .join(",")
         );
         let source = format!(
-            "(corpus_root:task {{name: \"corpus\"}}) {{input: corpus.input, output: {call}}};\n(corpus:agent) {{input: {{args: []}}, output: corpus_root.output}};\n(corpus)-|:next|->(corpus_root);"
+            "(corpus_root:task {{name: \"corpus\"}}) {{input: corpus.input, output: {call}}};\n(corpus:agent) {{input: {{args: []}}, output: corpus_root.output}};\n(corpus)-|:next|->(corpus_root);\n(one:case) {{input: null}};\n(rows:dataset) {{cases: [(one)]}};\n(judge:scorer) {{score: 1}};\n(parity:experiment) {{dataset: (rows), task: (corpus_root), scorers: [(judge)]}};"
         );
-        let mut model = compile(&source).unwrap_or_else(|errors| panic!("{} did not compile: {errors:?}\n{source}", case.name));
-        model.traces[0].fields.input = Some(input_value(&json!({"args":case.args})));
+        let model = compile(&source).unwrap_or_else(|errors| panic!("{} did not compile: {errors:?}\n{source}", case.name));
         let mut results = BTreeSet::new();
         for seed in 0..if case.variable { 64 } else { 1 } {
-            let generated = data::generate(
-                model.clone(),
-                1,
-                Duration::from_secs(1),
-                Distribution::Linear,
-                std::time::UNIX_EPOCH + Duration::from_secs(1_000),
+            // the arguments reach the task as the row of an experiment, so they are values and not source text
+            let generated = data::experiment_result(
+                &model,
+                model.experiments[0].task,
+                &json!({"input": {"args": case.args}}),
+                0,
                 seed,
+                std::time::UNIX_EPOCH + Duration::from_secs(1_000),
                 &(),
             );
             let result = match generated {

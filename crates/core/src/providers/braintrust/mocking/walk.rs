@@ -1,14 +1,14 @@
 //! Braintrust's side of a run of the language's walk.
 //!
 //! [`Mocking`] is the environment a run asks for what the model does not say: every
-//! draw, every provider function, and the context keys Braintrust supplies. It is
-//! not in use by data generation yet. The tests here hold it to what the evaluator
-//! in [`crate::mocking::data`] produces for the same agents.
+//! draw, every provider function, the context keys Braintrust supplies, and the row
+//! an experiment feeds a task. Data generation runs each agent's plan with it and
+//! turns what happened into events.
 
-use crate::mocking::data::{AttachmentFormat, Value as Json};
+use crate::mocking::data::{Attachment, AttachmentFormat, Value as Json};
 use crate::mocking::{EvaluateError, Evaluation, Function};
 use crate::providers::Supplied;
-use bts_lang::walking::{Answer, Datum, Draw, Environment, Part, Plan, Position};
+use bts_lang::walking::{Answer, Datum, Draw, Environment, Foreign, Part, Plan, Position};
 use bts_lang::{BindingId, ElementId, Model, NodeId, Range, Value};
 use rand::{Rng, SeedableRng};
 use rand_distr::{Beta, Exp, LogNormal, Normal, Pareto, Poisson};
@@ -26,6 +26,8 @@ pub struct Mocking<'a> {
     seed: u64,
     // for each step, the step it runs inside
     holders: HashMap<NodeId, NodeId>,
+    // the fields a dataset row supplies in place of what a task writes
+    row: Vec<(BindingId, Answer)>,
 }
 
 // stable fnv-1a, so a seed means the same draws on every toolchain
@@ -79,7 +81,64 @@ impl<'a> Mocking<'a> {
             format,
             seed,
             holders,
+            row: Vec::new(),
         }
+    }
+
+    /// Feeds a task the row of a dataset: its input and what is expected of it stand
+    /// in place of what the task writes, and its metadata is laid over the task's
+    /// own, for every step that reads them.
+    pub fn fed(mut self, task: NodeId, row: &serde_json::Value) -> Self {
+        // a key of a field that is read by itself is a value of its own
+        for (id, binding) in self.model.bindings.iter().enumerate() {
+            let id = BindingId(id);
+            if binding.owner != ElementId::Node(task) || binding.property {
+                continue;
+            }
+            let Some((field, rest)) = binding.path.split_first() else {
+                continue;
+            };
+            let supplied = row.get(field.as_str());
+            fn within<'v>(value: Option<&'v serde_json::Value>, rest: &[String]) -> Option<&'v serde_json::Value> {
+                rest.iter().try_fold(value?, |value, key| value.get(key.as_str()))
+            }
+            match field.as_str() {
+                "input" | "expected" => {
+                    let value = within(supplied, rest).cloned().unwrap_or(serde_json::Value::Null);
+                    self.row.push((id, Answer::Is(plain(&value))));
+                }
+                // a key the row gives stands for the written one, and the whole is the written keys with the row's over them
+                "metadata" if !rest.is_empty() => {
+                    if let Some(value) = within(supplied, rest) {
+                        self.row.push((id, Answer::Is(plain(value))));
+                    }
+                }
+                "metadata" => {
+                    let (Some(row), Value::Object(written)) = (supplied.and_then(serde_json::Value::as_object), &binding.value)
+                    else {
+                        continue;
+                    };
+                    let mut fields: Vec<_> = (written.elem.iter())
+                        .filter(|field| !row.contains_key(&field.key))
+                        .cloned()
+                        .collect();
+                    fields.extend(row.iter().map(|(key, value)| bts_lang::ObjectField {
+                        key: key.clone(),
+                        value: literal(value),
+                    }));
+                    self.row
+                        .push((id, Answer::Reads(Value::Object(bts_lang::Object { elem: fields }))));
+                }
+                _ => {}
+            }
+        }
+        self
+    }
+
+    /// Gives one value in place of what is written, as an expression computed where the value is.
+    pub fn supplying(mut self, binding: BindingId, value: Value) -> Self {
+        self.row.push((binding, Answer::Reads(value)));
+        self
     }
 
     // the generator of one position: the seed, the run, and where in the run
@@ -120,12 +179,57 @@ pub fn json(value: &Datum) -> Json {
         Datum::Str(value) => Json::String(value.clone()),
         Datum::Array(values) => Json::Array(values.iter().map(json).collect()),
         Datum::Object(entries) => Json::Object(entries.iter().map(|(key, value)| (key.clone(), json(value))).collect()),
+        // the one value of its own Braintrust hands a run is a file to attach
+        Datum::Foreign(foreign) => foreign
+            .get::<Attachment>()
+            .map_or(Json::Null, |attachment| Json::Attachment(attachment.clone())),
     }
 }
 
-// JSON as a run value. An attachment has no form in a run yet.
-fn datum(value: &Json) -> Result<Datum, String> {
-    Ok(match value {
+// plain JSON as an expression that is the same value
+fn literal(value: &serde_json::Value) -> Value {
+    match value {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(value) => Value::Bool(*value),
+        serde_json::Value::Number(number) => match number.as_i64() {
+            Some(value) => Value::from(value),
+            None => Value::from(number.as_f64().unwrap_or_default()),
+        },
+        serde_json::Value::String(value) => Value::Str(value.clone()),
+        serde_json::Value::Array(values) => Value::Array(bts_lang::Array {
+            elem: values.iter().map(|value| bts_lang::ArrayElem::Item(literal(value))).collect(),
+        }),
+        serde_json::Value::Object(entries) => Value::Object(bts_lang::Object {
+            elem: (entries.iter())
+                .map(|(key, value)| bts_lang::ObjectField {
+                    key: key.clone(),
+                    value: literal(value),
+                })
+                .collect(),
+        }),
+    }
+}
+
+/// Plain JSON as a run value.
+pub fn plain(value: &serde_json::Value) -> Datum {
+    match value {
+        serde_json::Value::Null => Datum::Null,
+        serde_json::Value::Bool(value) => Datum::Bool(*value),
+        serde_json::Value::Number(number) => match number.as_i64() {
+            Some(value) => Datum::Int(value),
+            None => Datum::Float(number.as_f64().unwrap_or_default()),
+        },
+        serde_json::Value::String(value) => Datum::Str(value.clone()),
+        serde_json::Value::Array(values) => Datum::Array(values.iter().map(plain).collect()),
+        serde_json::Value::Object(entries) => {
+            Datum::Object(entries.iter().map(|(key, value)| (key.clone(), plain(value))).collect())
+        }
+    }
+}
+
+// the JSON a provider function gives back as a run value, with a file to attach carried whole
+fn datum(value: &Json) -> Datum {
+    match value {
         Json::Null => Datum::Null,
         Json::Bool(value) => Datum::Bool(*value),
         Json::Number(number) => match number.as_i64() {
@@ -133,14 +237,10 @@ fn datum(value: &Json) -> Result<Datum, String> {
             None => Datum::Float(number.as_f64().unwrap_or_default()),
         },
         Json::String(value) => Datum::Str(value.clone()),
-        Json::Array(values) => Datum::Array(values.iter().map(datum).collect::<Result<_, _>>()?),
-        Json::Object(entries) => Datum::Object(
-            (entries.iter())
-                .map(|(key, value)| Ok((key.clone(), datum(value)?)))
-                .collect::<Result<_, String>>()?,
-        ),
-        Json::Attachment(_) => return Err("an attachment is not carried by a run yet".to_owned()),
-    })
+        Json::Array(values) => Datum::Array(values.iter().map(datum).collect()),
+        Json::Object(entries) => Datum::Object(entries.iter().map(|(key, value)| (key.clone(), datum(value))).collect()),
+        Json::Attachment(attachment) => Datum::Foreign(Foreign::new(attachment.clone())),
+    }
 }
 
 impl Environment for Mocking<'_> {
@@ -223,7 +323,7 @@ impl Environment for Mocking<'_> {
             trace_index: at.run,
         };
         match evaluate(&args, &mut evaluation) {
-            Ok(value) => datum(&value),
+            Ok(value) => Ok(datum(&value)),
             Err(EvaluateError::Shape) => Err("referenced value has the wrong shape for this position".to_owned()),
             Err(EvaluateError::UnsupportedAttachment) => Err("the selected format does not support attachments".to_owned()),
             Err(EvaluateError::Invalid(detail)) => Err(detail.into_owned()),
@@ -251,160 +351,18 @@ impl Environment for Mocking<'_> {
         }
         None
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::mocking::data::{self, Distribution, EventKind};
-    use crate::providers::braintrust::Bundle;
-    use crate::providers::{Contributor, Provider, With, world};
-    use bts_lang::semantics::{Source, compile_module_with_provider};
-    use bts_lang::walking::{Occurred, run, unfold};
-    use std::cell::Cell;
-    use std::time::{Duration, UNIX_EPOCH};
-
-    const SELECTED: With<Bundle, world::Bundle> = With(Bundle, world::Bundle);
-
-    // counts the draws and provider calls of a run, which the two sides seed in different ways
-    struct Counting<'a>(Mocking<'a>, Cell<usize>);
-
-    impl Environment for Counting<'_> {
-        fn draw(&self, at: &Position, draw: Draw<'_>) -> Result<Datum, String> {
-            self.1.set(self.1.get() + 1);
-            self.0.draw(at, draw)
-        }
-
-        fn call(&self, at: &Position, function: &str, args: &[Datum]) -> Result<Datum, String> {
-            self.0.call(at, function, args)
-        }
-
-        fn context(&self, at: &Position, owner: ElementId, key: &str) -> Option<Answer> {
-            self.0.context(at, owner, key)
-        }
+    fn instead(&self, _run: usize, binding: BindingId) -> Option<Answer> {
+        let (_, answer) = self.row.iter().find(|(supplied, _)| *supplied == binding)?;
+        Some(answer.clone())
     }
 
-    #[derive(Default, Debug)]
-    struct Tally {
-        agreed: Vec<String>,
-        drew: Vec<String>,
-        failed: Vec<String>,
-        differed: Vec<String>,
-    }
-
-    // runs every agent of a source both ways and sorts each trace by how the two compare
-    fn compare(name: &str, text: &str, tally: &mut Tally) {
-        let model = compile_module_with_provider(Source { name: "input.bt", text }, &SELECTED.schema(), false)
-            .unwrap_or_else(|errors| panic!("{name}: {errors:#?}"));
-        let Ok(lowered) = SELECTED.lower(&model, SELECTED.functions()) else {
-            return;
-        };
-        if lowered.traces.is_empty() {
-            return;
+    // a file to attach holds what the selected format writes for it
+    fn open(&self, value: &Foreign) -> Result<Datum, String> {
+        let attachment = value.get::<Attachment>().ok_or("this value cannot be looked inside")?;
+        match self.format.attachment(attachment) {
+            Some(projected) => Ok(plain(&projected)),
+            None => Err("the selected format does not support attachments".to_owned()),
         }
-        let supplied = world::Bundle.supply(&model).unwrap();
-        let seed = 42;
-        let batch = data::generate(
-            lowered.clone(),
-            lowered.traces.len(),
-            Duration::from_secs(60),
-            Distribution::Linear,
-            UNIX_EPOCH + Duration::from_secs(3600),
-            seed,
-            &(),
-        );
-        let Ok(batch) = batch else { return };
-        // the events of each trace, in the order the traces are declared
-        let mut roots: Vec<&str> = Vec::new();
-        for event in batch.events.iter() {
-            if !roots.contains(&event.root_span_id.as_str()) {
-                roots.push(&event.root_span_id);
-            }
-        }
-        for (index, trace) in lowered.traces.iter().enumerate() {
-            let label = format!("{name}#{}", trace.name);
-            let agent = (0..model.nodes.len()).map(NodeId).find_map(|node| {
-                let plan = unfold(&model, ElementId::Node(node)).ok()?;
-                let entry = match plan.root.parts.as_slice() {
-                    [Part::Step(entry)] => entry.element,
-                    _ => return None,
-                };
-                (model.derives(&model.nodes[node.0].kind, "agent") && entry == ElementId::Node(NodeId(trace.node.0 as usize)))
-                    .then_some(plan)
-            });
-            let Some(plan) = agent else {
-                tally.differed.push(format!("{label}: no plan"));
-                continue;
-            };
-            let environment = Counting(
-                Mocking::new(&model, &plan, SELECTED.functions(), &supplied, &(), seed),
-                Cell::new(0),
-            );
-            let outcome = run(&model, &plan, &environment, index);
-            if let Some(failure) = outcome.failures.first() {
-                tally.failed.push(format!("{label}: {failure} ({:?})", failure.kind));
-                continue;
-            }
-            if environment.1.get() > 0 {
-                tally.drew.push(label);
-                continue;
-            }
-            let expected: Vec<_> = (batch.events.iter())
-                .filter(|event| event.root_span_id == roots[index] && event.kind != EventKind::Scorer)
-                .map(|event| {
-                    let field = |value: &Option<Json>| value.as_ref().map(|value| value.project(&()).unwrap());
-                    (field(&event.input), field(&event.output))
-                })
-                .collect();
-            let found: Vec<_> = (outcome.steps())
-                .filter_map(|(occurrence, step)| {
-                    let Occurred::Step {
-                        element: ElementId::Node(node),
-                        ..
-                    } = step.what
-                    else {
-                        return None;
-                    };
-                    let kind = &model.nodes[node.0].kind;
-                    if !model.derives(kind, "span") || model.derives(kind, "scorer") {
-                        return None;
-                    }
-                    let field = |name: &str| (outcome.yielded(occurrence, name)).map(|value| json(value).project(&()).unwrap());
-                    Some((field("input"), field("output")))
-                })
-                .collect();
-            if expected == found {
-                tally.agreed.push(label);
-            } else {
-                let first = (expected.iter().zip(&found)).position(|(expected, found)| expected != found);
-                tally.differed.push(format!(
-                    "{label}: {} spans against {}, first difference at {first:?}: {:?} against {:?}",
-                    expected.len(),
-                    found.len(),
-                    first.map(|at| &expected[at]),
-                    first.map(|at| &found[at]),
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn a_run_yields_what_the_evaluator_produces_for_every_example_that_draws_nothing() {
-        let mut tally = Tally::default();
-        for directory in ["/../../examples", "/tests/fixtures"] {
-            let directory = format!("{}{directory}", env!("CARGO_MANIFEST_DIR"));
-            let mut paths: Vec<_> = (std::fs::read_dir(directory).unwrap())
-                .map(|entry| entry.unwrap().path())
-                .filter(|path| path.extension().is_some_and(|extension| extension == "bt"))
-                .collect();
-            paths.sort();
-            for path in paths {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                compare(&name, &std::fs::read_to_string(&path).unwrap(), &mut tally);
-            }
-        }
-        eprintln!("{tally:#?}");
-        assert_eq!(tally.differed, Vec::<String>::new());
-        assert!(!tally.agreed.is_empty());
     }
 }
