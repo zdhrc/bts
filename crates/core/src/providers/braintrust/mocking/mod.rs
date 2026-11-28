@@ -6,6 +6,7 @@
 
 pub mod code;
 pub mod data;
+pub mod walk;
 
 use crate::mocking as execution;
 use crate::providers::Supplied;
