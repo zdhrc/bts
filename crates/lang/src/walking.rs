@@ -1118,6 +1118,562 @@ fn place(model: &Model, parts: &mut [Part]) -> Result<(), Diags> {
     Ok(())
 }
 
+/// How a read finds what it reads, decided from the plan before anything runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Resolved {
+    /// The reader itself, or something it sits inside: the same occurrence.
+    Same,
+    /// A step in the reader's own round of every repeat around both.
+    Round,
+    /// The round before the reader's, for a value carried round a loop.
+    Previous,
+    /// The last round of a loop the reader comes after.
+    Last,
+    /// Every round before the reader's.
+    History,
+    /// Nothing: the step is on another branch of a choice that takes one.
+    Nothing,
+    /// A step that occurs several times, with nothing to say which is meant.
+    Ambiguous,
+    /// An element the plan does not reach, read as written once for the run.
+    Written,
+}
+
+/// Where a read resolves: how, and the places in the plan it goes between.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reach {
+    /// How the read finds what it reads.
+    pub how: Resolved,
+    /// The step or scope read, when the plan has it.
+    pub target: Option<Address>,
+    /// The part the search goes down from: the deepest part that holds the reader and the target.
+    /// For a round before or every earlier round, the repeat or gate whose rounds they are.
+    pub from: Address,
+    /// Whether the target may not have occurred, because a branch or a join lies on the way down.
+    pub optional: bool,
+}
+
+/// One read of a value, with where it resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    /// The part of the plan that reads.
+    pub reader: Address,
+    /// The value read.
+    pub binding: BindingId,
+    /// Where it resolves.
+    pub reach: Reach,
+}
+
+/// A read met several occurrences with nothing to say which is meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ambiguous;
+
+// what lies at one prefix of an address
+enum Stop<'p> {
+    Step(&'p Step),
+    Scope(&'p Scope),
+    Choice(&'p Choice),
+    Branch,
+    Repeat(&'p Repeat),
+    Gate(&'p Gate),
+}
+
+impl Plan {
+    // what lies at each prefix of an address, outermost first
+    fn trail(&self, address: &Address) -> Vec<Stop<'_>> {
+        let mut stops = Vec::new();
+        let mut parts = &self.root.parts[..];
+        let mut indexes = address.indexes().iter();
+        while let Some(index) = indexes.next() {
+            let Some(part) = parts.get(*index) else { break };
+            parts = match part {
+                Part::Step(step) => {
+                    stops.push(Stop::Step(step));
+                    step.inside.as_ref().map_or(&[][..], |inside| &inside.parts)
+                }
+                Part::Scope(scope) => {
+                    stops.push(Stop::Scope(scope));
+                    &scope.parts
+                }
+                Part::Choice(choice) => {
+                    stops.push(Stop::Choice(choice));
+                    let Some(branch) = indexes.next().and_then(|index| choice.branches.get(*index)) else {
+                        break;
+                    };
+                    stops.push(Stop::Branch);
+                    &branch.parts
+                }
+                Part::Repeat(repeat) => {
+                    stops.push(Stop::Repeat(repeat));
+                    &repeat.parts
+                }
+                Part::Gate(gate) => {
+                    stops.push(Stop::Gate(gate));
+                    &gate.parts
+                }
+            };
+        }
+        stops
+    }
+
+    // where an element is a step, nearest to a reader when it is a step at several places
+    fn nearest(&self, reader: &Address, element: ElementId) -> Option<Address> {
+        let shared = |address: &&Address| shared(address, reader);
+        (self.steps().into_iter())
+            .filter(|step| step.element == element)
+            .map(|step| &step.address)
+            .max_by_key(shared)
+            .cloned()
+    }
+
+    // How the way down to a target reads, from a part that holds it and is a prefix of
+    // its address of some length: the reader's own round, the last round of a loop, or
+    // ambiguous, and whether the target may not be there.
+    fn below(&self, depth: usize, target: &Address) -> (Resolved, bool) {
+        let stops = self.trail(target);
+        let (mut how, mut optional) = (Resolved::Round, false);
+        for stop in stops.iter().take(stops.len().saturating_sub(1)).skip(depth) {
+            match stop {
+                Stop::Branch => optional = true,
+                Stop::Repeat(repeat) => match repeat.rounds {
+                    Rounds::Loop(_) if how == Resolved::Round => how = Resolved::Last,
+                    Rounds::Loop(_) => {}
+                    _ => how = Resolved::Ambiguous,
+                },
+                Stop::Gate(gate) => {
+                    if gate.repeats(self) {
+                        how = Resolved::Ambiguous;
+                    } else {
+                        optional = true;
+                    }
+                }
+                Stop::Step(_) | Stop::Scope(_) | Stop::Choice(_) => {}
+            }
+        }
+        (how, optional)
+    }
+
+    /// Where a read of an element resolves, as seen from a part of the plan.
+    ///
+    /// The reader, or a step or scope it sits inside, is the same occurrence. Any other
+    /// step is found by going down from the deepest part that holds both: in the
+    /// reader's own round of every repeat around both, in the last round of a loop the
+    /// reader comes after, and not at all when the way down enters rounds the reader
+    /// is outside of. An element that is a step at several places is read at the one
+    /// nearest the reader.
+    pub fn reach(&self, reader: &Address, element: ElementId) -> Reach {
+        let stops = self.trail(reader);
+        let around = (stops.iter().enumerate().rev()).find_map(|(index, stop)| match stop {
+            Stop::Step(step) if step.element == element => Some(index + 1),
+            Stop::Scope(scope) if scope.holder == element => Some(index + 1),
+            _ => None,
+        });
+        let around = around.or((self.root.holder == element).then_some(0));
+        if let Some(length) = around {
+            let at = Address(reader.0[..length].to_vec());
+            return Reach {
+                how: Resolved::Same,
+                target: Some(at.clone()),
+                from: at,
+                optional: false,
+            };
+        }
+        let Some(target) = self.nearest(reader, element) else {
+            return Reach {
+                how: Resolved::Written,
+                target: None,
+                from: Address::root(),
+                optional: false,
+            };
+        };
+        let depth = shared(&target, reader);
+        let from = Address(target.0[..depth].to_vec());
+        // the two sit on different branches of one choice
+        let apart = match depth.checked_sub(1).and_then(|index| stops.get(index)) {
+            Some(Stop::Choice(choice)) if reader.0.len() > depth => Some(choice),
+            _ => None,
+        };
+        let one =
+            apart.is_some_and(|choice| matches!(choice.routing, Routing::OneOf(_) | Routing::Where { disjoint: true, .. }));
+        let (how, optional) = self.below(depth, &target);
+        Reach {
+            how: if one { Resolved::Nothing } else { how },
+            target: Some(target),
+            from,
+            optional: optional || one,
+        }
+    }
+
+    /// Where a step at the head of a loop reads a value an edge carries back to it:
+    /// the source of the edge, in the round before the reader's.
+    ///
+    /// Nothing when the reader is not the head of a loop.
+    pub fn carried(&self, reader: &Address, source: ElementId) -> Option<Reach> {
+        let stops = self.trail(reader);
+        let Some(Stop::Step(step)) = stops.last() else {
+            return None;
+        };
+        let depth = (stops.iter().enumerate().rev()).find_map(|(index, stop)| match stop {
+            Stop::Repeat(repeat) if matches!(repeat.rounds, Rounds::Loop(_)) && repeat.by == step.element => Some(index + 1),
+            _ => None,
+        })?;
+        Some(self.rounds_before(reader, depth, source, Resolved::Previous))
+    }
+
+    /// Where a read of the history of an element resolves: the step in every round
+    /// before the reader's, of the innermost repeat or gate that holds both.
+    ///
+    /// Nothing when the plan does not reach the element or no repeat or gate holds both.
+    pub fn history(&self, reader: &Address, element: ElementId) -> Option<Reach> {
+        let target = self.nearest(reader, element)?;
+        let stops = self.trail(reader);
+        let depth = (stops.iter().enumerate().rev()).find_map(|(index, stop)| match stop {
+            Stop::Repeat(_) | Stop::Gate(_) if target.0.len() > index + 1 && target.0[..=index] == reader.0[..=index] => {
+                Some(index + 1)
+            }
+            _ => None,
+        })?;
+        Some(self.rounds_before(reader, depth, element, Resolved::History))
+    }
+
+    // a read of an element in other rounds of the repeat or gate at a prefix of the reader's address
+    fn rounds_before(&self, reader: &Address, depth: usize, element: ElementId, how: Resolved) -> Reach {
+        let from = Address(reader.0[..depth].to_vec());
+        let Some(target) = self.nearest(reader, element) else {
+            return Reach {
+                how: Resolved::Written,
+                target: None,
+                from,
+                optional: false,
+            };
+        };
+        if !target.within(&from) {
+            // the element is outside the rounds, so every round reads it the way the reader does
+            return self.reach(reader, element);
+        }
+        let (below, optional) = self.below(depth, &target);
+        Reach {
+            how: if below == Resolved::Ambiguous { below } else { how },
+            target: Some(target),
+            from,
+            optional,
+        }
+    }
+}
+
+// how many child indexes two addresses share from the root
+fn shared(left: &Address, right: &Address) -> usize {
+    (left.0.iter().zip(&right.0))
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+/// Says where every read of a plan resolves, before anything runs.
+///
+/// A read is a value one part of the plan computes from another value: a field that
+/// names another field, a condition, a number of rounds, a value an edge carries. The
+/// pass follows each from the part that reads it. [`run`] resolves every read the
+/// same way, so a read this pass calls ambiguous fails in every run that makes it.
+pub fn resolve(model: &Model, plan: &Plan) -> Vec<Read> {
+    let mut resolver = Resolver {
+        model,
+        plan,
+        seen: BTreeSet::new(),
+        reads: Vec::new(),
+    };
+    resolver.computes(&Address::root(), plan.root.holder);
+    resolver.parts(&plan.root.parts);
+    resolver.reads
+}
+
+struct Resolver<'a> {
+    model: &'a Model,
+    plan: &'a Plan,
+    // each value already followed from each part
+    seen: BTreeSet<(Address, BindingId)>,
+    reads: Vec<Read>,
+}
+
+impl Resolver<'_> {
+    fn parts(&mut self, parts: &[Part]) {
+        for part in parts {
+            match part {
+                Part::Step(step) => {
+                    self.computes(&step.address, step.element);
+                    if let Some(inside) = &step.inside {
+                        self.parts(&inside.parts);
+                    }
+                }
+                Part::Scope(scope) => self.parts(&scope.parts),
+                Part::Choice(choice) => choice.branches.iter().for_each(|branch| self.parts(&branch.parts)),
+                Part::Repeat(repeat) => self.parts(&repeat.parts),
+                Part::Gate(gate) => {
+                    // a join computes its own values where it is, and its key where each input arrives
+                    let join = ElementId::Junction(gate.join);
+                    for binding in properties(self.model, join).to_vec() {
+                        self.follow(&gate.address, binding);
+                        for input in &gate.inputs {
+                            self.follow(&input.place, binding);
+                        }
+                    }
+                    self.parts(&gate.parts);
+                }
+            }
+        }
+    }
+
+    // everything computed where an element is: its own values and those of the edges and splits that leave it
+    fn computes(&mut self, at: &Address, element: ElementId) {
+        for (index, binding) in self.model.bindings.iter().enumerate() {
+            let site = match binding.owner {
+                ElementId::Edge(edge) => self.model.edges[edge.0].source,
+                ElementId::Fork(fork) => self.model.forks[fork.0].source,
+                owner => owner,
+            };
+            if site == element && !matches!(binding.owner, ElementId::Junction(_)) {
+                self.follow(at, BindingId(index));
+            }
+        }
+    }
+
+    // follows the reads a value makes when it is computed at a part
+    fn follow(&mut self, at: &Address, binding: BindingId) {
+        if !self.seen.insert((at.clone(), binding)) {
+            return;
+        }
+        let value = &self.model.bindings[binding.0].value;
+        self.value(at, value);
+    }
+
+    fn read(&mut self, at: &Address, binding: BindingId) {
+        let owner = self.model.bindings[binding.0].owner;
+        let site = match owner {
+            ElementId::Edge(edge) => Some(self.model.edges[edge.0].source),
+            ElementId::Fork(fork) => Some(self.model.forks[fork.0].source),
+            ElementId::Junction(_) => None,
+            owner => Some(owner),
+        };
+        let reach = match site {
+            Some(site) => self.plan.reach(at, site),
+            // a join is read where it is asked
+            None => Reach {
+                how: Resolved::Same,
+                target: Some(at.clone()),
+                from: at.clone(),
+                optional: false,
+            },
+        };
+        let next = match reach.how {
+            Resolved::Written => Some(Address::root()),
+            Resolved::Nothing | Resolved::Ambiguous => None,
+            _ => reach.target.clone(),
+        };
+        self.reads.push(Read {
+            reader: at.clone(),
+            binding,
+            reach,
+        });
+        if let Some(next) = next {
+            self.follow(&next, binding);
+        }
+    }
+
+    fn value(&mut self, at: &Address, value: &Value) {
+        match value {
+            Value::BindingRef(binding, _) => self.read(at, *binding),
+            Value::Template(template) => {
+                for part in &template.parts {
+                    if let Piece::BindingRef(binding) = part {
+                        self.read(at, *binding);
+                    }
+                }
+            }
+            Value::Input { binding, .. } => self.input(at, *binding),
+            Value::Context { owner, path } => self.context(at, *owner, path),
+            _ => {}
+        }
+        for operand in value.operands() {
+            self.value(at, operand);
+        }
+    }
+
+    // the values the edges of the data flow graph feed to a field
+    fn input(&mut self, at: &Address, binding: BindingId) {
+        let Some(Stop::Step(step)) = self.plan.trail(at).pop() else {
+            return;
+        };
+        for edge in step.takes.clone() {
+            let element = ElementId::Edge(edge);
+            let Some(data) = (self.model.kind_of(element).data()).map(|data| data.carry(&Site::new(self.model, element)))
+            else {
+                continue;
+            };
+            let (Some(value), true) = (data.value, data.into == Some(binding)) else {
+                continue;
+            };
+            if !data.back {
+                self.read(at, value);
+            } else if let Some(reach) = self.plan.carried(at, self.model.edges[edge.0].source) {
+                let next = match reach.how {
+                    Resolved::Written => Some(Address::root()),
+                    Resolved::Ambiguous | Resolved::Nothing => None,
+                    _ => reach.target.clone(),
+                };
+                self.reads.push(Read {
+                    reader: at.clone(),
+                    binding: value,
+                    reach,
+                });
+                if let Some(next) = next {
+                    self.follow(&next, value);
+                }
+            }
+        }
+    }
+
+    fn context(&mut self, at: &Address, owner: ElementId, path: &[String]) {
+        let ElementId::Node(node) = owner else { return };
+        let Some(key) = path.first() else { return };
+        // a value a definition supplies for the key is read like any other
+        let supply = (self.model.context.get(node.0).into_iter().flatten()).find(|supply| supply.key == *key);
+        if let Some(supply) = supply {
+            let supplied: Vec<_> = (self.model.context_values.iter())
+                .filter(|value| value.key == *key && supply.suppliers.contains(&value.owner))
+                .map(|value| value.binding)
+                .collect();
+            if let [binding] = supplied.as_slice() {
+                return self.read(at, *binding);
+            }
+        }
+        if key == "history"
+            && let Some(element) = path.get(1).and_then(|name| self.model.names.get(name))
+            && let Some(reach) = self.plan.history(at, *element)
+            && let ElementId::Node(read) = *element
+        {
+            for binding in self.model.nodes[read.0].fields.clone() {
+                self.reads.push(Read {
+                    reader: at.clone(),
+                    binding,
+                    reach: reach.clone(),
+                });
+                if let Some(target) = &reach.target {
+                    self.follow(target, binding);
+                }
+            }
+        }
+    }
+}
+
+fn earlier(occurrences: &[Occurrence], reader: usize, reach: &Reach) -> Result<Vec<Option<usize>>, Ambiguous> {
+    let Some(target) = &reach.target else {
+        return Ok(Vec::new());
+    };
+    if reach.how == Resolved::Ambiguous {
+        return Err(Ambiguous);
+    }
+    (before(occurrences, reader, &reach.from).into_iter())
+        .map(|round| down(occurrences, round, target))
+        .collect()
+}
+
+// Follows an address down the occurrences from one of them that holds it. Nothing
+// means the target did not occur, as on a branch not taken. Of the rounds of a
+// repeat it takes the last, and of a gate the one time it went on.
+fn down(occurrences: &[Occurrence], from: usize, target: &Address) -> Result<Option<usize>, Ambiguous> {
+    let indexes = target.indexes();
+    let mut at = from;
+    loop {
+        let occurrence = &occurrences[at];
+        match (&occurrence.what, occurrence.children.as_slice()) {
+            (Occurred::Repeat, rounds) => match rounds.last() {
+                Some(last) => {
+                    at = *last;
+                    continue;
+                }
+                None => return Ok(None),
+            },
+            (Occurred::Gate, []) => return Ok(None),
+            (Occurred::Gate, [only]) => {
+                at = *only;
+                continue;
+            }
+            (Occurred::Gate, _) => return Err(Ambiguous),
+            _ => {}
+        }
+        let depth = occurrence.address.indexes().len();
+        if depth >= indexes.len() {
+            return Ok(Some(at));
+        }
+        let child =
+            (occurrence.children.iter().copied()).find(|child| occurrences[*child].address.indexes() == &indexes[..=depth]);
+        match child {
+            Some(child) => at = child,
+            None => return Ok(None),
+        }
+    }
+}
+
+// the nearest occurrence at an address that an occurrence is or sits inside
+fn around(occurrences: &[Occurrence], from: usize, address: &Address) -> Option<usize> {
+    let mut at = Some(from);
+    while let Some(index) = at {
+        if occurrences[index].address == *address {
+            return Some(index);
+        }
+        at = occurrences[index].parent;
+    }
+    None
+}
+
+// the rounds of a repeat, or the firings of a gate, before the one an occurrence sits in
+fn before(occurrences: &[Occurrence], from: usize, rounds: &Address) -> Vec<usize> {
+    let mut at = Some(from);
+    while let Some(index) = at {
+        let occurrence = &occurrences[index];
+        if occurrence.address == *rounds
+            && matches!(occurrence.what, Occurred::Round { .. } | Occurred::Firing { .. })
+            && let Some(parent) = occurrence.parent
+        {
+            return (occurrences[parent].children.iter().copied())
+                .take_while(|round| *round != index)
+                .collect();
+        }
+        at = occurrence.parent;
+    }
+    Vec::new()
+}
+
+fn find(occurrences: &[Occurrence], reader: usize, reach: &Reach) -> Result<Option<usize>, Ambiguous> {
+    let target = reach.target.as_ref();
+    match reach.how {
+        Resolved::Written => Ok(Some(0)),
+        Resolved::Nothing => Ok(None),
+        Resolved::Ambiguous => Err(Ambiguous),
+        Resolved::Same => {
+            let mut at = Some(reader);
+            while let Some(index) = at {
+                let occurrence = &occurrences[index];
+                if Some(&occurrence.address) == target
+                    && matches!(occurrence.what, Occurred::Step { .. } | Occurred::Scope { .. })
+                {
+                    return Ok(Some(index));
+                }
+                at = occurrence.parent;
+            }
+            Ok(None)
+        }
+        Resolved::Round | Resolved::Last => match (around(occurrences, reader, &reach.from), target) {
+            (Some(from), Some(target)) => down(occurrences, from, target),
+            _ => Ok(None),
+        },
+        Resolved::Previous | Resolved::History => match (before(occurrences, reader, &reach.from).last(), target) {
+            (Some(round), Some(target)) => down(occurrences, *round, target),
+            _ => Ok(None),
+        },
+    }
+}
+
 /// A value at run time.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Datum {
@@ -1135,6 +1691,57 @@ pub enum Datum {
     Array(Vec<Datum>),
     /// Named values, in the order written.
     Object(Vec<(String, Datum)>),
+    /// A value of the provider's own, which the language carries and does not look inside.
+    Foreign(Foreign),
+}
+
+/// A float as text: always with a point or an exponent, so it still reads as a float.
+///
+/// A nonzero float below 0.00001 in magnitude or from 1e16 up is written with an
+/// exponent, which has a sign when it is positive and no leading zeros.
+pub fn float_text(value: f64) -> String {
+    let size = value.abs();
+    if size != 0.0 && !(1e-5..1e16).contains(&size) {
+        let text = format!("{value:e}");
+        return match text.split_once('e') {
+            Some((digits, exponent)) if !exponent.starts_with('-') => format!("{digits}e+{exponent}"),
+            _ => text,
+        };
+    }
+    let text = value.to_string();
+    if text.contains('.') { text } else { format!("{text}.0") }
+}
+
+/// A value of a provider's own, such as a file to attach.
+///
+/// The language hands it on unchanged. When an expression indexes, slices or spreads
+/// one, the run asks the [`Environment`] what it holds. Two are equal when they are
+/// the same value handed on, not when they hold equal things.
+#[derive(Clone)]
+pub struct Foreign(Arc<dyn std::any::Any + Send + Sync>);
+
+impl Foreign {
+    /// Wraps a provider's value.
+    pub fn new<T: std::any::Any + Send + Sync>(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+
+    /// The provider's value, when it is of the type asked for.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for Foreign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Foreign")
+    }
+}
+
+impl PartialEq for Foreign {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl Datum {
@@ -1146,12 +1753,26 @@ impl Datum {
         }
     }
 
+    /// Whether two values hold the same thing. The order an object's entries were written in does not count.
+    pub fn same(&self, other: &Datum) -> bool {
+        match (self, other) {
+            (Self::Array(left), Self::Array(right)) => {
+                left.len() == right.len() && left.iter().zip(right).all(|(left, right)| left.same(right))
+            }
+            (Self::Object(left), Self::Object(right)) => {
+                left.len() == right.len()
+                    && (left.iter()).all(|(key, value)| other.get(key).is_some_and(|found| value.same(found)))
+            }
+            _ => self == other,
+        }
+    }
+
     // the text of a scalar inside other text, a float keeps its point
     fn text(&self) -> Option<String> {
         match self {
             Self::Str(text) => Some(text.clone()),
             Self::Int(value) => Some(value.to_string()),
-            Self::Float(value) => Some(format!("{value:?}")),
+            Self::Float(value) => Some(float_text(*value)),
             Self::Bool(value) => Some(value.to_string()),
             _ => None,
         }
@@ -1279,6 +1900,21 @@ pub trait Environment {
     fn context(&self, _at: &Position, _owner: ElementId, _key: &str) -> Option<Answer> {
         None
     }
+
+    /// A value the environment gives in place of one that is written, in one run.
+    ///
+    /// It is asked once for each value where the value is computed, and the answer
+    /// stands for the written expression in every read. Nothing means the value is
+    /// computed as written.
+    fn instead(&self, _run: usize, _binding: BindingId) -> Option<Answer> {
+        None
+    }
+
+    /// What a value of the provider's own holds, for an expression that indexes,
+    /// slices or spreads it.
+    fn open(&self, _value: &Foreign) -> Result<Datum, String> {
+        Err("this value cannot be looked inside".to_owned())
+    }
 }
 
 /// What an environment says a context key holds.
@@ -1299,6 +1935,8 @@ pub struct Failure {
     pub range: SrcRange,
     /// The part of the plan it happened in.
     pub at: Address,
+    /// The element whose value was being computed, when it happened in a value.
+    pub owner: Option<ElementId>,
     /// What the environment said, when the failure is its own.
     pub detail: Option<String>,
 }
@@ -1417,6 +2055,10 @@ pub struct Outcome {
     pub occurrences: Vec<Occurrence>,
     /// What failed. A failure stops the part it happened in and nothing else.
     pub failures: Vec<Failure>,
+    /// How many of the failures, from the first, stopped a part of the plan. The rest
+    /// only kept a field from being computed, and each is listed by the occurrence
+    /// whose field it is.
+    pub halted: usize,
 }
 
 /// One thing that happened in a run.
@@ -1429,6 +2071,8 @@ pub struct Occurrence {
     pub parent: Option<usize>,
     /// The occurrences inside this one, in order.
     pub children: Vec<usize>,
+    /// The fields of this occurrence that could not be computed, each with the position of its failure in the outcome's failures.
+    pub failed: Vec<(String, usize)>,
     /// What occurred.
     pub what: Occurred,
 }
@@ -1441,6 +2085,8 @@ pub enum Occurred {
     Scope {
         /// The element whose inside it is.
         holder: ElementId,
+        /// The content fields of the root of the plan, each with the value it came to. Empty for any other scope.
+        yielded: Vec<(String, Datum)>,
     },
     /// An element was arrived at.
     Step {
@@ -1496,12 +2142,42 @@ impl Outcome {
         None
     }
 
-    /// The value a step occurrence yielded for a field.
+    /// The occurrence a read resolves to, as seen from the occurrence that reads.
+    ///
+    /// Nothing means what is read did not occur, as on a branch not taken. A read of
+    /// the round before finds nothing in the first round, and a read of every earlier
+    /// round finds the latest of them. [`Outcome::earlier`] gives them all.
+    pub fn find(&self, reader: usize, reach: &Reach) -> Result<Option<usize>, Ambiguous> {
+        find(&self.occurrences, reader, reach)
+    }
+
+    /// The occurrence a read of every earlier round resolves to in each of them, oldest first.
+    pub fn earlier(&self, reader: usize, reach: &Reach) -> Result<Vec<Option<usize>>, Ambiguous> {
+        earlier(&self.occurrences, reader, reach)
+    }
+
+    /// The value a step occurrence yielded for a field. The root of the plan yields its own fields too.
     pub fn yielded(&self, occurrence: usize, field: &str) -> Option<&Datum> {
         match &self.occurrences[occurrence].what {
-            Occurred::Step { yielded, .. } => yielded.iter().find(|(name, _)| name == field).map(|(_, value)| value),
+            Occurred::Step { yielded, .. } | Occurred::Scope { yielded, .. } => {
+                yielded.iter().find(|(name, _)| name == field).map(|(_, value)| value)
+            }
             _ => None,
         }
+    }
+}
+
+// where an expression was written, for the expressions that keep their place
+fn written(value: &Value) -> Option<SrcRange> {
+    match value {
+        Value::BindingRef(_, range)
+        | Value::GraphRef { range, .. }
+        | Value::Func { range, .. }
+        | Value::Unary { range, .. }
+        | Value::Binary { range, .. }
+        | Value::Index { range, .. }
+        | Value::Slice { range, .. } => Some(*range),
+        _ => None,
     }
 }
 
@@ -1516,17 +2192,15 @@ impl Outcome {
 /// A choice, a number of rounds and a loop's condition are computed when control
 /// reaches them. What a step yields is computed once every occurrence exists, so a
 /// field may read a step that comes later. A value is computed once where it is and
-/// kept. A failure is recorded and stops the part it happened in.
+/// kept. A failure is recorded and stops the part it happened in. A run in which a
+/// loop went round ten thousand times with no limit yields nothing.
 pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usize) -> Outcome {
-    let mut steps: HashMap<ElementId, Vec<Address>> = HashMap::new();
-    for step in plan.steps() {
-        steps.entry(step.element).or_default().push(step.address.clone());
-    }
     let mut runner = Runner {
         model,
+        plan,
         environment,
         run: index,
-        steps,
+        reaches: HashMap::new(),
         occurrences: Vec::new(),
         held: Vec::new(),
         failures: Vec::new(),
@@ -1546,14 +2220,17 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
         Address::root(),
         Occurred::Scope {
             holder: plan.root.holder,
+            yielded: Vec::new(),
         },
-        Held::Parts(&plan.root.parts),
+        Held::Nothing,
     );
     runner.parts(&plan.root.parts, root);
+    let halted = runner.failures.len();
     runner.yields();
     Outcome {
         occurrences: runner.occurrences,
         failures: runner.failures,
+        halted,
     }
 }
 
@@ -1570,9 +2247,7 @@ enum Slot {
 // the parts of the plan an occurrence holds
 #[derive(Clone, Copy)]
 enum Held<'a> {
-    Parts(&'a [Part]),
     Repeat(&'a Repeat),
-    Gate(&'a Gate),
     Step(&'a Step),
     Nothing,
 }
@@ -1589,9 +2264,10 @@ struct Cx {
 struct Runner<'a> {
     model: &'a Model,
     environment: &'a dyn Environment,
+    plan: &'a Plan,
     run: usize,
-    // where each element is a step in the plan
-    steps: HashMap<ElementId, Vec<Address>>,
+    // where each read resolves, by the element read and the part that reads
+    reaches: HashMap<ElementId, HashMap<Address, Reach>>,
     occurrences: Vec<Occurrence>,
     // for each occurrence, the part of the plan it is
     held: Vec<Held<'a>>,
@@ -1616,6 +2292,7 @@ impl<'a> Runner<'a> {
             address,
             parent,
             children: Vec::new(),
+            failed: Vec::new(),
             what,
         });
         self.held.push(held);
@@ -1630,6 +2307,7 @@ impl<'a> Runner<'a> {
             kind,
             range,
             at: self.occurrences[self.cx.site].address.clone(),
+            owner: self.cx.binding.map(|binding| self.model.bindings[binding.0].owner),
             detail: None,
         }
     }
@@ -1642,8 +2320,17 @@ impl<'a> Runner<'a> {
     }
 
     fn record(&mut self, failure: Failure) {
-        if !self.failures.contains(&failure) {
-            self.failures.push(failure);
+        self.note(failure);
+    }
+
+    // notes a failure once, and gives its position among the failures
+    fn note(&mut self, failure: Failure) -> usize {
+        match self.failures.iter().position(|known| *known == failure) {
+            Some(position) => position,
+            None => {
+                self.failures.push(failure);
+                self.failures.len() - 1
+            }
         }
     }
 
@@ -1706,8 +2393,11 @@ impl<'a> Runner<'a> {
                     let inside = self.add(
                         Some(frame),
                         scope.address.clone(),
-                        Occurred::Scope { holder: scope.holder },
-                        Held::Parts(&scope.parts),
+                        Occurred::Scope {
+                            holder: scope.holder,
+                            yielded: Vec::new(),
+                        },
+                        Held::Nothing,
                     );
                     self.parts(&scope.parts, inside);
                 }
@@ -1739,6 +2429,7 @@ impl<'a> Runner<'a> {
                 kind: FailureKind::Unsupported,
                 range: range(self.model, step.element),
                 at: step.address.clone(),
+                owner: None,
                 detail: None,
             });
         }
@@ -1761,7 +2452,7 @@ impl<'a> Runner<'a> {
                 Some(occurrence),
                 branch.address.clone(),
                 Occurred::Branch { index },
-                Held::Parts(&branch.parts),
+                Held::Nothing,
             );
             // a branch that loops back tells the loop it is in to go round again
             for edge in &branch.edges {
@@ -1957,7 +2648,7 @@ impl<'a> Runner<'a> {
                     arrivals: arrivals.clone(),
                     folded: None,
                 },
-                Held::Gate(gate),
+                Held::Nothing,
             );
             if let Enabling::Fold { initial, combine, .. } = gate.enabled.rule {
                 let folded = self.at(firing, at, |this| this.fold(firing, arrivals, initial, combine));
@@ -2058,7 +2749,7 @@ impl<'a> Runner<'a> {
                 Some(binding) => self.force(place, binding)?,
                 None => Datum::Null,
             };
-            let index = match groups.iter().position(|group| group.key == key) {
+            let index = match groups.iter().position(|group| group.key.same(&key)) {
                 Some(index) => index,
                 None => {
                     groups.push(group(key));
@@ -2186,25 +2877,55 @@ impl<'a> Runner<'a> {
 
     // what every step yielded, computed once every occurrence exists
     fn yields(&mut self) {
+        // a loop that ran out of budget leaves ten thousand rounds that nothing will read
+        if self.failures.iter().any(|failure| failure.kind == FailureKind::LoopBudget) {
+            return;
+        }
         for index in 0..self.occurrences.len() {
-            let Occurred::Step {
-                element: ElementId::Node(node),
-                ..
-            } = self.occurrences[index].what
-            else {
-                continue;
+            let node = match self.occurrences[index].what {
+                Occurred::Step {
+                    element: ElementId::Node(node),
+                    ..
+                } => node,
+                // the root of the plan is not a step, and its own fields are computed all the same
+                Occurred::Scope {
+                    holder: ElementId::Node(node),
+                    ..
+                } if index == 0 => node,
+                _ => continue,
             };
             let mut yielded = Vec::new();
             for binding in &self.model.nodes[node.0].fields {
                 let [name] = self.model.bindings[binding.0].path.as_slice() else {
                     continue;
                 };
+                // a field that names a graph element holds no value, unless the environment gives one in its place
+                let mut written = &self.model.bindings[binding.0].value;
+                while let Value::BindingRef(id, _) = written {
+                    written = &self.model.bindings[id.0].value;
+                }
+                let names = match written {
+                    Value::GraphRef { .. } => true,
+                    Value::Array(array) => {
+                        !array.elem.is_empty()
+                            && (array.elem.iter()).all(|elem| matches!(elem, ArrayElem::Item(Value::GraphRef { .. })))
+                    }
+                    _ => false,
+                };
+                if names && self.environment.instead(self.run, *binding).is_none() {
+                    continue;
+                }
                 match self.force(index, *binding) {
                     Ok(value) => yielded.push((name.clone(), value)),
-                    Err(failure) => self.record(failure),
+                    Err(failure) => {
+                        let position = self.note(failure);
+                        self.occurrences[index].failed.push((name.clone(), position));
+                    }
                 }
             }
-            if let Occurred::Step { yielded: slot, .. } = &mut self.occurrences[index].what {
+            if let Occurred::Step { yielded: slot, .. } | Occurred::Scope { yielded: slot, .. } =
+                &mut self.occurrences[index].what
+            {
                 *slot = yielded;
             }
         }
@@ -2231,7 +2952,11 @@ impl<'a> Runner<'a> {
                 range: expression.range,
             },
         );
-        let computed = self.eval(&expression.value);
+        let computed = match self.environment.instead(self.run, binding) {
+            Some(Answer::Is(value)) => Ok(value),
+            Some(Answer::Reads(instead)) => self.eval(&instead),
+            None => self.eval(&expression.value),
+        };
         self.cx = outer;
         let slot = match &computed {
             Ok(value) => Slot::Done(value.clone()),
@@ -2243,14 +2968,15 @@ impl<'a> Runner<'a> {
 
     // the value of a binding as read from an occurrence. A binding whose element did not occur reads as null.
     fn read(&mut self, reader: usize, binding: BindingId) -> Computed {
-        match self.site(reader, self.model.bindings[binding.0].owner)? {
+        let owner = self.model.bindings[binding.0].owner;
+        match self.site(reader, owner)? {
             Some(site) => self.force(site, binding),
             None => Ok(Datum::Null),
         }
     }
 
     // where the values of an element are computed, as seen from an occurrence
-    fn site(&self, reader: usize, owner: ElementId) -> Computed<Option<usize>> {
+    fn site(&mut self, reader: usize, owner: ElementId) -> Computed<Option<usize>> {
         match owner {
             ElementId::Node(_) => self.occurrence_of(reader, owner),
             // an edge and a split are read where their source is
@@ -2261,101 +2987,19 @@ impl<'a> Runner<'a> {
         }
     }
 
-    // the occurrence of an element that an occurrence can see
-    fn occurrence_of(&self, reader: usize, element: ElementId) -> Computed<Option<usize>> {
-        // the reader itself, or something it sits inside
-        let mut at = Some(reader);
-        while let Some(index) = at {
-            match self.occurrences[index].what {
-                Occurred::Step { element: found, .. } | Occurred::Scope { holder: found } if found == element => {
-                    return Ok(Some(index));
-                }
-                _ => {}
+    // the occurrence of an element that an occurrence can see, where the plan says the read resolves
+    fn occurrence_of(&mut self, reader: usize, element: ElementId) -> Computed<Option<usize>> {
+        let address = &self.occurrences[reader].address;
+        let known = self.reaches.get(&element).and_then(|reaches| reaches.get(address));
+        let reach = match known {
+            Some(reach) => reach.clone(),
+            None => {
+                let reach = self.plan.reach(address, element);
+                (self.reaches.entry(element).or_default()).insert(address.clone(), reach.clone());
+                reach
             }
-            at = self.occurrences[index].parent;
-        }
-        // an element the plan does not reach is read as written, once for the run
-        let Some(target) = self.nearest(reader, element) else {
-            return Ok(Some(0));
         };
-        self.descend(0, 0, target, reader)
-    }
-
-    // where an element is a step, nearest to an occurrence when it is a step at several places
-    fn nearest(&self, reader: usize, element: ElementId) -> Option<&Address> {
-        let from = self.occurrences[reader].address.indexes();
-        let shared = |address: &&Address| {
-            (address.indexes().iter().zip(from))
-                .take_while(|(left, right)| left == right)
-                .count()
-        };
-        self.steps.get(&element)?.iter().max_by_key(shared)
-    }
-
-    fn child(&self, occurrence: usize, indexes: &[usize]) -> Option<usize> {
-        (self.occurrences[occurrence].children.iter().copied())
-            .find(|child| self.occurrences[*child].address.indexes() == indexes)
-    }
-
-    // the child of a repeat or gate occurrence that an occurrence sits inside
-    fn own(&self, reader: usize, collection: usize) -> Option<usize> {
-        let mut at = Some(reader);
-        while let Some(index) = at {
-            if self.occurrences[index].parent == Some(collection) {
-                return Some(index);
-            }
-            at = self.occurrences[index].parent;
-        }
-        None
-    }
-
-    // Follows an address down the occurrences from one of them. Nothing means the
-    // target did not occur, as on a branch not taken.
-    fn descend(&self, from: usize, depth: usize, target: &Address, reader: usize) -> Computed<Option<usize>> {
-        let indexes = target.indexes();
-        let (mut occurrence, mut depth) = (from, depth);
-        while depth < indexes.len() {
-            let parts = match self.held[occurrence] {
-                Held::Parts(parts) => parts,
-                Held::Repeat(repeat) => &repeat.parts,
-                Held::Gate(gate) => &gate.parts,
-                Held::Step(step) => step.inside.as_ref().map_or(&[][..], |inside| &inside.parts),
-                Held::Nothing => return Ok(None),
-            };
-            let (Some(part), Some(child)) = (parts.get(indexes[depth]), self.child(occurrence, &indexes[..=depth])) else {
-                return Ok(None);
-            };
-            depth += 1;
-            occurrence = match part {
-                Part::Step(_) | Part::Scope(_) => child,
-                Part::Choice(_) => {
-                    if depth == indexes.len() {
-                        return Ok(Some(child));
-                    }
-                    let Some(branch) = self.child(child, &indexes[..=depth]) else {
-                        return Ok(None);
-                    };
-                    depth += 1;
-                    branch
-                }
-                Part::Repeat(repeat) => match (self.own(reader, child), &repeat.rounds) {
-                    (Some(round), _) => round,
-                    // a reader after a loop sees the round the loop ended on
-                    (None, Rounds::Loop(_)) => match self.occurrences[child].children.last() {
-                        Some(last) => *last,
-                        None => return Ok(None),
-                    },
-                    (None, _) => return Err(self.failure(FailureKind::Ambiguous, self.cx.range)),
-                },
-                Part::Gate(_) => match (self.own(reader, child), self.occurrences[child].children.as_slice()) {
-                    (Some(firing), _) => firing,
-                    (None, []) => return Ok(None),
-                    (None, [only]) => *only,
-                    (None, _) => return Err(self.failure(FailureKind::Ambiguous, self.cx.range)),
-                },
-            };
-        }
-        Ok(Some(occurrence))
+        find(&self.occurrences, reader, &reach).map_err(|Ambiguous| self.failure(FailureKind::Ambiguous, self.cx.range))
     }
 
     // a value fed to a field by an edge of the data flow graph
@@ -2387,23 +3031,14 @@ impl<'a> Runner<'a> {
         }
         // the first round of a loop takes what leads into it, a later one what the round before sent back
         let carried = back.and_then(|(edge, value)| {
-            let round = self.loop_head(site, step.element)?;
-            let Occurred::Round { index, .. } = self.occurrences[round].what else {
-                return None;
-            };
-            let previous = index.checked_sub(1)?;
-            let rounds = self.occurrences[round].parent?;
-            Some((edge, value, self.occurrences[rounds].children[previous]))
+            let reach = self.plan.carried(&step.address, self.model.edges[edge.0].source)?;
+            let later = reach.how != Resolved::Previous || !before(&self.occurrences, site, &reach.from).is_empty();
+            later.then_some((value, reach))
         });
         let value = match (carried, forward) {
-            (Some((edge, value, previous)), _) => {
-                let source = self.model.edges[edge.0].source;
-                let found = match self.nearest(site, source) {
-                    Some(target) => {
-                        self.descend(previous, self.occurrences[previous].address.indexes().len(), target, previous)?
-                    }
-                    None => Some(0),
-                };
+            (Some((value, reach)), _) => {
+                let found =
+                    find(&self.occurrences, site, &reach).map_err(|Ambiguous| self.failure(FailureKind::Ambiguous, at))?;
                 match found {
                     Some(source) => self.force(source, value)?,
                     None => Datum::Null,
@@ -2428,21 +3063,6 @@ impl<'a> Runner<'a> {
             });
         }
         Ok(value)
-    }
-
-    // the round of the loop an element is the head of, as seen from an occurrence inside it
-    fn loop_head(&self, from: usize, head: ElementId) -> Option<usize> {
-        let mut at = Some(from);
-        while let Some(index) = at {
-            if let (Occurred::Round { .. }, Held::Repeat(repeat)) = (&self.occurrences[index].what, self.held[index])
-                && matches!(repeat.rounds, Rounds::Loop(_))
-                && repeat.by == head
-            {
-                return Some(index);
-            }
-            at = self.occurrences[index].parent;
-        }
-        None
     }
 
     // the round of a split that takes its branches several times, nearest around an occurrence
@@ -2578,6 +3198,34 @@ impl<'a> Runner<'a> {
         }
     }
 
+    // where an expression that is the whole history of a named step resolves, when the language supplies the key
+    fn rounds_of_history(&self, value: &Value) -> Option<Reach> {
+        let Value::Context {
+            owner: owner @ ElementId::Node(_),
+            path,
+        } = value
+        else {
+            return None;
+        };
+        let [key, name] = path.as_slice() else { return None };
+        let site = self.cx.site;
+        let position = Position {
+            run: self.run,
+            address: self.occurrences[site].address.clone(),
+            rounds: self.rounds(site),
+            binding: self.cx.binding,
+            draw: 0,
+        };
+        if key != "history"
+            || self.environment.context(&position, *owner, key).is_some()
+            || !matches!(self.supplied(*owner, key), Ok(None))
+        {
+            return None;
+        }
+        let element = self.model.names.get(name)?;
+        self.plan.history(&self.occurrences[site].address, *element)
+    }
+
     // The records of a named step in the rounds before the reader's, of the innermost
     // repeat or gate they share. A round the step did not occur in gives null.
     fn history(&mut self, site: usize, name: &str) -> Computed {
@@ -2585,31 +3233,13 @@ impl<'a> Runner<'a> {
         let Some(element) = self.model.names.get(name).copied() else {
             return Err(self.failure(FailureKind::Unsupplied, at));
         };
-        let Some(target) = self.nearest(site, element).cloned() else {
+        let Some(reach) = self.plan.history(&self.occurrences[site].address, element) else {
             return Err(self.failure(FailureKind::Unsupplied, at));
         };
-        // the innermost round or firing around the reader whose repeat or gate also holds the step
-        let mut own = None;
-        let mut cursor = Some(site);
-        while let Some(index) = cursor {
-            let around = matches!(self.occurrences[index].what, Occurred::Round { .. } | Occurred::Firing { .. });
-            let address = &self.occurrences[index].address;
-            if around && target.within(address) && target != *address {
-                own = Some(index);
-                break;
-            }
-            cursor = self.occurrences[index].parent;
-        }
-        let (Some(own), Some(rounds)) = (own, own.and_then(|own| self.occurrences[own].parent)) else {
-            return Err(self.failure(FailureKind::Unsupplied, at));
-        };
-        let depth = self.occurrences[own].address.indexes().len();
-        let earlier: Vec<usize> = (self.occurrences[rounds].children.iter().copied())
-            .take_while(|round| *round != own)
-            .collect();
+        let earlier = earlier(&self.occurrences, site, &reach).map_err(|Ambiguous| self.failure(FailureKind::Ambiguous, at))?;
         let mut records = Vec::new();
-        for round in earlier {
-            let Some(step) = self.descend(round, depth, &target, round)? else {
+        for step in earlier {
+            let Some(step) = step else {
                 records.push(Datum::Null);
                 continue;
             };
@@ -2673,7 +3303,7 @@ impl<'a> Runner<'a> {
                 end,
                 range,
             } => {
-                let Datum::Array(items) = self.eval(target)? else {
+                let Datum::Array(items) = self.eval(target).and_then(|value| self.opened(value, *range))? else {
                     return Err(self.failure(FailureKind::Shape, *range));
                 };
                 let len = items.len();
@@ -2697,15 +3327,26 @@ impl<'a> Runner<'a> {
         })
     }
 
+    // a value an expression is about to look inside: a provider's own value is asked what it holds
+    fn opened(&mut self, value: Datum, range: SrcRange) -> Computed {
+        match value {
+            Datum::Foreign(foreign) => (self.environment.open(&foreign)).map_err(|detail| self.refused(detail, range)),
+            value => Ok(value),
+        }
+    }
+
     fn array(&mut self, array: &Array) -> Computed<Vec<Datum>> {
         let mut items = Vec::with_capacity(array.elem.len());
         for elem in &array.elem {
             match elem {
                 ArrayElem::Item(value) => items.push(self.eval(value)?),
-                ArrayElem::Spread(value) => match self.eval(value)? {
-                    Datum::Array(more) => items.extend(more),
-                    _ => return Err(self.failure(FailureKind::Shape, self.cx.range)),
-                },
+                ArrayElem::Spread(value) => {
+                    let at = written(value).unwrap_or(self.cx.range);
+                    match self.eval(value).and_then(|value| self.opened(value, at))? {
+                        Datum::Array(more) => items.extend(more),
+                        _ => return Err(self.failure(FailureKind::Shape, at)),
+                    }
+                }
             }
         }
         Ok(items)
@@ -2784,7 +3425,8 @@ impl<'a> Runner<'a> {
                 _ => Err(self.failure(FailureKind::Shape, range)),
             };
         }
-        match (self.eval(target)?, self.eval(index)?) {
+        let target = self.eval(target).and_then(|value| self.opened(value, range))?;
+        match (target, self.eval(index)?) {
             (Datum::Array(mut items), Datum::Int(position)) => usize::try_from(position)
                 .ok()
                 .filter(|position| *position < items.len())
@@ -3115,6 +3757,15 @@ impl<'a> Runner<'a> {
             Func::EndsWith { text, suffix } => {
                 let (text, suffix) = (self.text(text)?, self.text(suffix)?);
                 Datum::Bool(text.ends_with(&suffix))
+            }
+            // the length of a history is the number of earlier rounds, with no need for their records
+            Func::Len { target } if self.rounds_of_history(target).is_some() => {
+                let reach = self
+                    .rounds_of_history(target)
+                    .unwrap_or_else(|| unreachable!("checked above"));
+                let earlier = earlier(&self.occurrences, self.cx.site, &reach)
+                    .map_err(|Ambiguous| self.failure(FailureKind::Ambiguous, range))?;
+                Datum::Int(earlier.len() as i64)
             }
             Func::Len { target } => match self.eval(target)? {
                 Datum::Str(text) => Datum::Int(text.chars().count() as i64),

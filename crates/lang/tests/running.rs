@@ -1,6 +1,8 @@
 use bts_lang::semantics::{Source, compile_module_with_provider};
 use bts_lang::spec::{FuncDesc, Id};
-use bts_lang::walking::{Answer, Datum, Draw, Environment, FailureKind, Occurred, Outcome, Position, run, unfold};
+use bts_lang::walking::{
+    Answer, Datum, Draw, Environment, FailureKind, Foreign, Occurred, Outcome, Position, Resolved, resolve, run, unfold,
+};
 use bts_lang::{ElementId, FieldType, FunctionDesc, KindDef, Model, ParamDesc, ProviderSchema, Value, ext, kinds, traits};
 use std::sync::LazyLock;
 
@@ -644,4 +646,205 @@ fn expressions_follow_the_rules_of_the_language() {
     assert_eq!(value("sample(root.input.list, 2)"), Ok(Datum::Array(vec![int(1), int(2)])));
     assert_eq!(value("sample(root.input.list, 4)"), Err(FailureKind::InvalidSample));
     assert_eq!(value(r#"weighted(["a", 0], ["b", 2])"#), Ok(text("b")));
+}
+
+// how each read of one named value resolves, by the name of the step that reads
+fn resolved(text: &str, read: &str, field: &str) -> Vec<(String, Resolved, bool)> {
+    let model = compile(text);
+    let plan = unfold(&model, model.names["root"]).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let steps = plan.steps();
+    let mut found: Vec<_> = (resolve(&model, &plan).into_iter())
+        .filter(|resolved| {
+            let binding = &model.bindings[resolved.binding.0];
+            binding.owner == model.names[read] && binding.path.first().is_some_and(|first| first == field)
+        })
+        .filter_map(|resolved| {
+            let reader = steps.iter().find(|step| step.address == resolved.reader)?;
+            let ElementId::Node(node) = reader.element else { return None };
+            Some((
+                model.nodes[node.0].name.clone().unwrap_or_default(),
+                resolved.reach.how,
+                resolved.reach.optional,
+            ))
+        })
+        .collect();
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    found.dedup();
+    found
+}
+
+#[test]
+fn the_plan_says_where_every_read_resolves_before_anything_runs() {
+    let how = |text: &str, read: &str, field: &str| -> Vec<(String, Resolved, bool)> { resolved(text, read, field) };
+    let named = |found: &[(String, Resolved, bool)], name: &str| -> (Resolved, bool) {
+        let (_, how, optional) = found
+            .iter()
+            .find(|(reader, ..)| reader == name)
+            .unwrap_or_else(|| panic!("{name}"));
+        (*how, *optional)
+    };
+
+    // the reader, a step it sits inside, a step before it and a step on a branch
+    let found = how(
+        r#"
+(root:task) {input: 1};
+(root)-|:next|->(a:task) {input: 2, output: self.input + root.input};
+(a)-|:calls|->(b:task) {output: a.input};
+(a)-|:next {when: a.input > 1}|->(c:task) {output: 3};
+(c)-|:next|->(d:task) {output: a.input};
+(a)-|:next|->(e:task) {output: c.output};
+"#,
+        "a",
+        "input",
+    );
+    assert_eq!(named(&found, "a"), (Resolved::Same, false));
+    assert_eq!(named(&found, "b"), (Resolved::Same, false));
+    assert_eq!(named(&found, "d"), (Resolved::Round, false));
+
+    // a step behind a condition may not be there
+    let found = how(
+        r#"
+(root:task);
+(root)-|:next|->(a:task) {input: 2};
+(a)-|:next {when: a.input > 1}|->(c:task) {output: 3};
+(a)-|:next|->(e:task) {output: c.output};
+"#,
+        "c",
+        "output",
+    );
+    assert_eq!(named(&found, "e"), (Resolved::Round, true));
+
+    // the other branch of a split that takes one is never there
+    let found = how(
+        r#"
+(root:task);
+(root)-|:next|->(a:task) {input: 2};
+(a) =|:exclusive|=>[
+    -|:next {when: a.input > 1}|->(c:task) {output: 3},
+    -|:next {when: a.input <= 1}|->(d:task) {output: c.output},
+];
+"#,
+        "c",
+        "output",
+    );
+    assert_eq!(named(&found, "d"), (Resolved::Nothing, true));
+
+    // a round reads its own round, and a step after the rounds cannot say which it means
+    let found = how(
+        r#"
+(root:task);
+(root)-|:next|->(a:task);
+(a) =|:repeat {count: 3}|=>[
+    -|:next|->(turn:task) {output: context.index},
+];
+(turn)-|:next|->(same:task) {output: turn.output};
+(a)-|:next|->(after:task) {output: turn.output};
+"#,
+        "turn",
+        "output",
+    );
+    assert_eq!(named(&found, "same"), (Resolved::Round, false));
+    assert_eq!(named(&found, "after"), (Resolved::Ambiguous, true));
+
+    // a loop: its own round inside, the round before for a carried value, the last round after
+    let found = how(LOOP, "lookup", "output");
+    assert_eq!(named(&found, "check"), (Resolved::Round, false));
+    assert_eq!(named(&found, "after"), (Resolved::Last, false));
+    assert!(
+        found
+            .iter()
+            .any(|(reader, how, _)| reader == "lookup" && *how == Resolved::History)
+    );
+    // the value the loop-back edge carries is read in the round before, where the loop's head is
+    let model = compile(LOOP);
+    let plan = unfold(&model, model.names["root"]).unwrap();
+    let lookup = (plan.steps().into_iter())
+        .find(|step| step.element == model.names["lookup"])
+        .unwrap();
+    let carried: Vec<_> = (resolve(&model, &plan).into_iter())
+        .filter(|read| read.reach.how == Resolved::Previous)
+        .collect();
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].reader, lookup.address);
+    assert_eq!(model.bindings[carried[0].binding.0].path, ["value"]);
+
+    // the same run fails where the pass said it would
+    let ambiguous = failed(
+        r#"
+(root:task);
+(root)-|:next|->(a:task);
+(a) =|:repeat {count: 3}|=>[
+    -|:next|->(turn:task) {output: context.index},
+];
+(a)-|:next|->(after:task) {output: turn.output};
+"#,
+    );
+    assert_eq!(ambiguous, [FailureKind::Ambiguous]);
+}
+
+// an environment with a value of its own, and one field it supplies in place of what is written
+struct Supplying {
+    instead: bts_lang::BindingId,
+}
+
+impl Environment for Supplying {
+    fn draw(&self, at: &Position, draw: Draw<'_>) -> Result<Datum, String> {
+        Ok(first(at, draw))
+    }
+
+    fn call(&self, _: &Position, _: &str, args: &[Datum]) -> Result<Datum, String> {
+        // the provider's value holds twice the argument, which only the provider can say
+        match args {
+            [Datum::Int(value)] => Ok(Datum::Foreign(Foreign::new(*value))),
+            _ => Err("double takes one integer".to_owned()),
+        }
+    }
+
+    fn instead(&self, run: usize, binding: bts_lang::BindingId) -> Option<Answer> {
+        (binding == self.instead).then(|| Answer::Is(Datum::Int(100 + run as i64)))
+    }
+
+    fn open(&self, value: &Foreign) -> Result<Datum, String> {
+        let held = value.get::<i64>().ok_or("not one of mine")?;
+        Ok(Datum::Array(vec![Datum::Int(*held), Datum::Int(held * 2)]))
+    }
+}
+
+#[test]
+fn the_environment_supplies_a_field_in_place_of_what_is_written_and_opens_its_own_values() {
+    let model = compile(
+        r#"
+(root:task);
+(root)-|:next|->(a:task) {input: 1, output: self.input + 1};
+(a)-|:next|->(b:task) {input: double(7), output: self.input[1], all: [0, ...self.input], part: self.input[0:1]};
+(b)-|:next|->(c:task) {input: b.input, output: self.input + 1};
+"#,
+    );
+    let plan = unfold(&model, model.names["root"]).unwrap();
+    let ElementId::Node(a) = model.names["a"] else { panic!() };
+    let instead = (model.nodes[a.0].fields.iter().copied())
+        .find(|id| model.bindings[id.0].path == ["input"])
+        .unwrap();
+    let outcome = run(&model, &plan, &Supplying { instead }, 3);
+    // the supplied value stands for the written one wherever it is read
+    assert_eq!(pairs(&yields(&model, &outcome, "input"))[0], ("a", int(103)));
+    assert_eq!(pairs(&yields(&model, &outcome, "output"))[0], ("a", int(104)));
+    // the provider's value is carried whole, and opened when an expression looks inside
+    let inputs = yields(&model, &outcome, "input");
+    let Datum::Foreign(carried) = &inputs[1].1 else {
+        panic!("{:?}", inputs[1])
+    };
+    assert_eq!(carried.get::<i64>(), Some(&7));
+    assert_eq!(inputs[2].1, inputs[1].1);
+    assert_eq!(pairs(&yields(&model, &outcome, "output"))[1], ("b", int(14)));
+    assert_eq!(
+        yields(&model, &outcome, "all")[1].1,
+        Datum::Array(vec![int(0), int(7), int(14)])
+    );
+    assert_eq!(yields(&model, &outcome, "part")[1].1, Datum::Array(vec![int(7)]));
+    // anything else done to it is the wrong shape
+    assert_eq!(
+        outcome.failures.iter().map(|failure| failure.kind).collect::<Vec<_>>(),
+        [FailureKind::Shape]
+    );
 }

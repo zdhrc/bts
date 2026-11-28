@@ -1511,6 +1511,100 @@ pub enum Func {
     },
 }
 
+impl Value {
+    /// The expressions written directly inside this one, in the order written.
+    ///
+    /// A read of a binding has none: what the binding holds is another expression.
+    pub fn operands(&self) -> Vec<&Value> {
+        match self {
+            Value::Input { .. }
+            | Value::FieldRef(_)
+            | Value::Str(_)
+            | Value::Num(_)
+            | Value::Bool(_)
+            | Value::Null
+            | Value::Context { .. }
+            | Value::BindingRef(..)
+            | Value::GraphRef { .. } => Vec::new(),
+            Value::Template(template) => (template.parts.iter())
+                .filter_map(|part| match part {
+                    Part::Dynamic(value) => Some(value),
+                    _ => None,
+                })
+                .collect(),
+            Value::Array(array) => (array.elem.iter())
+                .map(|(ArrayElem::Item(value) | ArrayElem::Spread(value))| value)
+                .collect(),
+            Value::Object(object) => object.elem.iter().map(|field| &field.value).collect(),
+            Value::Unary { operand, .. } => vec![operand],
+            Value::Binary { lhs, rhs, .. } => vec![lhs, rhs],
+            Value::Cond { cond, then, otherwise } => vec![cond, then, otherwise],
+            Value::Index { target, index, .. } => vec![target, index],
+            Value::Slice { target, start, end, .. } => {
+                let mut operands: Vec<&Value> = vec![target];
+                operands.extend(start.iter().chain(end).map(|bound| &**bound));
+                operands
+            }
+            Value::Func { func, .. } => match func {
+                Func::Call { args, .. } | Func::Format { args, .. } => args.iter().collect(),
+                Func::Choice(values) | Func::Min(values) | Func::Max(values) => values.iter().collect(),
+                Func::Weighted(options) => options.iter().map(|option| &option.value).collect(),
+                Func::Range(_)
+                | Func::Normal { .. }
+                | Func::Lognormal { .. }
+                | Func::Exponential { .. }
+                | Func::Pareto { .. }
+                | Func::Beta { .. }
+                | Func::Poisson { .. }
+                | Func::Chance { .. }
+                | Func::Uuid
+                | Func::Hex { .. }
+                | Func::Alphanum { .. } => Vec::new(),
+                Func::Upper { text } | Func::Lower { text } | Func::Trim { text } => vec![text],
+                Func::Len { target: value }
+                | Func::Round { value }
+                | Func::Floor { value }
+                | Func::Ceil { value }
+                | Func::Abs { value } => vec![value],
+                Func::Replace { text, from, to } => vec![text, from, to],
+                Func::Clamp { value, min, max } => vec![value, min, max],
+                Func::Split {
+                    text: first,
+                    separator: second,
+                }
+                | Func::Join {
+                    array: first,
+                    separator: second,
+                }
+                | Func::Compose {
+                    array: first,
+                    separator: second,
+                }
+                | Func::Render {
+                    template: first,
+                    values: second,
+                }
+                | Func::Sample {
+                    array: first,
+                    count: second,
+                }
+                | Func::Contains {
+                    target: first,
+                    needle: second,
+                }
+                | Func::StartsWith {
+                    text: first,
+                    prefix: second,
+                }
+                | Func::EndsWith {
+                    text: first,
+                    suffix: second,
+                } => vec![first, second],
+            },
+        }
+    }
+}
+
 impl From<&str> for Value {
     fn from(value: &str) -> Self {
         Self::Str(value.to_owned())
@@ -1740,129 +1834,21 @@ impl<'a> ProviderSchema<'a> {
 impl Model {
     /// Returns every call to a provider function, in binding order.
     pub fn calls(&self) -> Vec<CallSite<'_>> {
-        fn each<'m>(values: &'m [Value], owner: ElementId, found: &mut Vec<CallSite<'m>>) {
-            values.iter().for_each(|value| walk(value, owner, found));
-        }
         fn walk<'m>(value: &'m Value, owner: ElementId, found: &mut Vec<CallSite<'m>>) {
-            match value {
-                Value::Input { .. }
-                | Value::FieldRef(_)
-                | Value::Str(_)
-                | Value::Num(_)
-                | Value::Bool(_)
-                | Value::Null
-                | Value::Context { .. }
-                | Value::BindingRef(..)
-                | Value::GraphRef { .. } => {}
-                Value::Template(template) => {
-                    for part in &template.parts {
-                        if let Part::Dynamic(value) = part {
-                            walk(value, owner, found);
-                        }
-                    }
-                }
-                Value::Array(array) => {
-                    for ArrayElem::Item(value) | ArrayElem::Spread(value) in &array.elem {
-                        walk(value, owner, found);
-                    }
-                }
-                Value::Object(object) => object.elem.iter().for_each(|field| walk(&field.value, owner, found)),
-                Value::Unary { operand, .. } => walk(operand, owner, found),
-                Value::Binary { lhs, rhs, .. } => {
-                    walk(lhs, owner, found);
-                    walk(rhs, owner, found);
-                }
-                Value::Cond { cond, then, otherwise } => {
-                    walk(cond, owner, found);
-                    walk(then, owner, found);
-                    walk(otherwise, owner, found);
-                }
-                Value::Index { target, index, .. } => {
-                    walk(target, owner, found);
-                    walk(index, owner, found);
-                }
-                Value::Slice { target, start, end, .. } => {
-                    walk(target, owner, found);
-                    for bound in start.iter().chain(end) {
-                        walk(bound, owner, found);
-                    }
-                }
-                Value::Func { func, range } => match func {
-                    Func::Call { function, args, .. } => {
-                        found.push(CallSite {
-                            owner,
-                            function,
-                            args,
-                            range: *range,
-                        });
-                        each(args, owner, found);
-                    }
-                    Func::Choice(values) | Func::Min(values) | Func::Max(values) => each(values, owner, found),
-                    Func::Format { args, .. } => each(args, owner, found),
-                    Func::Weighted(options) => options.iter().for_each(|option| walk(&option.value, owner, found)),
-                    Func::Range(_)
-                    | Func::Normal { .. }
-                    | Func::Lognormal { .. }
-                    | Func::Exponential { .. }
-                    | Func::Pareto { .. }
-                    | Func::Beta { .. }
-                    | Func::Poisson { .. }
-                    | Func::Chance { .. }
-                    | Func::Uuid
-                    | Func::Hex { .. }
-                    | Func::Alphanum { .. } => {}
-                    Func::Upper { text } | Func::Lower { text } | Func::Trim { text } => walk(text, owner, found),
-                    Func::Len { target: value }
-                    | Func::Round { value }
-                    | Func::Floor { value }
-                    | Func::Ceil { value }
-                    | Func::Abs { value } => walk(value, owner, found),
-                    Func::Replace { text, from, to } => {
-                        walk(text, owner, found);
-                        walk(from, owner, found);
-                        walk(to, owner, found);
-                    }
-                    Func::Clamp { value, min, max } => {
-                        walk(value, owner, found);
-                        walk(min, owner, found);
-                        walk(max, owner, found);
-                    }
-                    Func::Split {
-                        text: first,
-                        separator: second,
-                    }
-                    | Func::Join {
-                        array: first,
-                        separator: second,
-                    }
-                    | Func::Compose {
-                        array: first,
-                        separator: second,
-                    }
-                    | Func::Render {
-                        template: first,
-                        values: second,
-                    }
-                    | Func::Sample {
-                        array: first,
-                        count: second,
-                    }
-                    | Func::Contains {
-                        target: first,
-                        needle: second,
-                    }
-                    | Func::StartsWith {
-                        text: first,
-                        prefix: second,
-                    }
-                    | Func::EndsWith {
-                        text: first,
-                        suffix: second,
-                    } => {
-                        walk(first, owner, found);
-                        walk(second, owner, found);
-                    }
-                },
+            if let Value::Func {
+                func: Func::Call { function, args, .. },
+                range,
+            } = value
+            {
+                found.push(CallSite {
+                    owner,
+                    function,
+                    args,
+                    range: *range,
+                });
+            }
+            for operand in value.operands() {
+                walk(operand, owner, found);
             }
         }
         let mut found = Vec::new();
