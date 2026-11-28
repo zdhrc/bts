@@ -1,0 +1,647 @@
+use bts_lang::semantics::{Source, compile_module_with_provider};
+use bts_lang::spec::{FuncDesc, Id};
+use bts_lang::walking::{Answer, Datum, Draw, Environment, FailureKind, Occurred, Outcome, Position, run, unfold};
+use bts_lang::{ElementId, FieldType, FunctionDesc, KindDef, Model, ParamDesc, ProviderSchema, Value, ext, kinds, traits};
+use std::sync::LazyLock;
+
+#[derive(Debug)]
+struct Calls;
+impl traits::Element for Calls {}
+impl traits::Connector for Calls {}
+impl traits::Call for Calls {}
+
+fn calls() -> KindDef {
+    static CALLS: LazyLock<KindDef> = LazyLock::new(|| ext::edge("calls").extends(kinds::Control).call(Calls).build().into());
+    CALLS.clone()
+}
+
+// a function the environment runs
+const FUNCTIONS: &[FunctionDesc] = &[FunctionDesc {
+    doc: FuncDesc {
+        tags: &[],
+        id: Id::new("func.provided"),
+        name: "double",
+        syntax: "double(value)",
+        summary: "Twice an integer.",
+        examples: &[],
+        rules: &[],
+    },
+    params: &[ParamDesc {
+        name: "value",
+        accepts: &[FieldType::Number, FieldType::String],
+        nullable: false,
+        optional: false,
+        constant: false,
+        bounds: None,
+    }],
+    returns: FieldType::Number,
+    shape: None,
+}];
+
+// a step with an input and an output, as a provider would define one
+const PROVIDER: ProviderSchema<'static> = ProviderSchema {
+    id: "test",
+    name: "Test",
+    definitions: &[Source {
+        name: "test.bt",
+        text: r#"
++(calls:edge {direction: "directed"})-|:extends|->(next);
++(task:node {open: true}) {
+    input: {type: "any", role: "input"},
+    output: {type: "any", role: "output"},
+}
+    -|:requires {run: {type: "number"}, twice: {type: "number"}, missing: {type: "any"}}|->(context);
++(labelled:node {open: true})-|:provides {label: {type: "string", value: "from the definition"}}|->(context);
+"#,
+    }],
+    nodes: &[],
+    edges: &[],
+    forks: &[],
+    junctions: &[],
+    context: &[],
+    functions: FUNCTIONS,
+    kinds: &[calls],
+};
+
+// the element a supplied expression reads its context on, which no key here depends on
+fn model_root() -> ElementId {
+    ElementId::Node(bts_lang::NodeId(0))
+}
+
+// An environment whose draws are a plain function of what is asked and where.
+struct Fixed<F>(F);
+
+impl<F: Fn(&Position, Draw<'_>) -> Datum> Environment for Fixed<F> {
+    fn draw(&self, at: &Position, draw: Draw<'_>) -> Result<Datum, String> {
+        Ok((self.0)(at, draw))
+    }
+
+    fn call(&self, _: &Position, function: &str, args: &[Datum]) -> Result<Datum, String> {
+        match function {
+            "double" => match args {
+                [Datum::Int(value)] => Ok(Datum::Int(value * 2)),
+                _ => Err("double takes one integer".to_owned()),
+            },
+            _ => Err(format!("function `{function}` has no implementation")),
+        }
+    }
+
+    fn context(&self, at: &Position, _: ElementId, key: &str) -> Option<Answer> {
+        match key {
+            "run" => Some(Answer::Is(Datum::Int(at.run as i64))),
+            // an expression, computed where the key is read
+            "twice" => Some(Answer::Reads(Value::Binary {
+                op: bts_lang::BinOp::Mul,
+                lhs: Box::new(Value::Context {
+                    owner: model_root(),
+                    path: vec!["run".to_owned()],
+                }),
+                rhs: Box::new(Value::from(2)),
+                range: bts_lang::SrcRange::new(0, 0),
+            })),
+            _ => None,
+        }
+    }
+}
+
+// the first alternative, the first weight above zero, the low bound
+fn first(_: &Position, draw: Draw<'_>) -> Datum {
+    match draw {
+        Draw::Choice(_) => Datum::Int(0),
+        Draw::Weighted(weights) => Datum::Int(weights.iter().position(|weight| *weight > 0.0).unwrap() as i64),
+        Draw::Range(bts_lang::Range::Int { min, .. }) => Datum::Int(min),
+        Draw::Range(bts_lang::Range::Float { min, .. }) => Datum::Float(min),
+        Draw::Chance { probability } => Datum::Bool(probability >= 0.5),
+        Draw::Sample { count, .. } => Datum::Array((0..count as i64).map(Datum::Int).collect()),
+        Draw::Uuid => Datum::Str("00000000-0000-4000-8000-000000000000".to_owned()),
+        _ => Datum::Float(0.0),
+    }
+}
+
+fn compile(text: &str) -> Model {
+    compile_module_with_provider(Source { name: "run.bt", text }, &PROVIDER, false)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"))
+}
+
+fn ran_with(text: &str, environment: &dyn Environment, index: usize) -> (Model, Outcome) {
+    let model = compile(text);
+    let plan = unfold(&model, model.names["root"]).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let outcome = run(&model, &plan, environment, index);
+    (model, outcome)
+}
+
+fn ran(text: &str) -> (Model, Outcome) {
+    ran_with(text, &Fixed(first), 0)
+}
+
+// each step that occurred, by name, with the value of one of its fields
+fn yields(model: &Model, outcome: &Outcome, field: &str) -> Vec<(String, Datum)> {
+    (outcome.steps())
+        .map(|(index, occurrence)| {
+            let Occurred::Step {
+                element: ElementId::Node(node),
+                ..
+            } = occurrence.what
+            else {
+                panic!()
+            };
+            let name = model.nodes[node.0].name.clone().unwrap_or_default();
+            (name, outcome.yielded(index, field).cloned().unwrap_or(Datum::Null))
+        })
+        .collect()
+}
+
+fn names(model: &Model, outcome: &Outcome) -> Vec<String> {
+    (yields(model, outcome, "").into_iter()).map(|(name, _)| name).collect()
+}
+
+fn outputs(text: &str) -> Vec<(String, Datum)> {
+    let (model, outcome) = ran(text);
+    assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+    yields(&model, &outcome, "output")
+}
+
+fn failed(text: &str) -> Vec<FailureKind> {
+    let (_, outcome) = ran(text);
+    outcome.failures.iter().map(|failure| failure.kind).collect()
+}
+
+fn int(value: i64) -> Datum {
+    Datum::Int(value)
+}
+
+fn text(value: &str) -> Datum {
+    Datum::Str(value.to_owned())
+}
+
+fn pairs(found: &[(String, Datum)]) -> Vec<(&str, Datum)> {
+    found.iter().map(|(name, value)| (name.as_str(), value.clone())).collect()
+}
+
+#[test]
+fn a_step_yields_its_fields_and_reads_the_steps_around_it() {
+    let (model, outcome) = ran(r#"
+(root:task) {input: {n: 2}};
+(root)-|:next|->(entry:task) {input: root.input.n, output: last.output};
+(entry)-|:calls|->(first:task) {output: entry.input + 1, n: 3, note: "${self.n} of ${len([1, 2, ...[3]])}"};
+(first)-|:next|->(last:task) {output: first.output * 10};
+"#);
+    assert_eq!(outcome.failures, []);
+    // a field reads the root, the step it sits inside, itself, and a step that comes later
+    assert_eq!(
+        pairs(&yields(&model, &outcome, "output")),
+        [("entry", int(30)), ("first", int(3)), ("last", int(30))]
+    );
+    assert_eq!(yields(&model, &outcome, "note")[1].1, text("3 of 3"));
+    // each occurrence knows the step it sits inside
+    let steps: Vec<_> = outcome.steps().map(|(index, _)| index).collect();
+    assert_eq!(outcome.holder(steps[0]), None);
+    assert_eq!(outcome.holder(steps[1]), Some(steps[0]));
+    assert_eq!(outcome.holder(steps[2]), Some(steps[0]));
+    // the root is entered and is not a step
+    assert!(matches!(outcome.occurrences[0].what, Occurred::Scope { .. }));
+}
+
+#[test]
+fn a_data_edge_feeds_the_field_that_takes_it() {
+    let source = |value: &str| {
+        format!(
+            r#"
++(fed:node) {{given: {{type: "number"}}, output: {{type: "any", role: "output"}}}};
+(root:task);
+(root)-|:next|->(a:task) {{output: {value}}};
+(a)-|:next, :feeds {{value: source.output, into: target.given}}|->(b:fed) {{given: <-, output: self.given + 1}};
+"#
+        )
+    };
+    assert_eq!(pairs(&outputs(&source("4"))), [("a", int(4)), ("b", int(5))]);
+    // a field of another type refuses the value, and the step still occurred
+    let (model, outcome) = ran(&source("\"four\""));
+    assert_eq!(names(&model, &outcome), ["a", "b"]);
+    assert_eq!(outcome.failures.len(), 1);
+    assert_eq!(outcome.failures[0].kind, FailureKind::TypeMismatch);
+    assert_eq!(outcome.failures[0].to_string(), "upstream field requires number");
+}
+
+#[test]
+fn a_choice_takes_the_branches_its_routing_describes() {
+    let source = |kind: &str, n: i64| {
+        format!(
+            r#"
+(root:task);
+(root)-|:next|->(a:task) {{output: {n}}};
+(a) =|:{kind}|=>[
+    -|:next {{when: a.output > 0}}|->(b:task),
+    -|:next {{when: a.output > 1}}|->(c:task) {{output: 1}},
+];
+(a)-|:next {{when: a.output == 0}}|->(d:task);
+"#
+        )
+    };
+    let taken = |kind: &str, n: i64| names(&ran(&source(kind, n)).0, &ran(&source(kind, n)).1).join(" ");
+    assert_eq!(taken("conditional", 2), "a b c");
+    assert_eq!(taken("conditional", 1), "a b");
+    assert_eq!(taken("conditional", 0), "a d");
+    // a branch not taken reads as null
+    let (model, outcome) = ran(&source("conditional", 1).replace("(b:task)", "(b:task) {output: c.output == null}"));
+    assert_eq!(yields(&model, &outcome, "output")[1], ("b".to_owned(), Datum::Bool(true)));
+}
+
+#[test]
+fn a_weighted_split_takes_the_branch_its_environment_draws() {
+    let source = r#"
+(root:task) {on: false};
+(root)-|:next|->(a:task) {output: 5};
+(a) =|:weighted|=>[
+    -|:next {weight: 1, when: root.on}|->(b:task),
+    -|:next {weight: 0}|->(c:task),
+    -|:next {weight: 2}|->(d:task),
+    -|:next {weight: a.output}|->(e:task),
+];
+"#;
+    // the guard and the zero weight leave the last two to draw between
+    let weights = std::sync::Mutex::new(Vec::new());
+    let last = Fixed(|at: &Position, draw: Draw<'_>| match draw {
+        Draw::Weighted(found) => {
+            weights
+                .lock()
+                .unwrap()
+                .push((at.address.to_string(), at.binding, found.to_vec()));
+            Datum::Int(found.len() as i64 - 1)
+        }
+        other => first(at, other),
+    });
+    let (model, outcome) = ran_with(source, &last, 0);
+    assert_eq!(outcome.failures, []);
+    assert_eq!(names(&model, &outcome), ["a", "e"]);
+    // the draw is addressed by the choice, not by a value
+    assert_eq!(*weights.lock().unwrap(), [("1".to_owned(), None, vec![0.0, 0.0, 2.0, 5.0])]);
+    assert_eq!(names(&ran(source).0, &ran(source).1), ["a", "d"]);
+    // no weight above zero takes no branch
+    let none = source.replace("weight: 2", "weight: 0").replace("output: 5", "output: 0");
+    assert_eq!(names(&ran(&none).0, &ran(&none).1), ["a"]);
+    // a weight that is not a number from zero up is a failure, and the choice is not made
+    assert_eq!(
+        failed(&source.replace("output: 5", "output: range(0, 0) - 1")),
+        [FailureKind::InvalidWeight]
+    );
+}
+
+#[test]
+fn the_same_run_gives_the_same_result_and_a_draw_is_fixed_by_its_position() {
+    let source = r#"
+(root:task);
+(root)-|:next|->(a:task);
+(a) =|:repeat {count: 3}|=>[
+    -|:calls|->(b:task) {output: [choice("x", "y", "z"), range(1, 9), choice("p", "q")], again: self.output},
+];
+"#;
+    // a draw that is a function of the run, the round and its place among the draws of the field
+    let by_position = Fixed(|at: &Position, draw: Draw<'_>| match draw {
+        Draw::Choice(count) => Datum::Int(((at.run + at.rounds[0] + at.draw) % count) as i64),
+        Draw::Range(_) => Datum::Int((at.rounds[0] * 10 + at.draw) as i64),
+        other => first(at, other),
+    });
+    let (model, outcome) = ran_with(source, &by_position, 0);
+    let round = |x: &str, n: i64, p: &str| Datum::Array(vec![text(x), int(n), text(p)]);
+    assert_eq!(
+        yields(&model, &outcome, "output")[1..],
+        [
+            ("b".to_owned(), round("x", 1, "p")),
+            ("b".to_owned(), round("y", 11, "q")),
+            ("b".to_owned(), round("z", 21, "p")),
+        ]
+    );
+    // a value is computed once where it is, so a second read draws nothing new
+    assert_eq!(yields(&model, &outcome, "again"), yields(&model, &outcome, "output"));
+    assert_eq!(ran_with(source, &by_position, 0).1, outcome);
+    assert_ne!(ran_with(source, &by_position, 1).1, outcome);
+}
+
+#[test]
+fn a_repeat_goes_its_rounds_and_each_round_knows_where_it_is() {
+    assert_eq!(
+        pairs(&outputs(
+            r#"
+(root:task) {items: ["x", "y"]};
+(root)-|:next|->(a:task);
+(a) =|:each {items: root.items}|=>[
+    -|:calls|->(b:task) {output: "${context.item} ${context.index}"},
+];
+(b)-|:next|->(c:task) {output: b.output};
+"#
+        )),
+        [
+            ("a", Datum::Null),
+            ("b", text("x 0")),
+            ("c", text("x 0")),
+            ("b", text("y 1")),
+            ("c", text("y 1")),
+        ]
+    );
+    // no rounds, and a count that is not one
+    let counted = |count: &str| {
+        format!(
+            r#"
+(root:task);
+(root)-|:next|->(a:task) {{n: {count}}};
+(a) =|:repeat {{count: a.n}}|=>[-|:calls|->(b:task) {{output: context.count - context.index}}];
+"#
+        )
+    };
+    assert_eq!(names(&ran(&counted("0")).0, &ran(&counted("0")).1), ["a"]);
+    assert_eq!(pairs(&outputs(&counted("2")))[1..], [("b", int(2)), ("b", int(1))]);
+    // a count known only when it is drawn
+    assert_eq!(failed(&counted("range(0, 0) - 1")), [FailureKind::NegativeCount]);
+    assert_eq!(failed(&counted("range(0.0, 0.0) + 1.5")), [FailureKind::NonIntegerCount]);
+}
+
+#[test]
+fn a_step_outside_a_repeat_cannot_read_one_round_of_it() {
+    let (model, outcome) = ran(r#"
+(root:task);
+(root)-|:next|->(a:task);
+(a) =|:repeat {count: 2}|=>[-|:calls|->(b:task) {output: context.index}];
+(a)-|:next|->(c:task) {output: b.output};
+"#);
+    assert_eq!(names(&model, &outcome), ["a", "b", "b", "c"]);
+    assert_eq!(outcome.failures.len(), 1);
+    assert_eq!(outcome.failures[0].kind, FailureKind::Ambiguous);
+}
+
+const LOOP: &str = r#"
++(fed:node) {input: {type: "any", role: "input"}, output: {type: "any", role: "output"}};
+(root:task) {input: {attempt: 0}};
+(root)-|:next|->(entry:task);
+(entry)-|:calls, :feeds {value: root.input, into: target.input}|->(lookup:fed) {
+    input: <-,
+    output: {attempt: self.input.attempt, earlier: len(context.history.lookup)},
+};
+(lookup)-|:next|->(check:task) {output: {retry: lookup.output.attempt < 2, next: {attempt: lookup.output.attempt + 1}}};
+(check) =|:exclusive|=>[
+    ~|:next {when: source.output.retry, max_traversals: 3}, :feeds {when: source.output.retry, value: source.output.next, into: target.input}|~>(lookup),
+    -|:next {when: !source.output.retry}|->(finish:task) {output: lookup.output.attempt},
+];
+(entry)-|:next|->(after:task) {output: lookup.output.attempt, seen: check.output.retry};
+"#;
+
+#[test]
+fn a_loop_goes_round_while_its_edge_loops_back_and_carries_a_value() {
+    let (model, outcome) = ran(LOOP);
+    assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+    let attempt = |n: i64| Datum::Object(vec![("attempt".to_owned(), int(n)), ("earlier".to_owned(), int(n))]);
+    let found = yields(&model, &outcome, "output");
+    assert_eq!(
+        pairs(&found)
+            .iter()
+            .filter(|(name, _)| *name == "lookup")
+            .cloned()
+            .collect::<Vec<_>>(),
+        [("lookup", attempt(0)), ("lookup", attempt(1)), ("lookup", attempt(2))]
+    );
+    assert_eq!(
+        names(&model, &outcome).join(" "),
+        "entry lookup check lookup check lookup check finish after"
+    );
+    // a step after the loop reads the round the loop ended on
+    assert_eq!(found.last().unwrap(), &("after".to_owned(), int(2)));
+    assert_eq!(yields(&model, &outcome, "seen").last().unwrap().1, Datum::Bool(false));
+    // three rounds, each numbered
+    let rounds: Vec<_> = (outcome.occurrences.iter())
+        .filter_map(|occurrence| match occurrence.what {
+            Occurred::Round { index, count } => Some((index, count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rounds, [(0, 1), (1, 2), (2, 3)]);
+}
+
+#[test]
+fn a_loop_stops_at_its_limit_with_a_failure_that_does_not_abort() {
+    let (model, outcome) = ran(&LOOP.replace("max_traversals: 3", "max_traversals: 1"));
+    assert_eq!(outcome.failures.len(), 1);
+    assert_eq!(outcome.failures[0].kind, FailureKind::LoopLimit);
+    // the loop stopped after the round that went over, and what follows it still ran
+    assert_eq!(names(&model, &outcome).join(" "), "entry lookup check lookup check after");
+    assert_eq!(yields(&model, &outcome, "output").last().unwrap().1, int(1));
+}
+
+#[test]
+fn history_is_the_earlier_rounds_of_the_repeat_a_step_shares() {
+    let found = outputs(
+        r#"
+(root:task);
+(root)-|:next|->(a:task);
+(a) =|:repeat {count: 3}|=>[
+    -|:calls|->(turn:task) {input: context.index * 2, output: context.history.turn},
+];
+"#,
+    );
+    let record =
+        |input: i64, output: Datum| Datum::Object(vec![("input".to_owned(), int(input)), ("output".to_owned(), output)]);
+    let none = Datum::Array(vec![]);
+    let one = Datum::Array(vec![record(0, none.clone())]);
+    assert_eq!(found[1].1, none);
+    assert_eq!(found[2].1, one);
+    assert_eq!(found[3].1, Datum::Array(vec![record(0, none), record(2, one)]));
+}
+
+const JOIN: &str = r#"
+(root:task) {on: true};
+(root)-|:next|->(a:task);
+(a) =|:conditional|=>[
+    -|x:calls {when: root.on}|->(b:task) {output: 1},
+    -|y:calls|->(c:task) {output: 2},
+]
+    >|:accumulate {observe: "result"} |y|, |x||>>(d:task) {output: context.arrivals};
+(d)-|:next|->(e:task) {output: len(context.arrivals)};
+"#;
+
+fn arrival(edge: &str, value: Datum) -> Datum {
+    Datum::Object(vec![("edge".to_owned(), text(edge)), ("value".to_owned(), value)])
+}
+
+#[test]
+fn a_gate_goes_on_when_its_rule_says_and_hands_its_target_the_arrivals() {
+    let (model, outcome) = ran(JOIN);
+    assert_eq!(outcome.failures, []);
+    // every input arrived once, and the arrivals are in the order the join lists them
+    assert_eq!(
+        pairs(&yields(&model, &outcome, "output"))[3..],
+        [
+            ("d", Datum::Array(vec![arrival("y", int(2)), arrival("x", int(1))])),
+            ("e", int(2)),
+        ]
+    );
+    // an input that never arrives is a failure, and the target does not run
+    let (model, outcome) = ran(&JOIN.replace("on: true", "on: false"));
+    assert_eq!(names(&model, &outcome), ["a", "c"]);
+    assert_eq!(
+        outcome.failures.iter().map(|failure| failure.kind).collect::<Vec<_>>(),
+        [FailureKind::MissingArrival]
+    );
+    // the first arrival is enough for a join that takes the first
+    let first = JOIN.replace(":accumulate", ":first").replace("on: true", "on: false");
+    let (model, outcome) = ran(&first);
+    assert_eq!(outcome.failures, []);
+    assert_eq!(
+        pairs(&yields(&model, &outcome, "output"))[2..],
+        [("d", Datum::Array(vec![arrival("y", int(2))])), ("e", int(1))]
+    );
+    // a join that needs two of its inputs, with one
+    let quorum = JOIN.replace(":accumulate {", ":quorum {count: 2, ");
+    assert_eq!(names(&ran(&quorum).0, &ran(&quorum).1), ["a", "b", "c", "d", "e"]);
+    assert_eq!(failed(&quorum.replace("on: true", "on: false")), [FailureKind::QuorumUnmet]);
+}
+
+const ROUNDS: &str = r#"
+(root:task);
+(root)-|:next|->(a:task);
+(a) =|:repeat {count: 3}|=>[
+    -|x:calls|->(b:task) {output: context.index + 1},
+    -|y:calls|->(c:task) {output: context.index + 10},
+]
+    >|:JOIN |x|, |y||>>(d:task) {output: context.arrivals, sum: SUM};
+"#;
+
+fn rounds(join: &str, sum: &str) -> (Model, Outcome) {
+    ran(&ROUNDS.replace("JOIN", join).replace("SUM", sum))
+}
+
+#[test]
+fn a_gate_after_a_repeat_gathers_the_arrivals_of_every_round() {
+    // each arrival goes on by itself, in the order they happened
+    let (model, outcome) = rounds(r#"merge {observe: "result"}"#, "null");
+    assert_eq!(outcome.failures, []);
+    let merged: Vec<_> = (yields(&model, &outcome, "output").into_iter())
+        .filter(|(name, _)| name == "d")
+        .map(|(_, arrivals)| arrivals)
+        .collect();
+    assert_eq!(merged.len(), 6);
+    assert_eq!(merged[0], Datum::Array(vec![arrival("x", int(1))]));
+    assert_eq!(merged[1], Datum::Array(vec![arrival("y", int(10))]));
+    assert_eq!(merged[5], Datum::Array(vec![arrival("y", int(12))]));
+
+    // one of each input, as often as there is one of each
+    let (model, outcome) = rounds(r#"accumulate {observe: "result"}"#, "null");
+    let paired: Vec<_> = (yields(&model, &outcome, "output").into_iter())
+        .filter(|(name, _)| name == "d")
+        .collect();
+    assert_eq!(paired.len(), 3);
+    assert_eq!(paired[2].1, Datum::Array(vec![arrival("x", int(3)), arrival("y", int(12))]));
+
+    // a fold takes every arrival into one value, once, in the order of the inputs
+    let fold = r#"reduce {observe: "result", initial: 0, combine: context.accumulator + context.arrival.value}"#;
+    let (model, outcome) = rounds(fold, "context.accumulator");
+    assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+    let folded = yields(&model, &outcome, "sum");
+    assert_eq!(folded.iter().filter(|(name, _)| name == "d").count(), 1);
+    assert_eq!(folded.last().unwrap().1, int(1 + 2 + 3 + 10 + 11 + 12));
+    let Datum::Array(arrivals) = yields(&model, &outcome, "output").last().unwrap().1.clone() else {
+        panic!()
+    };
+    assert_eq!(
+        arrivals[..3],
+        [arrival("x", int(1)), arrival("x", int(2)), arrival("x", int(3))]
+    );
+
+    // a key groups the rounds, and each group folds by itself in the order its key first arrived
+    let keyed = fold.replace("initial: 0", "initial: 0, correlate: context.index == 1");
+    let (model, outcome) = rounds(&keyed, "context.accumulator");
+    assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+    let sums: Vec<_> = (yields(&model, &outcome, "sum").into_iter())
+        .filter(|(name, _)| name == "d")
+        .map(|(_, sum)| sum)
+        .collect();
+    assert_eq!(sums, [int(1 + 3 + 10 + 12), int(2 + 11)]);
+
+    // a fold over nothing hands its target the value it starts from
+    let (model, outcome) = ran(&ROUNDS
+        .replace("count: 3", "count: 0")
+        .replace("JOIN", fold)
+        .replace("SUM", "context.accumulator"));
+    assert_eq!(pairs(&yields(&model, &outcome, "sum")), [("a", Datum::Null), ("d", int(0))]);
+}
+
+#[test]
+fn a_context_key_comes_from_a_definition_the_environment_or_nothing() {
+    let (model, outcome) = ran_with(
+        r#"
+(root:labelled);
+(root)-|:next|->(a:task) {output: [context.label, context.run, double(4), context.twice]};
+(a)-|:next|->(b:task) {output: context.missing};
+(a)-|:next|->(c:task) {output: double("one")};
+"#,
+        &Fixed(first),
+        7,
+    );
+    assert_eq!(
+        yields(&model, &outcome, "output")[0].1,
+        Datum::Array(vec![text("from the definition"), int(7), int(8), int(14)])
+    );
+    // what nothing supplies is a failure of that field alone
+    assert_eq!(names(&model, &outcome), ["a", "b", "c"]);
+    assert_eq!(
+        outcome.failures.iter().map(|failure| failure.kind).collect::<Vec<_>>(),
+        [FailureKind::Unsupplied, FailureKind::Environment]
+    );
+    assert_eq!(outcome.failures[1].to_string(), "double takes one integer");
+}
+
+#[test]
+fn expressions_follow_the_rules_of_the_language() {
+    let value = |expression: &str| {
+        let (model, outcome) = ran(&format!(
+            "(root:task) {{input: {{list: [1, 2, 3], word: \"Hello\", none: null}}}};\n(root)-|:next|->(a:task) {{output: {expression}}};"
+        ));
+        match outcome.failures.first() {
+            Some(failure) => Err(failure.kind),
+            None => Ok(yields(&model, &outcome, "output")[0].1.clone()),
+        }
+    };
+    assert_eq!(value("1 + 2 * 3"), Ok(int(7)));
+    assert_eq!(value("7 / 2"), Ok(int(3)));
+    assert_eq!(value("7 / 2.0"), Ok(Datum::Float(3.5)));
+    assert_eq!(
+        value("root.input.list[0] / ${root.input.list[1] - 2}"),
+        Err(FailureKind::DivisionByZero)
+    );
+    assert_eq!(
+        value("root.input.list[1] > 5 && root.input.list[9] > 0"),
+        Ok(Datum::Bool(false))
+    );
+    assert_eq!(value("root.input.list[3]"), Err(FailureKind::IndexOutOfBounds));
+    assert_eq!(value("root.input.list[1:9]"), Ok(Datum::Array(vec![int(2), int(3)])));
+    assert_eq!(value("root.input.none == null"), Ok(Datum::Bool(true)));
+    assert_eq!(value("root.input.list == null"), Ok(Datum::Bool(false)));
+    assert_eq!(value("1 == 1.0"), Ok(Datum::Bool(true)));
+    assert_eq!(value("root.input.word == root.input.list[0]"), Err(FailureKind::Shape));
+    assert_eq!(
+        value("root.input.list[0] == 1 ? upper(root.input.word) : root.input.list[9]"),
+        Ok(text("HELLO"))
+    );
+    assert_eq!(value(r#"join(split("a,b", ","), "-")"#), Ok(text("a-b")));
+    assert_eq!(
+        value(r#"format("{} and {}", root.input.list[0], 1.5)"#),
+        Ok(text("1 and 1.5"))
+    );
+    assert_eq!(
+        value(r#"render("{who} is {n}", {who: root.input.word, n: 2})"#),
+        Ok(text("Hello is 2"))
+    );
+    assert_eq!(
+        value(r#"compose([root.input.word, root.input.none, ""], " ")"#),
+        Ok(text("Hello"))
+    );
+    assert_eq!(value("contains(root.input.list, 2.0)"), Ok(Datum::Bool(true)));
+    assert_eq!(value("len(root.input.word) + len(root.input.list)"), Ok(int(8)));
+    assert_eq!(value("clamp(root.input.list[2], 0, 2)"), Ok(int(2)));
+    assert_eq!(
+        value("round(2.5) + floor(2.5) + ceil(2.5) + abs(0 - 2)"),
+        Ok(int(3 + 2 + 3 + 2))
+    );
+    assert_eq!(value("min(root.input.list[0], 0.5)"), Ok(Datum::Float(0.5)));
+    assert_eq!(value("sample(root.input.list, 2)"), Ok(Datum::Array(vec![int(1), int(2)])));
+    assert_eq!(value("sample(root.input.list, 4)"), Err(FailureKind::InvalidSample));
+    assert_eq!(value(r#"weighted(["a", 0], ["b", 2])"#), Ok(text("b")));
+}
