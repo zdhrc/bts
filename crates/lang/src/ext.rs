@@ -1,0 +1,285 @@
+//! Builders that make kinds.
+//!
+//! A provider defines its kinds in Rust with these, and the language makes its own
+//! [built-in kinds](crate::kinds) the same way. There is one opener for each building
+//! block: [`vertex`], [`edge`], [`split`] and [`join`]. An opener names the kind, and
+//! the only thing to do next is say what it extends. The kind starts as its base, with
+//! the same data and the same traits, and the builder states what it adds or changes.
+//!
+//! ```
+//! use bts_lang::ext::edge;
+//! use bts_lang::{FieldType, kinds};
+//!
+//! let escalates = edge("escalates")
+//!     .extends(kinds::Control)
+//!     .summary("Progression to a more senior step.")
+//!     .property("severity", FieldType::Number)
+//!     .required()
+//!     .build();
+//! let pages = edge("pages").extends(escalates.clone()).build();
+//!
+//! assert!(pages.derives(kinds::Control));
+//! assert!(pages.control().is_some());
+//! assert_eq!(pages.description().properties.last().unwrap().name, "severity");
+//! ```
+//!
+//! A base of another building block is refused before anything runs.
+//!
+//! ```compile_fail
+//! use bts_lang::{ext::vertex, kinds};
+//!
+//! vertex("escalates").extends(kinds::Control);
+//! ```
+//!
+//! So is a kind that extends nothing.
+//!
+//! ```compile_fail
+//! use bts_lang::ext::vertex;
+//!
+//! vertex("escalates").build();
+//! ```
+use crate::model::traits::{Call, Connector, Control, Data, Element, Endpoint, Junction, Selection};
+use crate::model::{Directions, EdgeKind, FieldSchema, FieldType, Flow, JoinKind, KindParts, SplitKind, Value, VertexKind};
+use crate::{Check, Diags};
+use std::sync::Arc;
+
+// a check written as a closure, standing in for a type that implements the trait
+struct Checks<F>(F);
+
+impl<F> std::fmt::Debug for Checks<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("check")
+    }
+}
+
+impl<F> Element for Checks<F>
+where
+    F: Fn(&Check<'_>) -> Result<(), Diags> + Send + Sync + 'static,
+{
+    fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+        (self.0)(cx)
+    }
+}
+
+macro_rules! builder {
+    ($open:ident, $named:ident, $builder:ident, $built:ident, $block:literal) => {
+        #[doc = concat!("Names a new ", $block, " kind. Say what it extends next.")]
+        pub fn $open(name: &str) -> $named {
+            $named(name.to_owned())
+        }
+
+        #[doc = concat!("A ", $block, " kind that has a name and nothing else yet.")]
+        #[derive(Debug)]
+        pub struct $named(String);
+
+        impl $named {
+            #[doc = concat!("The ", $block, " kind this one is built on: a built-in or one a builder made.")]
+            ///
+            /// The new kind starts with everything its base has.
+            pub fn extends(self, base: impl Into<$built>) -> $builder {
+                $builder(KindParts::extending(&base.into(), &self.0))
+            }
+        }
+
+        #[doc = concat!("States what a ", $block, " kind adds to its base.")]
+        #[derive(Debug)]
+        pub struct $builder(KindParts);
+
+        impl $builder {
+            /// What the kind means, for the language reference.
+            pub fn summary(mut self, text: &str) -> Self {
+                self.0.summary(text);
+                self
+            }
+
+            /// Declares a property. One the base declared is replaced.
+            pub fn property(mut self, name: &str, ty: FieldType) -> Self {
+                self.0.property(name, ty);
+                self
+            }
+
+            /// Makes the entry just declared one an element must supply.
+            ///
+            /// # Panics
+            ///
+            /// When no property or field was declared before it.
+            pub fn required(mut self) -> Self {
+                self.0.last().required = true;
+                self
+            }
+
+            /// Gives the entry just declared a value for when an element leaves it out.
+            ///
+            /// # Panics
+            ///
+            /// When no property or field was declared before it.
+            pub fn default(mut self, value: impl Into<Value>) -> Self {
+                self.0.last().default = Some(value.into());
+                self
+            }
+
+            /// Declares a property from a whole schema entry, as an authored definition does.
+            pub fn property_schema(mut self, schema: FieldSchema) -> Self {
+                self.0.property_schema(schema);
+                self
+            }
+
+            /// Declares a provided context key from a whole schema entry.
+            pub fn provides_schema(mut self, schema: FieldSchema) -> Self {
+                self.0.provides_schema(schema);
+                self
+            }
+
+            /// Declares a required context key from a whole schema entry.
+            pub fn requires_schema(mut self, schema: FieldSchema) -> Self {
+                self.0.requires_schema(schema);
+                self
+            }
+
+            /// Declares a context key an element supplies to what it leads to.
+            pub fn provides(mut self, key: &str, ty: FieldType) -> Self {
+                self.0.provides(key, ty);
+                self
+            }
+
+            /// Declares a context key an element reads itself.
+            pub fn requires(mut self, key: &str, ty: FieldType) -> Self {
+                self.0.requires(key, ty);
+                self
+            }
+
+            /// Refuses connectors of a flow that point at an element of this kind.
+            pub fn rejects(mut self, flow: Flow) -> Self {
+                self.0.rejects(flow);
+                self
+            }
+
+            /// What this kind rejects about an element, beyond what its base rejects.
+            pub fn check(self, check: impl Fn(&Check<'_>) -> Result<(), Diags> + Send + Sync + 'static) -> Self {
+                self.element(Checks(check))
+            }
+
+            /// Answers [`Element`] for this kind with a type that implements it.
+            pub fn element(mut self, answers: impl Element) -> Self {
+                self.0.element = Some(Arc::new(answers));
+                self
+            }
+
+            /// Answers [`Endpoint`] for this kind with a type that implements it.
+            pub fn endpoint(mut self, answers: impl Endpoint) -> Self {
+                self.0.endpoint = Some(Arc::new(answers));
+                self
+            }
+
+            /// Makes the kind.
+            pub fn build(self) -> $built {
+                $built::new(self.0)
+            }
+        }
+    };
+}
+builder!(vertex, NamedVertex, VertexBuilder, VertexKind, "vertex");
+builder!(edge, NamedEdge, EdgeBuilder, EdgeKind, "edge");
+builder!(split, NamedSplit, SplitBuilder, SplitKind, "split");
+builder!(join, NamedJoin, JoinBuilder, JoinKind, "join");
+
+impl VertexBuilder {
+    /// Declares a content field. One the base declared is replaced.
+    pub fn field(mut self, name: &str, ty: FieldType) -> Self {
+        self.0.field(name, ty);
+        self
+    }
+
+    /// Declares a content field from a whole schema entry, as an authored definition does.
+    pub fn field_schema(mut self, schema: FieldSchema) -> Self {
+        self.0.field_schema(schema);
+        self
+    }
+
+    /// Makes this a selection, answered by a type that implements [`Selection`].
+    pub fn selection(mut self, answers: impl Selection) -> Self {
+        self.0.selection = Some(Arc::new(answers));
+        self
+    }
+
+    /// Lets an element carry content fields the kind does not declare.
+    pub fn open(mut self) -> Self {
+        self.0.description.open = true;
+        self
+    }
+
+    /// Limits an element to the content fields the kind declares.
+    pub fn closed(mut self) -> Self {
+        self.0.description.open = false;
+        self
+    }
+}
+
+// what every building block that joins endpoints can answer
+macro_rules! connector {
+    ($builder:ident) => {
+        impl $builder {
+            /// Answers [`Connector`] for this kind with a type that implements it.
+            pub fn connector(mut self, answers: impl Connector) -> Self {
+                self.0.connector = Some(Arc::new(answers));
+                self
+            }
+        }
+    };
+}
+connector!(EdgeBuilder);
+connector!(SplitBuilder);
+connector!(JoinBuilder);
+
+impl EdgeBuilder {
+    /// Permits only directed edges of this kind.
+    pub fn directed(mut self) -> Self {
+        self.0.description.direction = Some(Directions::Directed);
+        self
+    }
+
+    /// Permits only undirected edges of this kind.
+    pub fn undirected(mut self) -> Self {
+        self.0.description.direction = Some(Directions::Undirected);
+        self
+    }
+
+    /// Permits directed and undirected edges of this kind.
+    pub fn either(mut self) -> Self {
+        self.0.description.direction = Some(Directions::Either);
+        self
+    }
+
+    /// Makes this an edge of the control flow graph, answered by a type that implements [`Control`].
+    pub fn control(mut self, answers: impl Control) -> Self {
+        self.0.control = Some(Arc::new(answers));
+        self
+    }
+
+    /// Makes this an edge of the data flow graph, answered by a type that implements [`Data`].
+    pub fn data(mut self, answers: impl Data) -> Self {
+        self.0.data = Some(Arc::new(answers));
+        self
+    }
+
+    /// Makes this an edge of the call graph, answered by a type that implements [`Call`].
+    pub fn call(mut self, answers: impl Call) -> Self {
+        self.0.call = Some(Arc::new(answers));
+        self
+    }
+}
+
+// what a split and a join can answer
+macro_rules! junction {
+    ($builder:ident) => {
+        impl $builder {
+            /// Answers [`Junction`] for this kind with a type that implements it.
+            pub fn junction(mut self, answers: impl Junction) -> Self {
+                self.0.junction = Some(Arc::new(answers));
+                self
+            }
+        }
+    };
+}
+junction!(SplitBuilder);
+junction!(JoinBuilder);

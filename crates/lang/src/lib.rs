@@ -14,6 +14,7 @@
 mod ast;
 mod diag;
 mod expr;
+pub mod ext;
 mod lexing;
 mod model;
 mod modeling;
@@ -22,6 +23,7 @@ pub mod spec;
 
 pub use diag::{Diag, DiagPhase, Diags, SrcRange};
 pub use model::*;
+pub use modeling::{Check, kinds};
 
 /// Semantic validation and resolved models for language consumers.
 ///

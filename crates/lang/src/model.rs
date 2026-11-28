@@ -1,5 +1,6 @@
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A compiled graph with stable model-local identities and resolved references.
 #[derive(Debug, Clone, Default)]
@@ -381,6 +382,13 @@ pub struct DegreeBounds {
     pub max: Option<usize>,
 }
 
+impl DegreeBounds {
+    /// Whether a count lies within the bounds.
+    pub fn allows(self, count: usize) -> bool {
+        self.min.is_none_or(|min| count >= min) && self.max.is_none_or(|max| count <= max)
+    }
+}
+
 /// A network node's resolved selection and enforcement contract.
 #[derive(Debug, Clone)]
 pub struct Network {
@@ -435,6 +443,8 @@ pub struct Kind {
     pub requires: Vec<FieldSchema>,
     /// Every trait this kind has, including those of its base and the traits they extend.
     pub traits: Vec<TraitId>,
+    /// The kind as the language reads it: its description and its answer for each trait.
+    pub def: KindDef,
     /// Declaration location.
     pub range: SrcRange,
 }
@@ -459,6 +469,394 @@ pub struct Trait {
     /// Definition location.
     pub range: SrcRange,
 }
+
+/// The traits a kind implements.
+///
+/// They are Rust traits and are never authored. A kind states its facts as data in a
+/// [`Description`], and a trait method is for an answer that only code can give. They
+/// sit in a module of their own because a trait and a model type can share a name.
+pub mod traits {
+    /// What every kind of element answers.
+    pub trait Element: std::fmt::Debug + Send + Sync + 'static {
+        /// Reports what this kind rejects about one element of it.
+        ///
+        /// Compilation calls this once for each element, after the checks of the kinds
+        /// this one extends, so a kind writes only what it adds.
+        fn check(&self, cx: &crate::Check<'_>) -> Result<(), crate::Diags> {
+            let _ = cx;
+            Ok(())
+        }
+    }
+
+    /// An element a connection can point at.
+    pub trait Endpoint: Element {}
+
+    /// An element that joins endpoints.
+    pub trait Connector: Element {}
+
+    /// An edge of the control flow graph: what runs after what.
+    pub trait Control: Connector {}
+
+    /// An edge of the data flow graph: what value goes where.
+    pub trait Data: Connector {}
+
+    /// An edge of the call graph: what runs inside what.
+    pub trait Call: Connector {}
+
+    /// A connector with several inputs or several outputs.
+    pub trait Junction: Connector {}
+
+    /// An element that picks elements that exist elsewhere, and does not hold them.
+    pub trait Selection: Element {
+        /// The elements one selection picks.
+        fn members(&self, cx: &crate::Check<'_>) -> Result<super::Members, crate::Diags>;
+    }
+}
+use traits::{Call, Connector, Control, Data, Element, Endpoint, Selection};
+
+/// The elements a [`Selection`](traits::Selection) picks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Members {
+    /// The selected nodes, in the order written.
+    pub nodes: Vec<NodeId>,
+    /// The selected edges, in the order written.
+    pub edges: Vec<EdgeId>,
+}
+
+/// One of the three graphs laid over the same vertices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Flow {
+    /// The control flow graph.
+    Control,
+    /// The data flow graph.
+    Data,
+    /// The call graph.
+    Call,
+}
+
+/// Every fact about a kind that is data.
+///
+/// The values are effective: what the kinds it extends declared is already merged in.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Description {
+    /// The name an author writes.
+    pub name: String,
+    /// The building block the kind belongs to.
+    pub construct: Construct,
+    /// What the kind means, for the language reference.
+    pub summary: String,
+    /// Property schema.
+    pub properties: Vec<FieldSchema>,
+    /// Content field schema, for a vertex kind.
+    pub fields: Vec<FieldSchema>,
+    /// Whether an element accepts content fields the kind does not declare.
+    pub open: bool,
+    /// The directions an edge kind permits, absent for other building blocks.
+    pub direction: Option<Directions>,
+    /// Context keys an element supplies to what it leads to.
+    pub provides: Vec<FieldSchema>,
+    /// Context keys an element reads itself.
+    pub requires: Vec<FieldSchema>,
+    /// The flows an element refuses when a connector of that flow points at it.
+    pub rejects: Vec<Flow>,
+}
+
+// what a kind is made of, the builders fill one in and seal it
+#[derive(Debug, Clone)]
+pub(crate) struct KindParts {
+    pub(crate) description: Description,
+    pub(crate) base: Option<KindDef>,
+    pub(crate) element: Option<Arc<dyn Element>>,
+    pub(crate) endpoint: Option<Arc<dyn Endpoint>>,
+    pub(crate) connector: Option<Arc<dyn Connector>>,
+    pub(crate) control: Option<Arc<dyn Control>>,
+    pub(crate) data: Option<Arc<dyn Data>>,
+    pub(crate) call: Option<Arc<dyn Call>>,
+    pub(crate) junction: Option<Arc<dyn traits::Junction>>,
+    pub(crate) selection: Option<Arc<dyn Selection>>,
+    // whether the entry declared last is a property, and where it is
+    last: Option<(bool, usize)>,
+}
+
+impl KindParts {
+    // a kind with no base, which only the language makes
+    pub(crate) fn root(construct: Construct) -> Self {
+        Self {
+            description: Description {
+                name: construct.name().to_owned(),
+                construct,
+                summary: String::new(),
+                properties: Vec::new(),
+                fields: Vec::new(),
+                open: true,
+                direction: (construct == Construct::Edge).then_some(Directions::Either),
+                provides: Vec::new(),
+                requires: Vec::new(),
+                rejects: Vec::new(),
+            },
+            base: None,
+            element: None,
+            endpoint: None,
+            connector: None,
+            control: None,
+            data: None,
+            call: None,
+            junction: None,
+            selection: None,
+            last: None,
+        }
+    }
+
+    // a kind that starts as its base: the same data and the same traits, under a new name
+    pub(crate) fn extending(base: &KindDef, name: &str) -> Self {
+        let mut parts = (*base.0).clone();
+        parts.description.name = name.to_owned();
+        parts.description.summary = String::new();
+        // a kind's own check is added to its base's, never inherited as its own
+        parts.element = None;
+        parts.base = Some(base.clone());
+        parts.last = None;
+        parts
+    }
+
+    fn entry(name: &str, ty: FieldType) -> FieldSchema {
+        FieldSchema {
+            name: name.to_owned(),
+            ty,
+            required: false,
+            default: None,
+            role: None,
+            value: None,
+            range: SrcRange::new(0, 0),
+        }
+    }
+
+    // a redeclared entry replaces the inherited one in place
+    fn declare(entries: &mut Vec<FieldSchema>, entry: FieldSchema) -> usize {
+        match entries.iter().position(|existing| existing.name == entry.name) {
+            Some(position) => {
+                entries[position] = entry;
+                position
+            }
+            None => {
+                entries.push(entry);
+                entries.len() - 1
+            }
+        }
+    }
+
+    pub(crate) fn summary(&mut self, text: &str) {
+        self.description.summary = text.to_owned();
+    }
+
+    pub(crate) fn property(&mut self, name: &str, ty: FieldType) {
+        let position = Self::declare(&mut self.description.properties, Self::entry(name, ty));
+        self.last = Some((true, position));
+    }
+
+    pub(crate) fn field(&mut self, name: &str, ty: FieldType) {
+        let position = Self::declare(&mut self.description.fields, Self::entry(name, ty));
+        self.last = Some((false, position));
+    }
+
+    pub(crate) fn property_schema(&mut self, schema: FieldSchema) {
+        let position = Self::declare(&mut self.description.properties, schema);
+        self.last = Some((true, position));
+    }
+
+    pub(crate) fn field_schema(&mut self, schema: FieldSchema) {
+        let position = Self::declare(&mut self.description.fields, schema);
+        self.last = Some((false, position));
+    }
+
+    pub(crate) fn provides_schema(&mut self, schema: FieldSchema) {
+        Self::declare(&mut self.description.provides, schema);
+    }
+
+    pub(crate) fn requires_schema(&mut self, schema: FieldSchema) {
+        Self::declare(&mut self.description.requires, schema);
+    }
+
+    // the property or field declared last, which `required` and `default` apply to
+    pub(crate) fn last(&mut self) -> &mut FieldSchema {
+        match self.last {
+            Some((true, position)) => &mut self.description.properties[position],
+            Some((false, position)) => &mut self.description.fields[position],
+            None => panic!("declare a property or a field first"),
+        }
+    }
+
+    pub(crate) fn provides(&mut self, key: &str, ty: FieldType) {
+        Self::declare(&mut self.description.provides, Self::entry(key, ty));
+    }
+
+    pub(crate) fn requires(&mut self, key: &str, ty: FieldType) {
+        Self::declare(&mut self.description.requires, Self::entry(key, ty));
+    }
+
+    pub(crate) fn rejects(&mut self, flow: Flow) {
+        if !self.description.rejects.contains(&flow) {
+            self.description.rejects.push(flow);
+        }
+    }
+}
+
+/// A kind: built in, built by a provider, or authored.
+///
+/// This is a shared handle, so a clone is the same kind. It holds the kind's
+/// [`Description`], the kind it extends, and its answer for each trait it has. A
+/// trait a kind does not answer itself is answered by the kind it extends.
+#[derive(Debug, Clone)]
+pub struct KindDef(Arc<KindParts>);
+
+impl KindDef {
+    pub(crate) fn new(parts: KindParts) -> Self {
+        Self(Arc::new(parts))
+    }
+
+    /// The facts about this kind that are data.
+    pub fn description(&self) -> &Description {
+        &self.0.description
+    }
+
+    /// The name an author writes.
+    pub fn name(&self) -> &str {
+        &self.0.description.name
+    }
+
+    /// The kind this one extends, or nothing for one of the four roots.
+    pub fn base(&self) -> Option<&KindDef> {
+        self.0.base.as_ref()
+    }
+
+    /// Whether this kind is `base` or extends it, however far up.
+    pub fn derives(&self, base: impl Into<KindDef>) -> bool {
+        let base = base.into();
+        let mut kind = Some(self);
+        while let Some(found) = kind {
+            if *found == base {
+                return true;
+            }
+            kind = found.base();
+        }
+        false
+    }
+
+    /// Whether an element of this kind accepts a connector of a flow pointing at it.
+    ///
+    /// A connector that belongs to none of the three flows is always accepted.
+    pub fn accepts(&self, flow: Flow) -> bool {
+        !self.0.description.rejects.contains(&flow)
+    }
+
+    /// This kind as an endpoint, when a connection can point at it.
+    pub fn endpoint(&self) -> Option<&dyn Endpoint> {
+        self.0.endpoint.as_deref()
+    }
+
+    /// This kind as a connector, when it joins endpoints.
+    pub fn connector(&self) -> Option<&dyn Connector> {
+        self.0.connector.as_deref()
+    }
+
+    /// This kind as an edge of the control flow graph.
+    pub fn control(&self) -> Option<&dyn Control> {
+        self.0.control.as_deref()
+    }
+
+    /// This kind as an edge of the data flow graph.
+    pub fn data(&self) -> Option<&dyn Data> {
+        self.0.data.as_deref()
+    }
+
+    /// This kind as an edge of the call graph.
+    pub fn call(&self) -> Option<&dyn Call> {
+        self.0.call.as_deref()
+    }
+
+    /// This kind as a junction, when it has several inputs or several outputs.
+    pub fn junction(&self) -> Option<&dyn traits::Junction> {
+        self.0.junction.as_deref()
+    }
+
+    /// This kind as a selection, when it picks elements that exist elsewhere.
+    pub fn selection(&self) -> Option<&dyn Selection> {
+        self.0.selection.as_deref()
+    }
+
+    /// Runs the check of every kind from the root down to this one and reports all they reject.
+    pub fn check(&self, cx: &crate::Check<'_>) -> Result<(), Diags> {
+        let mut errors = Vec::new();
+        if let Some(base) = self.base()
+            && let Err(diags) = base.check(cx)
+        {
+            errors.extend(diags);
+        }
+        if let Some(own) = &self.0.element
+            && let Err(diags) = own.check(cx)
+        {
+            errors.extend(diags);
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+}
+
+/// Two handles are equal when they are the same kind, whatever their names.
+impl PartialEq for KindDef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for KindDef {}
+
+macro_rules! built {
+    ($name:ident, $construct:ident, $doc:literal) => {
+        #[doc = $doc]
+        ///
+        /// It reads as a [`KindDef`]. The separate type lets a builder refuse a base
+        /// of another building block before anything runs.
+        #[derive(Debug, Clone)]
+        pub struct $name(KindDef);
+
+        impl $name {
+            pub(crate) fn new(parts: KindParts) -> Self {
+                assert_eq!(parts.description.construct, Construct::$construct);
+                Self(KindDef::new(parts))
+            }
+        }
+
+        impl std::ops::Deref for $name {
+            type Target = KindDef;
+            fn deref(&self) -> &KindDef {
+                &self.0
+            }
+        }
+
+        impl From<$name> for KindDef {
+            fn from(kind: $name) -> Self {
+                kind.0
+            }
+        }
+
+        impl TryFrom<KindDef> for $name {
+            type Error = KindDef;
+            /// Succeeds when the kind belongs to this building block, and hands the kind back when it does not.
+            fn try_from(kind: KindDef) -> Result<Self, KindDef> {
+                if kind.description().construct == Construct::$construct {
+                    Ok(Self(kind))
+                } else {
+                    Err(kind)
+                }
+            }
+        }
+    };
+}
+built!(VertexKind, Node, "A built vertex kind.");
+built!(EdgeKind, Edge, "A built edge kind.");
+built!(SplitKind, Fork, "A built split kind.");
+built!(JoinKind, Junction, "A built join kind.");
 
 /// The identity and category of a graph element.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -992,6 +1390,30 @@ pub enum Func {
         /// The requested output length.
         length: usize,
     },
+}
+
+impl From<&str> for Value {
+    fn from(value: &str) -> Self {
+        Self::Str(value.to_owned())
+    }
+}
+
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
+        Self::Num(Number::Int(value))
+    }
+}
+
+impl From<f64> for Value {
+    fn from(value: f64) -> Self {
+        Self::Num(Number::Float(value))
+    }
 }
 
 /// One candidate value and its relative sampling weight.

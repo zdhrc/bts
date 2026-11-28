@@ -250,6 +250,7 @@ impl Modeler {
                         provides: Vec::new(),
                         requires: Vec::new(),
                         traits: Vec::new(),
+                        def: kinds::root(construct),
                         range: entry.range,
                     }));
                 }
@@ -2533,6 +2534,7 @@ impl<'a> Definitions<'a> {
                 provides,
                 requires,
                 traits: Vec::new(),
+                def: kinds::named(construct, base).unwrap_or_else(|| kinds::root(construct)),
                 range: at,
             }
         };
@@ -2734,9 +2736,77 @@ impl<'a> Definitions<'a> {
         }
         if errors.is_empty() {
             self.origins[index] = origins;
+            // until here the kind held the definition of its base
+            kind.def = define(&kind, kind.def.clone());
             Ok(kind)
         } else {
             Err(errors)
+        }
+    }
+}
+
+// makes an authored kind with the builders a provider uses: its base, and the schema it resolved to
+fn define(kind: &Kind, base: KindDef) -> KindDef {
+    use crate::ext::{edge, join, split, vertex};
+    // every building block takes the same schema entries
+    macro_rules! schema {
+        ($builder:expr) => {{
+            let mut builder = $builder;
+            for property in &kind.props {
+                builder = builder.property_schema(property.clone());
+            }
+            for key in &kind.provides {
+                builder = builder.provides_schema(key.clone());
+            }
+            for key in &kind.requires {
+                builder = builder.requires_schema(key.clone());
+            }
+            builder
+        }};
+    }
+    // resolution already refused a base of another construct
+    let crossed = "a kind extends a kind of its own construct";
+    match kind.construct {
+        Construct::Node => {
+            let mut builder = schema!(vertex(&kind.name).extends(VertexKind::try_from(base).expect(crossed)));
+            for field in &kind.fields {
+                builder = builder.field_schema(field.clone());
+            }
+            let builder = if kind.open { builder.open() } else { builder.closed() };
+            builder.build().into()
+        }
+        Construct::Edge => {
+            let builder = schema!(edge(&kind.name).extends(EdgeKind::try_from(base).expect(crossed)));
+            let builder = match kind.direction {
+                Some(Directions::Directed) => builder.directed(),
+                Some(Directions::Undirected) => builder.undirected(),
+                Some(Directions::Either) | None => builder.either(),
+            };
+            builder.build().into()
+        }
+        Construct::Fork => schema!(split(&kind.name).extends(SplitKind::try_from(base).expect(crossed)))
+            .build()
+            .into(),
+        Construct::Junction => schema!(join(&kind.name).extends(JoinKind::try_from(base).expect(crossed)))
+            .build()
+            .into(),
+    }
+}
+
+impl Model {
+    /// The kind of an element, as the language reads it.
+    ///
+    /// An element whose kind failed to resolve reads as the root of its construct.
+    pub fn kind_of(&self, element: ElementId) -> KindDef {
+        let (name, construct) = match element {
+            ElementId::Node(id) => (&self.nodes[id.0].kind, Construct::Node),
+            ElementId::Edge(id) => (&self.edges[id.0].kind, Construct::Edge),
+            ElementId::Fork(id) => (&self.forks[id.0].kind, Construct::Fork),
+            ElementId::Junction(id) => (&self.junctions[id.0].kind, Construct::Junction),
+        };
+        match self.kind_names.get(name) {
+            Some(id) => self.kinds[id.0].def.clone(),
+            None => kinds::named(construct, name).unwrap_or_else(|| kinds::root(construct)),
         }
     }
 }
@@ -3125,12 +3195,15 @@ pub(super) fn model(ast: ast::GraphDocument, functions: &[FunctionDesc]) -> Resu
     }
 }
 
-struct GraphCheck<'a> {
+/// One element under check, with read access to the model it is in.
+///
+/// A kind's [`Element::check`](crate::traits::Element::check) receives one for each element of the kind.
+pub struct Check<'a> {
     model: &'a Model,
     owner: ElementId,
     range: SrcRange,
 }
-impl<'a> GraphCheck<'a> {
+impl<'a> Check<'a> {
     fn error<T>(&self, message: impl Into<String>) -> Result<T> {
         Err(vec![Diag {
             when: DiagPhase::Validation,
@@ -3520,7 +3593,7 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
         )
     {
         if !unchecked.contains(&owner)
-            && let Err(diags) = (GraphCheck { model, owner, range }).properties()
+            && let Err(diags) = (Check { model, owner, range }).properties()
         {
             // the kind-specific checks below would describe the same property mistakes again
             unchecked.insert(owner);
@@ -3533,7 +3606,7 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
     let mut incidences_complete = true;
     for (i, edge) in model.edges.iter().enumerate() {
         let owner = ElementId::Edge(EdgeId(i));
-        let check = GraphCheck {
+        let check = Check {
             model,
             owner,
             range: edge.range,
@@ -3585,7 +3658,7 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
         if unchecked.contains(&owner) {
             continue;
         }
-        let check = GraphCheck {
+        let check = Check {
             model,
             owner,
             range: node.range,
@@ -3623,7 +3696,7 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
     }
     for (i, fork) in model.forks.iter().enumerate() {
         let owner = ElementId::Fork(ForkId(i));
-        let check = GraphCheck {
+        let check = Check {
             model,
             owner,
             range: fork.range,
@@ -3634,7 +3707,7 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
                 .iter()
                 .flatten()
                 .filter(|edge| !unchecked.contains(&ElementId::Edge(**edge)))
-                .map(|edge| GraphCheck {
+                .map(|edge| Check {
                     model,
                     owner: ElementId::Edge(*edge),
                     range: model.edges[edge.0].range,
@@ -3673,7 +3746,7 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
                         if unchecked.contains(&ElementId::Edge(*edge)) {
                             continue;
                         }
-                        let edge_check = GraphCheck {
+                        let edge_check = Check {
                             model,
                             owner: ElementId::Edge(*edge),
                             range: model.edges[edge.0].range,
@@ -3711,7 +3784,7 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
     for (i, junction) in model.junctions.iter().enumerate() {
         let owner = ElementId::Junction(JunctionId(i));
         if !unchecked.contains(&owner) && !primitive(model, owner).is_root() {
-            let check = GraphCheck {
+            let check = Check {
                 model,
                 owner,
                 range: junction.range,
@@ -3728,4 +3801,535 @@ fn validate_graph(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved:
     }
     model.networks = networks;
     if errors.is_empty() { Ok(()) } else { Err(errors) }
+}
+
+/// The built-in kinds.
+///
+/// Each is a type that implements the [traits](crate::traits) it has and states the
+/// rest about itself as data. A kind is extended by its type, and reads as a
+/// [`KindDef`](crate::KindDef) through `into`.
+pub mod kinds {
+    use crate::ext::{JoinBuilder, edge, join, split, vertex};
+    use crate::model::{Construct, EdgeKind, FieldType, Flow, JoinKind, KindDef, KindParts, SplitKind, VertexKind, traits};
+    use std::sync::{Arc, LazyLock};
+
+    // declares a built-in kind as a type, the traits it implements, and how it is made
+    macro_rules! built_in {
+        ($(#[$doc:meta])* $name:ident: $($implements:ident),+ => $built:ident, $make:expr) => {
+            $(#[$doc])*
+            #[derive(Debug, Clone, Copy)]
+            pub struct $name;
+            $(impl traits::$implements for $name {})+
+            impl From<$name> for $built {
+                fn from(_: $name) -> $built {
+                    static BUILT: LazyLock<$built> = LazyLock::new(|| $make);
+                    BUILT.clone()
+                }
+            }
+            impl From<$name> for KindDef {
+                fn from(kind: $name) -> KindDef {
+                    $built::from(kind).into()
+                }
+            }
+        };
+    }
+
+    // the properties every join but the root takes, after its own
+    fn settling(join: JoinBuilder) -> JoinBuilder {
+        join.property("observe", FieldType::String)
+            .property("on_failure", FieldType::String)
+            .property("on_cancel", FieldType::String)
+    }
+
+    built_in!(
+        /// The root vertex kind: a vertex with no meaning of its own.
+        Node: Element, Endpoint => VertexKind,
+        {
+            let mut parts = KindParts::root(Construct::Node);
+            parts.endpoint = Some(Arc::new(Node));
+            VertexKind::new(parts)
+        }
+    );
+
+    built_in!(
+        /// The root edge kind: an edge with no meaning of its own.
+        Edge: Element, Endpoint, Connector => EdgeKind,
+        {
+            let mut parts = KindParts::root(Construct::Edge);
+            parts.property("when", FieldType::Boolean);
+            parts.property("weight", FieldType::Number);
+            parts.property("max_traversals", FieldType::Number);
+            parts.rejects(Flow::Data);
+            parts.endpoint = Some(Arc::new(Edge));
+            parts.connector = Some(Arc::new(Edge));
+            EdgeKind::new(parts)
+        }
+    );
+
+    built_in!(
+        /// The root split kind: a split with no meaning of its own.
+        Split: Element, Endpoint, Connector, Junction => SplitKind,
+        {
+            let mut parts = KindParts::root(Construct::Fork);
+            parts.rejects(Flow::Data);
+            parts.endpoint = Some(Arc::new(Split));
+            parts.connector = Some(Arc::new(Split));
+            parts.junction = Some(Arc::new(Split));
+            SplitKind::new(parts)
+        }
+    );
+
+    built_in!(
+        /// The root join kind: a join with no meaning of its own.
+        Join: Element, Endpoint, Connector, Junction => JoinKind,
+        {
+            let mut parts = KindParts::root(Construct::Junction);
+            parts.rejects(Flow::Data);
+            parts.endpoint = Some(Arc::new(Join));
+            parts.connector = Some(Arc::new(Join));
+            parts.junction = Some(Arc::new(Join));
+            JoinKind::new(parts)
+        }
+    );
+
+    built_in!(
+        /// A vertex that selects vertices and edges and constrains their structure.
+        Subgraph: Element, Endpoint => VertexKind,
+        vertex("network")
+            .extends(Node)
+            .summary("An explicit selection of nodes and edges with structural constraints. Definition checks run during compilation. Materialized checks are mandatory consumer obligations within each materialization group.")
+            .property("nodes", FieldType::Array)
+            .required()
+            .property("edges", FieldType::Array)
+            .required()
+            .property("validate", FieldType::String)
+            .property("acyclic", FieldType::String)
+            .property("connected", FieldType::String)
+            .property("self_loops", FieldType::Boolean)
+            .property("max_parallel", FieldType::Number)
+            .property("incoming", FieldType::Object)
+            .property("outgoing", FieldType::Object)
+            .property("degree", FieldType::Object)
+            .rejects(Flow::Data)
+            .build()
+    );
+
+    built_in!(
+        /// A vertex that stands for one relationship among several participants.
+        Hyperedge: Element, Endpoint => VertexKind,
+        vertex("relation")
+            .extends(Node)
+            .summary("One multi-party relationship represented by incidence edges. Member incidences form an undirected relationship. Input and output incidences form a directed relationship with at least one of each. Membership does not imply execution.")
+            .property("participants", FieldType::Object)
+            .property("inputs", FieldType::Object)
+            .property("outputs", FieldType::Object)
+            .property("unique", FieldType::Boolean)
+            .build()
+    );
+
+    built_in!(
+        /// An edge that attaches a participant to a hyperedge.
+        Incidence: Element, Endpoint, Connector => EdgeKind,
+        edge("incidence")
+            .extends(Edge)
+            .summary("Undirected membership between one relation node and one participant. The role property is member, input or output. Input and output roles describe the direction of the relationship, not execution along the incidence edge.")
+            .property("role", FieldType::String)
+            .undirected()
+            .build()
+    );
+
+    built_in!(
+        /// A split that takes one branch by weight.
+        Weighted: Element, Endpoint, Connector, Junction => SplitKind,
+        split("weighted")
+            .extends(Split)
+            .summary("Select one eligible branch using explicit nonnegative relative weights and seeded randomness. All edges in a branch must agree on weight and all their guards must pass. No positive eligible weight means no selection. Each activation samples again.")
+            .build()
+    );
+
+    built_in!(
+        /// A split that takes its branches a number of times.
+        Repeat: Element, Endpoint, Connector, Junction => SplitKind,
+        split("repeat")
+            .extends(Split)
+            .summary("Instantiate every listed branch count times with distinct destination occurrences. Count is a nonnegative integer evaluated once when the fork activates. Zero creates no occurrences. With nested forks the innermost one supplies index and count. context.history.<node_name> exposes payload records from completed earlier occurrences in the same repetition group. Consumers supply the payload fields and preserve group identity when evaluating history. The group closes after every contributing occurrence settles.")
+            .property("count", FieldType::Number)
+            .required()
+            .provides("index", FieldType::Number)
+            .provides("count", FieldType::Number)
+            .build()
+    );
+
+    built_in!(
+        /// A split that takes its branches once for each item.
+        Each: Element, Endpoint, Connector, Junction => SplitKind,
+        split("each")
+            .extends(Split)
+            .summary("For each array item, instantiate every listed branch with a distinct destination occurrence. Preserve definition identity separately from occurrence identity and group ancestry. The group closes after every contributing occurrence settles.")
+            .property("items", FieldType::Array)
+            .required()
+            .property("concurrency", FieldType::Number)
+            .provides("item", FieldType::Any)
+            .provides("index", FieldType::Number)
+            .build()
+    );
+
+    built_in!(
+        /// A join that folds its arrivals into one value.
+        Reduce: Element, Endpoint, Connector, Junction => JoinKind,
+        settling(
+            join("reduce")
+                .extends(Join)
+                .summary("Fold repeated observations within one group using initial and combine. The combine expression reads context.accumulator and context.arrival.value. Emit once at group closure, or initial for an empty group. The target reads the folded value through context.accumulator and all consumed arrivals through context.arrivals in processing order. Observation mode selects edge arrivals or destination occurrence results.")
+                .property("correlate", FieldType::Any)
+                .property("initial", FieldType::Any)
+                .required()
+                .property("combine", FieldType::Any)
+                .required()
+                .property("order", FieldType::String)
+                .provides("accumulator", FieldType::Any)
+                .provides("arrivals", FieldType::Array)
+                .requires("accumulator", FieldType::Any)
+                .requires("arrival", FieldType::Object)
+        )
+        .build()
+    );
+
+    built_in!(
+        /// A join that waits for one arrival from every input.
+        Synchronize: Element, Endpoint, Connector, Junction => JoinKind,
+        settling(
+            join("accumulate")
+                .extends(Join)
+                .summary("Queue arrivals separately for each listed input within a correlation group. Repeatedly consume one arrival from each queue and create a fresh target occurrence. context.arrivals contains edge and value records in declared input order. Missing inputs or unmatched leftovers fail at group closure. Arrivals are consumed once per junction, independently of overlapping junctions.")
+                .property("correlate", FieldType::Any)
+                .provides("arrivals", FieldType::Array)
+        )
+        .build()
+    );
+
+    built_in!(
+        /// A join that passes each arrival on by itself.
+        Multimerge: Element, Endpoint, Connector, Junction => JoinKind,
+        settling(
+            join("merge")
+                .extends(Join)
+                .summary("Forward each incoming arrival independently to a fresh target occurrence with its input identity and data preserved. context.arrivals contains that single arrival. Do not wait for other inputs or combine their scopes.")
+                .provides("arrivals", FieldType::Array)
+        )
+        .build()
+    );
+
+    built_in!(
+        /// A join that passes the earliest arrival on and ignores the rest.
+        Discriminator: Element, Endpoint, Connector, Junction => JoinKind,
+        settling(
+            join("first")
+                .extends(Join)
+                .summary("Emit the earliest arrival within a correlation group to the target, preserving its input identity and data. Emit at most once per group and ignore later arrivals. No arrivals means no emission. context.arrivals contains the winning arrival. This does not implicitly cancel upstream work.")
+                .property("correlate", FieldType::Any)
+                .provides("arrivals", FieldType::Array)
+        )
+        .build()
+    );
+
+    built_in!(
+        /// A join that waits for a number of its inputs.
+        Quorum: Element, Endpoint, Connector, Junction => JoinKind,
+        settling(
+            join("quorum")
+                .extends(Join)
+                .summary("Emit one grouped arrival after count distinct listed inputs have arrived within a correlation group. Preserve the contributing input identities and data. count is a required constant integer from one through the number of listed inputs. Repeated arrivals from one input count once. Select once per group and ignore later arrivals. An unmet quorum fails at closure. context.arrivals lists contributing inputs in declared input order.")
+                .property("correlate", FieldType::Any)
+                .property("count", FieldType::Number)
+                .required()
+                .provides("arrivals", FieldType::Array)
+        )
+        .build()
+    );
+
+    built_in!(
+        /// An edge that associates two endpoints and nothing more.
+        Link: Element, Endpoint, Connector => EdgeKind,
+        edge("link")
+            .extends(Edge)
+            .summary("Directed or undirected adjacency between nodes. Establishes a relationship without prescribing activation or data transfer.")
+            .build()
+    );
+
+    built_in!(
+        /// An edge of the control flow graph.
+        Control: Element, Endpoint, Connector, Control => EdgeKind,
+        edge("next")
+            .extends(Edge)
+            .summary("Directed progression from source to target. An eligible traversal advances behavior to the target. It does not imply copying source fields into the target.")
+            .directed()
+            .control(Control)
+            .build()
+    );
+
+    built_in!(
+        /// An edge that makes its source depend on its target.
+        Requires: Element, Endpoint, Connector => EdgeKind,
+        edge("requires")
+            .extends(Edge)
+            .summary("The source depends on the target as a prerequisite. This direction expresses dependency rather than progression. The consumer defines how a prerequisite is satisfied.")
+            .directed()
+            .build()
+    );
+
+    built_in!(
+        /// An edge that makes its target a member of its source.
+        Contains: Element, Endpoint, Connector => EdgeKind,
+        edge("contains")
+            .extends(Edge)
+            .summary("The source structurally contains the target. Membership alone does not activate the target, merge scopes, or impose single-parent tree constraints.")
+            .directed()
+            .build()
+    );
+
+    built_in!(
+        /// An edge of the data flow graph.
+        Data: Element, Endpoint, Connector, Data => EdgeKind,
+        edge("feeds")
+            .extends(Edge)
+            .summary("Directed data transfer from source to target. The value property specifies the payload when supplied. With into, the destination is a field reference to a direct content field on this edge's target that declares <-. A destination requires value, whose known type must match the destination schema. Data transfer does not itself imply progression or automatic copying of all source fields.")
+            .property("value", FieldType::Any)
+            .property("into", FieldType::Any)
+            .directed()
+            .data(Data)
+            .build()
+    );
+
+    built_in!(
+        /// A split that takes every branch.
+        Parallel: Element, Endpoint, Connector, Junction => SplitKind,
+        split("parallel")
+            .extends(Split)
+            .summary("All branches participate. Edge guards are prohibited.")
+            .build()
+    );
+
+    built_in!(
+        /// A split that takes every branch whose condition holds.
+        Inclusive: Element, Endpoint, Connector, Junction => SplitKind,
+        split("conditional")
+            .extends(Split)
+            .summary("Matching branches participate. Conditions are boolean, overlap is permitted, and no default is required.")
+            .build()
+    );
+
+    built_in!(
+        /// A split that takes the one branch whose condition holds.
+        Exclusive: Element, Endpoint, Connector, Junction => SplitKind,
+        split("exclusive")
+            .extends(Split)
+            .summary("At most one branch participates. Branch predicates must be provably disjoint, without requiring exhaustive coverage.")
+            .build()
+    );
+
+    built_in!(
+        /// A vertex that holds named values.
+        Vars: Element, Endpoint => VertexKind,
+        vertex("vars")
+            .extends(Node)
+            .summary("A node of named expression bindings. The evaluate property accepts lazy or eager. Evaluation lifetime is a consumer concern.")
+            .property("evaluate", FieldType::String)
+            .build()
+    );
+
+    static ALL: LazyLock<Vec<KindDef>> = LazyLock::new(|| {
+        vec![
+            Node.into(),
+            Edge.into(),
+            Split.into(),
+            Join.into(),
+            Subgraph.into(),
+            Hyperedge.into(),
+            Incidence.into(),
+            Weighted.into(),
+            Repeat.into(),
+            Each.into(),
+            Reduce.into(),
+            Synchronize.into(),
+            Multimerge.into(),
+            Discriminator.into(),
+            Quorum.into(),
+            Link.into(),
+            Control.into(),
+            Requires.into(),
+            Contains.into(),
+            Data.into(),
+            Parallel.into(),
+            Inclusive.into(),
+            Exclusive.into(),
+            Vars.into(),
+        ]
+    });
+
+    /// Every built-in kind: the four roots, then the rest in the order of the language reference.
+    pub fn all() -> Vec<KindDef> {
+        ALL.clone()
+    }
+
+    /// The built-in kind a name means within a construct.
+    pub fn named(construct: Construct, name: &str) -> Option<KindDef> {
+        ALL.iter()
+            .find(|kind| kind.description().construct == construct && kind.name() == name)
+            .cloned()
+    }
+
+    /// The root kind of a construct.
+    pub fn root(construct: Construct) -> KindDef {
+        match construct {
+            Construct::Node => Node.into(),
+            Construct::Edge => Edge.into(),
+            Construct::Fork => Split.into(),
+            Construct::Junction => Join.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind_of(primitive: Primitive) -> KindDef {
+        let mut found = kinds::all().into_iter().filter(|kind| {
+            let description = kind.description();
+            description.construct == primitive.construct() && description.name == primitive.name()
+        });
+        let kind = found.next().unwrap_or_else(|| panic!("{} has no kind", primitive.name()));
+        assert!(found.next().is_none(), "{} has two kinds", primitive.name());
+        kind
+    }
+
+    fn entries(schemas: &[FieldSchema]) -> Vec<(&str, FieldType, bool)> {
+        schemas
+            .iter()
+            .map(|schema| (schema.name.as_str(), schema.ty, schema.required))
+            .collect()
+    }
+
+    #[test]
+    fn every_primitive_has_a_kind_that_agrees_with_it() {
+        assert_eq!(kinds::all().len(), Primitive::ALL.len());
+        let at = SrcRange::new(0, 0);
+        for primitive in Primitive::ALL {
+            let kind = kind_of(primitive);
+            let description = kind.description();
+            let name = primitive.name();
+            assert_eq!(
+                description.direction,
+                (primitive.construct() == Construct::Edge).then(|| primitive_direction(primitive)),
+                "{name}"
+            );
+            assert_eq!(
+                entries(&description.properties),
+                entries(&primitive_properties(primitive, at)),
+                "{name}"
+            );
+            let (provides, requires) = primitive_context(primitive, at);
+            assert_eq!(entries(&description.provides), entries(&provides), "{name}");
+            assert_eq!(entries(&description.requires), entries(&requires), "{name}");
+            assert!(description.fields.is_empty() && description.open, "{name}");
+            // a root has no base, and every other built-in extends the root of its construct
+            let root = kind_of(primitive.construct().root());
+            assert_eq!(kind.base().is_none(), primitive.is_root(), "{name}");
+            assert!(kind.derives(root), "{name}");
+        }
+    }
+
+    #[test]
+    fn kinds_match_the_language_reference() {
+        let described: Vec<_> = kinds::all().into_iter().filter(|kind| kind.base().is_some()).collect();
+        let reference = crate::spec::SPEC.primitives;
+        assert_eq!(described.len(), reference.len());
+        // the same order, so a table generated from the kinds is the table written today
+        for (kind, entry) in described.iter().zip(reference) {
+            let description = kind.description();
+            assert_eq!(description.name, entry.name);
+            assert_eq!(description.construct.name(), entry.construct);
+            assert_eq!(description.summary, entry.summary);
+        }
+    }
+
+    #[test]
+    fn kinds_have_the_traits_of_their_building_block() {
+        for kind in kinds::all() {
+            let name = kind.name();
+            let construct = kind.description().construct;
+            assert!(kind.endpoint().is_some(), "{name}");
+            assert_eq!(kind.connector().is_some(), construct != Construct::Node, "{name}");
+            assert_eq!(
+                kind.junction().is_some(),
+                matches!(construct, Construct::Fork | Construct::Junction),
+                "{name}"
+            );
+            assert_eq!(kind.control().is_some(), kind.derives(kinds::Control), "{name}");
+            assert_eq!(kind.data().is_some(), kind.derives(kinds::Data), "{name}");
+            assert!(kind.call().is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn kinds_reject_the_flows_that_cannot_arrive() {
+        for kind in kinds::all() {
+            let name = kind.name();
+            // a value lands in a field, so only a vertex that is not a selection takes data
+            let takes_data = kind.description().construct == Construct::Node && !kind.derives(kinds::Subgraph);
+            assert_eq!(kind.accepts(Flow::Data), takes_data, "{name}");
+            assert!(kind.accepts(Flow::Control) && kind.accepts(Flow::Call), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_authored_kind_is_made_from_its_base() {
+        let source = "+(task:node {priority: {type: \"number\"}}) {title: {type: \"string\"}};\n\
+                      +(urgent:node)-|:extends|->(task);\n\
+                      +(hands:edge {direction: \"directed\"})-|:extends|->(next);\n\
+                      (a:urgent {priority: 1}) {title: \"x\"}-|:hands|->(b:vars);";
+        let model = crate::semantics::compile(source).unwrap();
+        let urgent = model.kind_of(ElementId::Node(NodeId(0)));
+        let task = model.kinds[model.kind_names["task"].0].def.clone();
+        assert_eq!(urgent.name(), "urgent");
+        assert!(urgent.derives(task.clone()) && urgent.derives(kinds::Node) && !task.derives(urgent.clone()));
+        assert_eq!(
+            entries(&urgent.description().properties),
+            [("priority", FieldType::Number, false)]
+        );
+        assert_eq!(entries(&urgent.description().fields), [("title", FieldType::String, false)]);
+        assert!(!urgent.description().open);
+        let hands = model.kind_of(ElementId::Edge(EdgeId(0)));
+        assert!(hands.derives(kinds::Control) && hands.control().is_some());
+        assert_eq!(hands.description().direction, Some(Directions::Directed));
+        // a built-in kind reads as itself
+        assert_eq!(model.kind_of(ElementId::Node(NodeId(1))), kinds::Vars.into());
+    }
+
+    #[test]
+    fn a_kind_starts_as_its_base() {
+        let base: KindDef = kinds::Control.into();
+        let derived: KindDef = crate::ext::edge("escalates")
+            .extends(kinds::Control)
+            .property("severity", FieldType::Number)
+            .required()
+            .property("when", FieldType::Any)
+            .build()
+            .into();
+        assert!(derived.derives(kinds::Control) && derived.derives(kinds::Edge));
+        assert!(!derived.derives(kinds::Data) && !base.derives(derived.clone()));
+        assert!(derived.control().is_some());
+        assert_eq!(derived.description().direction, Some(Directions::Directed));
+        // a redeclared property replaces the inherited one where it stood
+        assert_eq!(
+            entries(&derived.description().properties),
+            [
+                ("when", FieldType::Any, false),
+                ("weight", FieldType::Number, false),
+                ("max_traversals", FieldType::Number, false),
+                ("severity", FieldType::Number, true),
+            ]
+        );
+    }
 }
