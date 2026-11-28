@@ -318,6 +318,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     junctions: &[],
     context: &[],
     functions: PROVIDER_FUNCTIONS,
+    kinds: &[],
 };
 
 fn compile_provided(source: &str) -> Result<bts_lang::Model, bts_lang::Diags> {
@@ -487,6 +488,7 @@ fn unknown_and_ambiguous_function_names_are_located_at_the_call() {
     ];
     let provider = ProviderSchema {
         functions: &clashing,
+        kinds: &[],
         ..PROVIDER
     };
     for call in ["tokens(\"a\")", "upper(\"a\")"] {

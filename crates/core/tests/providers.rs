@@ -383,6 +383,7 @@ fn a_function_two_providers_declare_fails_the_conformance_check() {
                 junctions: &[],
                 context: &[],
                 functions: DECLARED,
+                kinds: &[],
             }
         }
         fn functions(&self) -> &'static [Function] {
@@ -520,6 +521,7 @@ impl Contributor for Inconsistent {
             junctions: &[],
             context: &[],
             functions: INCONSISTENT_DESCRIPTORS,
+            kinds: &[],
         }
     }
 
@@ -586,6 +588,7 @@ fn the_conformance_check_locates_definitions_that_do_not_compile() {
                 junctions: &[],
                 context: &[],
                 functions: &[],
+                kinds: &[],
             }
         }
         fn guidance(&self) -> Guidance {

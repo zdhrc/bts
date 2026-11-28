@@ -50,6 +50,7 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
         walk::MEMBERS,
     ],
     functions: functions::DESCRIPTORS,
+    kinds: &[],
 };
 
 impl super::Contributor for Bundle {

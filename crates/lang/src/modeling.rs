@@ -162,8 +162,11 @@ impl Modeler {
         }
     }
 
-    fn definitions(&mut self, definitions: &[ast::Definition]) {
-        let mut resolver = Definitions::default();
+    fn definitions(&mut self, definitions: &[ast::Definition], built: &[fn() -> KindDef]) {
+        let mut resolver = Definitions {
+            built: built.iter().map(|kind| kind()).collect(),
+            ..Default::default()
+        };
         for definition in definitions {
             let header = &definition.head.header;
             let defined = match construct_named(&header.kind) {
@@ -2068,6 +2071,8 @@ struct Definitions<'a> {
     origins: Vec<HashMap<(Entry, String), usize>>,
     // each value an extension states over one it inherits, in the order the definitions resolve
     over: Vec<(SrcRange, SrcRange)>,
+    // kinds a provider built in Rust, which give a definition of the same name its trait answers
+    built: Vec<KindDef>,
 }
 
 impl<'a> Definitions<'a> {
@@ -2498,10 +2503,28 @@ impl<'a> Definitions<'a> {
                 errors.extend(diags);
             }
         }
+        // a kind built in Rust under this name answers the traits, and stands between the kind and its base
+        let built = (self.built.iter()).find(|built| built.name() == name && built.description().construct == construct);
+        let base = match built {
+            // it extends what the definition extends, or what that was itself built on
+            Some(built)
+                if built.derives(kind.def.clone()) || built.base().is_some_and(|base| kind.def.derives(base.clone())) =>
+            {
+                built.clone()
+            }
+            Some(_) => {
+                errors.extend(error(
+                    range,
+                    format!("the kind built as `{name}` does not extend what this definition extends"),
+                ));
+                kind.def.clone()
+            }
+            None => kind.def.clone(),
+        };
         if errors.is_empty() {
             self.origins[index] = origins;
             // until here the kind held the definition of its base
-            kind.def = define(&kind, kind.def.clone());
+            kind.def = define(&kind, base);
             Ok(kind)
         } else {
             Err(errors)
@@ -2915,11 +2938,11 @@ fn disjoint(a: &Value, b: &Value, bindings: &[Binding]) -> bool {
     })
 }
 
-pub(super) fn model(ast: ast::GraphDocument, functions: &[FunctionDesc]) -> Result<Model> {
+pub(super) fn model(ast: ast::GraphDocument, functions: &[FunctionDesc], built: &[fn() -> KindDef]) -> Result<Model> {
     let mut modeler = Modeler::new(functions);
     // no phase stops the next one: a failed element is marked, and later checks that
     // depend on it are skipped, so each independent mistake is reported once
-    modeler.definitions(&ast.definitions);
+    modeler.definitions(&ast.definitions, built);
     let paths: Vec<_> = ast.paths.iter().map(|path| modeler.path(path, None)).collect();
     if paths.is_empty() && ast.definitions.is_empty() {
         return Err(error(SrcRange::new(0, 0), "expected at least one graph statement"));
@@ -3321,6 +3344,7 @@ pub mod kinds {
         Acyclic, ArrayElem, Connectivity, Construct, Direction, EdgeId, EdgeKind, ElementId, FieldType, Flow, JoinKind,
         KindDef, KindParts, Members, Network, NodeId, Number, SplitKind, ValidationStage, Value, VertexKind, traits,
     };
+    use crate::walking::{self, Enabled, Enabling, Rounds, Routing, Site, Weight};
     use crate::{Check, Diags};
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::{Arc, LazyLock};
@@ -3457,17 +3481,18 @@ pub mod kinds {
 
     built_in!(
         /// A split that takes one branch by weight.
-        Weighted: Endpoint, Connector, Junction => SplitKind,
+        Weighted: Endpoint, Connector => SplitKind,
         split("weighted")
             .extends(Split)
             .summary("Select one eligible branch using explicit nonnegative relative weights and seeded randomness. All edges in a branch must agree on weight and all their guards must pass. No positive eligible weight means no selection. Each activation samples again.")
             .element(Weighted)
+            .junction(Weighted)
         .build()
     );
 
     built_in!(
         /// A split that takes its branches a number of times.
-        Repeat: Endpoint, Connector, Junction => SplitKind,
+        Repeat: Endpoint, Connector => SplitKind,
         split("repeat")
             .extends(Split)
             .summary("Instantiate every listed branch count times with distinct destination occurrences. Count is a nonnegative integer evaluated once when the fork activates. Zero creates no occurrences. With nested forks the innermost one supplies index and count. context.history.<node_name> exposes payload records from completed earlier occurrences in the same repetition group. Consumers supply the payload fields and preserve group identity when evaluating history. The group closes after every contributing occurrence settles.")
@@ -3476,12 +3501,13 @@ pub mod kinds {
             .provides("index", FieldType::Number)
             .provides("count", FieldType::Number)
             .element(Repeat)
+            .junction(Repeat)
         .build()
     );
 
     built_in!(
         /// A split that takes its branches once for each item.
-        Each: Endpoint, Connector, Junction => SplitKind,
+        Each: Endpoint, Connector => SplitKind,
         split("each")
             .extends(Split)
             .summary("For each array item, instantiate every listed branch with a distinct destination occurrence. Preserve definition identity separately from occurrence identity and group ancestry. The group closes after every contributing occurrence settles.")
@@ -3491,12 +3517,13 @@ pub mod kinds {
             .provides("item", FieldType::Any)
             .provides("index", FieldType::Number)
             .element(Each)
+            .junction(Each)
         .build()
     );
 
     built_in!(
         /// A join that folds its arrivals into one value.
-        Reduce: Endpoint, Connector, Junction => JoinKind,
+        Reduce: Endpoint, Connector => JoinKind,
         settling(
             join("reduce")
                 .extends(Join)
@@ -3513,6 +3540,7 @@ pub mod kinds {
                 .requires("arrival", FieldType::Object)
         )
         .element(Reduce)
+        .junction(Reduce)
         .build()
     );
 
@@ -3532,7 +3560,7 @@ pub mod kinds {
 
     built_in!(
         /// A join that passes each arrival on by itself.
-        Multimerge: Endpoint, Connector, Junction => JoinKind,
+        Multimerge: Endpoint, Connector => JoinKind,
         settling(
             join("merge")
                 .extends(Join)
@@ -3540,12 +3568,13 @@ pub mod kinds {
                 .provides("arrivals", FieldType::Array)
         )
         .element(Multimerge)
+        .junction(Multimerge)
         .build()
     );
 
     built_in!(
         /// A join that passes the earliest arrival on and ignores the rest.
-        Discriminator: Endpoint, Connector, Junction => JoinKind,
+        Discriminator: Endpoint, Connector => JoinKind,
         settling(
             join("first")
                 .extends(Join)
@@ -3554,12 +3583,13 @@ pub mod kinds {
                 .provides("arrivals", FieldType::Array)
         )
         .element(Discriminator)
+        .junction(Discriminator)
         .build()
     );
 
     built_in!(
         /// A join that waits for a number of its inputs.
-        Quorum: Endpoint, Connector, Junction => JoinKind,
+        Quorum: Endpoint, Connector => JoinKind,
         settling(
             join("quorum")
                 .extends(Join)
@@ -3570,6 +3600,7 @@ pub mod kinds {
                 .provides("arrivals", FieldType::Array)
         )
         .element(Quorum)
+        .junction(Quorum)
         .build()
     );
 
@@ -3629,11 +3660,12 @@ pub mod kinds {
 
     built_in!(
         /// A split that takes every branch.
-        Parallel: Endpoint, Connector, Junction => SplitKind,
+        Parallel: Endpoint, Connector => SplitKind,
         split("parallel")
             .extends(Split)
             .summary("All branches participate. Edge guards are prohibited.")
             .element(Parallel)
+            .junction(Parallel)
         .build()
     );
 
@@ -3648,11 +3680,12 @@ pub mod kinds {
 
     built_in!(
         /// A split that takes the one branch whose condition holds.
-        Exclusive: Endpoint, Connector, Junction => SplitKind,
+        Exclusive: Endpoint, Connector => SplitKind,
         split("exclusive")
             .extends(Split)
             .summary("At most one branch participates. Branch predicates must be provably disjoint, without requiring exhaustive coverage.")
             .element(Exclusive)
+            .junction(Exclusive)
         .build()
     );
 
@@ -3666,6 +3699,98 @@ pub mod kinds {
             .element(Vars)
         .build()
     );
+
+    impl traits::Junction for Parallel {
+        fn route(&self, _: &Site<'_>) -> Routing {
+            Routing::All
+        }
+    }
+
+    impl traits::Junction for Exclusive {
+        fn route(&self, site: &Site<'_>) -> Routing {
+            Routing::Where {
+                conditions: walking::conditions(site),
+                disjoint: true,
+            }
+        }
+    }
+
+    impl traits::Junction for Weighted {
+        fn route(&self, site: &Site<'_>) -> Routing {
+            let ElementId::Fork(id) = site.element() else {
+                return Routing::OneOf(Vec::new());
+            };
+            let property = |edge: &EdgeId, name: &str| site.at(ElementId::Edge(*edge)).property(name);
+            Routing::OneOf(
+                (site.model().forks[id.0].branches.iter())
+                    .map(|branch| Weight {
+                        weights: branch.iter().filter_map(|edge| property(edge, "weight")).collect(),
+                        when: branch.iter().filter_map(|edge| property(edge, "when")).collect(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    impl traits::Junction for Repeat {
+        fn route(&self, _: &Site<'_>) -> Routing {
+            Routing::All
+        }
+
+        fn rounds(&self, site: &Site<'_>) -> Option<Rounds> {
+            site.property("count").map(Rounds::Count)
+        }
+    }
+
+    impl traits::Junction for Each {
+        fn route(&self, _: &Site<'_>) -> Routing {
+            Routing::All
+        }
+
+        fn rounds(&self, site: &Site<'_>) -> Option<Rounds> {
+            site.property("items").map(Rounds::Items)
+        }
+    }
+
+    impl traits::Junction for Multimerge {
+        fn enabled(&self, site: &Site<'_>) -> Enabled {
+            walking::enabled_by(site, Enabling::Each)
+        }
+    }
+
+    impl traits::Junction for Discriminator {
+        fn enabled(&self, site: &Site<'_>) -> Enabled {
+            walking::enabled_by(site, Enabling::First)
+        }
+    }
+
+    impl traits::Junction for Quorum {
+        fn enabled(&self, site: &Site<'_>) -> Enabled {
+            // the check of the kind requires a count
+            match site.property("count") {
+                Some(count) => walking::enabled_by(site, Enabling::Count(count)),
+                None => walking::enabled(site),
+            }
+        }
+    }
+
+    impl traits::Junction for Reduce {
+        fn enabled(&self, site: &Site<'_>) -> Enabled {
+            // the check of the kind requires both
+            let (Some(initial), Some(combine)) = (site.property("initial"), site.property("combine")) else {
+                return walking::enabled(site);
+            };
+            let arrival = matches!(site.value("order"), Some(Value::Str(order)) if order == "arrival");
+            walking::enabled_by(
+                site,
+                Enabling::Fold {
+                    initial,
+                    combine,
+                    arrival,
+                },
+            )
+        }
+    }
 
     // every check runs, and what each rejects is reported together
     fn every(checks: impl IntoIterator<Item = Result<(), Diags>>) -> Result<(), Diags> {

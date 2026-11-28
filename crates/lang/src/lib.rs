@@ -3,7 +3,9 @@
 //! Use [`syntax::parse`] to inspect source structure without checking its meaning.
 //! Use [`semantics::compile`] to resolve references and check the language's semantic rules.
 //! Compilation produces a [`Model`] for consumers to evaluate, generate from, or
-//! inspect. This crate does not execute the model or contact external services.
+//! inspect. [`walking`] lays a model out as a plan and runs the plan, asking an
+//! environment the consumer supplies for whatever the model does not say. This crate
+//! contacts no external service.
 //!
 //! A provider extends the language with its own kinds and functions and says which
 //! kinds and context keys it gives meaning to. It declares them in a [`ProviderSchema`].
@@ -20,6 +22,7 @@ mod model;
 mod modeling;
 mod parsing;
 pub mod spec;
+pub mod walking;
 
 pub use diag::{Diag, DiagPhase, Diags, SrcRange};
 pub use model::*;
@@ -98,7 +101,7 @@ pub mod semantics {
         provider: &crate::ProviderSchema<'_>,
         allow_empty: bool,
     ) -> Result<Model, Diags> {
-        compile_sources(source, provider.definitions, provider.functions, allow_empty)
+        compile_sources(source, provider.definitions, provider.functions, provider.kinds, allow_empty)
     }
 
     /// Compiles with supplied definitions and an explicit empty user module policy.
@@ -110,13 +113,14 @@ pub mod semantics {
         definitions: &[Source<'_>],
         allow_empty: bool,
     ) -> Result<Model, Diags> {
-        compile_sources(source, definitions, &[], allow_empty)
+        compile_sources(source, definitions, &[], &[], allow_empty)
     }
 
     fn compile_sources(
         source: Source<'_>,
         definitions: &[Source<'_>],
         functions: &[crate::FunctionDesc],
+        kinds: &[fn() -> crate::KindDef],
         allow_empty: bool,
     ) -> Result<Model, Diags> {
         fn document(source: Source<'_>, index: usize) -> Result<crate::ast::GraphDocument, Diags> {
@@ -160,7 +164,7 @@ pub mod semantics {
         let mut compiled = if ast.paths.is_empty() && ast.definitions.is_empty() {
             Model::default()
         } else {
-            tracing::info_span!("model").in_scope(|| model(ast, functions))?
+            tracing::info_span!("model").in_scope(|| model(ast, functions, kinds))?
         };
         compiled.sources = std::iter::once(source)
             .chain(definitions.iter().copied())

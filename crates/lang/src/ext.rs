@@ -40,6 +40,7 @@
 //! ```
 use crate::model::traits::{Call, Connector, Control, Data, Element, Endpoint, Junction, Selection};
 use crate::model::{Directions, EdgeKind, FieldSchema, FieldType, Flow, JoinKind, KindParts, SplitKind, Value, VertexKind};
+use crate::walking::{Arrival, Carry, Enabled, Nesting, Rounds, Routing, Site, Traversal};
 use crate::{Check, Diags};
 use std::sync::Arc;
 
@@ -58,6 +59,26 @@ where
 {
     fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
         (self.0)(cx)
+    }
+}
+
+// what arriving does, written as a closure
+struct Arrives<F>(F);
+
+impl<F> std::fmt::Debug for Arrives<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("arrive")
+    }
+}
+
+impl<F: Send + Sync + 'static> Element for Arrives<F> {}
+
+impl<F> Endpoint for Arrives<F>
+where
+    F: Fn(&Site<'_>) -> Arrival + Send + Sync + 'static,
+{
+    fn arrive(&self, site: &Site<'_>) -> Arrival {
+        (self.0)(site)
     }
 }
 
@@ -171,6 +192,11 @@ macro_rules! builder {
                 self
             }
 
+            /// Says what control arriving at an element of this kind does.
+            pub fn arrive(self, arrive: impl Fn(&Site<'_>) -> Arrival + Send + Sync + 'static) -> Self {
+                self.endpoint(Arrives(arrive))
+            }
+
             /// Makes the kind.
             pub fn build(self) -> $built {
                 $built::new(self.0)
@@ -265,6 +291,92 @@ impl EdgeBuilder {
     /// Makes this an edge of the call graph, answered by a type that implements [`Call`].
     pub fn call(mut self, answers: impl Call) -> Self {
         self.0.call = Some(Arc::new(answers));
+        self
+    }
+
+    /// Makes this an edge of the control flow graph that says what traversing it does.
+    pub fn traverse(self, traverse: impl Fn(&Site<'_>) -> Traversal + Send + Sync + 'static) -> Self {
+        self.control(Traverses(traverse))
+    }
+
+    /// Makes this an edge of the data flow graph that says what it carries and where to.
+    pub fn carry(self, carry: impl Fn(&Site<'_>) -> Carry + Send + Sync + 'static) -> Self {
+        self.data(Carries(carry))
+    }
+
+    /// Makes this an edge of the call graph that says which end runs inside the other.
+    pub fn nest(self, nest: impl Fn(&Site<'_>) -> Nesting + Send + Sync + 'static) -> Self {
+        self.call(Nests(nest))
+    }
+}
+
+// one method written as a closure, standing in for a type that implements the trait
+macro_rules! closure {
+    ($name:ident, $text:literal) => {
+        struct $name<F>(F);
+
+        impl<F> std::fmt::Debug for $name<F> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str($text)
+            }
+        }
+
+        impl<F: Send + Sync + 'static> Element for $name<F> {}
+        impl<F: Send + Sync + 'static> Connector for $name<F> {}
+    };
+}
+closure!(Traverses, "traverse");
+closure!(Nests, "nest");
+closure!(Carries, "carry");
+
+impl<F> Data for Carries<F>
+where
+    F: Fn(&Site<'_>) -> Carry + Send + Sync + 'static,
+{
+    fn carry(&self, site: &Site<'_>) -> Carry {
+        (self.0)(site)
+    }
+}
+
+impl<F> Control for Traverses<F>
+where
+    F: Fn(&Site<'_>) -> Traversal + Send + Sync + 'static,
+{
+    fn traverse(&self, site: &Site<'_>) -> Traversal {
+        (self.0)(site)
+    }
+}
+
+impl<F> Call for Nests<F>
+where
+    F: Fn(&Site<'_>) -> Nesting + Send + Sync + 'static,
+{
+    fn nest(&self, site: &Site<'_>) -> Nesting {
+        (self.0)(site)
+    }
+}
+
+impl SplitBuilder {
+    /// Says which branches a split of this kind takes.
+    pub fn route(mut self, route: impl Fn(&Site<'_>) -> Routing + Send + Sync + 'static) -> Self {
+        self.0.routes.route = Some(Arc::new(route));
+        self.0.junction = Some(Arc::new(self.0.routes.clone()));
+        self
+    }
+
+    /// Says how many times a split of this kind takes its branches, when that is more than once.
+    pub fn rounds(mut self, rounds: impl Fn(&Site<'_>) -> Option<Rounds> + Send + Sync + 'static) -> Self {
+        self.0.routes.rounds = Some(Arc::new(rounds));
+        self.0.junction = Some(Arc::new(self.0.routes.clone()));
+        self
+    }
+}
+
+impl JoinBuilder {
+    /// Says when a join of this kind has seen enough of its inputs to go on.
+    pub fn enabled(mut self, enabled: impl Fn(&Site<'_>) -> Enabled + Send + Sync + 'static) -> Self {
+        self.0.routes.enabled = Some(Arc::new(enabled));
+        self.0.junction = Some(Arc::new(self.0.routes.clone()));
         self
     }
 }

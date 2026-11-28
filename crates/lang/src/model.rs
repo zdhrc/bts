@@ -476,6 +476,8 @@ pub struct Trait {
 /// [`Description`], and a trait method is for an answer that only code can give. They
 /// sit in a module of their own because a trait and a model type can share a name.
 pub mod traits {
+    use crate::walking::{self, Arrival, Carry, Enabled, Nesting, Rounds, Routing, Site, Traversal};
+
     /// What every kind of element answers.
     pub trait Element: std::fmt::Debug + Send + Sync + 'static {
         /// Reports what this kind rejects about one element of it.
@@ -489,22 +491,86 @@ pub mod traits {
     }
 
     /// An element a connection can point at.
-    pub trait Endpoint: Element {}
+    pub trait Endpoint: Element {
+        /// Describes what control arriving at one element does.
+        fn arrive(&self, site: &Site<'_>) -> Arrival {
+            match site.above(|kind| &kind.endpoint) {
+                Some((base, site)) => base.arrive(&site),
+                None => walking::arrive(site),
+            }
+        }
+    }
 
     /// An element that joins endpoints.
     pub trait Connector: Element {}
 
     /// An edge of the control flow graph: what runs after what.
-    pub trait Control: Connector {}
+    ///
+    /// A method a kind leaves out is answered by the nearest kind above it that
+    /// answers this trait itself, and by the language when there is none. The same
+    /// holds for every trait below.
+    pub trait Control: Connector {
+        /// Describes what traversing one edge does: where it leads, under what
+        /// condition, and whether it goes forward or loops back.
+        fn traverse(&self, site: &Site<'_>) -> Traversal {
+            match site.above(|kind| &kind.control) {
+                Some((base, site)) => base.traverse(&site),
+                None => walking::traverse(site),
+            }
+        }
+    }
 
     /// An edge of the data flow graph: what value goes where.
-    pub trait Data: Connector {}
+    pub trait Data: Connector {
+        /// Describes what one edge carries, and the field that takes it.
+        fn carry(&self, site: &Site<'_>) -> Carry {
+            match site.above(|kind| &kind.data) {
+                Some((base, site)) => base.carry(&site),
+                None => walking::carry(site),
+            }
+        }
+    }
 
     /// An edge of the call graph: what runs inside what.
-    pub trait Call: Connector {}
+    pub trait Call: Connector {
+        /// Describes which end of one edge runs inside the other.
+        fn nest(&self, site: &Site<'_>) -> Nesting {
+            match site.above(|kind| &kind.call) {
+                Some((base, site)) => base.nest(&site),
+                None => Nesting::Inside,
+            }
+        }
+    }
 
     /// A connector with several inputs or several outputs.
-    pub trait Junction: Connector {}
+    ///
+    /// A split answers which of its outputs get activity, and a join answers when it
+    /// has seen enough of its inputs to go on.
+    pub trait Junction: Connector {
+        /// Describes which branches of one split are taken.
+        fn route(&self, site: &Site<'_>) -> Routing {
+            match site.above(|kind| &kind.junction) {
+                Some((base, site)) => base.route(&site),
+                None => walking::route(site),
+            }
+        }
+
+        /// Describes how many times one split takes its branches, when that is more than once.
+        fn rounds(&self, site: &Site<'_>) -> Option<Rounds> {
+            match site.above(|kind| &kind.junction) {
+                Some((base, site)) => base.rounds(&site),
+                None => None,
+            }
+        }
+
+        /// Describes when one join has seen enough of its inputs to go on.
+        fn enabled(&self, site: &Site<'_>) -> Enabled {
+            match site.above(|kind| &kind.junction) {
+                Some((base, site)) => base.enabled(&site),
+                None => walking::enabled(site),
+            }
+        }
+    }
 
     /// An element that picks elements that exist elsewhere, and does not hold them.
     pub trait Selection: Element {
@@ -576,8 +642,54 @@ pub(crate) struct KindParts {
     pub(crate) call: Option<Arc<dyn Call>>,
     pub(crate) junction: Option<Arc<dyn traits::Junction>>,
     pub(crate) selection: Option<Arc<dyn Selection>>,
+    // the junction methods a builder answered with closures, which share one trait object
+    pub(crate) routes: Routes,
     // whether the entry declared last is a property, and where it is
     last: Option<(bool, usize)>,
+}
+
+type Answer<T> = Option<Arc<dyn Fn(&crate::walking::Site<'_>) -> T + Send + Sync>>;
+
+// junction methods written as closures, a method without one is answered by the kind above
+#[derive(Clone, Default)]
+pub(crate) struct Routes {
+    pub(crate) route: Answer<crate::walking::Routing>,
+    pub(crate) rounds: Answer<Option<crate::walking::Rounds>>,
+    pub(crate) enabled: Answer<crate::walking::Enabled>,
+}
+
+impl std::fmt::Debug for Routes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("routes")
+    }
+}
+
+impl Element for Routes {}
+impl Connector for Routes {}
+impl traits::Junction for Routes {
+    fn route(&self, site: &crate::walking::Site<'_>) -> crate::walking::Routing {
+        match (&self.route, site.above(|kind| &kind.junction)) {
+            (Some(route), _) => route(site),
+            (None, Some((base, site))) => base.route(&site),
+            (None, None) => crate::walking::route(site),
+        }
+    }
+
+    fn rounds(&self, site: &crate::walking::Site<'_>) -> Option<crate::walking::Rounds> {
+        match (&self.rounds, site.above(|kind| &kind.junction)) {
+            (Some(rounds), _) => rounds(site),
+            (None, Some((base, site))) => base.rounds(&site),
+            (None, None) => None,
+        }
+    }
+
+    fn enabled(&self, site: &crate::walking::Site<'_>) -> crate::walking::Enabled {
+        match (&self.enabled, site.above(|kind| &kind.junction)) {
+            (Some(enabled), _) => enabled(site),
+            (None, Some((base, site))) => base.enabled(&site),
+            (None, None) => crate::walking::enabled(site),
+        }
+    }
 }
 
 impl KindParts {
@@ -605,6 +717,7 @@ impl KindParts {
             call: None,
             junction: None,
             selection: None,
+            routes: Routes::default(),
             last: None,
         }
     }
@@ -616,6 +729,8 @@ impl KindParts {
         parts.description.summary = String::new();
         // a kind's own check is added to its base's, never inherited as its own
         parts.element = None;
+        // closures a base was built with are already in its junction answer
+        parts.routes = Routes::default();
         parts.base = Some(base.clone());
         parts.last = None;
         parts
@@ -714,6 +829,10 @@ pub struct KindDef(Arc<KindParts>);
 impl KindDef {
     pub(crate) fn new(parts: KindParts) -> Self {
         Self(Arc::new(parts))
+    }
+
+    pub(crate) fn parts(&self) -> &KindParts {
+        &self.0
     }
 
     /// The facts about this kind that are data.
@@ -1426,7 +1545,7 @@ pub struct WeightedOption {
 }
 
 /// Inclusive bounds for an integer or floating-point sample.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Range {
     /// An integer value or integer bounds.
     Int {
@@ -1539,6 +1658,13 @@ pub struct ProviderSchema<'a> {
     ///
     /// A name is unique among them and is not the name of a built-in function.
     pub functions: &'a [FunctionDesc],
+    /// Kinds the provider builds in Rust with [`ext`](crate::ext), each given by the function that returns it.
+    ///
+    /// A built kind whose name one of the `definitions` also declares gives that
+    /// definition its trait answers, and the definition gives the schema. The built
+    /// kind is, or extends, the kind the definition extends. Each function returns
+    /// the same kind every time it is called.
+    pub kinds: &'a [fn() -> KindDef],
 }
 
 /// A function a provider contributes, as the language sees it.

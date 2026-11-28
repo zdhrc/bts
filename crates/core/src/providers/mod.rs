@@ -273,6 +273,7 @@ impl<P: Provider + 'static, C: Contributor + 'static> With<P, C> {
                 junctions: both(base.junctions, added.junctions),
                 context: both(base.context, added.context),
                 functions: both(base.functions, added.functions),
+                kinds: both(base.kinds, added.kinds),
                 ..base
             },
             functions: both(self.0.functions(), self.1.functions()),

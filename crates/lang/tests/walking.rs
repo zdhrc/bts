@@ -1,0 +1,511 @@
+use bts_lang::semantics::{Source, compile_module_with_provider};
+use bts_lang::walking::{Address, Enabling, Observe, Part, Plan, Rounds, Routing, Site, unfold};
+use bts_lang::{ElementId, KindDef, Model, ProviderSchema, ext, kinds, traits};
+use std::sync::LazyLock;
+
+// an edge of the call graph, which only a kind built in Rust can be
+#[derive(Debug)]
+struct Calls;
+impl traits::Element for Calls {}
+impl traits::Connector for Calls {}
+impl traits::Call for Calls {}
+
+fn calls() -> KindDef {
+    static CALLS: LazyLock<KindDef> = LazyLock::new(|| ext::edge("calls").extends(kinds::Control).call(Calls).build().into());
+    CALLS.clone()
+}
+
+const PROVIDER: ProviderSchema<'static> = ProviderSchema {
+    id: "test",
+    name: "Test",
+    definitions: &[Source {
+        name: "test.bt",
+        text: r#"+(calls:edge {direction: "directed"})-|:extends|->(next);"#,
+    }],
+    nodes: &[],
+    edges: &[],
+    forks: &[],
+    junctions: &[],
+    context: &[],
+    functions: &[],
+    kinds: &[calls],
+};
+
+fn compile(text: &str) -> Model {
+    compile_module_with_provider(Source { name: "walk.bt", text }, &PROVIDER, false)
+        .unwrap_or_else(|errors| panic!("{errors:#?}"))
+}
+
+fn plan(text: &str) -> (Model, Plan) {
+    let model = compile(text);
+    let plan = unfold(&model, model.names["root"]).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    (model, plan)
+}
+
+fn outline(text: &str) -> String {
+    let (model, plan) = plan(text);
+    plan.outline(&model)
+}
+
+fn refused(text: &str) -> String {
+    let model = compile(text);
+    let errors = unfold(&model, model.names["root"]).unwrap_err();
+    errors[0].what.clone()
+}
+
+#[test]
+fn an_address_is_a_position_in_the_tree() {
+    let root = Address::root();
+    let inner = root.child(0).child(2);
+    assert_eq!(inner.indexes(), [0, 2]);
+    assert_eq!(inner.to_string(), "0.2");
+    assert_eq!(root.to_string(), "");
+    assert!(inner.within(&root.child(0)));
+    assert!(inner.within(&inner));
+    assert!(!inner.within(&root.child(1)));
+
+    let (_, plan) = plan(
+        r#"
+(root:node)-|:next|->(a:node);
+(a)-|:calls|->(b:node)-|:next|->(c:node);
+(a)-|:next|->(d:node);
+"#,
+    );
+    let steps = plan.steps();
+    let addresses: Vec<_> = steps.iter().map(|step| step.address.to_string()).collect();
+    // a, then b and c inside it, then d after it
+    assert_eq!(addresses, ["0", "0.0", "0.1", "1"]);
+    let Part::Step(a) = &plan.root.parts[0] else { panic!() };
+    // the inside of a step has the address of its step
+    assert_eq!(a.inside.as_ref().unwrap().address, a.address);
+    assert_eq!(plan.root.parts[1].address(), &root.child(1));
+}
+
+#[test]
+fn control_edges_unfold_in_the_order_written_and_calls_go_inside() {
+    assert_eq!(
+        outline(
+            r#"
+(root:node)-|:next|->(entry:node);
+(entry)-|:calls|->(first:node)-|:next|->(second:node)-|:calls|->(deep:node);
+(second)-|:next|->(third:node);
+(entry)-|:next|->(last:node);
+(first)-|:link|->(aside:node);
+"#
+        ),
+        "\
+scope root
+  step entry
+    step first
+    step second
+      step deep
+    step third
+  step last
+"
+    );
+}
+
+#[test]
+fn a_guard_on_an_edge_is_a_choice_that_holds_what_the_edge_leads_to() {
+    let (model, plan) = plan(
+        r#"
+(root:node)-|:next|->(a:node) {ok: true};
+(a)-|:next {when: a.ok}|->(b:node)-|:next|->(c:node);
+(a)-|:next|->(d:node);
+"#,
+    );
+    assert_eq!(
+        plan.outline(&model),
+        "\
+scope root
+  step a
+  choice a where
+    branch :next
+      step b
+      step c
+  step d
+"
+    );
+    let Part::Choice(choice) = &plan.root.parts[1] else { panic!() };
+    assert_eq!(choice.by, model.names["a"]);
+    let Routing::Where { conditions, disjoint } = &choice.routing else {
+        panic!()
+    };
+    assert!(!disjoint);
+    assert_eq!(model.bindings[conditions[0][0].0].path, ["when"]);
+    // a step knows the edge that leads to it
+    let Part::Step(b) = &choice.branches[0].parts[0] else {
+        panic!()
+    };
+    assert_eq!(b.via, Some(choice.branches[0].edges[0]));
+}
+
+#[test]
+fn each_split_kind_describes_its_routing() {
+    let source = |kind: &str, guards: [&str; 2]| {
+        format!(
+            r#"
+(root:node)-|:next|->(a:node) {{n: 1}};
+(a) =|:{kind}|=>[
+    -|:next {}|->(b:node),
+    -|:next {}|->(c:node),
+];
+"#,
+            guards[0], guards[1]
+        )
+    };
+    let routing = |text: String| {
+        let (_, plan) = plan(&text);
+        let Part::Choice(choice) = &plan.root.parts[1] else {
+            panic!("{:#?}", plan.root.parts)
+        };
+        assert!(matches!(choice.by, ElementId::Fork(_)));
+        choice.routing.clone()
+    };
+    assert_eq!(routing(source("parallel", ["", ""])), Routing::All);
+    let Routing::Where { conditions, disjoint } = routing(source("conditional", ["{when: a.n > 0}", ""])) else {
+        panic!()
+    };
+    assert_eq!((conditions[0].len(), conditions[1].len(), disjoint), (1, 0, false));
+    let Routing::Where { conditions, disjoint } = routing(source("exclusive", ["{when: a.n == 1}", "{when: a.n == 2}"])) else {
+        panic!()
+    };
+    assert_eq!((conditions[0].len(), conditions[1].len(), disjoint), (1, 1, true));
+    let Routing::OneOf(weights) = routing(source("weighted", ["{weight: 1, when: a.n > 0}", "{weight: 3}"])) else {
+        panic!()
+    };
+    assert_eq!(weights.len(), 2);
+    assert_eq!((weights[0].weights.len(), weights[0].when.len()), (1, 1));
+    assert_eq!((weights[1].weights.len(), weights[1].when.len()), (1, 0));
+    // the root split takes every branch whose conditions hold
+    let Routing::Where { disjoint, .. } = routing(source("fork", ["", ""])) else {
+        panic!()
+    };
+    assert!(!disjoint);
+}
+
+#[test]
+fn a_split_that_takes_its_branches_several_times_is_a_repeat_of_its_choice() {
+    let (model, plan) = plan(
+        r#"
+(root:node)-|:next|->(a:node) {files: ["x", "y"]};
+(a) =|:each {items: a.files}|=>[
+    -|:calls|->(read:node),
+];
+(read)-|:next|->(parse:node);
+(a) =|:repeat {count: 2}|=>[
+    -|:next|->(again:node),
+];
+"#,
+    );
+    assert_eq!(
+        plan.outline(&model),
+        "\
+scope root
+  step a
+    repeat :each items
+      choice :each all
+        branch :calls
+          step read
+          step parse
+  repeat :repeat count
+    choice :repeat all
+      branch :next
+        step again
+"
+    );
+    let Part::Repeat(repeat) = &plan.root.parts[1] else { panic!() };
+    let Rounds::Count(count) = &repeat.rounds else { panic!() };
+    assert_eq!(model.bindings[count.0].path, ["count"]);
+}
+
+#[test]
+fn a_loop_back_marks_a_repeat_around_its_head_and_is_not_unrolled() {
+    let (model, plan) = plan(
+        r#"
+(root:node)-|:next|->(entry:node);
+(entry)-|:calls|->(before:node)-|:next|->(head:node) {again: true}-|:next|->(body:node);
+(body)~|:next {when: head.again, max_traversals: 3}|~>(head);
+(body)-|:next|->(after:node);
+"#,
+    );
+    assert_eq!(
+        plan.outline(&model),
+        "\
+scope root
+  step entry
+    step before
+    repeat head loop :next
+      step head
+      step body
+      choice body where
+        branch :next
+      step after
+"
+    );
+    let Part::Step(entry) = &plan.root.parts[0] else { panic!() };
+    let Part::Repeat(repeat) = &entry.inside.as_ref().unwrap().parts[1] else {
+        panic!()
+    };
+    assert_eq!(repeat.by, model.names["head"]);
+    let Rounds::Loop(backs) = &repeat.rounds else { panic!() };
+    assert_eq!(backs.len(), 1);
+    assert_eq!(model.bindings[backs[0].limit.unwrap().0].path, ["max_traversals"]);
+    // the branch that loops back names the edge and leads to nothing
+    let Part::Choice(choice) = &repeat.parts[2] else { panic!() };
+    assert_eq!(choice.branches[0].edges, [backs[0].edge]);
+    assert!(choice.branches[0].parts.is_empty());
+}
+
+#[test]
+fn a_join_is_a_gate_after_its_split_that_holds_its_target() {
+    let (model, plan) = plan(
+        r#"
+(root:node)-|:next|->(a:node);
+(a) =|:parallel|=>[
+    -|x:calls|->(b:node),
+    -|y:calls|->(c:node),
+]
+    >|:accumulate {observe: "result"} |x|, |y||>>(d:node)-|:next|->(e:node);
+"#,
+    );
+    assert_eq!(
+        plan.outline(&model),
+        "\
+scope root
+  step a
+    choice :parallel all
+      branch x
+        step b
+      branch y
+        step c
+    gate :accumulate every [x@0.0.0, y@0.0.1]
+      step d
+      step e
+"
+    );
+    let Part::Step(a) = &plan.root.parts[0] else { panic!() };
+    let Part::Gate(gate) = &a.inside.as_ref().unwrap().parts[1] else {
+        panic!()
+    };
+    assert_eq!(gate.enabled.rule, Enabling::Every);
+    assert_eq!(gate.enabled.observe, Observe::Result);
+    assert_eq!(gate.enabled.correlate, None);
+    // it waits on the branches of the choice before it, and goes on once
+    assert!(
+        gate.inputs
+            .iter()
+            .all(|input| input.place.within(a.inside.as_ref().unwrap().parts[0].address()))
+    );
+    assert!(gate.rounds(&plan).is_empty());
+    assert!(!gate.repeats(&plan));
+    // the target of a join is reached by no edge
+    let Part::Step(d) = &gate.parts[0] else { panic!() };
+    assert_eq!(d.via, None);
+}
+
+#[test]
+fn each_join_kind_describes_when_it_goes_on() {
+    let gate = |join: &str| {
+        let (_, plan) = plan(&format!(
+            r#"
+(root:node)-|:next|->(a:node);
+(a) =|:repeat {{count: 2}}|=>[
+    -|x:next|->(b:node),
+]
+    >|:{join} |x||>>(d:node);
+"#
+        ));
+        let Part::Gate(gate) = &plan.root.parts[2] else {
+            panic!("{:#?}", plan.root.parts)
+        };
+        // the gate sits after the repeat and its input sits in it
+        let rounds = gate.rounds(&plan).len();
+        (gate.enabled.clone(), rounds, gate.repeats(&plan))
+    };
+    let (enabled, rounds, repeats) = gate("merge");
+    assert_eq!((enabled.rule, rounds, repeats), (Enabling::Each, 1, true));
+    let (enabled, _, repeats) = gate("first");
+    assert_eq!((enabled.rule, repeats), (Enabling::First, true));
+    let (enabled, _, repeats) = gate("accumulate");
+    assert_eq!((enabled.rule, repeats), (Enabling::Every, true));
+    let (enabled, _, _) = gate("quorum {count: 1}");
+    assert!(matches!(enabled.rule, Enabling::Count(_)));
+    // a fold takes every round into one value, unless a key groups the rounds
+    let (enabled, _, repeats) = gate("reduce {initial: 0, combine: context.accumulator + 1}");
+    assert!(matches!(enabled.rule, Enabling::Fold { arrival: false, .. }));
+    assert!(!repeats);
+    let (enabled, _, repeats) =
+        gate("reduce {initial: 0, combine: context.accumulator + 1, correlate: context.index, order: \"arrival\"}");
+    assert!(matches!(enabled.rule, Enabling::Fold { arrival: true, .. }));
+    assert!(enabled.correlate.is_some());
+    assert!(repeats);
+}
+
+#[test]
+fn a_data_edge_is_recorded_on_the_step_that_takes_the_value() {
+    let (model, plan) = plan(
+        r#"
+(root:node)-|:next|->(a:node) {out: 1};
+(a)-|:next, :feeds {value: source.out, into: target.given}|->(b:node) {given: <-};
+"#,
+    );
+    let steps = plan.steps();
+    assert!(steps[0].takes.is_empty());
+    let [taken] = steps[1].takes.as_slice() else { panic!() };
+    assert!(model.kind_of(ElementId::Edge(*taken)).data().is_some());
+}
+
+#[test]
+fn a_step_reached_by_two_routes_with_no_join_appears_twice() {
+    assert_eq!(
+        outline(
+            r#"
+(root:node)-|:next|->(a:node);
+(a)-|:next|->(b:node)-|:next|->(d:node);
+(a)-|:next|->(c:node)-|:next|->(d);
+"#
+        ),
+        "\
+scope root
+  step a
+  step b
+  step d
+  step c
+  step d
+"
+    );
+}
+
+#[test]
+fn unfold_refuses_what_has_no_finite_plan() {
+    assert_eq!(
+        refused("(root:node)-|:next|->(a:node)-|:next|->(b:node)-|:next|->(a);"),
+        "this returns to a step it came through, which only a loop-back edge can do"
+    );
+    assert_eq!(
+        refused(
+            r#"
+(root:node)-|:next|->(a:node);
+(a)-|:next|->(b:node);
+(a)-|:next|->(c:node)~|:next|~>(b);
+"#
+        ),
+        "a loop-back returns to a step that leads to it"
+    );
+    assert_eq!(
+        refused(
+            r#"
+(root:node)-|:next|->(a:node);
+(a) =|:parallel|=>[
+    -|:calls|->(b:node),
+    -|:next|->(c:node),
+];
+"#
+        ),
+        "the branches of one split go the same way, all inside their source or all after it"
+    );
+}
+
+// a split that draws one branch as `weighted` does, a number of times
+fn several() -> KindDef {
+    static SEVERAL: LazyLock<KindDef> = LazyLock::new(|| {
+        ext::split("several")
+            .extends(kinds::Weighted)
+            .rounds(|site: &Site<'_>| site.property("times").map(Rounds::Count))
+            .build()
+            .into()
+    });
+    SEVERAL.clone()
+}
+
+// a split that changes the routing of the one above and keeps its rounds
+fn all() -> KindDef {
+    static ALL: LazyLock<KindDef> = LazyLock::new(|| {
+        let several = bts_lang::SplitKind::try_from(several()).unwrap();
+        ext::split("all").extends(several).route(|_| Routing::All).build().into()
+    });
+    ALL.clone()
+}
+
+#[test]
+fn a_method_a_kind_leaves_out_is_answered_by_the_kind_above_it() {
+    let provider = ProviderSchema {
+        definitions: &[Source {
+            name: "test.bt",
+            text: r#"
++(several:fork {times: {type: "number"}})-|:extends|->(weighted);
++(renamed:fork)-|:extends|->(several);
++(all:fork)-|:extends|->(several);
+"#,
+        }],
+        kinds: &[several, all],
+        ..PROVIDER
+    };
+    let source = |kind: &str| {
+        format!(
+            r#"
+(root:node)-|:next|->(a:node);
+(a) =|:{kind} {{times: 2}}|=>[
+    -|:next {{weight: 1}}|->(b:node),
+];
+"#
+        )
+    };
+    let unfolded = |kind: &str| {
+        let text = source(kind);
+        let model = compile_module_with_provider(
+            Source {
+                name: "walk.bt",
+                text: &text,
+            },
+            &provider,
+            false,
+        )
+        .unwrap_or_else(|errors| panic!("{errors:#?}"));
+        let plan = unfold(&model, model.names["root"]).unwrap();
+        match &plan.root.parts[1] {
+            Part::Repeat(repeat) => {
+                let Part::Choice(choice) = &repeat.parts[0] else { panic!() };
+                (choice.routing.clone(), Some(repeat.rounds.clone()))
+            }
+            Part::Choice(choice) => (choice.routing.clone(), None),
+            other => panic!("{other:#?}"),
+        }
+    };
+    // the kind that states its rounds draws one branch as the kind above it does
+    for kind in ["several", "renamed"] {
+        let (route, rounds) = unfolded(kind);
+        assert!(matches!(route, Routing::OneOf(_)), "{kind}");
+        assert!(matches!(rounds, Some(Rounds::Count(_))), "{kind}");
+    }
+    // the kind that states its routing keeps the rounds of the kind above it
+    let (route, rounds) = unfolded("all");
+    assert_eq!(route, Routing::All);
+    assert!(matches!(rounds, Some(Rounds::Count(_))));
+}
+
+#[test]
+fn a_built_kind_must_extend_what_its_definition_extends() {
+    let provider = ProviderSchema {
+        definitions: &[Source {
+            name: "test.bt",
+            text: "+(several:fork)-|:extends|->(parallel);",
+        }],
+        kinds: &[several],
+        ..PROVIDER
+    };
+    let errors = compile_module_with_provider(
+        Source {
+            name: "walk.bt",
+            text: "(a:node);",
+        },
+        &provider,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(
+        errors[0].what,
+        "the kind built as `several` does not extend what this definition extends"
+    );
+}

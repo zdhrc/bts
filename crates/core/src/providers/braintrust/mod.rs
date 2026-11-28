@@ -6,6 +6,7 @@ pub mod defs;
 #[cfg(feature = "native")]
 pub mod features;
 pub mod functions;
+pub mod kinds;
 pub mod mocking;
 pub(crate) mod naming;
 pub mod skill;

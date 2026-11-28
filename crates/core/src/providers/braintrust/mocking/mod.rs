@@ -44,6 +44,7 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
         "metadata",
     ],
     functions: super::functions::DESCRIPTORS,
+    kinds: &[super::kinds::calls],
 };
 
 /// The elements the mocking consumers walk.

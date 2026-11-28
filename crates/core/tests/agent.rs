@@ -42,8 +42,14 @@ fn lower(source: &str) -> Result<bts_core::mocking::Model, String> {
         false,
     )
     .unwrap_or_else(|errors| panic!("{errors:#?}"));
-    SELECTED.lower(&graph, SELECTED.functions()).map_err(|diag| diag.what)
+    let lowered = SELECTED.lower(&graph, SELECTED.functions()).map_err(|diag| diag.what)?;
+    // every agent these tests lower also unfolds to the structure the lowering derived
+    plan::compare("agent.rs", &graph, &lowered);
+    Ok(lowered)
 }
+
+#[path = "support/plan.rs"]
+mod plan;
 
 #[test]
 fn intake_fixture_routes_known_and_unknown_patients() {
