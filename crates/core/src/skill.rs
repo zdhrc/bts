@@ -52,6 +52,9 @@ pub fn assemble<P: Contributor>(
                 for contributor in &contributors {
                     let schema = contributor.schema;
                     output.push_str(contributor.guidance.definitions);
+                    for build in schema.kinds {
+                        render_kind(&mut output, &build());
+                    }
                     for definition in schema.definitions {
                         output.push_str(&fenced_code("bts", definition.text.trim()));
                     }
@@ -160,6 +163,111 @@ pub fn reference(spec: &DslSpec) -> String {
     output
 }
 
+// The entries a kind adds or changes. Its base and attached schemas describe the rest.
+fn render_kind(output: &mut String, kind: &bts_lang::KindDef) {
+    use bts_lang::{ArrayElem, Number, Value};
+    fn constant(value: &Value) -> Option<serde_json::Value> {
+        Some(match value {
+            Value::Null => serde_json::Value::Null,
+            Value::Bool(value) => (*value).into(),
+            Value::Str(value) => value.clone().into(),
+            Value::Num(Number::Int(value)) => (*value).into(),
+            Value::Num(Number::Float(value)) => (*value).into(),
+            Value::Array(array) => array
+                .elem
+                .iter()
+                .map(|entry| match entry {
+                    ArrayElem::Item(value) => constant(value),
+                    ArrayElem::Spread(_) => None,
+                })
+                .collect::<Option<Vec<_>>>()?
+                .into(),
+            Value::Object(object) => object
+                .elem
+                .iter()
+                .map(|field| Some((field.key.clone(), constant(&field.value)?)))
+                .collect::<Option<serde_json::Map<_, _>>>()?
+                .into(),
+            _ => return None,
+        })
+    }
+    fn contract(field: &bts_lang::FieldSchema, expr: Option<&str>) -> String {
+        let mut terms = vec![field.ty.name().to_owned()];
+        if field.required {
+            terms.push("required".to_owned());
+        }
+        if let Some(role) = &field.role {
+            terms.push(format!("{role} role"));
+        }
+        if let Some(value) = &field.default {
+            terms.push(constant(value).map_or_else(
+                || "has a default".to_owned(),
+                |value| format!("defaults to {}", inline_code(&value.to_string())),
+            ));
+        }
+        if let Some(expr) = expr {
+            terms.push(format!("computed from {}", inline_code(expr)));
+        }
+        terms.join(", ")
+    }
+    let desc = kind.description();
+    let base = kind.base();
+    writeln!(output, "\n### {} ({})\n", inline_code(kind.name()), desc.construct.name()).unwrap();
+    if let Some(base) = base {
+        writeln!(output, "Extends {}.\n", inline_code(base.name())).unwrap();
+    }
+    for name in kind.attachments() {
+        if !base.is_some_and(|base| base.attachments().contains(name)) {
+            writeln!(output, "Attaches {}.\n", inline_code(name)).unwrap();
+        }
+    }
+    if !desc.summary.is_empty() {
+        writeln!(output, "{}\n", desc.summary).unwrap();
+    }
+    let inherited = base.map(|base| base.description());
+    if desc.construct == bts_lang::Construct::Node && inherited.is_none_or(|base| base.open != desc.open) {
+        let fields = if desc.open {
+            "Additional content fields are allowed"
+        } else {
+            "Content fields must be declared"
+        };
+        writeln!(output, "{fields}.\n").unwrap();
+    }
+    if let Some(direction) = desc.direction
+        && inherited.is_none_or(|base| base.direction != desc.direction)
+    {
+        let direction = match direction {
+            bts_lang::Directions::Directed => "directed",
+            bts_lang::Directions::Undirected => "undirected",
+            bts_lang::Directions::Either => "directed or undirected",
+        };
+        writeln!(output, "Edges are {direction}.\n").unwrap();
+    }
+    for (label, entries, inherited, computed, provided) in [
+        ("Property", &desc.properties, inherited.map(|d| &d.properties), false, false),
+        ("Field", &desc.fields, inherited.map(|d| &d.fields), true, false),
+        ("Provides", &desc.provides, inherited.map(|d| &d.provides), true, true),
+        ("Requires", &desc.requires, inherited.map(|d| &d.requires), false, false),
+    ] {
+        for field in entries {
+            let expr = |kind: &bts_lang::KindDef| computed.then(|| kind.expression(&field.name, provided)).flatten();
+            let text = contract(field, expr(kind));
+            if let Some(inherited) = inherited.and_then(|entries| entries.iter().find(|entry| entry.name == field.name))
+                && contract(inherited, base.and_then(expr)) == text
+            {
+                continue;
+            }
+            let name = if matches!(label, "Provides" | "Requires") {
+                format!("context.{}", field.name)
+            } else {
+                field.name.clone()
+            };
+            writeln!(output, "- {label} {} ({text})", inline_code(&name)).unwrap();
+        }
+    }
+    output.push('\n');
+}
+
 fn render_function(output: &mut String, function: &FuncDesc) {
     writeln!(output, "### {}\n", inline_code(function.name)).unwrap();
     writeln!(output, "{}\n", function.summary).unwrap();
@@ -238,6 +346,9 @@ mod tests {
         assert!(skill.contains(crate::providers::braintrust::skill::WORKFLOW));
         assert!(skill.contains(crate::providers::braintrust::skill::PRESENTATION));
         assert!(!reference(&DSL_SPEC).contains("## Authoring realistic Braintrust data"));
+        assert!(skill.contains("### `llm` (node)"));
+        assert!(skill.contains("computed from `{"));
+        assert!(skill.contains("Field `cases` (array, required)"));
         assert!(skill.contains(EXAMPLES_PREAMBLE));
         for example in DSL_SPEC.examples {
             assert!(skill.contains(example.summary));

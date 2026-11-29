@@ -145,6 +145,20 @@ pub enum FieldType {
     Object,
 }
 
+impl FieldType {
+    /// The type name used in a schema.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::String => "string",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::Array => "array",
+            Self::Object => "object",
+        }
+    }
+}
+
 /// One property or content field declared by a kind.
 #[derive(Debug, Clone)]
 pub struct FieldSchema {

@@ -1058,14 +1058,7 @@ fn primitives() -> &'static [PrimitiveDesc] {
         (schemas.iter())
             .map(|schema| ContextDesc {
                 name: schema.name.clone().leak(),
-                ty: match schema.ty {
-                    crate::FieldType::Any => "any",
-                    crate::FieldType::String => "string",
-                    crate::FieldType::Number => "number",
-                    crate::FieldType::Boolean => "boolean",
-                    crate::FieldType::Array => "array",
-                    crate::FieldType::Object => "object",
-                },
+                ty: schema.ty.name(),
             })
             .collect::<Vec<_>>()
             .leak()
