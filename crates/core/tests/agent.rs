@@ -2884,9 +2884,9 @@ fn every_example_agent_reads_as_written_by_hand() {
 }
 
 #[test]
-fn a_loop_without_an_ordered_form_runs_in_the_deferred_form() {
-    // an entry that reads its sibling takes a name of its own, which a value here already uses,
-    // so the plan has no single order and the fallback prints it
+fn an_entry_that_reads_its_sibling_takes_a_name_no_value_has() {
+    // an entry that reads its sibling takes a name of its own, and a value here already has that
+    // name, so the entry is told apart by a number and the loop still prints in the order it runs
     let source = CYCLE_SOURCE
         .replace(
             "input: retrying.input, output: finish.output};",
@@ -2898,12 +2898,16 @@ fn a_loop_without_an_ordered_form_runs_in_the_deferred_form() {
         );
     assert_ne!(source, CYCLE_SOURCE);
     let model = lower(&source).unwrap();
-    for lang in [ScorerLang::Python, ScorerLang::Typescript] {
+    for (lang, name) in [
+        (ScorerLang::Python, "metrics_prompt_tokens_2"),
+        (ScorerLang::Typescript, "metricsPromptTokens2"),
+    ] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         let agent = (assembly.files.iter())
-            .find(|file| file.name.contains("retrying_agent."))
+            .find(|file| file.name.contains("retrying_agent.") && !file.name.contains("runtime"))
             .unwrap();
-        assert!(agent.contents.contains("_loop("), "{}", agent.contents);
+        assert!(agent.contents.contains(name), "{}", agent.contents);
+        assert!(!agent.contents.contains("_lazy("), "{}", agent.contents);
     }
     let names = ["root", "lookup", "check", "lookup", "check", "lookup", "check", "finish"];
     for result in generated_runs(&model, "retrying") {
@@ -2916,6 +2920,50 @@ fn a_loop_without_an_ordered_form_runs_in_the_deferred_form() {
                 .map(|span| span["name"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             names
+        );
+    }
+}
+
+#[test]
+fn a_step_that_reads_a_later_step_runs_in_the_deferred_form() {
+    // the first step reads the one after it, so no order of statements computes each before it is
+    // read, and every value is computed when it is first read instead
+    let source = r#"(a:agent) {input: "hi", output: t.output};
+(a)-|:next|->(t:task) {input: a.input, output: first.input};
+(t)-|:calls|->(first:tool) {input: second.output, output: 1};
+(first)-|:next|->(second:tool) {output: 2};
+"#;
+    let model = lower(source).unwrap();
+    let batch = one_trace(source);
+    let first = batch.events.iter().find(|event| event.name == "first").unwrap();
+    assert_eq!(first.input.as_ref().unwrap().project(&()).unwrap(), json!(2));
+    for lang in [ScorerLang::Python, ScorerLang::Typescript] {
+        let (agent, _) = agent_module(&model, lang);
+        assert!(agent.contains("_lazy("), "{agent}");
+    }
+    for details in generated_runs(&model, "a") {
+        assert_eq!(details["output"], json!(2), "{details}");
+        assert_eq!(step(&details, "first")["input"], json!(2), "{details}");
+    }
+    // steps that run in rounds have no deferred form, so the same read inside a round is refused
+    let rounds = r#"(a:agent) {input: "hi", output: t.output};
+(a)-|:next|->(t:task) {input: a.input, output: "ok"};
+(t)
+    =|:repeat {count: 2}|=>[
+        -|:calls|->(first:tool) {input: second.output, output: context.index},
+    ];
+(first)-|:next|->(second:tool) {output: 2};
+"#;
+    let model = lower(rounds).unwrap();
+    for lang in [ScorerLang::Python, ScorerLang::Typescript] {
+        let Err(error) = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")) else {
+            panic!("a read of a later step inside a round has no order to generate");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("steps that run in rounds cannot be generated in that order"),
+            "{error}"
         );
     }
 }
@@ -3120,17 +3168,13 @@ fn a_step_that_returns_nothing_has_no_result_type() {
     ];
 "#;
     let model = lower(source).unwrap();
-    for (lang, returned, path) in [
-        (ScorerLang::Python, ") -> None:", "maybe_failed"),
-        (ScorerLang::Typescript, "): void {", "maybeFailed"),
+    for (lang, returned, branch) in [
+        (ScorerLang::Python, ") -> None:", "if down:"),
+        (ScorerLang::Typescript, "): void {", "if (down) {"),
     ] {
         let (agent, types) = agent_module(&model, lang);
-        // nothing is named for a result that is always null, and the path that may run the step does not hand one back
-        assert_eq!(
-            types.matches("FailedResult").count(),
-            types.matches("MaybeFailedResult").count(),
-            "{types}"
-        );
+        // nothing is named for a result that is always null, and the branch that runs the step keeps none
+        assert!(!types.contains("FailedResult"), "{types}");
         for nothing in ["= null", "= None", ": null", ": None"] {
             assert!(!types.contains(nothing), "{types}");
         }
@@ -3139,9 +3183,11 @@ fn a_step_that_returns_nothing_has_no_result_type() {
         assert!(failed.contains(returned), "{failed}");
         assert!(!failed.contains("return"), "{failed}");
         assert!(!failed.contains("result"), "{failed}");
-        // the step is called for what it does
-        let maybe = function_text(&agent, path);
-        assert!(!maybe.contains("= failed(") && maybe.contains("failed("), "{maybe}");
+        // the step is called for what it does, on the branch that runs it
+        let entry = function_text(&agent, "_execute");
+        let (_, taken) = entry.split_once(branch).unwrap_or_else(|| panic!("no branch in {entry}"));
+        assert!(!entry.contains("= failed(") && taken.contains("failed("), "{entry}");
+        assert!(!entry.contains("failed_result") && !entry.contains("failedResult"), "{entry}");
     }
     for details in generated_runs(&model, "a") {
         let spans = details["spans"].as_array().unwrap();
@@ -3153,7 +3199,7 @@ fn a_step_that_returns_nothing_has_no_result_type() {
 }
 
 #[test]
-fn durations_that_meet_are_named_for_their_steps() {
+fn a_duration_is_drawn_by_the_step_it_belongs_to() {
     let source = r#"(a:agent) {input: "hi", output: t.output};
 (a)-|:next|->(t:task {name: "turn"}) {input: a.input, output: "ok", local: {known: a.input == "hi"}};
 (t)-|:calls|->(plan:llm {name: "plan"}) {input: t.input, output: "go"};
@@ -3166,27 +3212,17 @@ fn durations_that_meet_are_named_for_their_steps() {
     -|:next|->(assess:tool {name: "assess"}) {input: history.output, output: "low", duration: range(0.3, 0.4)};
 "#;
     let model = lower(source).unwrap();
-    for (lang, both, alone) in [
-        (
-            ScorerLang::Python,
-            ["history_duration", "assess_duration"],
-            "duration: int | float",
-        ),
-        (
-            ScorerLang::Typescript,
-            ["historyDuration", "assessDuration"],
-            "duration: number",
-        ),
+    for (lang, drawn) in [
+        (ScorerLang::Python, "duration = sample_range("),
+        (ScorerLang::Typescript, "const duration = sampleRange("),
     ] {
         let (agent, _) = agent_module(&model, lang);
-        // the step that runs both tells their durations apart by the steps they belong to
+        // the step that runs two steps with durations sees neither, since each step draws its own
         let screen = function_text(&agent, "screen");
-        for name in both {
-            assert!(screen.contains(name), "{screen}");
-        }
-        // a step that sees one duration calls it that, and no name is numbered
+        assert!(!screen.contains("uration"), "{screen}");
+        // a step draws its duration where it runs and calls it that, and no name is numbered
         for name in ["greet", "history", "assess"] {
-            assert!(function_text(&agent, name).contains(alone), "{agent}");
+            assert!(function_text(&agent, name).contains(drawn), "{agent}");
         }
         let body = agent.split_once("_MISSING = ").unwrap().1;
         for (at, _) in body.match_indices("uration") {
@@ -3204,8 +3240,8 @@ fn durations_that_meet_are_named_for_their_steps() {
 
 #[test]
 fn a_draw_that_cannot_fail_is_a_plain_value() {
-    // text around a draw and a draw held within bounds are computed where they are declared,
-    // so the steps that read them take a string and a number
+    // text around a draw is computed where it is declared, so the steps that read it take a string,
+    // and a draw held within bounds is a plain value of the step it belongs to
     let source = r#"(a:agent) {input: "hi", output: t.output};
 (a)-|:next|->(t:task {name: "turn"}) {input: a.input, output: "ok", local: {known: a.input == "hi", call_id: format("call_{}", alphanum(24))}};
 (t)-|:calls|->(plan:llm {name: "plan"}) {input: t.input, output: {id: t.local.call_id}};
@@ -3219,8 +3255,8 @@ fn a_draw_that_cannot_fail_is_a_plain_value() {
 "#;
     let model = lower(source).unwrap();
     for (lang, typed) in [
-        (ScorerLang::Python, ["call_id: str", "assess_duration: int | float"]),
-        (ScorerLang::Typescript, ["callId: string", "assessDuration: number"]),
+        (ScorerLang::Python, ["call_id: str", "duration = clamp("]),
+        (ScorerLang::Typescript, ["callId: string", "const duration = clamp("]),
     ] {
         let (agent, _) = agent_module(&model, lang);
         assert!(!agent.contains("_lazy("), "{agent}");
@@ -3639,17 +3675,9 @@ fn a_value_that_can_fail_is_computed_on_the_branch_that_reads_it() {
         assert_eq!(called_parameters(&agent), Vec::<String>::new(), "{agent}");
         // it is computed once, inside the branch that runs the step, and handed to the step as a value
         assert_eq!(agent.matches(call).count(), 1, "{agent}");
-        let guarded = function_text(
-            &agent,
-            if lang == ScorerLang::Python {
-                "maybe_recall"
-            } else {
-                "maybeRecall"
-            },
-        );
+        let guarded = function_text(&agent, "_execute");
         let (before, inside) = guarded.split_once(branch).unwrap_or_else(|| panic!("no branch in {guarded}"));
         assert!(!before.contains(call) && inside.contains(call), "{guarded}");
-        assert!(!function_text(&agent, "_execute").contains(call), "{agent}");
     }
     // the agent takes the same path without raising
     for details in generated_runs(&model, "a") {
@@ -3774,18 +3802,40 @@ fn a_value_that_can_fail_on_two_branches_is_computed_on_each() {
     ];
 "#;
     let model = lower(source).unwrap();
-    for (lang, history, note, draw) in [
-        (ScorerLang::Python, "chat_messages(", "join_sentences(", "note_draw = "),
-        (ScorerLang::Typescript, "chatMessages(", "joinSentences(", "const noteDraw = "),
+    for (lang, history, note, draw, branches) in [
+        (
+            ScorerLang::Python,
+            "chat_messages(",
+            "join_sentences(",
+            "note_draw = ",
+            ["if runs_recall:", "if runs_review:", "if runs_revise:"],
+        ),
+        (
+            ScorerLang::Typescript,
+            "chatMessages(",
+            "joinSentences(",
+            "const noteDraw = ",
+            ["if (runsRecall) {", "if (runsReview) {", "if (runsRevise) {"],
+        ),
     ] {
         let (agent, _) = agent_module(&model, lang);
         assert!(!agent.contains("_lazy("), "{agent}");
         assert_eq!(called_parameters(&agent), Vec::<String>::new(), "{agent}");
         let entry = function_text(&agent, "_execute");
-        // what can raise is computed by the one step that reads it, or once on each branch that does
+        // what can raise is computed on the one branch that reads it, or once on each branch that does
         assert_eq!(agent.matches(history).count(), 1, "{agent}");
         assert_eq!(agent.matches(note).count(), 2, "{agent}");
-        assert!(!entry.contains(history) && !entry.contains(note), "{agent}");
+        let [recall, review, revise] =
+            branches.map(|branch| entry.find(branch).unwrap_or_else(|| panic!("no {branch} in {entry}")));
+        assert!(
+            !entry[..recall].contains(history) && entry[recall..review].contains(history),
+            "{entry}"
+        );
+        assert!(!entry[..review].contains(note), "{entry}");
+        assert!(
+            entry[review..revise].contains(note) && entry[revise..].contains(note),
+            "{entry}"
+        );
         // what is drawn is drawn once, where every branch can read it
         assert_eq!(entry.matches("ange(100, 999").count(), 2, "{agent}");
         assert!(entry.contains(draw), "{agent}");

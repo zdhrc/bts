@@ -1,6 +1,6 @@
 //! Select generation targets and resolve their names and dependencies.
 
-use crate::dsl::{Accessor, Model, Scorer, ScorerLang, Trace};
+use crate::dsl::{Model, Scorer, ScorerLang};
 use std::collections::HashSet;
 
 // Normalize names consistently before constructing language identifiers.
@@ -55,8 +55,8 @@ pub(crate) fn callable_name(stem: &str, lang: ScorerLang) -> String {
 pub(crate) struct Agent<'m> {
     pub name: &'m str,
     pub file: String,
-    pub trace: &'m Trace,
-    pub output: &'m crate::dsl::Value,
+    // the agent as the language unfolds it
+    pub walked: &'m crate::dsl::WalkedAgent,
 }
 
 pub(crate) fn agents(model: &Model, lang: ScorerLang) -> Result<Vec<Agent<'_>>, String> {
@@ -74,15 +74,14 @@ pub(crate) fn agents(model: &Model, lang: ScorerLang) -> Result<Vec<Agent<'_>>, 
             if !names.insert(file.clone()) {
                 return Err(format!("multiple agents generate {file}"));
             }
-            let Accessor::Block { node, .. } = model.refs[agent.entrypoint.0 as usize].accessor else {
-                unreachable!("validated agent entrypoint")
-            };
-            let trace = model.traces.iter().find(|trace| trace.node == node).expect("validated trace");
+            let entry = model.entry(agent);
+            let walked = (model.walked.agents.iter())
+                .find(|walked| walked.entry == entry)
+                .ok_or_else(|| format!("agent {:?} has no plan", agent.name))?;
             Ok(Agent {
                 name: &agent.name,
                 file,
-                trace,
-                output: &agent.output,
+                walked,
             })
         })
         .collect()
@@ -175,15 +174,19 @@ pub(crate) fn evals(model: &Model) -> Result<Vec<Evaluation<'_>>, String> {
 
 pub(crate) struct Operation {
     pub key: super::lowering::code::Dependency,
+    // what else the operation makes, when it makes more than its key
+    pub provides: Vec<super::lowering::code::Dependency>,
     pub reads: HashSet<super::lowering::code::Dependency>,
     pub code: Vec<super::lowering::code::Statement>,
 }
 pub(crate) fn order(mut operations: Vec<Operation>, frame: &str) -> Result<Vec<super::lowering::code::Statement>, String> {
     let mut ordered = Vec::new();
     while !operations.is_empty() {
-        let next = operations
-            .iter()
-            .position(|op| !operations.iter().any(|other| op.reads.contains(&other.key)));
+        let next = operations.iter().position(|op| {
+            !operations
+                .iter()
+                .any(|other| op.reads.contains(&other.key) || other.provides.iter().any(|made| op.reads.contains(made)))
+        });
         let Some(index) = next else {
             return Err(format!(
                 "scope {frame} requires deferred field dependencies: {:?}",

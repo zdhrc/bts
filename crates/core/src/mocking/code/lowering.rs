@@ -1,12 +1,9 @@
 //! Lower domain expressions and execution scopes into generated functions.
 
-use crate::dsl::{
-    Accessor, ArrayElem, BinOp, Child, CtxRef, Field, Func, Model, NodeId, Number, Part, ScorerLang, Selection, SpanFields,
-    Step, Trace, UnaryOp, Value,
-};
+use crate::dsl::{BinOp, Model, ScorerLang, UnaryOp};
 use code::{Dependency, Expr, Statement, Variable};
 use serde_json::{Value as Json, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub(crate) struct Agent {
     pub functions: Vec<code::Function>,
@@ -544,28 +541,6 @@ pub(crate) mod code {
     }
 }
 
-#[derive(Clone)]
-struct Context<'a> {
-    model: &'a Model,
-    parents: Vec<(NodeId, NodeId)>,
-    site: NodeId,
-    iterations: Vec<(NodeId, String, String)>,
-    names: Vec<(NodeId, Names)>,
-    local_names: Vec<(String, String)>,
-    frames: Vec<(NodeId, String)>,
-    direct: bool,
-    // values declared inside a step instead of beside it: the value, the step that holds it, the scope it left
-    moved: Vec<(String, NodeId, NodeId)>,
-    // moved values nothing outside their step reads, which the step does not hand back
-    unkept: Vec<String>,
-    // values that are another value under a second name, and the value they stand for
-    aliases: Vec<(String, String)>,
-    // calls to provider functions an agent in this language cannot run
-    unsupported: &'a Unsupported,
-    // how the agent reads which trace of a run it is, when it can be told
-    trace_index: Option<Expr>,
-}
-
 /// Provider function calls a consumer met and cannot run, each at its location.
 pub(crate) type Unsupported = std::cell::RefCell<bts_lang::Diags>;
 
@@ -578,162 +553,6 @@ fn unsupported_call(
         when: bts_lang::DiagPhase::Validation,
         what: format!("function `{}` is not supported by {}", function.name, consumer.name()),
         r#where: range,
-    }
-}
-
-#[derive(Clone, Default)]
-struct Names {
-    index: String,
-    count: String,
-    item: String,
-    function: String,
-    state: String,
-}
-
-impl Context<'_> {
-    fn names(&self, node: NodeId) -> &Names {
-        &self.names.iter().find(|(id, _)| *id == node).expect("named child").1
-    }
-}
-
-// the path a supplied context value is lowered under, which no author can write
-const CONTEXT_VALUE: &str = "@context";
-
-// the graph binding a scoped value is named for, with the role its name gives it
-fn scoped_binding<'a>(graph: &'a bts_lang::Model, name: &'a str) -> Option<(&'a str, usize, Option<&'a bts_lang::Binding>)> {
-    let (role, index) = name.rsplit_once('_')?;
-    let index: usize = index.parse().ok()?;
-    Some((role, index, graph.bindings.get(index)))
-}
-
-// A readable name for a scoped value, taken from the graph element it belongs to.
-fn label(walked: &crate::dsl::Walked, name: &str) -> Option<String> {
-    use bts_lang::ElementId;
-    let graph = &walked.graph;
-    let (role, index, binding) = scoped_binding(graph, name)?;
-    let node = |id: bts_lang::NodeId| {
-        let node = &graph.nodes[id.0];
-        node.name.clone().unwrap_or_else(|| node.kind.clone())
-    };
-    match role {
-        "binding" | "guard" | "edge_value" | "fork_input" => {
-            let binding = binding?;
-            match (role, binding.owner) {
-                // a supplied context value is known by its key
-                ("binding", _) if binding.path.first().is_some_and(|key| key == CONTEXT_VALUE) => {
-                    Some(binding.path[1..].join("_"))
-                }
-                // a value from beside the agent is known by what it belongs to
-                ("binding", ElementId::Node(owner)) if walked.supplied.walks(owner) => {
-                    Some(format!("{}_{}", beside_name(graph, owner), binding.path.join("_")))
-                }
-                // a value a step keeps for itself is known by its own name
-                ("binding", ElementId::Node(owner)) => {
-                    let own: Vec<_> = (binding.path.iter()).filter(|key| *key != "local").cloned().collect();
-                    Some(if own.is_empty() {
-                        format!("{}_local", node(owner))
-                    } else {
-                        own.join("_")
-                    })
-                }
-                ("guard", ElementId::Edge(edge)) => {
-                    let edge = &graph.edges[edge.0];
-                    Some(
-                        edge.name
-                            .clone()
-                            .unwrap_or_else(|| format!("runs_{}", node(edge.target.node_end()))),
-                    )
-                }
-                ("edge_value", ElementId::Edge(edge)) => {
-                    let edge = &graph.edges[edge.0];
-                    let into = (edge.props.iter()).find_map(|id| match graph.bindings[id.0].value {
-                        bts_lang::Value::FieldRef(field) if graph.bindings[id.0].path == ["into"] => {
-                            Some(graph.bindings[field.0].path.join("_"))
-                        }
-                        _ => None,
-                    });
-                    Some(match (into, &edge.name) {
-                        // what a loop-back sends is the value for the round after this one
-                        (Some(into), _) if edge.cycle => format!("next_{}_{into}", node(edge.target.node_end())),
-                        (Some(into), _) => format!("{}_{into}", node(edge.target.node_end())),
-                        (None, Some(name)) => format!("{name}_value"),
-                        (None, None) => format!("{}_value", node(edge.target.node_end())),
-                    })
-                }
-                ("fork_input", ElementId::Fork(fork)) => {
-                    let fork = &graph.forks[fork.0];
-                    let stem = fork.name.clone().unwrap_or_else(|| node(fork.source.node_end()));
-                    Some(format!("{stem}_{}", binding.path[0]))
-                }
-                _ => None,
-            }
-        }
-        "fork_pick" => {
-            let fork = graph.forks.get(index)?;
-            Some(format!(
-                "{}_route",
-                fork.name.clone().unwrap_or_else(|| node(fork.source.node_end()))
-            ))
-        }
-        "emissions" => Some(format!("{}_arrivals", node(graph.junctions.get(index)?.target.node_end()))),
-        "correlate" => Some(format!("{}_key", node(graph.junctions.get(index)?.target.node_end()))),
-        _ => None,
-    }
-}
-
-// The step a value belongs to, for a value a step keeps for itself. Two steps may keep values
-// under one name, and the step tells them apart.
-fn owner(walked: &crate::dsl::Walked, name: &str) -> Option<NodeId> {
-    let (role, _, binding) = scoped_binding(&walked.graph, name)?;
-    let binding = binding?;
-    match (role, binding.owner) {
-        ("binding", bts_lang::ElementId::Node(owner))
-            if !walked.supplied.walks(owner) && binding.path.first().is_none_or(|key| key != CONTEXT_VALUE) =>
-        {
-            Some(NodeId(owner.0 as u32))
-        }
-        _ => None,
-    }
-}
-
-// the named step an unnamed step beside the agent is reached from
-fn reached_from(graph: &bts_lang::Model, node: bts_lang::NodeId) -> Option<bts_lang::NodeId> {
-    let mut at = node;
-    let mut seen = HashSet::new();
-    loop {
-        if graph.nodes[at.0].name.is_some() {
-            return Some(at);
-        }
-        if !seen.insert(at) {
-            return None;
-        }
-        at = (graph.edges.iter())
-            .find(|edge| edge.target.node_end() == at && graph.derives(&edge.kind, "next"))?
-            .source
-            .node_end();
-    }
-}
-
-// A readable name for a step beside the agent. A step without a name is known by the named step
-// it is reached from, its kind, and its place among the steps of that kind reached from there.
-fn beside_name(graph: &bts_lang::Model, node: bts_lang::NodeId) -> String {
-    let own = &graph.nodes[node.0];
-    if let Some(name) = &own.name {
-        return name.clone();
-    }
-    let Some(start) = reached_from(graph, node) else {
-        return own.kind.clone();
-    };
-    let alike: Vec<usize> = (0..graph.nodes.len())
-        .filter(|index| {
-            let other = &graph.nodes[*index];
-            other.name.is_none() && other.kind == own.kind && reached_from(graph, bts_lang::NodeId(*index)) == Some(start)
-        })
-        .collect();
-    let stem = format!("{}_{}", graph.nodes[start.0].name.as_deref().unwrap_or_default(), own.kind);
-    match alike.iter().position(|index| *index == node.0) {
-        Some(place) if alike.len() > 1 => format!("{stem}_{}", place + 1),
-        _ => stem,
     }
 }
 
@@ -770,34 +589,6 @@ fn allocate(base: &str, role: &str, lang: ScorerLang, used: &mut HashSet<String>
     candidate
 }
 
-fn child_node(child: &Child) -> NodeId {
-    match child {
-        Child::Span(child) => child.node,
-        Child::Repeat(child) => child.node,
-        Child::Choice(child) => child.node,
-        Child::Maybe(child) => child.node,
-        Child::Scorer(child) => child.node,
-    }
-}
-
-// the repeats of a plan that run as loops
-fn looping(children: &[Child], found: &mut Vec<NodeId>) {
-    for child in children {
-        match child {
-            Child::Span(span) => looping(&span.children, found),
-            Child::Choice(choice) => looping(&choice.children, found),
-            Child::Maybe(maybe) => looping(&maybe.children, found),
-            Child::Scorer(_) => {}
-            Child::Repeat(repeat) => {
-                if repeat.again.is_some() {
-                    found.push(repeat.node);
-                }
-                looping(&repeat.children, found);
-            }
-        }
-    }
-}
-
 fn random_name(lang: ScorerLang) -> &'static str {
     match lang {
         ScorerLang::Python => "random_source",
@@ -805,397 +596,26 @@ fn random_name(lang: ScorerLang) -> &'static str {
     }
 }
 
-// the node of the language model a span or a scorer step was written as
-fn step(node: NodeId) -> bts_lang::NodeId {
-    bts_lang::NodeId(node.0 as usize)
+// the names an agent's own values and functions may not take
+fn reserved() -> HashSet<String> {
+    "context ExecutionContext input run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals join_firings joinFirings select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf"
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
-// the name a step's span is emitted under
-fn span_name(graph: &bts_lang::Model, node: NodeId) -> String {
-    crate::providers::braintrust::mocking::emitted(graph, step(node)).expect("the provider named every step it walks")
-}
+mod planned;
 
-fn collect_names(
-    graph: &bts_lang::Model,
-    children: &[Child],
-    lang: ScorerLang,
-    used: &mut HashSet<String>,
-) -> Vec<(NodeId, Names)> {
-    // how many steps print under each name
-    fn count(graph: &bts_lang::Model, children: &[Child], shared: &mut HashMap<String, usize>) {
-        for child in children {
-            match child {
-                Child::Span(span) => {
-                    let stem =
-                        crate::mocking::code::planning::identifier_stem(&span_name(graph, span.node)).unwrap_or_default();
-                    *shared.entry(stem).or_default() += 1;
-                    count(graph, &span.children, shared);
-                }
-                Child::Repeat(repeat) => count(graph, &repeat.children, shared),
-                Child::Choice(choice) => count(graph, &choice.children, shared),
-                Child::Maybe(maybe) => count(graph, &maybe.children, shared),
-                Child::Scorer(_) => {}
-            }
-        }
-    }
-    // steps that share a name are told apart by the identifiers they were declared under
-    fn readable(graph: &bts_lang::Model, span: &crate::dsl::Span, shared: &HashMap<String, usize>) -> String {
-        let name = span_name(graph, span.node);
-        let stem = crate::mocking::code::planning::identifier_stem(&name).unwrap_or_default();
-        match &graph.nodes[step(span.node).0].name {
-            Some(label) if shared.get(&stem).copied().unwrap_or(0) > 1 => label.clone(),
-            _ => name,
-        }
-    }
-    fn visit(
-        graph: &bts_lang::Model,
-        children: &[Child],
-        shared: &HashMap<String, usize>,
-        lang: ScorerLang,
-        used: &mut HashSet<String>,
-        names: &mut Vec<(NodeId, Names)>,
-    ) {
-        for child in children {
-            match child {
-                Child::Span(span) => {
-                    let name = &readable(graph, span, shared);
-                    names.push((
-                        span.node,
-                        Names {
-                            function: allocate(name, "", lang, used),
-                            state: allocate(name, "span", lang, used),
-
-                            ..Names::default()
-                        },
-                    ));
-                    visit(graph, &span.children, shared, lang, used, names);
-                }
-                Child::Repeat(repeat) => {
-                    let name = repeat.name.as_deref().unwrap_or("batch");
-                    names.push((
-                        repeat.node,
-                        Names {
-                            function: allocate(&format!("process_{name}"), "", lang, used),
-                            state: allocate(name, "span", lang, used),
-
-                            index: allocate(name, "index", lang, used),
-                            count: allocate(name, "count", lang, used),
-                            item: allocate(name, "result", lang, used),
-                        },
-                    ));
-                    visit(graph, &repeat.children, shared, lang, used, names);
-                }
-                Child::Choice(choice) => {
-                    branch_names(choice.node, choice.name.as_deref().unwrap_or("choice"), lang, used, names);
-                    visit(graph, &choice.children, shared, lang, used, names);
-                }
-                Child::Maybe(maybe) => {
-                    // a path that may not run is named for the step it guards
-                    let guarded = match maybe.children.as_slice() {
-                        [Child::Span(span)] => Some(format!("maybe_{}", readable(graph, span, shared))),
-                        _ => None,
-                    };
-                    let name = maybe.name.clone().or(guarded).unwrap_or_else(|| "optional".into());
-                    branch_names(maybe.node, &name, lang, used, names);
-                    visit(graph, &maybe.children, shared, lang, used, names);
-                }
-                Child::Scorer(v) => {
-                    let name = span_name(graph, v.node);
-                    names.push((
-                        v.node,
-                        Names {
-                            function: allocate(&name, "", lang, used),
-                            state: allocate(&name, "span", lang, used),
-                            ..Names::default()
-                        },
-                    ));
-                }
-            }
-        }
-    }
-    fn branch_names(node: NodeId, name: &str, lang: ScorerLang, used: &mut HashSet<String>, names: &mut Vec<(NodeId, Names)>) {
-        names.push((
-            node,
-            Names {
-                function: allocate(name, "", lang, used),
-                state: allocate(name, "span", lang, used),
-
-                ..Names::default()
-            },
-        ));
-    }
-    let mut shared = HashMap::new();
-    count(graph, children, &mut shared);
-    let mut names = Vec::new();
-    visit(graph, children, &shared, lang, used, &mut names);
-    names
-}
-
+/// The functions of an agent, printed from its plan.
 pub(crate) fn agent(
     model: &Model,
-    trace: &Trace,
-    output: &Value,
+    agent: &crate::dsl::WalkedAgent,
     lang: ScorerLang,
     unsupported: &Unsupported,
 ) -> Result<Agent, String> {
-    execution::emit(model, trace, output, lang, unsupported)
-}
-
-fn expression(value: &Value, ctx: &Context<'_>, lang: ScorerLang) -> Result<Expr, String> {
-    let expr = |v: &Value| expression(v, ctx, lang);
-    Ok(match value {
-        Value::CtxRef(reference) => context_ref(*reference, ctx)?,
-        // the call is reported with its location and the rest of the agent is still checked
-        Value::Func {
-            func: Func::Provider { function, .. },
-            range,
-        } if function.helper(lang).is_none() => {
-            let diag = unsupported_call(function, crate::mocking::Consumer::Agent(lang), *range);
-            let mut unsupported = ctx.unsupported.borrow_mut();
-            if !unsupported.contains(&diag) {
-                unsupported.push(diag);
-            }
-            Expr::Null
-        }
-        Value::Func { func, .. } => expressions::emit(func, ctx, lang)?,
-        Value::Index { target, index, .. } => Expr::call("_index", vec![expr(target)?, expr(index)?]),
-        Value::Slice { target, start, end, .. } => {
-            slice_expression(expr(target)?, start.as_deref(), end.as_deref(), ctx, lang)?
-        }
-        Value::VarRef(name) => {
-            let mut name = name;
-            for _ in 0..ctx.aliases.len() {
-                match ctx.aliases.iter().find(|(alias, _)| alias == name) {
-                    Some((_, target)) => name = target,
-                    None => break,
-                }
-            }
-            // a value held by a step that is not running here is read from what that step kept
-            let held =
-                (ctx.moved.iter()).find(|(moved, holder, _)| moved == name && !ctx.frames.iter().any(|(id, _)| id == holder));
-            if let Some((_, holder, scope)) = held {
-                let step = Step::Child {
-                    candidates: vec![*holder],
-                    position: None,
-                };
-                return reference_expression(*scope, &[step], &Accessor::Binding(name.clone()), &[], None, ctx, lang);
-            }
-            Expr::call(
-                ctx.local_names
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .ok_or_else(|| format!("unknown agent variable {name:?}"))?
-                    .1
-                    .clone(),
-                vec![],
-            )
-        }
-        Value::Template(template) => {
-            let parts = template
-                .parts
-                .iter()
-                .map(|part| {
-                    Ok(match part {
-                        Part::Lit(text) => Expr::string(text),
-                        Part::Dynamic(value) => Expr::call("_text", vec![expr(value)?]),
-                        Part::VarRef(name) => Expr::call("_text", vec![expr(&Value::VarRef(name.clone()))?]),
-                        Part::Ref(reference) => Expr::call("_text", vec![context_ref(*reference, ctx)?]),
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Expr::Template(parts)
-        }
-        Value::Unary { op, operand, .. } => match op {
-            UnaryOp::Not => Expr::call("_boolean", vec![expr(operand)?]).not(),
-            UnaryOp::Neg => Expr::call("_arithmetic", vec![Expr::string("-"), Expr::number(0), expr(operand)?]),
-        },
-        Value::Str(value) => Expr::string(value),
-        Value::Num(Number::Int(value)) => {
-            if lang == ScorerLang::Typescript && !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(value) {
-                return Err("integer is outside TypeScript's safe integer range".into());
-            }
-            Expr::number(value)
-        }
-        Value::Num(Number::Float(value)) if value.is_finite() => {
-            let value = Expr::Number(format!("{value:?}"));
-            if lang == ScorerLang::Typescript {
-                Expr::call("_float", vec![value])
-            } else {
-                value
-            }
-        }
-        Value::Bool(value) => Expr::Bool(*value),
-        Value::Null => Expr::Null,
-        Value::Array(array) => Expr::Array(
-            array
-                .elem
-                .iter()
-                .map(|item| {
-                    Ok(match item {
-                        ArrayElem::Item(value) => {
-                            let e = expr(value)?;
-                            // statements in order evaluate every item where the array is built
-                            if ctx.direct { e } else { e.lazy() }
-                        }
-                        ArrayElem::Spread(value) => Expr::Spread(Box::new(Expr::call("_array", vec![expr(value)?]))),
-                    })
-                })
-                .collect::<Result<_, String>>()?,
-        ),
-        Value::Object(object) => Expr::Object(
-            object
-                .elem
-                .iter()
-                .map(|item| {
-                    let value = expr(&item.value)?;
-                    Ok((item.key.clone(), if ctx.direct { value } else { value.lazy() }))
-                })
-                .collect::<Result<_, String>>()?,
-        ),
-        Value::Cond { cond, then, otherwise } => Expr::Conditional {
-            condition: Box::new(Expr::call("_boolean", vec![expr(cond)?])),
-            yes: Box::new(expr(then)?),
-            no: Box::new(expr(otherwise)?),
-        },
-        Value::Binary { op, lhs, rhs, .. } => {
-            let left = expr(lhs)?;
-            let right = expr(rhs)?;
-            match op {
-                BinOp::Eq | BinOp::Ne => {
-                    let equal = Expr::call("_equal", vec![left, right]);
-                    if *op == BinOp::Ne { equal.not() } else { equal }
-                }
-                BinOp::And | BinOp::Or => Expr::call("_boolean", vec![left]).binary(*op, Expr::call("_boolean", vec![right])),
-                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    Expr::call("_num", vec![left]).binary(*op, Expr::call("_num", vec![right]))
-                }
-                _ => Expr::call(
-                    "_arithmetic",
-                    vec![
-                        Expr::string(match op {
-                            BinOp::Add => "+",
-                            BinOp::Sub => "-",
-                            BinOp::Mul => "*",
-                            BinOp::Div => "/",
-                            _ => "%",
-                        }),
-                        left,
-                        right,
-                    ],
-                ),
-            }
-        }
-        Value::BlockRef { ref_id, .. } => {
-            let reference = &ctx.model.refs[ref_id.0 as usize];
-            let mut loops = Vec::new();
-            for trace in &ctx.model.traces {
-                looping(&trace.children, &mut loops);
-            }
-            let through_loop = reference.steps.windows(2).any(|steps| {
-                matches!((&steps[0], &steps[1]), (Step::Child { candidates, .. }, Step::Iterations { .. }) if loops.contains(&candidates[0]))
-            });
-            if matches!(reference.accessor, Accessor::Record) && !through_loop {
-                let group = reference
-                    .steps
-                    .windows(2)
-                    .rev()
-                    .find_map(|steps| match (&steps[0], &steps[1]) {
-                        (Step::Child { candidates, .. }, Step::Iterations { .. }) => candidates.first().copied(),
-                        _ => None,
-                    })
-                    .ok_or("history requires a repetition group")?;
-                let target = reference
-                    .steps
-                    .iter()
-                    .rev()
-                    .find_map(|step| match step {
-                        Step::Child { candidates, .. } => candidates.first().copied(),
-                        _ => None,
-                    })
-                    .ok_or("history requires a target")?;
-                let frame = ctx
-                    .frames
-                    .iter()
-                    .rev()
-                    .find(|(node, _)| *node == ctx.site)
-                    .ok_or("history requires an active node")?;
-                return Ok(Expr::call(
-                    "_history",
-                    vec![
-                        Expr::Name(frame.1.clone()),
-                        Expr::string(&ctx.names(target).state),
-                        Expr::string(&ctx.names(group).state),
-                    ],
-                ));
-            }
-            let mut node = reference.module.unwrap_or(ctx.site);
-            for _ in 0..reference.up {
-                node = ctx
-                    .parents
-                    .iter()
-                    .find(|(child, _)| *child == node)
-                    .map(|(_, parent)| *parent)
-                    .ok_or("reference leaves the selected agent trace")?;
-            }
-            reference_expression(node, &reference.steps, &reference.accessor, &reference.path, None, ctx, lang)?
-        }
-        _ => return Err("this runtime value is not supported by agent generation".into()),
+    assemble(model, lang, true, false, &|ordered, told| {
+        planned::body(model, agent, lang, ordered, told, unsupported)
     })
-}
-fn context_ref(reference: CtxRef, ctx: &Context<'_>) -> Result<Expr, String> {
-    if reference == CtxRef::TraceIndex {
-        // an agent that cannot be told is the first trace
-        return Ok(ctx.trace_index.clone().unwrap_or_else(|| Expr::number(0)));
-    }
-    if let CtxRef::RepeatIndexAt(node) = reference {
-        return ctx
-            .iterations
-            .iter()
-            .find(|(id, _, _)| *id == node)
-            .map(|(_, index, _)| Expr::Name(index.clone()))
-            .ok_or("repeat context is unavailable".into());
-    }
-    let mut node = ctx.site;
-    loop {
-        if let Some((_, index, count)) = ctx.iterations.iter().find(|(id, _, _)| *id == node) {
-            return Ok(Expr::Name(
-                if reference == CtxRef::RepeatIndex { index } else { count }.clone(),
-            ));
-        }
-        node = ctx
-            .parents
-            .iter()
-            .find(|(child, _)| *child == node)
-            .map(|(_, parent)| *parent)
-            .ok_or("repeat context is unavailable")?;
-    }
-}
-fn slice_expression(
-    target: Expr,
-    start: Option<&Value>,
-    end: Option<&Value>,
-    ctx: &Context<'_>,
-    lang: ScorerLang,
-) -> Result<Expr, String> {
-    let bound = |value: Option<&Value>| {
-        value
-            .map(|v| expression(v, ctx, lang))
-            .transpose()
-            .map(|v| v.unwrap_or(Expr::Null))
-    };
-    Ok(Expr::call("_slice", vec![target, bound(start)?, bound(end)?]))
-}
-
-fn field_key(field: &Field) -> &'static str {
-    match field {
-        Field::Input => "input",
-        Field::Output => "output",
-        Field::Expected => "expected",
-        Field::Error => "error",
-        Field::Metadata => "metadata",
-        Field::Metrics => "metrics",
-        Field::Tags => "tags",
-    }
 }
 
 fn read_field(frame: Expr, key: &str, direct: bool) -> Expr {
@@ -1210,350 +630,30 @@ fn read_field(frame: Expr, key: &str, direct: bool) -> Expr {
         value
     }
 }
-fn reference_expression(
-    node: NodeId,
-    steps: &[Step],
-    accessor: &Accessor,
-    path: &[Selection],
-    record: Option<Expr>,
-    ctx: &Context<'_>,
-    lang: ScorerLang,
-) -> Result<Expr, String> {
-    if ctx.direct
-        && record.is_none()
-        && let Some((
-            Step::Child {
-                candidates,
-                position: None,
-            },
-            rest,
-        )) = steps.split_first()
-        && candidates.len() == 1
-        && ctx.frames.iter().any(|(id, _)| *id == candidates[0])
-    {
-        let own =
-            matches!(rest.first(), Some(Step::Iteration(Value::CtxRef(CtxRef::RepeatIndexAt(id)))) if *id == candidates[0]);
-        let other = matches!(rest.first(), Some(Step::Iteration(_) | Step::Iterations { .. } | Step::Last));
-        // the frame of a repeat is the iteration that is running, another one is read from the collection
-        if own || !other {
-            let rest = if own { &rest[1..] } else { rest };
-            return reference_expression(candidates[0], rest, accessor, path, None, ctx, lang);
-        }
-    }
-    let frame = record
-        .or_else(|| {
-            ctx.frames
-                .iter()
-                .rev()
-                .find(|(id, _)| *id == node)
-                .map(|(_, frame)| Expr::Name(frame.clone()))
-        })
-        .ok_or("reference leaves the selected agent trace")?;
-    if let Some((step, rest)) = steps.split_first() {
-        return match step {
-            Step::Child { candidates, position } => {
-                let results = candidates
-                    .iter()
-                    .map(|child| {
-                        let key = &ctx.names(*child).state;
-                        let mut selected = Expr::call("_child", vec![frame.clone(), Expr::string(key)]);
-                        if let Expr::Name(name) = &frame {
-                            selected = selected.read(Dependency::Child(name.clone(), key.clone()));
-                        }
-                        let item = format!("{key}_selected");
-                        let result = reference_expression(*child, rest, accessor, path, Some(item.clone().into()), ctx, lang)?;
-                        let parameter = code::Parameter::new(item);
-                        Ok(Expr::call(
-                            "_at",
-                            vec![
-                                selected,
-                                result.lambda(vec![if lang == ScorerLang::Typescript {
-                                    parameter.typed("Span")
-                                } else {
-                                    parameter
-                                }]),
-                            ],
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                if let Some(position) = position {
-                    Ok(Expr::call(
-                        "_select",
-                        vec![
-                            expression(position, ctx, lang)?,
-                            Expr::Array(results.into_iter().map(|r| r.lambda(vec![])).collect()),
-                        ],
-                    ))
-                } else {
-                    results.into_iter().next().ok_or("empty child selection".into())
-                }
-            }
-            Step::Iteration(index) => reference_expression(
-                node,
-                rest,
-                accessor,
-                path,
-                Some(Expr::call("_iteration", vec![frame, expression(index, ctx, lang)?])),
-                ctx,
-                lang,
-            ),
-            Step::Last => reference_expression(node, rest, accessor, path, Some(Expr::call("_last", vec![frame])), ctx, lang),
-            Step::Iterations { start, end } => {
-                let selected = slice_expression(frame.member("iterations"), start.as_ref(), end.as_ref(), ctx, lang)?;
-                let item = ctx.names(node).item.clone();
-                let value = reference_expression(node, rest, accessor, path, Some(item.clone().into()), ctx, lang)?;
-                Ok(Expr::Map {
-                    item,
-                    iterable: Box::new(selected),
-                    value: Box::new(value),
-                })
-            }
-        };
-    }
-    let mut result = match accessor {
-        Accessor::Record => Expr::call("_occurrence", vec![frame]),
-        Accessor::Field(field) => read_field(frame, field_key(field), ctx.direct),
-        Accessor::Chosen => read_field(frame, "chosen", ctx.direct),
-        Accessor::Included => read_field(frame, "included", ctx.direct),
-        Accessor::Binding(name) => {
-            let local = &ctx
-                .local_names
-                .iter()
-                .find(|(found, _)| found == name)
-                .ok_or("unknown kept value")?
-                .1;
-            read_field(frame, local, false)
-        }
-        Accessor::Index | Accessor::Count => {
-            let (_, index, count) = ctx
-                .iterations
-                .iter()
-                .rev()
-                .find(|(id, _, _)| *id == node)
-                .ok_or("repeat context is unavailable")?;
-            Expr::Name(if matches!(accessor, Accessor::Index) { index } else { count }.clone())
-        }
-        _ => return Err("whole block values are not agent expressions".into()),
-    };
-    for selection in path {
-        result = match selection {
-            Selection::Index(index) => Expr::call("_index", vec![result, expression(index, ctx, lang)?]),
-            Selection::Slice { start, end } => slice_expression(result, start.as_ref(), end.as_ref(), ctx, lang)?,
-        };
-    }
-    Ok(result)
+// What an emitter hands on: the name of the entry span, what the entry function does, and the
+// values that took a number only because another scope already used their name.
+struct Body {
+    name: String,
+    statements: Vec<Statement>,
+    numbered: Vec<(String, String)>,
 }
 
-mod execution {
-    use super::*;
-    use crate::dsl::{Binding, SpanKind};
-    use crate::mocking::code::planning::Operation;
-
-    pub(crate) fn emit(
-        model: &Model,
-        trace: &Trace,
-        output: &Value,
-        lang: ScorerLang,
-        unsupported: &Unsupported,
-    ) -> Result<Agent, String> {
-        emit_form(model, trace, output, lang, true, false, unsupported)
-    }
-    // `ordered` prints statements in the order they run, and is tried before the deferred form
-    fn emit_form(
-        model: &Model,
-        trace: &Trace,
-        output: &Value,
-        lang: ScorerLang,
-        ordered: bool,
-        // whether the agent reads which trace of a run it is
-        told: bool,
-        unsupported: &Unsupported,
-    ) -> Result<Agent, String> {
-        let try_ordered = ordered;
-        let mut parents = Vec::new();
-        let mut bindings = model.bindings.iter().chain(&trace.bindings).collect::<Vec<_>>();
-        // the step each of its own values belongs to
-        let mut owners = HashMap::<&str, NodeId>::new();
-        fn collect<'a>(
-            children: &'a [Child],
-            parent: NodeId,
-            parents: &mut Vec<(NodeId, NodeId)>,
-            bindings: &mut Vec<&'a Binding>,
-            owners: &mut HashMap<&'a str, NodeId>,
-        ) -> Result<(), String> {
-            for child in children {
-                let (node, locals, children) = match child {
-                    Child::Span(v) => (v.node, &v.bindings, &v.children),
-                    Child::Repeat(v) => (v.node, &v.bindings, &v.children),
-                    Child::Choice(v) => (v.node, &v.bindings, &v.children),
-                    Child::Maybe(v) => (v.node, &v.bindings, &v.children),
-                    Child::Scorer(v) => {
-                        parents.push((v.node, parent));
-                        bindings.extend(&v.bindings);
-                        continue;
-                    }
-                };
-                parents.push((node, parent));
-                bindings.extend(locals);
-                if let Child::Span(span) = child {
-                    owners.extend(locals.iter().map(|binding| (binding.name.as_str(), node)));
-                    // how long a step takes or waits is its own, wherever the value is declared
-                    for (value, _) in span.fields.duration.iter().chain(&span.fields.wait) {
-                        if let Value::VarRef(name) = value {
-                            owners.insert(name.as_str(), node);
-                        }
-                    }
-                }
-                collect(children, node, parents, bindings, owners)?;
-            }
-            Ok(())
-        }
-        collect(&trace.children, trace.node, &mut parents, &mut bindings, &mut owners)?;
-        let mut used: HashSet<String> = "context ExecutionContext input run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf".split_whitespace().map(str::to_owned).collect();
-        let reserved = used.clone();
-        let graph = &model.walked.graph;
-        let trace_name = span_name(graph, trace.node);
-        let names = collect_names(graph, &trace.children, lang, &mut used);
-        // values that took a number only because another scope already used their name
-        let mut numbered = Vec::new();
-        // each scoped value is named for the graph element it belongs to
-        let walked = &*model.walked;
-        let readable = |binding: &Binding| label(walked, &binding.name).unwrap_or_else(|| binding.name.clone());
-        let plain = |binding: &Binding| allocate(&readable(binding), "", lang, &mut HashSet::new());
-        // the step a value belongs to: the one that declares it, or the one its provider names
-        let owned = |binding: &Binding| -> Option<String> {
-            (owners.get(binding.name.as_str()))
-                .and_then(|owner| names.iter().find(|(node, _)| node == owner))
-                .map(|(_, names)| names.function.clone())
-                .or_else(|| {
-                    let owner = owner(walked, &binding.name)?;
-                    if owner == trace.node {
-                        return Some(allocate(&trace_name, "", lang, &mut HashSet::new()));
-                    }
-                    (names.iter().find(|(node, _)| *node == owner)).map(|(_, names)| names.function.clone())
-                })
-        };
-        // how many steps keep a value under each name
-        let mut kept = HashMap::<String, usize>::new();
-        for binding in bindings.iter().filter(|binding| owned(binding).is_some()) {
-            *kept.entry(plain(binding)).or_default() += 1;
-        }
-        let local_names = bindings
-            .iter()
-            .map(|binding| {
-                let readable = readable(binding);
-                let plain = plain(binding);
-                // a step's value whose name is taken is told apart by its step, which says more than a number
-                let step = owned(binding).filter(|_| used.contains(&plain) || kept[&plain] > 1);
-                let name = match step.as_deref() {
-                    Some(step) => {
-                        let own = match lang {
-                            ScorerLang::Python => format!("{step}_{plain}"),
-                            ScorerLang::Typescript => format!("{step}{}{}", plain[..1].to_uppercase(), &plain[1..]),
-                        };
-                        let mut name = own.clone();
-                        let mut suffix = 2;
-                        while !used.insert(name.clone()) {
-                            name = match lang {
-                                ScorerLang::Python => format!("{own}_{suffix}"),
-                                ScorerLang::Typescript => format!("{own}{suffix}"),
-                            };
-                            suffix += 1;
-                        }
-                        name
-                    }
-                    // the agent's own value that a step is also called takes the agent's name before it
-                    None if names.iter().any(|(_, names)| names.function == plain)
-                        && trace.bindings.iter().any(|own| own.name == binding.name) =>
-                    {
-                        allocate(&format!("{trace_name}_{readable}"), "", lang, &mut used)
-                    }
-                    None => allocate(&readable, "", lang, &mut used),
-                };
-                if plain != name && !reserved.contains(&plain) {
-                    numbered.push((name.clone(), plain));
-                }
-                (binding.name.clone(), name)
-            })
-            .collect::<Vec<(String, String)>>();
-        // A value that is only another value is printed as that value. One that another scope
-        // reads by name keeps its own declaration, since that read names it.
-        let aliases: Vec<(String, String)> = bindings
-            .iter()
-            .filter_map(|binding| match &binding.value {
-                Value::VarRef(target)
-                    if !model
-                        .refs
-                        .iter()
-                        .any(|reference| matches!(&reference.accessor, Accessor::Binding(name) if *name == binding.name)) =>
-                {
-                    Some((binding.name.clone(), target.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-        let ctx = Context {
-            model,
-            site: trace.node,
-            parents,
-            iterations: Vec::new(),
-            names,
-            local_names,
-            frames: vec![(trace.node, "root".into())],
-            direct: false,
-            moved: Vec::new(),
-            unkept: Vec::new(),
-            aliases,
-            unsupported,
-            trace_index: told.then(|| {
-                let name = if lang == ScorerLang::Python { "trace_of" } else { "traceOf" };
-                Expr::call(name, vec![Expr::Name(random_name(lang).into())])
-            }),
-        };
-        let all_bindings = model.bindings.iter().chain(&trace.bindings).cloned().collect::<Vec<_>>();
-        let mut direct_ctx = ctx.clone();
-        direct_ctx.direct = true;
-        let mut loops = Vec::new();
-        looping(&trace.children, &mut loops);
-        let mut body = {
-            let ordered = if try_ordered {
-                scope(
-                    Some(&trace.fields),
-                    &all_bindings,
-                    &trace.children,
-                    "root",
-                    &direct_ctx,
-                    lang,
-                    true,
-                )
-            } else {
-                Err("the plan has no ordered form".to_owned())
-            };
-            match ordered {
-                Ok(mut work) => {
-                    work.push(Statement::Return(Expr::call(
-                        "_agent_result",
-                        vec![
-                            Expr::call("_details", vec!["root".into()]),
-                            expression(output, &direct_ctx, lang)?,
-                        ],
-                    )));
-                    vec![Statement::TraceScope {
-                        scope: "root".into(),
-                        body: work,
-                    }]
-                }
-                // statements that cannot be put in one order are emitted lazily instead
-                Err(_) => {
-                    let mut work = scope(Some(&trace.fields), &all_bindings, &trace.children, "root", &ctx, lang, true)?;
-                    work.push(Statement::Return(Expr::call(
-                        "_agent_result",
-                        vec![Expr::call("_details", vec!["root".into()]), expression(output, &ctx, lang)?],
-                    )));
-                    work
-                }
-            }
-        };
+// The functions of an agent around what its entry function does. `ordered` prints statements in
+// the order they run, and is tried before the deferred form. `told` is whether the agent reads
+// which trace of a run it is.
+fn assemble(
+    model: &Model,
+    lang: ScorerLang,
+    ordered: bool,
+    told: bool,
+    build: &dyn Fn(bool, bool) -> Result<Body, String>,
+) -> Result<Agent, String> {
+    {
+        let Body {
+            name: trace_name,
+            statements: mut body,
+            numbered,
+        } = build(ordered, told)?;
         let references = code::references(&body);
         let mut helpers: Vec<crate::mocking::Helper> = Vec::new();
         for helper in model.functions.iter().filter_map(|function| function.helper(lang)) {
@@ -1568,7 +668,7 @@ mod execution {
         let seeded = helpers.iter().any(|helper| helper.seeded);
         // such an agent can be any trace of the run, so it is printed again reading which one it is
         if seeded && !told {
-            return emit_form(model, trace, output, lang, ordered, true, unsupported);
+            return assemble(model, lang, ordered, true, build);
         }
         let seed: Vec<code::Parameter> = match (seeded, lang) {
             (false, _) => vec![],
@@ -1674,10 +774,10 @@ mod execution {
             traced.returns = Some("unknown".into());
         }
         let mut functions = vec![function, details, run, traced];
-        let contracts = if direct_ctx.direct && matches!(functions[0].body.get(1), Some(Statement::TraceScope { .. })) {
+        let contracts = if matches!(functions[0].body.get(1), Some(Statement::TraceScope { .. })) {
             match native::functions(&mut functions, lang, &numbered, &helpers) {
                 Some(contracts) => contracts,
-                None => return emit_form(model, trace, output, lang, false, told, unsupported),
+                None => return assemble(model, lang, false, told, build),
             }
         } else {
             vec![]
@@ -1718,532 +818,15 @@ mod execution {
             contracts,
         })
     }
+}
 
-    fn scope_expr(name: &str, kind: &str, parent: Expr) -> Expr {
-        Expr::New {
-            class: "Span".into(),
-            args: vec![Expr::string(name), Expr::string(kind), parent, "logger".into()],
-        }
-    }
-    fn fields(fields: &SpanFields, ctx: &Context<'_>, lang: ScorerLang, root: bool) -> Result<Vec<(String, Expr)>, String> {
-        let mut values = vec![
-            ("input", fields.input.clone()),
-            ("output", fields.output.clone()),
-            ("expected", fields.expected.clone()),
-            ("error", fields.error.clone()),
-            ("metadata", fields.metadata.clone().map(Value::Object)),
-            ("metrics", fields.metrics.clone().map(Value::Object)),
-            (
-                "tags",
-                if fields.tags.is_empty() {
-                    None
-                } else {
-                    Some(Value::Array(crate::dsl::Array {
-                        elem: fields
-                            .tags
-                            .iter()
-                            .cloned()
-                            .map(|template| ArrayElem::Item(Value::Template(template)))
-                            .collect(),
-                    }))
-                },
-            ),
-            ("duration", fields.duration.as_ref().map(|(value, _)| value.clone())),
-        ];
-        if root && fields.input.is_none() {
-            values[0].1 = Some(Value::Null);
-        }
-        values
-            .into_iter()
-            .filter_map(|(key, value)| value.map(|value| (key, value)))
-            .map(|(key, value)| {
-                let mut value = expression(&value, ctx, lang)?;
-                if root && key == "input" {
-                    value = Expr::Conditional {
-                        condition: Box::new(Expr::Identity(Box::new("input".into()), Box::new("_MISSING".into()))),
-                        yes: Box::new(value),
-                        no: Box::new("input".into()),
-                    };
-                }
-                if key == "duration" {
-                    value = Expr::call("_duration", vec![value]);
-                }
-                Ok((key.into(), value))
-            })
-            .collect()
-    }
-    fn assign(target: Expr, value: Expr) -> Statement {
-        Statement::Variable(Variable::Assign { name: target, value })
-    }
-    fn scope(
-        fields_value: Option<&SpanFields>,
-        bindings: &[Binding],
-        children: &[Child],
-        frame: &str,
-        ctx: &Context<'_>,
-        lang: ScorerLang,
-        root: bool,
-    ) -> Result<Vec<Statement>, String> {
-        scope_holding(fields_value, bindings, &[], children, frame, ctx, lang, root)
-    }
-    // `held` are values this scope declares for the scope above and keeps for it to read
-    #[allow(clippy::too_many_arguments)]
-    fn scope_holding(
-        fields_value: Option<&SpanFields>,
-        own: &[Binding],
-        held: &[Binding],
-        children: &[Child],
-        frame: &str,
-        ctx: &Context<'_>,
-        lang: ScorerLang,
-        root: bool,
-    ) -> Result<Vec<Statement>, String> {
-        let bindings: Vec<Binding> = own.iter().chain(held).cloned().collect();
-        let bindings = bindings.as_slice();
-        let first = operations(fields_value, bindings, held, children, frame, ctx, lang, root, &[])?;
-        if !ctx.direct {
-            return Ok(first.into_iter().flat_map(|op| op.code).collect());
-        }
-        let reads: Vec<_> = first.iter().map(|op| (op.key.clone(), op.reads.clone())).collect();
-        let unordered = match crate::mocking::code::planning::order(first, frame) {
-            Ok(ordered) => return Ok(ordered),
-            Err(unordered) => unordered,
-        };
-        // A value that reads one step, and that the step reads back, has no place beside the step.
-        // It is declared inside the step and read from what the step returns.
-        let local = |binding: &Binding| {
-            ctx.local_names
-                .iter()
-                .find(|(name, _)| *name == binding.name)
-                .unwrap()
-                .1
-                .clone()
-        };
-        let read_by = |name: &str| {
-            reads
-                .iter()
-                .find(|(key, _)| *key == Dependency::Variable(name.to_owned()))
-                .map(|(_, reads)| reads)
-        };
-        let keys: Vec<_> = children
-            .iter()
-            .map(|child| ctx.names(child_node(child)).state.clone())
-            .collect();
-        let mut homes = vec![None::<usize>; bindings.len()];
-        loop {
-            let mut changed = false;
-            for (index, binding) in bindings.iter().enumerate() {
-                if homes[index].is_some() {
-                    continue;
-                }
-                let Some(reads) = read_by(&local(binding)) else { continue };
-                let mut found = HashSet::new();
-                for read in reads {
-                    match read {
-                        Dependency::Child(parent, key) if parent == frame => {
-                            found.extend(keys.iter().position(|found| found == key));
-                        }
-                        Dependency::Variable(name) => {
-                            let other = bindings.iter().position(|other| local(other) == *name);
-                            found.extend(other.and_then(|other| homes[other]));
-                        }
-                        _ => {}
-                    }
-                }
-                if found.len() == 1 {
-                    homes[index] = found.into_iter().next();
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        if homes.iter().all(Option::is_none) {
-            return Err(unordered);
-        }
-        let mut moved_ctx = ctx.clone();
-        let mut moved = Vec::new();
-        let mut kept = Vec::new();
-        for (binding, home) in bindings.iter().zip(&homes) {
-            match home {
-                Some(home) => {
-                    let holder = child_node(&children[*home]);
-                    moved_ctx.moved.push((binding.name.clone(), holder, ctx.site));
-                    moved.push((holder, binding.clone()));
-                }
-                None => kept.push(binding.clone()),
-            }
-        }
-        let mut second = operations(fields_value, &kept, held, children, frame, &moved_ctx, lang, root, &moved)?;
-        // a step hands back only what something outside it reads, the entry scope keeps everything for the result
-        if !root {
-            let first_child = second.len() - children.len();
-            for (holder, binding) in &moved {
-                if held.iter().any(|held| held.name == binding.name) {
-                    continue;
-                }
-                let name = local(binding);
-                let own = children
-                    .iter()
-                    .position(|child| child_node(child) == *holder)
-                    .map(|index| first_child + index);
-                let mut read = false;
-                for (index, operation) in second.iter().enumerate() {
-                    if Some(index) == own {
-                        continue;
-                    }
-                    code::rewrite(&mut operation.code.clone(), &mut |found| {
-                        read |= matches!(found, Expr::Read { dependency: Dependency::Field(_, key), .. } if *key == name);
-                    });
-                }
-                if !read {
-                    moved_ctx.unkept.push(binding.name.clone());
-                }
-            }
-            if !moved_ctx.unkept.is_empty() {
-                second = operations(fields_value, &kept, held, children, frame, &moved_ctx, lang, root, &moved)?;
-            }
-        }
-        crate::mocking::code::planning::order(second, frame)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn operations(
-        fields_value: Option<&SpanFields>,
-        bindings: &[Binding],
-        held: &[Binding],
-        children: &[Child],
-        frame: &str,
-        ctx: &Context<'_>,
-        lang: ScorerLang,
-        root: bool,
-        moved: &[(NodeId, Binding)],
-    ) -> Result<Vec<Operation>, String> {
-        let mut operations = Vec::new();
-        for binding in held {
-            if ctx.unkept.contains(&binding.name) {
-                continue;
-            }
-            // kept for the scope above, wherever below this scope the value is declared
-            let name = &ctx.local_names.iter().find(|(name, _)| *name == binding.name).unwrap().1;
-            let value = expression(&Value::VarRef(binding.name.clone()), ctx, lang)?;
-            operations.push(Operation {
-                key: Dependency::Field(frame.into(), name.clone()),
-                reads: value.references(),
-                code: vec![assign(Expr::from(frame).member("fields").index(Expr::string(name)), value)],
-            });
-        }
-        for binding in bindings {
-            if ctx.aliases.iter().any(|(alias, _)| *alias == binding.name) {
-                continue;
-            }
-            let name = &ctx.local_names.iter().find(|(name, _)| *name == binding.name).unwrap().1;
-            let value = expression(&binding.value, ctx, lang)?;
-            operations.push(Operation {
-                key: Dependency::Variable(name.clone()),
-                reads: value.references(),
-                code: vec![Statement::Variable(Variable::constant(name, value.lazy()))],
-            });
-            // a value another scope reads is kept on the frame that declares it
-            let shared = !held.iter().any(|held| held.name == binding.name)
-                && (ctx.model.refs.iter())
-                    .any(|reference| matches!(&reference.accessor, Accessor::Binding(found) if *found == binding.name));
-            if shared {
-                operations.push(Operation {
-                    key: Dependency::Field(frame.into(), name.clone()),
-                    reads: HashSet::from([Dependency::Variable(name.clone())]),
-                    code: vec![assign(
-                        Expr::from(frame).member("fields").index(Expr::string(name)),
-                        if ctx.direct {
-                            Expr::call(name.as_str(), vec![])
-                        } else {
-                            Expr::Name(name.clone())
-                        },
-                    )],
-                });
-            }
-        }
-        if let Some(fields_value) = fields_value {
-            for (key, mut value) in fields(fields_value, ctx, lang, root)? {
-                // an entry that another entry of the same object reads is computed first, under its own name
-                let own = Dependency::Field(frame.into(), key.clone());
-                if ctx.direct
-                    && value.references().contains(&own)
-                    && let Expr::Object(entries) = &mut value
-                {
-                    let mut wanted = Vec::new();
-                    for (_, entry) in entries.iter_mut() {
-                        code::rewrite_expr(entry, &mut |found| {
-                            if let Expr::Call { function, args, .. } = found
-                                && matches!(&**function, Expr::Name(name) if name == "_index")
-                                && let [Expr::Read { dependency, .. }, Expr::String(part)] = args.as_slice()
-                                && *dependency == own
-                            {
-                                let name = if lang == ScorerLang::Python {
-                                    format!("{key}_{part}")
-                                } else {
-                                    let mut name = key.clone();
-                                    for word in part.split('_').filter(|word| !word.is_empty()) {
-                                        name.push_str(&word[..1].to_uppercase());
-                                        name.push_str(&word[1..]);
-                                    }
-                                    name
-                                };
-                                // a name already in use leaves the read as it was, and the scope unordered
-                                if !ctx.local_names.iter().any(|(_, local)| *local == name) {
-                                    wanted.push((part.clone(), name.clone()));
-                                    *found = Expr::Name(name);
-                                }
-                            }
-                        });
-                    }
-                    for (part, name) in wanted {
-                        let Some((_, entry)) = entries.iter_mut().find(|(entry, _)| *entry == part) else {
-                            continue;
-                        };
-                        if matches!(entry, Expr::Name(found) if *found == name) {
-                            continue;
-                        }
-                        let computed = std::mem::replace(entry, Expr::Name(name.clone()));
-                        operations.push(Operation {
-                            key: Dependency::Variable(name.clone()),
-                            reads: computed.references(),
-                            code: vec![Statement::Variable(Variable::constant(&name, computed))],
-                        });
-                    }
-                }
-                let reads = value.references();
-                let statement = if ctx.direct {
-                    let value = Expr::call("_value", vec![value]);
-                    Statement::Evaluate(Expr::Call {
-                        function: Box::new(Expr::from(frame).member("log")),
-                        args: vec![],
-                        keywords: vec![(key.clone(), value)],
-                    })
-                } else {
-                    assign(Expr::from(frame).member("fields").index(Expr::string(&key)), value.lazy())
-                };
-                operations.push(Operation {
-                    key: Dependency::Field(frame.into(), key),
-                    reads,
-                    code: vec![statement],
-                });
-            }
-        }
-        let mut previous = None;
-        for child in children {
-            let node = child_node(child);
-            let held: Vec<_> = (moved.iter())
-                .filter(|(holder, _)| *holder == node)
-                .map(|(_, binding)| binding.clone())
-                .collect();
-            let mut operation = child_operation(child, &held, frame, ctx, lang)?;
-            if ctx.model.ordered
-                && let Some(previous) = previous
-            {
-                operation.reads.insert(previous);
-            }
-            previous = Some(operation.key.clone());
-            operations.push(operation);
-        }
-        Ok(operations)
-    }
-    fn child_operation(
-        child: &Child,
-        held: &[Binding],
-        parent: &str,
-        ctx: &Context<'_>,
-        lang: ScorerLang,
-    ) -> Result<Operation, String> {
-        let node = child_node(child);
-        let names = ctx.names(node);
-        let frame = &names.state;
-        let mut child_ctx = ctx.clone();
-        child_ctx.site = node;
-        child_ctx.frames.push((node, frame.clone()));
-        let empty = Vec::new();
-        let graph = &ctx.model.walked.graph;
-        // a span and a scorer are called what their step is called
-        let stepped = match child {
-            Child::Span(v) => Some(span_name(graph, v.node)),
-            Child::Scorer(v) => Some(span_name(graph, v.node)),
-            _ => None,
-        };
-        let (name, kind, bindings, children, fields) = match child {
-            Child::Span(v) => (
-                stepped.as_deref().unwrap_or_default(),
-                match crate::providers::braintrust::mocking::span_kind(graph, step(v.node)) {
-                    SpanKind::Task => "task",
-                    SpanKind::Tool => "tool",
-                    SpanKind::Llm => "llm",
-                    SpanKind::Function => "function",
-                },
-                &v.bindings,
-                &v.children,
-                Some(&v.fields),
-            ),
-            Child::Repeat(v) => (
-                v.name.as_deref().unwrap_or("repeat"),
-                "repeat",
-                &v.bindings,
-                &v.children,
-                None,
-            ),
-            Child::Choice(v) => (
-                v.name.as_deref().unwrap_or("choice"),
-                "choice",
-                &v.bindings,
-                &v.children,
-                None,
-            ),
-            Child::Maybe(v) => (v.name.as_deref().unwrap_or("maybe"), "maybe", &v.bindings, &v.children, None),
-            Child::Scorer(v) => (stepped.as_deref().unwrap_or_default(), "scorer", &v.bindings, &empty, None),
-        };
-        let mut parameters = vec![];
-        if matches!(child, Child::Repeat(_)) {
-            parameters = [&names.index, &names.count]
-                .into_iter()
-                .map(|name| {
-                    let p = code::Parameter::new(name);
-                    if lang == ScorerLang::Typescript {
-                        p.typed("number")
-                    } else {
-                        p
-                    }
-                })
-                .collect();
-            child_ctx.iterations.push((node, names.index.clone(), names.count.clone()));
-        }
-        let branching = matches!(child, Child::Choice(_) | Child::Maybe(_));
-        if matches!(child, Child::Choice(_)) && !held.is_empty() {
-            return Err("a value cannot be held by a choice of paths".into());
-        }
-        // an optional path declares what it holds where the path runs
-        let outer_held = if branching { &[] } else { held };
-        let mut work = scope_holding(
-            fields,
-            bindings,
-            outer_held,
-            if branching { &[] } else { children },
-            frame,
-            &child_ctx,
-            lang,
-            false,
-        )?;
-        match child {
-            Child::Scorer(v) => {
-                work.push(Statement::Evaluate(Expr::call(
-                    "_score_span",
-                    vec![
-                        frame.clone().into(),
-                        parent.into(),
-                        Expr::string(name),
-                        expression(&v.score, &child_ctx, lang)?,
-                        v.reason
-                            .as_ref()
-                            .map(|(value, _)| expression(value, &child_ctx, lang))
-                            .transpose()?
-                            .unwrap_or(Expr::Null),
-                    ],
-                )));
-            }
-            Child::Choice(_) => {
-                work.push(assign(
-                    Expr::from(frame.clone()).member("fields").index(Expr::string("chosen")),
-                    Expr::call("_pick", vec![Expr::number(children.len()), random_name(lang).into()]),
-                ));
-                for (index, child) in children.iter().enumerate() {
-                    work.push(Statement::If {
-                        condition: read_field(frame.clone().into(), "chosen", ctx.direct)
-                            .binary(BinOp::Eq, Expr::number(index)),
-                        then_body: scope(None, &[], std::slice::from_ref(child), frame, &child_ctx, lang, false)?,
-                        else_body: vec![],
-                    });
-                }
-            }
-            Child::Repeat(v) => {
-                if let Some(again) = &v.again {
-                    let condition = expression(&again.condition, &child_ctx, lang)?;
-                    work.push(assign(
-                        Expr::from(frame.clone()).member("fields").index(Expr::string("again")),
-                        if ctx.direct {
-                            Expr::call("_boolean", vec![condition])
-                        } else {
-                            condition.lazy()
-                        },
-                    ));
-                }
-            }
-            Child::Maybe(v) => {
-                work.push(assign(
-                    Expr::from(frame.clone()).member("fields").index(Expr::string("included")),
-                    Expr::call("_include", vec![expression(&v.chance, ctx, lang)?, random_name(lang).into()]),
-                ));
-                work.push(Statement::If {
-                    condition: Expr::call("_boolean", vec![read_field(frame.clone().into(), "included", ctx.direct)]),
-                    then_body: scope_holding(None, &[], held, children, frame, &child_ctx, lang, false)?,
-                    else_body: vec![],
-                });
-            }
-            _ => {}
-        }
-        work.push(Statement::Return(frame.clone().into()));
-        let mut function = code::Function::new(&names.function, parameters);
-        if lang == ScorerLang::Typescript {
-            function.returns = Some("Span".into());
-        }
-        function.declare(frame, scope_expr(name, kind, parent.into()))?;
-        if ctx.direct {
-            function.body.push(Statement::TraceScope {
-                scope: frame.clone().into(),
-                body: work,
-            });
-        } else {
-            function.body.extend(work);
-        }
-        let call = if let Child::Repeat(v) = child {
-            match &v.again {
-                // a loop is known to its parent before its rounds run, so a round can read the one before it
-                Some(again) => Expr::call(
-                    "_loop",
-                    vec![
-                        parent.into(),
-                        Expr::string(frame),
-                        names.function.clone().into(),
-                        Expr::string(name),
-                        match &again.limit {
-                            Some(limit) => expression(limit, ctx, lang)?,
-                            None => Expr::Null,
-                        },
-                    ],
-                ),
-                None => Expr::call(
-                    "_repeat",
-                    vec![
-                        expression(&v.count, ctx, lang)?,
-                        names.function.clone().into(),
-                        Expr::string(name),
-                    ],
-                ),
-            }
-        } else {
-            Expr::call(names.function.clone(), vec![])
-        };
-        let mut code = vec![Statement::Function(function)];
-        let target = Expr::from(parent).member("children").index(Expr::string(frame));
-        if ctx.direct {
-            code.push(Statement::Variable(Variable::constant(frame, call)));
-            code.push(assign(target, frame.clone().into()));
-        } else {
-            code.push(assign(target, call.lazy()));
-        }
-        // a loop reads its own earlier rounds, which is not a dependency on itself
-        let key = Dependency::Child(parent.into(), frame.clone());
-        let mut reads = code::references(&code);
-        reads.remove(&key);
-        Ok(Operation { key, reads, code })
+fn scope_expr(name: &str, kind: &str, parent: Expr) -> Expr {
+    Expr::New {
+        class: "Span".into(),
+        args: vec![Expr::string(name), Expr::string(kind), parent, "logger".into()],
     }
 }
+
 // Prefer native values after dependency ordering has established execution order.
 mod native {
     use super::*;
@@ -2280,17 +863,12 @@ mod native {
         pending: HashMap<String, Expr>,
         captured: HashSet<String>,
         returns: HashMap<String, Type>,
-        branches: HashMap<String, Branch>,
         records: HashMap<String, Record>,
         exports: HashMap<String, Vec<String>>,
         // the steps inside a step that are read from outside it
         nested: HashMap<String, Vec<String>>,
         // what each step that ran here hands back
         steps: HashMap<String, Type>,
-        // what decides whether a scope runs, by its frame
-        gates: HashMap<String, Expr>,
-        // the records a scope is sure to find filled when it runs, by its frame
-        guarded: HashMap<String, Vec<String>>,
         // the records whose steps are sure to have run
         present: HashSet<String>,
         collections: HashMap<String, (Expr, Branch)>,
@@ -2428,11 +1006,8 @@ mod native {
     }
     #[derive(Clone, Debug)]
     struct Branch {
-        span: Type,
         fields: HashMap<String, Type>,
         children: HashMap<String, (String, Type)>,
-        // what decided whether the scope ran
-        gate: Option<Expr>,
     }
     // what a step hands back, which is its output alone unless something else of it is read
     #[derive(Clone, Debug)]
@@ -4765,7 +3340,7 @@ mod native {
                         }
                     }
                     // a path that is either certain or impossible needs no draw
-                    if name == "_include"
+                    if name == "_chance"
                         && let Some(Expr::Conditional { condition, yes, no }) = args.first()
                         && matches!(&**yes, Expr::Number(n) if n == "1")
                         && matches!(&**no, Expr::Number(n) if n == "0")
@@ -4775,7 +3350,7 @@ mod native {
                     }
                     let method = match name.as_str() {
                         "_pick" => Some("pick"),
-                        "_include" => Some("chance"),
+                        "_chance" => Some("chance"),
                         "_random_text" => Some(if lang == ScorerLang::Python {
                             "random_text"
                         } else {
@@ -5747,22 +4322,6 @@ mod native {
     ) -> Vec<Statement> {
         let mut output = Vec::new();
         let mut lifted = HashMap::<String, Lifted>::new();
-        // the function that runs one round of a loop, by the frame its rounds are kept under
-        let rounds: HashMap<String, String> = statements
-            .iter()
-            .filter_map(|statement| match statement {
-                Statement::Variable(Variable::Declare {
-                    name,
-                    value: Expr::Call { function, args, .. },
-                    ..
-                }) if matches!(&**function, Expr::Name(n) if n == "_loop") => match args.get(2) {
-                    Some(Expr::Name(callee)) => Some((callee.clone(), name.clone())),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        let mut seeded = HashMap::<String, Branch>::new();
         let mut pending = statements.into_iter().collect::<std::collections::VecDeque<_>>();
         while let Some(statement) = pending.pop_front() {
             match statement {
@@ -5773,18 +4332,6 @@ mod native {
                         }
                     }
                     let mut child_env = env.clone();
-                    // a round reads the rounds before it, so its shape is found first and then used
-                    let original =
-                        (rounds.contains_key(&function.name) && !seeded.contains_key(&function.name)).then(|| function.clone());
-                    if let Some(frame) = rounds.get(&function.name)
-                        && let Some(shape) = seeded.get(&function.name)
-                    {
-                        let results = label(env, frame, "output", lang);
-                        child_env
-                            .names
-                            .insert(results.clone(), Type::List(Box::new(Type::Record(Box::new(shape.clone())))));
-                        child_env.collections.insert(frame.clone(), (results.into(), shape.clone()));
-                    }
                     let lift = match function.body.first() {
                         Some(Statement::Variable(Variable::Declare {
                             name,
@@ -5858,9 +4405,6 @@ mod native {
                     } else {
                         function.body = block(function.body, &mut child_env, lang, None);
                     }
-                    if let Some(branch) = branch_result(&mut function, &child_env, lang) {
-                        env.branches.insert(function.name.clone(), branch);
-                    }
                     fn returned(body: &[Statement]) -> Option<&Expr> {
                         match body.last()? {
                             Statement::Return(value) => Some(value),
@@ -5871,29 +4415,6 @@ mod native {
                     if let Some(value) = returned(&function.body) {
                         env.returns
                             .insert(function.name.clone(), expression(value.clone(), &child_env, lang).1);
-                    }
-                    if let Some(branch) = env.branches.get(&function.name) {
-                        let kind = if branch.fields.is_empty() && branch.children.len() == 1 {
-                            branch.children.values().next().unwrap().1.clone()
-                        } else {
-                            Type::Object(
-                                branch
-                                    .fields
-                                    .iter()
-                                    .map(|(k, v)| (k.clone(), v.clone()))
-                                    .chain(branch.results().map(|(k, v)| (k.clone(), v.clone())))
-                                    .collect(),
-                            )
-                        };
-                        env.returns.insert(function.name.clone(), kind);
-                    }
-                    if let Some(original) = original
-                        && let Some(shape) = env.branches.get(&function.name)
-                        && shape.fields.contains_key("again")
-                    {
-                        seeded.insert(function.name.clone(), shape.clone());
-                        pending.push_front(Statement::Function(original));
-                        continue;
                     }
                     if let Some(kind) = env.returns.get(&function.name) {
                         env.types.borrow_mut().insert(format!("@{}", function.name), kind.clone());
@@ -5947,184 +4468,15 @@ mod native {
                         }
                         continue;
                     }
-                    if let Expr::Call { function, .. } = &value
-                        && let Expr::Name(callee) = &**function
-                        && let Some(branch) = env.branches.get(callee).cloned()
-                    {
-                        let result = label(env, &name, "output", lang);
-                        output.push(Statement::Variable(Variable::constant(
-                            &result,
-                            expression(value, env, lang).0,
-                        )));
-                        env.names.insert(name.clone(), branch.span.clone());
-                        env.names.insert(result.clone(), Type::Record(Box::new(branch.clone())));
-                        env.records.insert(
-                            name,
-                            Record {
-                                value: result.into(),
-                                shape: branch,
-                            },
-                        );
-                        continue;
-                    }
-                    // Repetition is visible as a native loop, retaining the trace collection.
-                    if let Expr::Call { function, args, .. } = &value
-                        && matches!(&**function,Expr::Name(n) if n=="_repeat")
-                        && args.len() == 3
-                    {
-                        let stem = name
-                            .strip_suffix("_span")
-                            .or_else(|| name.strip_suffix("Span"))
-                            .unwrap_or(&name);
-                        let count = if lang == ScorerLang::Python {
-                            format!("{stem}_count")
-                        } else {
-                            format!("{stem}Count")
-                        };
-                        let index = if lang == ScorerLang::Python {
-                            format!("{stem}_index")
-                        } else {
-                            format!("{stem}Index")
-                        };
-                        let size = Expr::call("_count", vec![args[0].clone()]);
-                        let size = expression(size, env, lang).0;
-                        output.push(Statement::Variable(Variable::constant(&count, size)));
-                        if let Expr::Name(callee) = &args[1]
-                            && let Some(branch) = env.branches.get(callee).cloned()
-                        {
-                            let results = label(env, &name, "output", lang);
-                            output.push(Statement::Variable(Variable::constant(&results, Expr::Array(vec![]))));
-                            output.push(Statement::ForRange {
-                                index: index.clone(),
-                                count: count.clone().into(),
-                                body: vec![Statement::Evaluate(Expr::call(
-                                    Expr::from(results.clone()).member(if lang == ScorerLang::Python {
-                                        "append"
-                                    } else {
-                                        "push"
-                                    }),
-                                    vec![Expr::call(callee.as_str(), vec![index.into(), count.into()])],
-                                ))],
-                            });
-                            env.names
-                                .insert(results.clone(), Type::List(Box::new(Type::Record(Box::new(branch.clone())))));
-                            env.collections.insert(name, (results.into(), branch));
-                            continue;
-                        }
-                        output.push(Statement::Variable(Variable::constant(
-                            &name,
-                            Expr::New {
-                                class: "Span".into(),
-                                args: vec![args[2].clone(), Expr::string("repeat")],
-                            },
-                        )));
-                        let append = Expr::from(name.clone())
-                            .member("iterations")
-                            .member(if lang == ScorerLang::Python { "append" } else { "push" });
-                        output.push(Statement::ForRange {
-                            index: index.clone(),
-                            count: count.clone().into(),
-                            body: vec![Statement::Evaluate(Expr::call(
-                                append,
-                                vec![Expr::call(args[1].clone(), vec![index.into(), count.into()])],
-                            ))],
-                        });
-                        continue;
-                    }
-                    // A loop-back is a native loop that stops when a round does not ask for another.
-                    if let Expr::Call { function, args, .. } = &value
-                        && matches!(&**function,Expr::Name(n) if n=="_loop")
-                        && args.len() == 5
-                    {
-                        let python = lang == ScorerLang::Python;
-                        let stem = name
-                            .strip_suffix("_span")
-                            .or_else(|| name.strip_suffix("Span"))
-                            .unwrap_or(&name);
-                        let index = if python {
-                            format!("{stem}_index")
-                        } else {
-                            format!("{stem}Index")
-                        };
-                        let latest = if python {
-                            format!("{stem}_latest")
-                        } else {
-                            format!("{stem}Latest")
-                        };
-                        let failure = |message: &str| {
-                            Statement::Raise(Expr::New {
-                                class: if python { "ValueError" } else { "Error" }.into(),
-                                args: vec![Expr::string(message)],
-                            })
-                        };
-                        let position = Expr::from(index.clone());
-                        let (bound, stop) = match &args[4] {
-                            Expr::Null => (
-                                Expr::number(10000),
-                                Statement::If {
-                                    condition: position.clone().binary(BinOp::Ge, Expr::number(9999)),
-                                    then_body: vec![failure("graph execution budget exceeded (10000 traversals)")],
-                                    else_body: vec![],
-                                },
-                            ),
-                            limit => {
-                                let limit = expression(Expr::call("_count", vec![limit.clone()]), env, lang).0;
-                                let bound = match &limit {
-                                    Expr::Number(n) => n.parse::<i128>().map(|n| Expr::number(n + 1)).ok(),
-                                    _ => None,
-                                }
-                                .unwrap_or_else(|| limit.clone().binary(BinOp::Add, Expr::number(1)));
-                                (
-                                    bound,
-                                    Statement::If {
-                                        condition: position.clone().binary(BinOp::Ge, limit),
-                                        then_body: vec![failure("cycle max_traversals exceeded")],
-                                        else_body: vec![],
-                                    },
-                                )
-                            }
-                        };
-                        let round = Expr::call(
-                            args[2].clone(),
-                            vec![position.clone(), position.clone().binary(BinOp::Add, Expr::number(1))],
-                        );
-                        let append = if python { "append" } else { "push" };
-                        if let Expr::Name(callee) = &args[2]
-                            && let Some(branch) = env.branches.get(callee).cloned()
-                            && branch.fields.contains_key("again")
-                        {
-                            let results = label(env, &name, "output", lang);
-                            output.push(Statement::Variable(Variable::constant(&results, Expr::Array(vec![]))));
-                            output.push(Statement::ForRange {
-                                index,
-                                count: bound,
-                                body: vec![
-                                    Statement::Variable(Variable::constant(&latest, round)),
-                                    Statement::Evaluate(Expr::call(
-                                        Expr::from(results.clone()).member(append),
-                                        vec![latest.clone().into()],
-                                    )),
-                                    Statement::If {
-                                        condition: Expr::from(latest).index(Expr::string("again")).not(),
-                                        then_body: vec![Statement::Break],
-                                        else_body: vec![],
-                                    },
-                                    stop,
-                                ],
-                            });
-                            env.names
-                                .insert(results.clone(), Type::List(Box::new(Type::Record(Box::new(branch.clone())))));
-                            env.collections.insert(name, (results.into(), branch));
-                            continue;
-                        }
-                        // A round that cannot hand back what later steps read has no ordered form.
-                        // The whole agent is printed in the deferred form instead.
-                        env.types.borrow_mut().insert(UNPRINTABLE.into(), Type::Null);
-                        continue;
-                    }
                     let was_lazy =
                         matches!(&value,Expr::Call{function,..} if matches!(&**function,Expr::Name(n) if n=="_lazy"));
+                    // a list written empty and added to later is not known to be empty
+                    let grows = matches!(&value, Expr::Array(items) if items.is_empty())
+                        && pending.iter().any(|later| appends(later, &name));
                     let (mut value, mut kind) = expression(value, env, lang);
+                    if grows {
+                        kind = Type::List(Box::new(Type::Value));
+                    }
                     if was_lazy
                         && !matches!(&value,Expr::Call{function,..} if matches!(&**function,Expr::Name(n) if n=="_lazy"))
                     {
@@ -6221,6 +4573,16 @@ mod native {
                             }
                             env.fields.insert((frame.clone(), key.clone()), (name.clone().into(), kind));
                             fields.push((key, name.into()));
+                        } else if let Some(frame) = &frame
+                            && env.exports.get(frame).is_some_and(|keys| keys.contains(&key))
+                            && !matches!(value, Expr::Null)
+                        {
+                            // a field read from outside its step is held under a name, so the step can hand it back
+                            let name = field_local(frame, &key, lang);
+                            output.push(Statement::Variable(Variable::constant(&name, value)));
+                            env.names.insert(name.clone(), kind.clone());
+                            env.fields.insert((frame.clone(), key.clone()), (name.clone().into(), kind));
+                            fields.push((key, name.into()));
                         } else if key == "error"
                             && let Some(logged) = where_present(&value, &|value| {
                                 Statement::Evaluate(Expr::Call {
@@ -6246,6 +4608,12 @@ mod native {
                 }
                 Statement::Variable(Variable::Assign { name, value }) => {
                     let (value, kind) = expression(value, env, lang);
+                    // a name assigned again holds either of what it was given
+                    if let Expr::Name(target) = &name
+                        && let Some(known) = env.names.get(target).cloned()
+                    {
+                        env.names.insert(target.clone(), join(known, kind.clone()));
+                    }
                     if let Expr::Index(target, key) = &name
                         && let Expr::Member(frame, member) = &**target
                         && let Expr::Name(frame) = &**frame
@@ -6257,26 +4625,6 @@ mod native {
                         } else if member == "fields" {
                             fields.insert(key.clone(), kind.clone());
                         }
-                        if member == "fields"
-                            && key == "included"
-                            && let Some(conditions) = conjuncts(&value)
-                        {
-                            let sure = (env.records.values())
-                                .filter(|record| {
-                                    (record.shape.gate.as_ref().and_then(conjuncts))
-                                        .is_some_and(|needed| needed.iter().all(|one| conditions.contains(one)))
-                                })
-                                .filter_map(|record| match &record.value {
-                                    Expr::Name(name) => Some(name.clone()),
-                                    _ => None,
-                                })
-                                .collect();
-                            env.guarded.insert(frame.clone(), sure);
-                            env.gates.insert(frame.clone(), value.clone());
-                        }
-                    }
-                    if matches!(&value, Expr::Name(n) if env.records.contains_key(n) || env.collections.contains_key(n)) {
-                        continue;
                     }
                     // what a step keeps for its caller is part of what it returns, not a field of its span
                     if let Expr::Index(target, key) = &name
@@ -6335,39 +4683,64 @@ mod native {
                 } => {
                     let mut yes = env.clone();
                     let mut no = env.clone();
-                    // what a scope runs after has run whenever the scope does
-                    if let Expr::Call { function, args, .. } = &condition
-                        && matches!(&**function, Expr::Name(n) if n == "_boolean")
-                        && let Some(Expr::Read {
-                            dependency: Dependency::Field(frame, field),
-                            ..
-                        }) = args.first()
-                        && field == "included"
-                        && let Some(records) = env.guarded.get(frame)
-                    {
-                        yes.present.extend(records.iter().cloned());
+                    // a condition is computed where it is tested, so what it reads is taken here
+                    materialize(&condition, env, &mut output, lang);
+                    for side in [&mut yes, &mut no] {
+                        side.names = env.names.clone();
+                        side.eager = env.eager.clone();
+                        side.pending = env.pending.clone();
                     }
                     let condition = expression(condition, env, lang).0;
-                    let then_body = block(then_body, &mut yes, lang, return_frame);
-                    let else_body = block(else_body, &mut no, lang, return_frame);
+                    let mut then_body = block(then_body, &mut yes, lang, return_frame);
+                    let mut else_body = block(else_body, &mut no, lang, return_frame);
                     for (name, kind) in &mut env.names {
                         if let (Some(a), Some(b)) = (yes.names.get(name), no.names.get(name)) {
                             *kind = join(a.clone(), b.clone());
                         }
                     }
-                    env.steps.extend(yes.steps);
-                    env.steps.extend(no.steps);
+                    // a step that ran on one side is there to read afterwards, and is null where it did not run
+                    let before: HashSet<String> = env.steps.keys().cloned().collect();
+                    env.steps.extend(yes.steps.clone());
+                    env.steps.extend(no.steps.clone());
+                    for (side, body) in [(&yes, &mut then_body), (&no, &mut else_body)] {
+                        keep_results(env, side, body, &mut output, &before, false, lang);
+                    }
                     output.push(Statement::If {
                         condition,
                         then_body,
                         else_body,
                     });
                 }
-                Statement::ForRange { index, count, body } => output.push(Statement::ForRange {
-                    index,
-                    count: expression(count, env, lang).0,
-                    body: block(body, &mut env.clone(), lang, return_frame),
-                }),
+                Statement::ForRange { index, count, body } => {
+                    let count = expression(count, env, lang).0;
+                    let mut inside = env.clone();
+                    let mut body = block(body, &mut inside, lang, return_frame);
+                    // a loop that can stop is read afterwards for what ran in its last round
+                    if stops(&body) {
+                        // only what something after the loop reads is kept past it
+                        let later: Vec<Statement> = pending.iter().cloned().collect();
+                        let mut before: HashSet<String> = env.steps.keys().cloned().collect();
+                        for frame in inside.steps.keys() {
+                            let read = code::references(&later).iter().any(|dependency| match dependency {
+                                Dependency::Child(_, key) => key == frame,
+                                Dependency::Field(owner, _) => owner.strip_suffix("_selected").unwrap_or(owner) == frame,
+                                Dependency::Variable(_) => false,
+                            });
+                            if !read {
+                                before.insert(frame.clone());
+                            }
+                        }
+                        env.steps.extend(inside.steps.clone());
+                        keep_results(env, &inside, &mut body, &mut output, &before, true, lang);
+                        // a name assigned in the loop holds what any round gave it
+                        for (name, kind) in &mut env.names {
+                            if let Some(given) = inside.names.get(name) {
+                                *kind = join(kind.clone(), given.clone());
+                            }
+                        }
+                    }
+                    output.push(Statement::ForRange { index, count, body });
+                }
                 Statement::TraceScope { scope, body } => output.push(Statement::TraceScope {
                     scope,
                     body: block(body, env, lang, return_frame),
@@ -6392,6 +4765,115 @@ mod native {
         inline_local_reads(&mut output);
         env.types.borrow_mut().extend(env.names.clone());
         output
+    }
+
+    // whether a loop can stop before its count runs out
+    fn stops(body: &[Statement]) -> bool {
+        body.iter().any(|statement| match statement {
+            Statement::Break => true,
+            Statement::If {
+                then_body, else_body, ..
+            } => stops(then_body) || stops(else_body),
+            Statement::TraceScope { body, .. } => stops(body),
+            _ => false,
+        })
+    }
+
+    // A step that ran inside a branch, or inside a loop that can stop, is there to read afterwards,
+    // and is null where it did not run. Its result is declared null before the branch or the loop
+    // and assigned where the step runs. In a loop a step that may not run is null again at the start
+    // of each round, so a round it did not run in does not read as the round before.
+    fn keep_results(
+        env: &mut Environment,
+        inside: &Environment,
+        body: &mut Vec<Statement>,
+        output: &mut Vec<Statement>,
+        before: &HashSet<String>,
+        rounds: bool,
+        lang: ScorerLang,
+    ) {
+        let mut ran: Vec<&String> = (inside.steps.keys()).filter(|frame| !before.contains(*frame)).collect();
+        ran.sort();
+        for frame in ran {
+            let result = label(env, frame, "output", lang);
+            let declared = |statement: &Statement| matches!(statement, Statement::Variable(Variable::Declare { name, .. }) if *name == result);
+            let Some(place) = body.iter().position(declared) else {
+                continue;
+            };
+            // a step that hands nothing back is run for what it does, and nothing is kept of it
+            if matches!(inside.names.get(&result), Some(Type::Null) | None) {
+                continue;
+            }
+            match &body[place] {
+                // a step that ran inside a branch of its own is already null before it
+                Statement::Variable(Variable::Declare {
+                    value: Expr::Null,
+                    mutable: true,
+                    ..
+                }) if !rounds => {
+                    body.remove(place);
+                }
+                Statement::Variable(Variable::Declare { value, .. }) => {
+                    body[place] = Statement::Variable(Variable::Assign {
+                        name: result.clone().into(),
+                        value: value.clone(),
+                    });
+                }
+                _ => {}
+            }
+            output.push(Statement::Variable(Variable::Declare {
+                name: result.clone(),
+                value: Expr::Null,
+                mutable: true,
+                annotation: None,
+            }));
+            // what is read through the result is null where the result is
+            let nullable = |value: &Expr| match value {
+                Expr::Name(name) if *name == result => value.clone(),
+                Expr::Null => Expr::Null,
+                Expr::Conditional { condition, .. } if matches!(&**condition, Expr::Identity(tested, null) if matches!(&**tested, Expr::Name(name) if *name == result) && matches!(&**null, Expr::Null)) => {
+                    value.clone()
+                }
+                value => Expr::Conditional {
+                    condition: Box::new(Expr::Identity(Box::new(result.clone().into()), Box::new(Expr::Null))),
+                    yes: Box::new(Expr::Null),
+                    no: Box::new(value.clone()),
+                },
+            };
+            if let Some(kind) = inside.names.get(&result) {
+                env.names.insert(result.clone(), join(Type::Null, kind.clone()));
+            }
+            if let Some((value, kind)) = inside.outputs.get(frame) {
+                env.outputs
+                    .insert(frame.clone(), (nullable(value), join(Type::Null, kind.clone())));
+            }
+            for ((owner, field), (value, kind)) in &inside.fields {
+                if owner == frame {
+                    env.fields.insert(
+                        (owner.clone(), field.clone()),
+                        (nullable(value), join(Type::Null, kind.clone())),
+                    );
+                }
+            }
+            env.steps.insert(frame.clone(), join(Type::Null, inside.steps[frame].clone()));
+        }
+    }
+
+    // whether a statement adds to a list held under a name, itself or in what it holds
+    fn appends(statement: &Statement, list: &str) -> bool {
+        let within = |body: &[Statement]| body.iter().any(|inner| appends(inner, list));
+        match statement {
+            Statement::Evaluate(Expr::Call { function, .. }) => {
+                matches!(&**function, Expr::Member(target, method)
+                    if (method == "append" || method == "push") && matches!(&**target, Expr::Name(name) if name == list))
+            }
+            Statement::Function(function) => within(&function.body),
+            Statement::If {
+                then_body, else_body, ..
+            } => within(then_body) || within(else_body),
+            Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => within(body),
+            _ => false,
+        }
     }
 
     // A value is taken where a statement is sure to read it. A statement before that may read it
@@ -6566,164 +5048,6 @@ mod native {
         body.retain(|s| !matches!(s, Statement::Variable(Variable::Declare { name, .. }) if removable.contains(name)));
     }
 
-    fn branch_result(function: &mut code::Function, env: &Environment, lang: ScorerLang) -> Option<Branch> {
-        let Statement::Variable(Variable::Declare {
-            name: frame,
-            value: Expr::New { class, args },
-            ..
-        }) = function.body.first()?
-        else {
-            return None;
-        };
-        if class != "Span"
-            || !matches!(args.get(1), Some(Expr::String(kind)) if kind == "maybe" || kind == "choice" || kind == "repeat")
-        {
-            return None;
-        }
-        let frame = frame.clone();
-        let span = env.names.get(&frame)?.clone();
-        let Type::Span(fields, children) = &span else {
-            return None;
-        };
-        let mut results = Vec::new();
-        // the steps here that hand nothing back, which are run and not kept
-        let mut silent = Vec::new();
-        let mut child_fields = HashMap::new();
-        let mut keys: Vec<_> = children.keys().collect();
-        keys.sort();
-        for key in keys {
-            // Only direct business children have ordinary result bindings. Nested
-            // structural selections keep their established representation.
-            let result = label(env, key, "output", lang);
-            let kind = match &children[key] {
-                _ if env.records.contains_key(key) => Type::Record(Box::new(env.records[key].shape.clone())),
-                _ if env.collections.contains_key(key) => {
-                    Type::List(Box::new(Type::Record(Box::new(env.collections[key].1.clone()))))
-                }
-                // a step that hands back more than its output keeps that shape
-                Type::Span(fields, _) => match env.steps.get(key) {
-                    Some(step) if carries(step) => step.clone(),
-                    _ => fields.get("output").cloned().unwrap_or(Type::Null),
-                },
-                Type::Optional(child) => match &**child {
-                    Type::Span(fields, _) => join(
-                        Type::Null,
-                        match env.steps.get(key) {
-                            Some(step) if carries(step) => step.clone(),
-                            _ => fields.get("output").cloned().unwrap_or(Type::Null),
-                        },
-                    ),
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            let field = key
-                .strip_suffix("_span")
-                .or_else(|| key.strip_suffix("Span"))
-                .unwrap_or(key)
-                .to_string();
-            if fields.contains_key(&field) {
-                return None;
-            }
-            if !fields.is_empty() && matches!(kind, Type::Null) {
-                silent.push(result);
-            } else {
-                results.push((result, field.clone()));
-            }
-            child_fields.insert(key.clone(), (field, kind));
-        }
-        fn present(body: &[Statement], name: &str) -> bool {
-            body.iter().any(|s| match s {
-                Statement::Variable(Variable::Declare { name: n, .. }) => n == name,
-                Statement::If {
-                    then_body, else_body, ..
-                } => present(then_body, name) || present(else_body, name),
-                Statement::TraceScope { body, .. } => present(body, name),
-                _ => false,
-            })
-        }
-        if results
-            .iter()
-            .map(|(name, _)| name)
-            .chain(&silent)
-            .any(|name| !present(&function.body, name))
-        {
-            return None;
-        }
-        // nothing reads the name such a step is called under, so the call is left a statement later
-        code::rewrite(&mut function.body, &mut |value| {
-            if matches!(value, Expr::Name(name) if silent.contains(name)) {
-                *value = Expr::Null;
-            }
-        });
-        fn promote(body: &mut [Statement], names: &HashSet<String>) {
-            for statement in body {
-                match statement {
-                    Statement::Variable(Variable::Declare { name, value, .. }) if names.contains(name) => {
-                        *statement = Statement::Variable(Variable::Assign {
-                            name: name.clone().into(),
-                            value: value.clone(),
-                        });
-                    }
-                    Statement::If {
-                        then_body, else_body, ..
-                    } => {
-                        promote(then_body, names);
-                        promote(else_body, names);
-                    }
-                    Statement::TraceScope { body, .. } => promote(body, names),
-                    _ => {}
-                }
-            }
-        }
-        let names = results.iter().map(|(name, _)| name.clone()).collect();
-        promote(&mut function.body, &names);
-        let mut returned: Vec<_> = fields
-            .keys()
-            .map(|key| (key.clone(), Expr::from(frame.clone()).member(key)))
-            .collect();
-        returned.sort_by(|a, b| a.0.cmp(&b.0));
-        returned.extend(results.iter().map(|(name, field)| (field.clone(), Expr::from(name.clone()))));
-        if let Some(Statement::TraceScope { body, .. }) = function.body.get_mut(1) {
-            if !matches!(body.last(), Some(Statement::Return(Expr::Name(n))) if n == &frame) {
-                return None;
-            }
-            *body.last_mut().unwrap() = Statement::Return(if fields.is_empty() && returned.len() == 1 {
-                returned.remove(0).1
-            } else {
-                Expr::Object(returned)
-            });
-            for (name, _) in results.into_iter().rev() {
-                body.insert(
-                    0,
-                    Statement::Variable(Variable::Declare {
-                        name,
-                        value: Expr::Null,
-                        mutable: true,
-                        annotation: None,
-                    }),
-                );
-            }
-        } else {
-            return None;
-        }
-        if let Statement::Variable(Variable::Declare {
-            value: Expr::New { args, .. },
-            ..
-        }) = &mut function.body[0]
-        {
-            args.push(Expr::string(&frame));
-        }
-        if lang == ScorerLang::Typescript {
-            function.returns = Some("any".into());
-        }
-        Some(Branch {
-            span: span.clone(),
-            fields: fields.clone(),
-            children: child_fields,
-            gate: env.gates.get(&frame).cloned(),
-        })
-    }
     fn carries(kind: &Type) -> bool {
         match kind {
             Type::Product(step) => step.bundled(),
@@ -6731,67 +5055,6 @@ mod native {
             _ => false,
         }
     }
-    // The conditions that must all hold for a scope to run, when nothing is left to chance. Each is
-    // one name or comparison, so the same condition reads the same wherever it is written.
-    fn conjuncts(gate: &Expr) -> Option<Vec<String>> {
-        fn settled(value: &Expr) -> bool {
-            match value {
-                Expr::Name(_) | Expr::String(_) | Expr::Number(_) | Expr::Bool(_) | Expr::Null => true,
-                Expr::Index(target, index) => settled(target) && settled(index),
-                Expr::Member(target, _) => settled(target),
-                Expr::Binary { left, right, .. } => settled(left) && settled(right),
-                Expr::Unary { value, .. } => settled(value),
-                Expr::Call {
-                    function,
-                    args,
-                    keywords,
-                } => {
-                    keywords.is_empty()
-                        && matches!(&**function, Expr::Name(name) if args.is_empty() || name == "_boolean" || name == "_equal")
-                        && args.iter().all(settled)
-                }
-                _ => false,
-            }
-        }
-        fn split(value: &Expr, found: &mut Vec<String>) -> bool {
-            match value {
-                Expr::Bool(true) => true,
-                Expr::Binary {
-                    left,
-                    op: BinOp::And,
-                    right,
-                } => split(left, found) && split(right, found),
-                Expr::Call { function, args, .. }
-                    if args.len() == 1 && matches!(&**function, Expr::Name(name) if name == "_boolean") =>
-                {
-                    split(&args[0], found)
-                }
-                // a value is the same whether it is read by name or taken where it is first needed
-                Expr::Call { function, args, .. } if args.is_empty() && matches!(&**function, Expr::Name(_)) => {
-                    split(function, found)
-                }
-                other => {
-                    found.push(format!("{other:?}"));
-                    settled(other)
-                }
-            }
-        }
-        let Expr::Call { function, args, .. } = gate else {
-            return None;
-        };
-        let Some(Expr::Conditional { condition, yes, no }) = args.first() else {
-            return None;
-        };
-        if !matches!(&**function, Expr::Name(name) if name == "_include")
-            || !matches!(&**yes, Expr::Number(n) if n == "1")
-            || !matches!(&**no, Expr::Number(n) if n == "0")
-        {
-            return None;
-        }
-        let mut found = Vec::new();
-        split(condition, &mut found).then_some(found)
-    }
-
     fn assign_value(name: &str, value: Expr) -> Vec<Statement> {
         match value {
             Expr::Conditional { condition, yes, no } => vec![Statement::If {
@@ -7100,7 +5363,7 @@ mod native {
             }))
         };
         match (name.as_str(), args.as_slice()) {
-            ("_include" | "_range" | "_uuid" | "_sample" | "_random_text" | "_pick", args) => {
+            ("_chance" | "_range" | "_uuid" | "_sample" | "_random_text" | "_pick", args) => {
                 args.iter().all(|arg| constant(arg) || random(arg))
             }
             ("_weighted", [weights, choices, source]) => constant(weights) && options(choices) && random(source),
@@ -7333,7 +5596,7 @@ mod native {
                             return (Expr::call("_value", vec![value]), normalized(&kind));
                         }
                         ("_boolean", [value], [Type::Bool]) => return (value.clone(), Type::Bool),
-                        ("_boolean", _, _) | ("_equal", _, _) | ("_include", _, _) => {
+                        ("_boolean", _, _) | ("_equal", _, _) | ("_chance", _, _) => {
                             if name == "_equal" && args.len() == 2 && compatible(&kinds[0], &kinds[1]) {
                                 return (args[0].clone().binary(BinOp::Eq, args[1].clone()), Type::Bool);
                             }
@@ -7703,7 +5966,7 @@ mod native {
                         "len" => Type::Integer(0, 9_007_199_254_740_991),
                         // these return what they were given, or resolve it first
                         "_slice" | "_array" if kinds.first().is_some_and(materialized) => Type::Value,
-                        "_history" | "_emissions" => Type::Value,
+                        "_history" | "_emissions" | "_firings" => Type::Value,
                         // a fold resolves what it returns
                         "_fold" => Type::Value,
                         "_range" => match args.as_slice() {
@@ -8164,188 +6427,6 @@ mod native {
             (a, b) if materialized(&a) && materialized(&b) => Type::Value,
             _ => Type::Unknown,
         }
-    }
-}
-
-mod expressions {
-    use super::*;
-    use crate::dsl::Range;
-    pub(crate) fn emit(func: &Func, ctx: &Context<'_>, lang: ScorerLang) -> Result<Expr, String> {
-        let expr = |v: &Value| expression(v, ctx, lang);
-        let call = |name: &str, values: &[&Value]| -> Result<Expr, String> {
-            Ok(Expr::call(name, values.iter().map(|v| expr(v)).collect::<Result<_, _>>()?))
-        };
-        let random = || Expr::from(random_name(lang));
-        let number = |v: f64| Expr::Number(format!("{v:?}"));
-        let sample = |name: &str, values: Vec<f64>| {
-            Expr::call(
-                "_sample",
-                vec![
-                    Expr::string(name),
-                    Expr::Array(values.into_iter().map(number).collect()),
-                    random(),
-                ],
-            )
-        };
-        Ok(match func {
-            Func::ForkPick(branches) => Expr::call(
-                "_fork_pick",
-                vec![
-                    Expr::Array(
-                        branches
-                            .iter()
-                            .map(|branch| Ok(Expr::Array(branch.iter().map(expr).collect::<Result<_, String>>()?)))
-                            .collect::<Result<_, String>>()?,
-                    ),
-                    random(),
-                ],
-            ),
-            Func::Arrivals { ready } => call("_require_arrivals", &[ready])?,
-            Func::Fold { items, initial, combine } => Expr::call(
-                "_fold",
-                vec![
-                    expr(items)?,
-                    expr(initial)?,
-                    Expr::Lambda {
-                        parameters: vec![code::Parameter::new("accumulator"), code::Parameter::new("arrival")],
-                        value: Box::new(expr(combine)?),
-                    },
-                ],
-            ),
-            Func::FoldAccumulator => "accumulator".into(),
-            Func::FoldArrival => "arrival".into(),
-            Func::Emissions(join) => {
-                let optional =
-                    |value: &Option<Value>| Ok::<_, String>(value.as_ref().map(expr).transpose()?.unwrap_or(Expr::Null));
-                let inputs = (join.inputs.iter())
-                    .map(|input| {
-                        Ok(Expr::Object(vec![
-                            ("edge".into(), expr(&input.edge)?),
-                            ("arrived".into(), optional(&input.arrived)?),
-                            ("value".into(), optional(&input.value)?),
-                            ("shared".into(), Expr::Bool(input.shared)),
-                        ]))
-                    })
-                    .collect::<Result<_, String>>()?;
-                Expr::call(
-                    "_emissions",
-                    vec![
-                        Expr::string(format!("{:?}", join.kind).to_lowercase()),
-                        Expr::Array(inputs),
-                        Expr::Array(join.order.iter().map(Expr::number).collect()),
-                        optional(&join.rounds)?,
-                        optional(&join.keys)?,
-                        optional(&join.count)?,
-                    ],
-                )
-            }
-            Func::Check { value, ty } => Expr::call(
-                "_check_type",
-                vec![expr(value)?, Expr::string(format!("{ty:?}").to_lowercase())],
-            ),
-            Func::Len { target } => call("_len", &[target])?,
-            Func::Upper { text } => call("_upper", &[text])?,
-            Func::Lower { text } => call("_lower", &[text])?,
-            Func::Trim { text } => call("_trim", &[text])?,
-            Func::Replace { text, from, to } => call("_replace", &[text, from, to])?,
-            Func::Split { text, separator } => call("_split", &[text, separator])?,
-            Func::Join { array, separator } => call("_join", &[array, separator])?,
-            Func::Render { template, values } => call("_render", &[template, values])?,
-            Func::Compose { array, separator } => call("_compose", &[array, separator])?,
-            Func::Sample { array, count } => Expr::call("_sample_items", vec![expr(array)?, expr(count)?, random()]),
-            Func::Contains { target, needle } => call("_contains", &[target, needle])?,
-            Func::StartsWith { text, prefix } => call("_starts_with", &[text, prefix])?,
-            Func::EndsWith { text, suffix } => call("_ends_with", &[text, suffix])?,
-            Func::Format { pieces, args } => {
-                // an empty piece adds nothing to the text
-                let mut parts = vec![];
-                for (i, piece) in pieces.iter().enumerate() {
-                    if !piece.is_empty() {
-                        parts.push(Expr::string(piece));
-                    }
-                    if let Some(value) = args.get(i) {
-                        parts.push(Expr::call("_text", vec![expr(value)?]));
-                    }
-                }
-                parts
-                    .into_iter()
-                    .reduce(|a, b| a.binary(BinOp::Add, b))
-                    .unwrap_or_else(|| Expr::string(""))
-            }
-            Func::Clamp { value, min, max } => call("_clamp", &[value, min, max])?,
-            Func::Round { value } => call("_round", &[value])?,
-            Func::Floor { value } => call("_floor", &[value])?,
-            Func::Ceil { value } => call("_ceil", &[value])?,
-            Func::Abs { value } => call("_abs", &[value])?,
-            Func::Min(values) | Func::Max(values) => Expr::call(
-                "_extreme",
-                vec![
-                    Expr::Array(values.iter().map(expr).collect::<Result<_, _>>()?),
-                    Expr::number(if matches!(func, Func::Min(_)) { 0 } else { 1 }),
-                ],
-            ),
-            Func::Choice(options) => Expr::call(
-                "_select",
-                vec![
-                    Expr::call("_pick", vec![Expr::number(options.len()), random()]),
-                    Expr::Array(options.iter().map(|v| expr(v).map(Expr::lazy)).collect::<Result<_, _>>()?),
-                ],
-            ),
-            Func::Weighted(options) => Expr::call(
-                "_weighted",
-                vec![
-                    Expr::Array(options.iter().map(|v| number(v.weight)).collect()),
-                    Expr::Array(
-                        options
-                            .iter()
-                            .map(|v| expr(&v.value).map(Expr::lazy))
-                            .collect::<Result<_, _>>()?,
-                    ),
-                    random(),
-                ],
-            ),
-            Func::Range(range) => {
-                let (min, max, integer) = match range {
-                    Range::Int { min, max } => (Expr::number(min), Expr::number(max), 1),
-                    Range::Float { min, max } => (number(*min), number(*max), 0),
-                };
-                Expr::call("_range", vec![min, max, Expr::number(integer), random()])
-            }
-            Func::Chance { probability } => Expr::call("_include", vec![number(*probability), random()]),
-            Func::Normal { mean, stddev } => sample("normal", vec![*mean, *stddev]),
-            Func::Lognormal { median, sigma } => sample("lognormal", vec![*median, *sigma]),
-            Func::Exponential { mean } => sample("exponential", vec![*mean]),
-            Func::Pareto { min, shape } => sample("pareto", vec![*min, *shape]),
-            Func::Beta { alpha, beta } => sample("beta", vec![*alpha, *beta]),
-            Func::Poisson { mean } => sample("poisson", vec![*mean]),
-            Func::Uuid => Expr::call("_uuid", vec![random()]),
-            Func::Hex { length } | Func::Alphanum { length } => Expr::call(
-                "_random_text",
-                vec![
-                    Expr::string(if matches!(func, Func::Hex { .. }) {
-                        "0123456789abcdef"
-                    } else {
-                        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-                    }),
-                    Expr::number(length),
-                    random(),
-                ],
-            ),
-            Func::Provider { function, args } => {
-                let helper = function
-                    .helper(lang)
-                    .ok_or_else(|| format!("function `{}` is not supported by agent generation", function.name))?;
-                let mut args = args.iter().map(expr).collect::<Result<Vec<_>, _>>()?;
-                // a helper that serves several functions takes the operation and the arguments as one list
-                if let Some(operation) = helper.operation {
-                    args = vec![Expr::string(operation), Expr::Array(args)];
-                }
-                if helper.random {
-                    args.push(random());
-                }
-                Expr::call(helper.name, args)
-            }
-        })
     }
 }
 
@@ -9640,6 +7721,7 @@ mod tests {
         let output = Dependency::Field("root".into(), "output".into());
         let operation = |key, reads, value| Operation {
             key,
+            provides: Vec::new(),
             reads,
             code: vec![Statement::Evaluate(Expr::string(value))],
         };

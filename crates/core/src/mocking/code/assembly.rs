@@ -263,7 +263,7 @@ pub fn assemble_agents(
     let unsupported = lowering::Unsupported::default();
     let mut lowered = Vec::new();
     for agent in planning::agents(model, lang)? {
-        let function = lowering::agent(model, agent.trace, agent.output, lang, &unsupported);
+        let function = lowering::agent(model, agent.walked, lang, &unsupported);
         lowered.push((function.map_err(|e| format!("agent {:?}: {e}", agent.name)), agent.file));
     }
     let mut unsupported = unsupported.into_inner();

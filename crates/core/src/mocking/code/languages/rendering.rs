@@ -500,7 +500,7 @@ def _pick(count, random_source):
     return int(_draw(random_source) * count)
 
 
-def _include(chance, random_source):
+def _chance(chance, random_source):
     if type(chance) not in (int, float) or not 0 <= chance <= 1:
         raise ValueError("chance must be a number in [0, 1]")
     return _draw(random_source) < chance
@@ -623,7 +623,7 @@ function _pick(count: number, randomSource: () => number): number {
     return Math.floor(_draw(randomSource) * count);
 }
 
-function _include(chance: unknown, randomSource: () => number): boolean {
+function _chance(chance: unknown, randomSource: () => number): boolean {
     chance = _num(chance);
     if (typeof chance !== "number" || !(chance >= 0 && chance <= 1)) {
         throw new RangeError("chance must be a number in [0, 1]");
@@ -778,15 +778,14 @@ class ExecutionContext:
     def choose(self, options): return options[_pick(len(options), self.random)]
     def weighted_choice(self, options, weights): return _weighted(weights, [lambda value=value: value for value in options], self.random)
     def pick(self, count): return _pick(count, self.random)
-    def chance(self, probability): return _include(probability, self.random)
+    def chance(self, probability): return _chance(probability, self.random)
     def random_text(self, alphabet, length): return _random_text(alphabet, length, self.random)
     def sample(self, distribution, parameters): return _sample(distribution, parameters, self.random)
 
     def trace(self, name, kind, key=None):
         span = Span(name, kind, self.current, self.logger, key)
         span.context, span.parent = self, self.current
-        if kind not in ("repeat", "choice", "maybe"):
-            self.records.append(span)
+        self.records.append(span)
         return span
 
     def finish(self, output):
@@ -812,10 +811,10 @@ class Span:
         self.name, self.kind = name, kind
         self.parent, self.key = parent, key
         if parent is not None and key is not None: parent.children[key] = self
-        self.fields, self.children, self.iterations = {}, {}, []
+        self.fields, self.children = {}, {}
         self.opened = parent.opened if parent is not None else []
         self.span = parent.span if parent is not None else logger
-        self.owns_span = kind not in ("repeat", "choice", "maybe") and self.span is not None
+        self.owns_span = self.span is not None
         self.ended = False
         if self.owns_span:
             self.span = start_trace(self.span, name, kind)
@@ -833,7 +832,7 @@ class Span:
         return False
 
     def __getattr__(self, key):
-        if key in ("input", "output", "expected", "error", "metadata", "metrics", "tags", "chosen", "included"):
+        if key in ("input", "output", "expected", "error", "metadata", "metrics", "tags"):
             return _read(self, key)
         raise AttributeError(key)
 
@@ -887,61 +886,10 @@ def _at(scope, read):
     return None if scope is None else read(scope)
 
 
-def _repeat(count, build, name):
-    count = _count(count)
-    scope = Span(name, "repeat")
-    scope.iterations = [build(index, count) for index in range(count)]
-    return scope
-
-
-def _loop(parent, key, build, name, limit):
-    scope = Span(name, "repeat")
-    parent.children[key] = scope
-    limit = None if limit is None else _count(limit)
-    index = 0
-    while True:
-        iteration = build(index, index + 1)
-        scope.iterations.append(iteration)
-        if not _boolean(_read(iteration, "again")): break
-        if limit is not None and index >= limit: raise ValueError("cycle max_traversals exceeded")
-        if limit is None and index + 1 >= 10000: raise ValueError("graph execution budget exceeded (10000 traversals)")
-        index += 1
-    return scope
-
-
-def _iteration(scope, index):
-    return _index(scope.iterations, index)
-
-
-def _last(scope):
-    return scope.iterations[-1]
-
-
 def _duration(value):
     value = _num(value)
     if value <= 0: raise ValueError("duration must be positive")
     return value
-
-
-def _history(span, target_key, group_key):
-    def group(node):
-        while node is not None:
-            if node.kind == "repeat" and node.key == group_key: return node
-            node = node.parent
-        return None
-    current = group(span)
-    if current is None or span.context is None: raise ValueError("history requires an active repetition group")
-    result = []
-    for candidate in span.context.records:
-        if candidate is span: break
-        previous = group(candidate)
-        if candidate.key == target_key and previous is not None and previous is not current and previous.parent is current.parent:
-            result.append(_occurrence(candidate))
-    return result
-
-
-def _occurrence(span):
-    return {key: _value(_read(span, key)) for key in ("input", "output", "expected", "metadata")}
 
 
 def _fork_pick(branches, random_source):
@@ -1023,13 +971,54 @@ def _emissions(kind, inputs, order, rounds, keys, count):
     return emissions
 
 
+def _firings(rule, arrivals, inputs, count, keyed, in_order):
+    count = 0 if count is None else _count(count)
+    groups, firings = [], []
+    def group(key):
+        for found in groups:
+            if type(found["key"]) is type(key) and found["key"] == key: return found
+        groups.append({"key": key, "queues": [[] for _ in range(inputs)], "seen": [], "emitted": False})
+        return groups[-1]
+    if not keyed: group(None)
+    for item in _value(arrivals):
+        position = item["input"]
+        arrival = {"edge": item["edge"], "value": item["value"]}
+        found = group(item["key"] if keyed else None)
+        if rule == "each":
+            firings.append([arrival])
+        elif rule == "first":
+            if found["emitted"]: continue
+            firings.append([arrival])
+        elif rule == "every":
+            found["queues"][position].append(arrival)
+            if not all(found["queues"]): continue
+            firings.append([queue.pop(0) for queue in found["queues"]])
+        elif rule == "count":
+            if found["emitted"]: continue
+            if all(seen != position for seen, _ in found["seen"]): found["seen"].append((position, arrival))
+            if len(found["seen"]) < count: continue
+            firings.append([item for _, item in sorted(found["seen"], key=lambda seen: seen[0])])
+        else:
+            found["seen"].append((position, arrival))
+            continue
+        found["emitted"] = True
+    for found in groups:
+        if rule == "every" and (not found["emitted"] or any(found["queues"])):
+            raise ValueError("accumulate group closed with a missing listed input")
+        if rule == "count" and not found["emitted"]:
+            raise ValueError("quorum group closed without enough distinct inputs")
+        if rule == "fold":
+            seen = found["seen"] if in_order else sorted(found["seen"], key=lambda seen: seen[0])
+            firings.append([item for _, item in seen])
+    return firings
+
+
 def _require_arrivals(ready):
     if ready is not True: raise ValueError("accumulate group closed with a missing listed input")
     return 1
 
 
 def _score_span(span, parent, name, score, reason):
-    while parent.kind in ("repeat", "choice", "maybe"): parent = parent.parent
     score = _num(score)
     if not 0 <= score <= 1: raise ValueError("score must be between zero and one")
     if reason is not None and not isinstance(reason, str): raise TypeError("scorer reason must be a string")
@@ -1047,8 +1036,6 @@ def _agent_result(details, output):
 def _details(root):
     spans = []
     def visit(scope, parent):
-        if scope.kind in ("choice", "maybe", "repeat"):
-            return sum(visit(_force(child), parent) for child in scope.children.values()) + sum(visit(iteration, parent) for iteration in scope.iterations)
         try:
             fields = {key: _value(_read(scope, key)) for key in scope.fields}
         except Exception as error:
@@ -1109,13 +1096,13 @@ class ExecutionContext {
     choose<T>(options: T[]): T { return options[_pick(options.length, this.random)]; }
     weightedChoice<T>(options: T[], weights: number[]): T { return _weighted(weights, options.map(value => () => value), this.random) as T; }
     pick(count: number): number { return _pick(count, this.random); }
-    chance(probability: number): boolean { return _include(probability, this.random); }
+    chance(probability: number): boolean { return _chance(probability, this.random); }
     randomText(alphabet: string, length: number): string { return _random_text(alphabet, length, this.random); }
     sample(distribution: string, parameters: number[]): number { return _sample(distribution, parameters, this.random); }
     trace(name: string, kind: string, key: string | null = null): Span {
         const span = new Span(name, kind, this.current, this.logger, key);
         span.context = this; span.parent = this.current;
-        if (!["repeat", "choice", "maybe"].includes(kind)) this.records.push(span);
+        this.records.push(span);
         return span;
     }
     finish(output: unknown): {output: unknown, spans: Record<string, any>[]} {
@@ -1141,7 +1128,6 @@ class Span {
     parent: Span | null = null;
     fields: Record<string, unknown> = Object.create(null);
     children: Record<string, Span | (() => Span)> = Object.create(null);
-    iterations: Span[] = [];
     name: string;
     kind: string;
     span: any;
@@ -1153,7 +1139,7 @@ class Span {
         if (parent !== null && key !== null) parent.children[key] = this;
         this.span = parent?.span ?? logger;
         this.opened = parent?.opened ?? [];
-        this.ownsSpan = !["repeat", "choice", "maybe"].includes(kind) && this.span != null;
+        this.ownsSpan = this.span != null;
         if (this.ownsSpan) {
             this.span = startTrace(this.span, name, kind);
             this.opened.push(this);
@@ -1172,8 +1158,6 @@ class Span {
     get metadata(): any {return _read(this,"metadata");}
     get metrics(): any {return _read(this,"metrics");}
     get tags(): any {return _read(this,"tags");}
-    get chosen(): any {return _read(this,"chosen");}
-    get included(): any {return _read(this,"included");}
     log(fields: Record<string, any>): void {
         fields = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, _value(value)]));
         Object.assign(this.fields, fields);
@@ -1205,55 +1189,11 @@ function _read(scope: Span, key: string): any {
 }
 function _child(scope: Span, key: string): Span | null { return _force(scope.children[key]) ?? null; }
 function _at(scope: Span | null, read: (scope: Span) => unknown): unknown { return scope === null ? null : read(scope); }
-function _repeat(count: unknown, build: (index: number, count: number) => Span, name: string): Span {
-    const length = _count(count);
-    const scope = new Span(name, "repeat");
-    scope.iterations = Array.from({length}, (_, index) => build(index, length));
-    return scope;
-}
-function _loop(parent: Span, key: string, build: (index: number, count: number) => Span, name: string, limit: unknown): Span {
-    const scope = new Span(name, "repeat");
-    parent.children[key] = scope;
-    const most = limit === null ? null : _count(limit);
-    for (let index = 0; ; index++) {
-        const iteration = build(index, index + 1);
-        scope.iterations.push(iteration);
-        if (!_boolean(_read(iteration, "again"))) break;
-        if (most !== null && index >= most) throw new Error("cycle max_traversals exceeded");
-        if (most === null && index + 1 >= 10000) throw new Error("graph execution budget exceeded (10000 traversals)");
-    }
-    return scope;
-}
-function _iteration(scope: Span, index: unknown): Span { return _index(scope.iterations, index) as Span; }
-function _last(scope: Span): Span { return scope.iterations[scope.iterations.length - 1]; }
 function _duration(value: unknown): number {
     const number = _num(value);
     if (number <= 0) throw new RangeError("duration must be positive");
     return number;
 }
-function _history(span: Span, targetKey: string, groupKey: string): Record<string, unknown>[] {
-    const group = (node: Span | null): Span | null => {
-        while (node !== null) {
-            if (node.kind === "repeat" && node.key === groupKey) return node
-            node = node.parent
-        }
-        return null
-    }
-    const current = group(span)
-    if (current === null || span.context === null) throw new Error("history requires an active repetition group")
-    const result: Record<string, unknown>[] = []
-    for (const candidate of span.context.records) {
-        if (candidate === span) break
-        const previous = group(candidate)
-        if (candidate.key === targetKey && previous !== null && previous !== current && previous.parent === current.parent) result.push(_occurrence(candidate))
-    }
-    return result
-}
-
-function _occurrence(span: Span): Record<string, unknown> {
-    return Object.fromEntries(["input", "output", "expected", "metadata"].map(key => [key, _value(_read(span, key))]))
-}
-
 function _fork_pick(branches: unknown[][], randomSource: () => number): number {
     const weights = branches.map(branch => {
         const values = branch.map(_num)
@@ -1358,13 +1298,73 @@ function _emissions(kind: string, inputs: {edge: unknown, arrived: unknown, valu
     return emissions
 }
 
+function _firings(rule: string, arrivals: unknown, inputs: number, count: unknown, keyed: boolean, inOrder: boolean): Arrival[][] {
+    const needed = count === null ? 0 : _count(count)
+    type Group = {key: unknown, queues: Arrival[][], seen: [number, Arrival][], emitted: boolean}
+    const groups: Group[] = []
+    const firings: Arrival[][] = []
+    const same = (left: unknown, right: unknown): boolean => {
+        if (Array.isArray(left) || Array.isArray(right)) {
+            return Array.isArray(left) && Array.isArray(right) && left.length === right.length && left.every((item, index) => same(item, right[index]))
+        }
+        if (left !== null && right !== null && typeof left === "object" && typeof right === "object") {
+            const keys = Object.keys(left as object)
+            return keys.length === Object.keys(right as object).length && keys.every(name => name in (right as object) && same((left as any)[name], (right as any)[name]))
+        }
+        return left === right
+    }
+    const group = (key: unknown): Group => {
+        let found = groups.find(candidate => same(candidate.key, key))
+        if (found === undefined) {
+            found = {key, queues: Array.from({length: inputs}, () => []), seen: [], emitted: false}
+            groups.push(found)
+        }
+        return found
+    }
+    if (!keyed) group(null)
+    for (const item of _value(arrivals) as {input: number, edge: unknown, value: unknown, key?: unknown}[]) {
+        const position = item.input
+        const arrival = {edge: item.edge, value: item.value}
+        const found = group(keyed ? item.key : null)
+        if (rule === "each") {
+            firings.push([arrival])
+        } else if (rule === "first") {
+            if (found.emitted) continue
+            firings.push([arrival])
+        } else if (rule === "every") {
+            found.queues[position].push(arrival)
+            if (found.queues.some(queue => queue.length === 0)) continue
+            firings.push(found.queues.map(queue => queue.shift()!))
+        } else if (rule === "count") {
+            if (found.emitted) continue
+            if (found.seen.every(([seen]) => seen !== position)) found.seen.push([position, arrival])
+            if (found.seen.length < needed) continue
+            firings.push([...found.seen].sort((left, right) => left[0] - right[0]).map(([, kept]) => kept))
+        } else {
+            found.seen.push([position, arrival])
+            continue
+        }
+        found.emitted = true
+    }
+    for (const found of groups) {
+        if (rule === "every" && (!found.emitted || found.queues.some(queue => queue.length > 0))) {
+            throw new Error("accumulate group closed with a missing listed input")
+        }
+        if (rule === "count" && !found.emitted) throw new Error("quorum group closed without enough distinct inputs")
+        if (rule === "fold") {
+            const seen = inOrder ? found.seen : [...found.seen].sort((left, right) => left[0] - right[0])
+            firings.push(seen.map(([, kept]) => kept))
+        }
+    }
+    return firings
+}
+
 function _require_arrivals(ready: unknown): number {
     if (ready !== true) throw new Error("accumulate group closed with a missing listed input")
     return 1
 }
 
 function _score_span(span: Span, parent: Span, name: string, score: unknown, reason: unknown): void {
-    while (["repeat", "choice", "maybe"].includes(parent.kind)) parent = parent.parent!
     const value = _num(score)
     if (value < 0 || value > 1) throw new RangeError("score must be between zero and one")
     if (reason !== null && typeof reason !== "string") throw new TypeError("scorer reason must be a string")
@@ -1385,10 +1385,6 @@ function _agent_result(details: any, output: unknown): any {
 function _details(root: Span): {output: unknown, spans: Record<string, unknown>[]} {
     const spans: Record<string, unknown>[] = [];
     function visit(scope: Span, parent: number | null): number {
-        if (["choice", "maybe", "repeat"].includes(scope.kind)) {
-            return Object.values(scope.children).reduce((sum, child) => sum + visit(_force(child), parent), 0)
-                + scope.iterations.reduce((sum, iteration) => sum + visit(iteration, parent), 0);
-        }
         let fields: Record<string, any>;
         try {fields = Object.fromEntries(Object.keys(scope.fields).map(key => [key, _value(_read(scope, key))]));}
         catch(error){scope.fail(error);throw error;}
@@ -2092,7 +2088,6 @@ pub(in crate::mocking::code) fn agent(
             ("_array", "as_list"),
             ("_uuid", "new_uuid"),
             ("_range", "sample_range"),
-            ("_history", "step_history"),
             ("_fold", "fold_items"),
             ("_agent_result", "agent_result"),
             ("_slice", "slice_items"),
@@ -2102,6 +2097,7 @@ pub(in crate::mocking::code) fn agent(
             ("_arithmetic", "calculate"),
             ("_require_arrivals", "require_arrivals"),
             ("_emissions", "group_arrivals"),
+            ("_firings", "join_firings"),
             ("_select", "select_option"),
             ("_weighted", "weighted_option"),
             ("_num", "as_number"),
@@ -2125,7 +2121,6 @@ pub(in crate::mocking::code) fn agent(
             ("_array", "asList"),
             ("_uuid", "newUuid"),
             ("_range", "sampleRange"),
-            ("_history", "stepHistory"),
             ("_fold", "foldItems"),
             ("_agent_result", "agentResult"),
             ("_slice", "sliceItems"),
@@ -2135,6 +2130,7 @@ pub(in crate::mocking::code) fn agent(
             ("_arithmetic", "calculate"),
             ("_require_arrivals", "requireArrivals"),
             ("_emissions", "groupArrivals"),
+            ("_firings", "joinFirings"),
             ("_select", "selectOption"),
             ("_weighted", "weightedOption"),
             ("_num", "asNumber"),
