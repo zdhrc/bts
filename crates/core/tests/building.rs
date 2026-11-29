@@ -13,7 +13,7 @@ const SOURCE: &str = include_str!("fixtures/building.bt");
 #[test]
 fn builds_packed_python_scorers_and_a_judge() {
     let model = compile(SOURCE).unwrap();
-    let assembly = code::assemble(&model.scorers, None, &Languages, &CodeTarget::new("test-project")).unwrap();
+    let assembly = code::assemble(&model, &model.scorers, None, &Languages, &CodeTarget::new("test-project")).unwrap();
     assert_eq!(assembly.files.len(), 3);
     let out = std::env::temp_dir().join(format!("bts-building-test-{}", uuid::Uuid::new_v4()));
 
@@ -49,6 +49,7 @@ fn builds_packed_python_scorers_and_a_judge() {
 fn builds_typescript_scorers_and_their_codebase_files() {
     let model = compile(SOURCE).unwrap();
     let assembly = code::assemble(
+        &model,
         &model.scorers,
         Some(ScorerLang::Typescript),
         &Languages,
@@ -92,7 +93,7 @@ fn agent_build_preserves_scorers_from_other_shapes_with_matching_experiment_name
     .unwrap();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let out = std::env::temp_dir().join(format!("bts-scorer-preservation-test-{}", uuid::Uuid::new_v4()));
-        let scorers = code::assemble(&scorers.scorers, Some(lang), &Languages, &target).unwrap();
+        let scorers = code::assemble(&scorers, &scorers.scorers, Some(lang), &Languages, &target).unwrap();
         build(&scorers, &out).unwrap();
         let mut preserved = scorers
             .files
@@ -159,7 +160,7 @@ fn preserves_existing_manifest_settings_and_unread_tsconfig() {
 
     let target = CodeTarget::new("test-project");
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
-        let assembly = code::assemble(&model.scorers, Some(lang), &Languages, &target).unwrap();
+        let assembly = code::assemble(&model, &model.scorers, Some(lang), &Languages, &target).unwrap();
         build(&assembly, &out).unwrap();
     }
     let merged = fs::read_to_string(out.join("pyproject.toml")).unwrap();
@@ -237,7 +238,7 @@ fn python_packages_include_agents_and_scorers_in_either_build_order() {
     .unwrap();
     let target = CodeTarget::new("test-project");
     let agents = code::assemble_agents(&model, ScorerLang::Python, &target).unwrap();
-    let scorers = code::assemble(&model.scorers, Some(ScorerLang::Python), &Languages, &target).unwrap();
+    let scorers = code::assemble(&model, &model.scorers, Some(ScorerLang::Python), &Languages, &target).unwrap();
 
     for agents_first in [true, false] {
         let out = std::env::temp_dir().join(format!("bts-package-order-test-{}", uuid::Uuid::new_v4()));
@@ -367,6 +368,7 @@ dependencies = ["braintrust==0.40.0"] # pinned
     fs::write(out.join("pyproject.toml"), &original).unwrap();
     let model = compile(r#"("quality":scorer) {score: 0.5};"#).unwrap();
     let assembly = code::assemble(
+        &model,
         &model.scorers,
         Some(ScorerLang::Python),
         &Languages,

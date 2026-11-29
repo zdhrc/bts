@@ -107,8 +107,6 @@ impl super::CodeProvider for Bundle {
     }
 }
 
-use crate::dsl::{RefId, Value};
-
 /// A named topic extraction definition.
 #[derive(Debug, Clone)]
 pub struct Facet {
@@ -174,8 +172,8 @@ pub struct Experiment {
     pub description: Option<String>,
     /// The name of the referenced dataset.
     pub dataset: String,
-    /// A reference to the trace or static span used as the experiment task.
-    pub task: RefId,
+    /// The step that is the experiment's task: an agent's entry, or a span the agent always arrives at.
+    pub task: bts_lang::NodeId,
     /// Names of the scorers to invoke for each result.
     pub scorers: Vec<String>,
     /// The name of a baseline experiment, if provided.
@@ -183,6 +181,8 @@ pub struct Experiment {
 }
 
 /// One named input case, optionally derived from modeled traces or spans.
+///
+/// Its input, and what is expected, its metadata and its tags, are the fields of its node.
 #[derive(Debug, Clone)]
 pub struct DatasetCase {
     /// The case node in the compiled model.
@@ -191,23 +191,17 @@ pub struct DatasetCase {
     pub name: String,
     /// The source used to create the case.
     pub source: DatasetSource,
-    /// The expected result expression, if provided.
-    pub expected: Option<Value>,
-    /// Additional named values attached to the definition.
-    pub metadata: Option<Value>,
-    /// Labels attached to the definition.
-    pub tags: Option<Value>,
 }
 
 /// The authored source from which a consumer creates a dataset case.
 #[derive(Debug, Clone)]
 pub enum DatasetSource {
-    /// Input supplied directly by the case.
-    Inline(Value),
-    /// A reference to an entire trace.
-    Trace(RefId),
-    /// A reference to one static span subtree.
-    Span(RefId),
-    /// An ordered group of referenced traces.
-    Group(Vec<RefId>),
+    /// Input supplied directly by the case, in the `input` field of its node.
+    Inline,
+    /// An entire trace, named by the step its agent enters.
+    Trace(bts_lang::NodeId),
+    /// One span an agent always arrives at, with what it holds.
+    Span(bts_lang::NodeId),
+    /// An ordered group of traces and spans, each named by its step.
+    Group(Vec<bts_lang::NodeId>),
 }

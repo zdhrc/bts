@@ -61,13 +61,14 @@ impl<'a> Mocking<'a> {
                         }
                     }
                     Part::Scope(scope) => gather(&scope.parts, holder, holders),
-                    Part::Choice(choice) => {
-                        for branch in &choice.branches {
+                    Part::Split(split) => {
+                        for branch in &split.branches {
                             gather(&branch.parts, holder, holders);
                         }
                     }
-                    Part::Repeat(repeat) => gather(&repeat.parts, holder, holders),
-                    Part::Gate(gate) => gather(&gate.parts, holder, holders),
+                    Part::Loop(part) => gather(&part.parts, holder, holders),
+                    Part::Instances(part) => gather(&part.parts, holder, holders),
+                    Part::Join(join) => gather(&join.parts, holder, holders),
                     _ => {}
                 }
             }

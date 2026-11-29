@@ -476,7 +476,7 @@ pub struct Trait {
 /// [`Description`], and a trait method is for an answer that only code can give. They
 /// sit in a module of their own because a trait and a model type can share a name.
 pub mod traits {
-    use crate::walking::{self, Arrival, Carry, Enabled, Nesting, Rounds, Routing, Site, Traversal};
+    use crate::walking::{self, Arrival, Carry, Enabled, Instancing, Nesting, Routing, Site, Traversal};
 
     /// What every kind of element answers.
     pub trait Element: std::fmt::Debug + Send + Sync + 'static {
@@ -556,9 +556,9 @@ pub mod traits {
         }
 
         /// Describes how many times one split takes its branches, when that is more than once.
-        fn rounds(&self, site: &Site<'_>) -> Option<Rounds> {
+        fn instances(&self, site: &Site<'_>) -> Option<Instancing> {
             match site.above(|kind| &kind.junction) {
-                Some((base, site)) => base.rounds(&site),
+                Some((base, site)) => base.instances(&site),
                 None => None,
             }
         }
@@ -654,7 +654,7 @@ type Answer<T> = Option<Arc<dyn Fn(&crate::walking::Site<'_>) -> T + Send + Sync
 #[derive(Clone, Default)]
 pub(crate) struct Routes {
     pub(crate) route: Answer<crate::walking::Routing>,
-    pub(crate) rounds: Answer<Option<crate::walking::Rounds>>,
+    pub(crate) instances: Answer<Option<crate::walking::Instancing>>,
     pub(crate) enabled: Answer<crate::walking::Enabled>,
 }
 
@@ -675,10 +675,10 @@ impl traits::Junction for Routes {
         }
     }
 
-    fn rounds(&self, site: &crate::walking::Site<'_>) -> Option<crate::walking::Rounds> {
-        match (&self.rounds, site.above(|kind| &kind.junction)) {
-            (Some(rounds), _) => rounds(site),
-            (None, Some((base, site))) => base.rounds(&site),
+    fn instances(&self, site: &crate::walking::Site<'_>) -> Option<crate::walking::Instancing> {
+        match (&self.instances, site.above(|kind| &kind.junction)) {
+            (Some(instances), _) => instances(site),
+            (None, Some((base, site))) => base.instances(&site),
             (None, None) => None,
         }
     }

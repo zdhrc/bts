@@ -5,10 +5,10 @@
 //! span it ran inside, a scorer step scores that span, and a step of any other kind
 //! holds values and emits nothing.
 use super::super::{Attachment, AttachmentFormat, EventKind, Value as JsonValue};
-use crate::dsl::{Accessor, DatasetCase, DatasetSource, Model, RefId, SrcRange, Walked, WalkedAgent};
+use crate::dsl::{DatasetCase, DatasetSource, Model, SrcRange, Walked, WalkedAgent};
 use crate::providers::braintrust::mocking::walk::{Mocking, json};
 use crate::selection::filter::WriteFilter;
-use bts_lang::walking::{Datum, Failure, FailureKind, Occurred, Outcome, Part, Plan as Walk, Rounds, Routing, run, unfold};
+use bts_lang::walking::{Datum, Failure, FailureKind, Occurred, Outcome, Part, Plan as Walk, Routing, run, unfold};
 use bts_lang::{ArrayElem, BindingId, ElementId, NodeId, Object, ObjectField, Value};
 use std::collections::BTreeMap as JsonMap;
 use std::fmt;
@@ -53,7 +53,7 @@ pub(super) struct EventFields {
 }
 
 fn walked(model: &Model) -> &Walked {
-    (model.walked.as_deref()).expect("a lowered model carries the model it was lowered from")
+    &model.walked
 }
 
 fn field(graph: &bts_lang::Model, node: NodeId, name: &str) -> Option<BindingId> {
@@ -111,10 +111,11 @@ fn part<'p>(plan: &'p Walk, address: &[usize]) -> Option<&'p Part> {
         parts = match part {
             Part::Step(step) => step.inside.as_ref().map_or(&[][..], |inside| &inside.parts),
             Part::Scope(scope) => &scope.parts,
-            Part::Repeat(repeat) => &repeat.parts,
-            Part::Gate(gate) => &gate.parts,
-            Part::Choice(choice) => match indexes.next() {
-                Some(index) => &choice.branches.get(*index)?.parts,
+            Part::Loop(part) => &part.parts,
+            Part::Instances(part) => &part.parts,
+            Part::Join(join) => &join.parts,
+            Part::Split(split) => match indexes.next() {
+                Some(index) => &split.branches.get(*index)?.parts,
                 None => return found,
             },
             _ => return None,
@@ -370,12 +371,12 @@ impl Reader<'_> {
                     }
                 }
             }
-            // the rounds of a split are named by the split, and those of a loop by the step it returns to
-            Occurred::Repeat => {
+            // instances are named by the split that starts them, and the iterations of a loop by its header
+            Occurred::Loop | Occurred::Instances => {
                 let name = match part(self.plan, happened.address.indexes()) {
-                    Some(Part::Repeat(repeat)) => match (repeat.by, &repeat.rounds) {
-                        (ElementId::Node(head), Rounds::Loop(_)) => Some(named(head, "round")),
-                        (ElementId::Fork(fork), _) => self.graph.forks[fork.0].name.clone(),
+                    Some(Part::Loop(part)) => part.header.node().map(|header| named(header, "round")),
+                    Some(Part::Instances(part)) => match part.by {
+                        ElementId::Fork(fork) => self.graph.forks[fork.0].name.clone(),
                         _ => None,
                     },
                     _ => None,
@@ -385,10 +386,10 @@ impl Reader<'_> {
                 }
                 parent
             }
-            Occurred::Gate => {
+            Occurred::Join => {
                 let allowed = match part(self.plan, happened.address.indexes()) {
-                    Some(Part::Gate(gate)) if gate.repeats(self.plan) => {
-                        let target = self.graph.junctions[gate.join.0].target;
+                    Some(Part::Join(join)) if join.repeats(self.plan) => {
+                        let target = self.graph.junctions[join.junction.0].target;
                         let name = target.node().map(|target| named(target, "arrival"));
                         self.filter.matches("repeat", name.as_deref())
                     }
@@ -399,10 +400,10 @@ impl Reader<'_> {
                 }
                 parent
             }
-            Occurred::Choice => {
+            Occurred::Split => {
                 let always = matches!(
                     part(self.plan, happened.address.indexes()),
-                    Some(Part::Choice(choice)) if choice.routing == Routing::All
+                    Some(Part::Split(split)) if split.routing == Routing::All
                 );
                 if !always && !self.filter.matches("maybe", None) {
                     return Ok(());
@@ -558,21 +559,9 @@ pub(super) fn plan(model: Model, count: usize, seed: u64) -> Result<Plan, Error>
     plan_with_filter(&model, count, seed, &WriteFilter::default(), &())
 }
 
-/// The node a reference to a whole trace or to one of its steps names.
-fn referenced(model: &Model, id: RefId) -> (NodeId, Option<NodeId>) {
-    let reference = &model.refs[id.0 as usize];
-    let Accessor::Block { node, .. } = reference.accessor else {
-        unreachable!("a validated reference names a block")
-    };
-    (
-        NodeId(node.0 as usize),
-        reference.module.map(|module| NodeId(module.0 as usize)),
-    )
-}
-
 pub(super) fn plan_experiment(
     model: &Model,
-    task: RefId,
+    task: NodeId,
     row: &serde_json::Value,
     index: usize,
     seed: u64,
@@ -580,9 +569,8 @@ pub(super) fn plan_experiment(
 ) -> Result<Plan, Error> {
     let walked = walked(model);
     let graph = &walked.graph;
-    let (task, module) = referenced(model, task);
     let agent = (walked.agents.iter())
-        .find(|agent| Some(agent.entry) == module)
+        .find(|agent| agent.plan.steps().iter().any(|step| step.element == ElementId::Node(task)))
         .expect("a validated experiment task belongs to an agent");
     let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, format, seed).fed(task, row);
     let outcome = run(graph, &agent.plan, &environment, index);
@@ -653,15 +641,14 @@ pub(super) fn case_fields(
     })?;
     let mut environment = Mocking::new(graph, &plan, model.functions, &walked.supplied, format, seed);
     // the step a source names, as an expression over its fields
-    let step = |id: &RefId| {
-        let (node, _) = referenced(model, *id);
+    let expected = field(graph, case.node, "expected").is_some();
+    let step = |node: &NodeId| {
+        let node = *node;
         let mut fields = vec![ObjectField {
             key: "input".to_owned(),
             value: reads(graph, node, "input").unwrap_or(Value::Null),
         }];
-        if case.expected.is_none()
-            && let Some(output) = reads(graph, node, "output")
-        {
+        if !expected && let Some(output) = reads(graph, node, "output") {
             fields.push(ObjectField {
                 key: "output".to_owned(),
                 value: output,
@@ -670,7 +657,7 @@ pub(super) fn case_fields(
         Value::Object(Object { elem: fields })
     };
     let source = match &case.source {
-        DatasetSource::Inline(_) => None,
+        DatasetSource::Inline => None,
         DatasetSource::Trace(id) | DatasetSource::Span(id) => Some(("source", step(id))),
         DatasetSource::Group(ids) => Some((
             "traces",
@@ -724,9 +711,7 @@ pub(super) fn case_fields(
             }
         };
         fields.insert("input".to_owned(), pick(&mut reader, "input").unwrap_or(JsonValue::Null));
-        if case.expected.is_none()
-            && let Some(output) = pick(&mut reader, "output")
-        {
+        if !expected && let Some(output) = pick(&mut reader, "output") {
             fields.insert("expected".to_owned(), output);
         }
     }

@@ -189,88 +189,11 @@ fn lower_model(
         if !model.derives(&node.kind, "scorer") {
             continue;
         }
-        let id = graph::NodeId(index);
-        let mut lowerer = AgentLowering::callable(model, id, supplied, &mut result);
-        let kind = if let Some(judge) = lowerer.binding(id, "judge") {
-            if lowerer.binding(id, "score").is_some() || lowerer.binding(id, "steps").is_some() {
-                return Err(located(node.range, "a scorer must select expressions or a judge"));
-            }
-            let judge_range = model.bindings[judge.0].range;
-            let execution::Value::Object(judge) = lowerer.binding_value(judge)? else {
-                return Err(located(judge_range, "judge must be an object"));
-            };
-            let field = |key: &str| {
-                judge
-                    .elem
-                    .iter()
-                    .find(|field| field.key == key)
-                    .map(|field| field.value.clone())
-                    .ok_or_else(|| located(judge_range, format!("judge needs {key}")))
-            };
-            let execution::Value::Str(model) = field("model")? else {
-                return Err(located(judge_range, "judge model must be a string"));
-            };
-            let prompt = field("prompt")?;
-            let execution::Value::Object(options) = field("options")? else {
-                return Err(located(judge_range, "judge options must be an object"));
-            };
-            let options = options
-                .elem
-                .into_iter()
-                .map(|field| {
-                    let score = match field.value {
-                        execution::Value::Num(execution::Number::Int(n)) => n as f64,
-                        execution::Value::Num(execution::Number::Float(n)) => n,
-                        _ => return Err(located(judge_range, "judge scores must be constants")),
-                    };
-                    if !(0.0..=1.0).contains(&score) {
-                        return Err(located(judge_range, "judge scores must be between zero and one"));
-                    }
-                    Ok(execution::JudgeOption { label: field.key, score })
-                })
-                .collect::<Result<Vec<_>, Error>>()?;
-            if options.is_empty() {
-                return Err(located(judge_range, "judge needs at least one option"));
-            }
-            execution::ScorerKind::Judge { model, prompt, options }
-        } else {
-            let score = lowerer
-                .binding(id, "score")
-                .ok_or("scorer needs a score or judge field")
-                .at(node.range)?;
-            let score = lowerer.binding_value(score)?;
-            let steps = lowerer.binding(id, "steps").map(|id| lowerer.binding_value(id)).transpose()?;
-            execution::ScorerKind::Code {
-                score,
-                steps: scorer_steps(steps).at(node.range)?,
-            }
-        };
-        let mut lang = None;
-        let mut file = None;
-        for prop in &node.props {
-            let binding = &model.bindings[prop.0];
-            match binding.path[0].as_str() {
-                "lang" => {
-                    lang = Some(match &binding.value {
-                        graph::Value::Str(value) if value == "python" => execution::ScorerLang::Python,
-                        graph::Value::Str(value) if value == "typescript" => execution::ScorerLang::Typescript,
-                        _ => return Err(located(binding.range, "scorer lang must be python or typescript")),
-                    })
-                }
-                "file" => match &binding.value {
-                    graph::Value::Str(value) => file = Some(value.clone()),
-                    _ => return Err(located(binding.range, "scorer file must be a constant string")),
-                },
-                _ => {}
-            }
-        }
-        let name = lowerer.name(id)?;
-        result.scorers.push(execution::Scorer { name, lang, file, kind });
+        result.scorers.push(scorer(model, graph::NodeId(index), functions)?);
     }
-    lower_resources(model, &mut result)?;
     // the plan of each agent, which data generation runs
     let mut agents = Vec::new();
-    for trace in &result.traces {
+    for (trace, agent) in result.traces.iter().zip(&result.agents) {
         let entry = graph::NodeId(trace.node.0 as usize);
         let found = (0..model.nodes.len()).map(graph::NodeId).find_map(|node| {
             if !model.derives(&model.nodes[node.0].kind, "agent") {
@@ -278,15 +201,19 @@ fn lower_model(
             }
             let plan = graph::walking::unfold(model, graph::ElementId::Node(node)).ok()?;
             let enters = (plan.steps().first()).is_some_and(|step| step.element == graph::ElementId::Node(entry));
-            enters.then_some(execution::WalkedAgent { node, entry, plan })
+            let name = agent.name.clone();
+            enters.then_some(execution::WalkedAgent { node, name, entry, plan })
         });
         agents.push(found.ok_or_else(|| located(model.nodes[entry.0].range, "this agent cannot be laid out as a plan"))?);
     }
-    result.walked = Some(std::sync::Arc::new(execution::Walked {
+    for (index, node) in model.nodes.iter().enumerate() {
+        resource(model, graph::NodeId(index), &agents, functions, &mut result).at(node.range)?;
+    }
+    result.walked = std::sync::Arc::new(execution::Walked {
         graph: model.clone(),
         supplied: supplied.clone(),
         agents,
-    }));
+    });
     if model.nodes.is_empty() {
         return Ok(result);
     }
@@ -361,55 +288,21 @@ fn node_name(graph: &graph::Model, node: graph::NodeId) -> Result<String, Error>
         .ok_or_else(|| located(graph.nodes[node.0].range, "provider resources must have names"))
 }
 
-fn span_ref(graph: &graph::Model, node: graph::NodeId, result: &mut execution::Model) -> Result<execution::RefId, Error> {
+// The step a resource names: an agent's entry, or a span an agent always arrives at.
+// The flag says whether it is an entry, which stands for the whole trace.
+fn task(graph: &graph::Model, node: graph::NodeId, agents: &[execution::WalkedAgent]) -> Result<(graph::NodeId, bool), Error> {
     if graph.derives(&graph.nodes[node.0].kind, "agent") {
-        let name = node_name(graph, node)?;
-        return result
-            .agents
-            .iter()
-            .find(|agent| agent.name == name)
-            .map(|agent| agent.entrypoint)
+        return (agents.iter())
+            .find(|agent| agent.node == node)
+            .map(|agent| (agent.entry, true))
             .ok_or_else(|| located(graph.nodes[node.0].range, "agent has no entrypoint"));
     }
-    fn locate(children: &[execution::Child], node: execution::NodeId) -> Option<Vec<execution::Step>> {
-        for child in children {
-            let execution::Child::Span(span) = child else { continue };
-            let step = execution::Step::Child {
-                candidates: vec![span.node],
-                position: None,
-            };
-            if span.node == node {
-                return Some(vec![step]);
-            }
-            if let Some(mut rest) = locate(&span.children, node) {
-                rest.insert(0, step);
-                return Some(rest);
-            }
+    for agent in agents {
+        if agent.entry == node {
+            return Ok((node, true));
         }
-        None
-    }
-    let id = execution::NodeId(node.0 as u32);
-    for trace in &result.traces {
-        let steps = if trace.node == id {
-            Some(vec![])
-        } else {
-            locate(&trace.children, id)
-        };
-        if let Some(steps) = steps {
-            let reference = execution::ResolvedRef {
-                module: Some(trace.node),
-                up: 0,
-                steps,
-                accessor: execution::Accessor::Block {
-                    node: id,
-                    kind: if trace.node == id { "trace" } else { "task" },
-                },
-                path: vec![],
-                range: graph.nodes[node.0].range,
-            };
-            let id = execution::RefId(result.refs.len() as u32);
-            result.refs.push(reference);
-            return Ok(id);
+        if fixed(graph, &agent.plan, node).is_some() {
+            return Ok((node, false));
         }
     }
     Err(located(
@@ -418,31 +311,94 @@ fn span_ref(graph: &graph::Model, node: graph::NodeId, result: &mut execution::M
     ))
 }
 
-fn resource_value(
-    graph: &graph::Model,
-    node: graph::NodeId,
-    value: &graph::Value,
-    result: &mut execution::Model,
-) -> Result<execution::Value, Error> {
-    // a resource reads nothing a contributor built
-    const NOTHING: Supplied = Supplied {
-        elements: Vec::new(),
-        context: Vec::new(),
+/// The spans a step runs inside below the entry of a plan, outermost first and ending with the step.
+///
+/// It is empty for the entry. There is none when the agent does not arrive at the
+/// step once in every trace: a condition, a pick, a round or a join decides it, or
+/// a step that emits no span holds it.
+pub(crate) fn fixed(graph: &graph::Model, plan: &graph::walking::Plan, node: graph::NodeId) -> Option<Vec<graph::NodeId>> {
+    use graph::walking::{Enabling, Part, Routing};
+    // a step that emits a span of its own, which a scorer and a holder of values do not
+    let emits = |node: graph::NodeId| {
+        let kind = &graph.nodes[node.0].kind;
+        kind != "node" && !graph.derives(kind, "vars") && !graph.derives(kind, "scorer")
     };
-    AgentLowering::callable(graph, node, &NOTHING, result)
-        .value(value)
-        .at(graph.nodes[node.0].range)
+    fn find(
+        graph: &graph::Model,
+        plan: &graph::walking::Plan,
+        parts: &[Part],
+        node: graph::NodeId,
+        path: &mut Vec<graph::NodeId>,
+        emits: &dyn Fn(graph::NodeId) -> bool,
+    ) -> bool {
+        for part in parts {
+            let found = match part {
+                Part::Step(step) => {
+                    let graph::ElementId::Node(at) = step.element else {
+                        continue;
+                    };
+                    if !emits(at) {
+                        continue;
+                    }
+                    path.push(at);
+                    let found = at == node
+                        || (step.inside.as_ref()).is_some_and(|inside| find(graph, plan, &inside.parts, node, path, emits));
+                    if !found {
+                        path.pop();
+                    }
+                    found
+                }
+                Part::Scope(scope) => find(graph, plan, &scope.parts, node, path, emits),
+                // a branch with no condition is always taken
+                Part::Split(choice) if !matches!(choice.routing, Routing::OneOf(_)) => choice.branches.iter().any(|branch| {
+                    let conditional = (branch.edges.iter())
+                        .any(|edge| (graph.edges[edge.0].props.iter()).any(|id| graph.bindings[id.0].path == ["when"]));
+                    !conditional && find(graph, plan, &branch.parts, node, path, emits)
+                }),
+                // a fold goes on once whatever arrives
+                Part::Join(gate) if !gate.repeats(plan) && matches!(gate.enabled.rule, Enabling::Fold { .. }) => {
+                    find(graph, plan, &gate.parts, node, path, emits)
+                }
+                _ => false,
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+    let mut path = Vec::new();
+    find(graph, plan, &plan.root.parts, node, &mut path, &emits).then(|| path.split_off(1))
 }
 
-fn lower_resources(graph: &graph::Model, result: &mut execution::Model) -> Result<(), Error> {
-    for (index, node) in graph.nodes.iter().enumerate() {
-        lower_resource(graph, graph::NodeId(index), result).at(node.range)?;
+/// The name a step's span is emitted under, when it is a constant.
+pub(crate) fn emitted(graph: &graph::Model, node: graph::NodeId) -> Option<String> {
+    span_name(graph, node).ok()
+}
+
+/// The kind of span a step emits.
+pub(crate) fn span_kind(graph: &graph::Model, node: graph::NodeId) -> execution::SpanKind {
+    let kind = &graph.nodes[node.0].kind;
+    if graph.derives(kind, "tool") {
+        execution::SpanKind::Tool
+    } else if graph.derives(kind, "llm") {
+        execution::SpanKind::Llm
+    } else if graph.derives(kind, "function") {
+        execution::SpanKind::Function
+    } else {
+        // the capability check leaves task and span itself
+        execution::SpanKind::Task
     }
-    Ok(())
 }
 
 // failures that name no narrower element are located at the resource node by the caller
-fn lower_resource(graph: &graph::Model, id: graph::NodeId, result: &mut execution::Model) -> Result<(), Error> {
+fn resource(
+    graph: &graph::Model,
+    id: graph::NodeId,
+    agents: &[execution::WalkedAgent],
+    functions: &[crate::mocking::Function],
+    result: &mut execution::Model,
+) -> Result<(), Error> {
     let node = &graph.nodes[id.0];
     if !["dataset", "experiment", "facet", "automation"]
         .iter()
@@ -555,45 +511,48 @@ fn lower_resource(graph: &graph::Model, id: graph::NodeId, result: &mut executio
     } else if graph.derives(&node.kind, "dataset") {
         let mut cases = Vec::new();
         for case in node_refs(graph, required("cases")?, Some("case"))? {
-            let source = if let Some(value) = field(graph, case, "input") {
-                if field(graph, case, "source").is_some() || field(graph, case, "traces").is_some() {
-                    return Err(located(graph.nodes[case.0].range, "case needs exactly one input source"));
+            let range = graph.nodes[case.0].range;
+            let stated = |name: &str| field(graph, case, name).is_some();
+            let source = if stated("input") {
+                if stated("source") || stated("traces") {
+                    return Err(located(range, "case needs exactly one input source"));
                 }
-                execution::DatasetSource::Inline(resource_value(graph, case, value, result)?)
+                execution::DatasetSource::Inline
             } else if let Some(value) = field(graph, case, "source") {
-                if field(graph, case, "traces").is_some() {
-                    return Err(located(graph.nodes[case.0].range, "case needs exactly one input source"));
+                if stated("traces") {
+                    return Err(located(range, "case needs exactly one input source"));
                 }
-                let target = node_ref(graph, value, None).at(graph.nodes[case.0].range)?;
-                let reference = span_ref(graph, target, result)?;
-                if result.refs[reference.0 as usize].steps.is_empty() {
-                    execution::DatasetSource::Trace(reference)
-                } else {
-                    execution::DatasetSource::Span(reference)
+                match task(graph, node_ref(graph, value, None).at(range)?, agents)? {
+                    (entry, true) => execution::DatasetSource::Trace(entry),
+                    (span, false) => execution::DatasetSource::Span(span),
                 }
             } else if let Some(value) = field(graph, case, "traces") {
-                let refs = node_refs(graph, value, None)
-                    .at(graph.nodes[case.0].range)?
-                    .into_iter()
-                    .map(|node| span_ref(graph, node, result))
+                let steps = (node_refs(graph, value, None).at(range)?.into_iter())
+                    .map(|node| task(graph, node, agents).map(|(step, _)| step))
                     .collect::<Result<_, _>>()?;
-                execution::DatasetSource::Group(refs)
+                execution::DatasetSource::Group(steps)
             } else {
-                return Err(located(graph.nodes[case.0].range, "case needs input, source or traces"));
+                return Err(located(range, "case needs input, source or traces"));
             };
+            // a case reads its own fields and what other elements hold as written
+            let mut called = Called {
+                graph,
+                node: case,
+                functions,
+                reading: vec![],
+                scorer: false,
+                agents,
+            };
+            for name in ["input", "expected", "metadata", "tags"] {
+                let stated = (graph.nodes[case.0].fields.iter().copied()).find(|id| graph.bindings[id.0].path == [name]);
+                if let Some(binding) = stated {
+                    called.value(&graph.bindings[binding.0].value).at(range)?;
+                }
+            }
             cases.push(execution::DatasetCase {
                 node: case,
                 name: node_name(graph, case)?,
                 source,
-                expected: field(graph, case, "expected")
-                    .map(|v| resource_value(graph, case, v, result))
-                    .transpose()?,
-                metadata: field(graph, case, "metadata")
-                    .map(|v| resource_value(graph, case, v, result))
-                    .transpose()?,
-                tags: field(graph, case, "tags")
-                    .map(|v| resource_value(graph, case, v, result))
-                    .transpose()?,
             });
         }
         result.datasets.push(execution::Dataset {
@@ -603,7 +562,7 @@ fn lower_resource(graph: &graph::Model, id: graph::NodeId, result: &mut executio
         });
     } else {
         let dataset = node_name(graph, node_ref(graph, required("dataset")?, Some("dataset"))?)?;
-        let task = span_ref(graph, node_ref(graph, required("task")?, None)?, result)?;
+        let (task, _) = task(graph, node_ref(graph, required("task")?, None)?, agents)?;
         let scorers = node_refs(graph, required("scorers")?, Some("scorer"))?
             .into_iter()
             .map(|id| node_name(graph, id))
@@ -623,30 +582,148 @@ fn lower_resource(graph: &graph::Model, id: graph::NodeId, result: &mut executio
     Ok(())
 }
 
-fn scorer_steps(value: Option<execution::Value>) -> Result<Vec<execution::ScorerStep>, Error> {
+// One scorer, read from its node. Its expressions stay as the language holds them.
+fn scorer(model: &graph::Model, id: graph::NodeId, functions: &[crate::mocking::Function]) -> Result<execution::Scorer, Error> {
+    let node = &model.nodes[id.0];
+    let binding = |name: &str| (node.fields.iter().copied()).find(|field| model.bindings[field.0].path == [name]);
+    let mut called = Called {
+        graph: model,
+        node: id,
+        functions,
+        reading: vec![],
+        scorer: true,
+        agents: &[],
+    };
+    let kind = if let Some(judge) = binding("judge") {
+        if binding("score").is_some() || binding("steps").is_some() {
+            return Err(located(node.range, "a scorer must select expressions or a judge"));
+        }
+        called.binding(judge)?;
+        let judge_range = model.bindings[judge.0].range;
+        let graph::Value::Object(judge) = resolved(model, &model.bindings[judge.0].value) else {
+            return Err(located(judge_range, "judge must be an object"));
+        };
+        let field = |key: &str| {
+            (judge.elem.iter())
+                .find(|field| field.key == key)
+                .map(|field| resolved(model, &field.value))
+                .ok_or_else(|| located(judge_range, format!("judge needs {key}")))
+        };
+        let graph::Value::Str(name) = field("model")? else {
+            return Err(located(judge_range, "judge model must be a string"));
+        };
+        let prompt = field("prompt")?.clone();
+        let graph::Value::Object(options) = field("options")? else {
+            return Err(located(judge_range, "judge options must be an object"));
+        };
+        let options = (options.elem.iter())
+            .map(|field| {
+                let score = match resolved(model, &field.value) {
+                    graph::Value::Num(graph::Number::Int(n)) => *n as f64,
+                    graph::Value::Num(graph::Number::Float(n)) => *n,
+                    _ => return Err(located(judge_range, "judge scores must be constants")),
+                };
+                if !(0.0..=1.0).contains(&score) {
+                    return Err(located(judge_range, "judge scores must be between zero and one"));
+                }
+                Ok(execution::JudgeOption {
+                    label: field.key.clone(),
+                    score,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        if options.is_empty() {
+            return Err(located(judge_range, "judge needs at least one option"));
+        }
+        execution::ScorerKind::Judge {
+            model: name.clone(),
+            prompt,
+            options,
+        }
+    } else {
+        let score = binding("score").ok_or("scorer needs a score or judge field").at(node.range)?;
+        called.binding(score)?;
+        let steps = binding("steps");
+        if let Some(steps) = steps {
+            called.binding(steps)?;
+        }
+        execution::ScorerKind::Code {
+            score: model.bindings[score.0].value.clone(),
+            steps: scorer_steps(model, steps.map(|id| &model.bindings[id.0].value)).at(node.range)?,
+        }
+    };
+    let mut lang = None;
+    let mut file = None;
+    for prop in &node.props {
+        let binding = &model.bindings[prop.0];
+        match binding.path[0].as_str() {
+            "lang" => {
+                lang = Some(match &binding.value {
+                    graph::Value::Str(value) if value == "python" => execution::ScorerLang::Python,
+                    graph::Value::Str(value) if value == "typescript" => execution::ScorerLang::Typescript,
+                    _ => return Err(located(binding.range, "scorer lang must be python or typescript")),
+                })
+            }
+            "file" => match &binding.value {
+                graph::Value::Str(value) => file = Some(value.clone()),
+                _ => return Err(located(binding.range, "scorer file must be a constant string")),
+            },
+            _ => {}
+        }
+    }
+    Ok(execution::Scorer {
+        node: id,
+        name: span_name(model, id)?,
+        lang,
+        file,
+        kind,
+    })
+}
+
+// the name a span is emitted under: the one written, or one made from its kind
+fn span_name(graph: &graph::Model, node: graph::NodeId) -> Result<String, Error> {
+    let n = &graph.nodes[node.0];
+    for id in &n.props {
+        let binding = &graph.bindings[id.0];
+        if binding.path == ["name"] {
+            if let graph::Value::Str(name) = &binding.value {
+                return Ok(name.clone());
+            }
+            return Err(located(binding.range, "mocking span names must be constant strings"));
+        }
+    }
+    Ok(n.name.clone().unwrap_or_else(|| format!("{}_{}", n.kind, node.0)))
+}
+
+// A scorer's steps, by the keys of each. The expressions stay as written.
+fn scorer_steps(graph: &graph::Model, value: Option<&graph::Value>) -> Result<Vec<execution::ScorerStep>, Error> {
     let Some(value) = value else {
         return Ok(vec![]);
     };
-    let execution::Value::Array(array) = value else {
+    let graph::Value::Array(array) = resolved(graph, value) else {
         return Err("scorer steps must be an array".into());
     };
-    array
-        .elem
-        .into_iter()
+    (array.elem.iter())
         .map(|item| {
-            let execution::ArrayElem::Item(execution::Value::Object(object)) = item else {
+            let graph::ArrayElem::Item(item) = item else {
                 return Err("scorer steps must be objects".into());
             };
-            let mut fields: HashMap<_, _> = object.elem.into_iter().map(|field| (field.key, field.value)).collect();
-            let steps = scorer_steps(fields.remove("steps"))?;
+            let graph::Value::Object(object) = resolved(graph, item) else {
+                return Err("scorer steps must be objects".into());
+            };
+            let mut fields: HashMap<_, _> = (object.elem.iter()).map(|field| (field.key.as_str(), &field.value)).collect();
+            let steps = scorer_steps(graph, fields.remove("steps"))?;
             if let Some(count) = fields.remove("repeat") {
                 if !fields.is_empty() {
                     return Err("repeat steps accept only repeat and steps".into());
                 }
-                Ok(execution::ScorerStep::Repeat { count, steps })
+                Ok(execution::ScorerStep::Repeat {
+                    count: count.clone(),
+                    steps,
+                })
             } else {
-                let cond = fields.remove("when").ok_or("scorer step needs when or repeat")?;
-                let score = fields.remove("score");
+                let cond = fields.remove("when").ok_or("scorer step needs when or repeat")?.clone();
+                let score = fields.remove("score").cloned();
                 if !fields.is_empty() {
                     return Err("conditional steps accept only when, score and steps".into());
                 }
@@ -654,6 +731,118 @@ fn scorer_steps(value: Option<execution::Value>) -> Result<Vec<execution::Scorer
             }
         })
         .collect()
+}
+
+// What a node that no agent arrives at may read. A scorer that is called reads its arguments,
+// through context, and its own fields. A case reads its own fields and what the steps of an agent hold, as written.
+// Anything else is refused here, where the element responsible can be named.
+struct Called<'a> {
+    graph: &'a graph::Model,
+    node: graph::NodeId,
+    functions: &'a [crate::mocking::Function],
+    // the fields being read, outermost first
+    reading: Vec<graph::BindingId>,
+    // whether the node is a scorer, which is given arguments and reads no other element
+    scorer: bool,
+    // the agents whose steps a node that is not a scorer may read
+    agents: &'a [execution::WalkedAgent],
+}
+
+impl Called<'_> {
+    fn binding(&mut self, id: graph::BindingId) -> Result<(), Error> {
+        let range = self.graph.bindings[id.0].range;
+        if self.reading.contains(&id) {
+            return Err(located(range, "circular value propagation"));
+        }
+        self.reading.push(id);
+        let checked = self.value(&self.graph.bindings[id.0].value);
+        self.reading.pop();
+        checked.at(range)
+    }
+
+    fn read(&mut self, id: graph::BindingId) -> Result<(), Error> {
+        if self.graph.bindings[id.0].owner == graph::ElementId::Node(self.node) {
+            return self.binding(id);
+        }
+        if self.scorer {
+            return Err("callable scorers read external values through context".into());
+        }
+        // what a step of one agent holds is read as written, and that agent answers for it
+        if let graph::ElementId::Node(node) = self.graph.bindings[id.0].owner {
+            let step = graph::ElementId::Node(node);
+            let owners = (self.agents.iter())
+                .filter(|agent| agent.plan.steps().iter().any(|found| found.element == step))
+                .count();
+            if owners != 1 {
+                let named = match &self.graph.nodes[node.0].name {
+                    Some(name) => format!("`{name}`"),
+                    None => "this node".to_owned(),
+                };
+                return Err(if owners == 0 {
+                    format!(
+                        "{named} is read here and is on no agent's path, put it on the path before the step that reads it or under a walk beside the agent"
+                    )
+                } else {
+                    format!("{named} is on the path of more than one agent, and a read from outside a path needs one")
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn value(&mut self, value: &graph::Value) -> Result<(), Error> {
+        use graph::Value as G;
+        match value {
+            G::Context { path, .. } => {
+                return match path.first().map(String::as_str) {
+                    None => Err("scorer context needs a field".into()),
+                    Some("parent") => Err("`context.parent` is supplied to the provider and cannot be read by a field".into()),
+                    Some("history") => Err("history requires a repetition group".into()),
+                    Some("arrivals") => Err("context.arrivals requires a junction target".into()),
+                    Some("accumulator") => Err("context.accumulator requires a reduce junction target".into()),
+                    Some("input" | "output" | "expected" | "metadata" | "index" | "count" | "item" | "trace_index")
+                        if self.scorer =>
+                    {
+                        Ok(())
+                    }
+                    Some(key) => Err(format!("unsupported mocking context field {key:?}").into()),
+                };
+            }
+            G::Input { .. } => return Err("upstream field has no feeds edge".into()),
+            G::GraphRef { .. } | G::FieldRef(_) => {
+                return Err("graph identities and context values are not supported by agent mocking yet".into());
+            }
+            G::BindingRef(id, _) => return self.read(*id),
+            G::Template(template) => {
+                for part in &template.parts {
+                    match part {
+                        graph::Part::Lit(_) => {}
+                        graph::Part::BindingRef(id) => self.read(*id)?,
+                        graph::Part::Dynamic(value) => self.value(value)?,
+                    }
+                }
+                return Ok(());
+            }
+            // a condition that is already decided leaves only the branch it takes
+            G::Cond { cond, then, otherwise } => {
+                self.value(cond)?;
+                return match crate::mocking::code::lowering::scoring::decided(self.graph, cond) {
+                    Some(true) => self.value(then),
+                    Some(false) => self.value(otherwise),
+                    None => self.value(then).and_then(|()| self.value(otherwise)),
+                };
+            }
+            G::Func {
+                func: graph::Func::Call { function, .. },
+                ..
+            } if !self.functions.iter().any(|known| known.name == function) => {
+                return Err(format!("function `{function}` has no implementation").into());
+            }
+            _ => {}
+        }
+        value.operands().into_iter().try_for_each(|operand| self.value(operand))
+    }
 }
 
 /// An agent's members and the parent of each member below the entry.
@@ -871,7 +1060,7 @@ impl Layout {
     }
 
     fn parts(&mut self, graph: &graph::Model, plan: &graph::walking::Plan, parts: &[graph::walking::Part], at: &Reached) {
-        use graph::walking::{Part, Rounds, Routing};
+        use graph::walking::{Part, Routing};
         for part in parts {
             match part {
                 Part::Step(step) => {
@@ -900,7 +1089,7 @@ impl Layout {
                     }
                 }
                 Part::Scope(scope) => self.parts(graph, plan, &scope.parts, at),
-                Part::Choice(choice) => {
+                Part::Split(choice) => {
                     for (index, branch) in choice.branches.iter().enumerate() {
                         let mut within = at.clone();
                         for edge in &branch.edges {
@@ -914,21 +1103,26 @@ impl Layout {
                         self.parts(graph, plan, &branch.parts, &within);
                     }
                 }
-                Part::Repeat(repeat) => {
+                Part::Loop(part) => {
                     let mut within = at.clone();
-                    match (repeat.by, &repeat.rounds) {
-                        (graph::ElementId::Node(head), Rounds::Loop(_)) => within.groups.push(Group::Loop(head)),
-                        (graph::ElementId::Fork(fork), _) => within.groups.push(Group::Round(fork.0)),
-                        _ => {}
+                    if let graph::ElementId::Node(header) = part.header {
+                        within.groups.push(Group::Loop(header));
                     }
-                    self.parts(graph, plan, &repeat.parts, &within);
+                    self.parts(graph, plan, &part.parts, &within);
                 }
-                Part::Gate(gate) => {
+                Part::Instances(part) => {
+                    let mut within = at.clone();
+                    if let graph::ElementId::Fork(fork) = part.by {
+                        within.groups.push(Group::Round(fork.0));
+                    }
+                    self.parts(graph, plan, &part.parts, &within);
+                }
+                Part::Join(gate) => {
                     let mut within = at.clone();
                     if gate.repeats(plan) {
-                        within.groups.push(Group::Emit(gate.join.0));
+                        within.groups.push(Group::Emit(gate.junction.0));
                     } else {
-                        within.gates.push(gate.join.0);
+                        within.gates.push(gate.junction.0);
                     }
                     self.parts(graph, plan, &gate.parts, &within);
                 }
@@ -958,15 +1152,11 @@ struct AgentLowering<'a> {
     readers: Vec<Vec<Group>>,
     // whether a fold hands its combine expression bare values, not arrival records
     raw_fold: bool,
-    callable: bool,
     // what contributors built beside the agent, and the fields of it the agent reads
     beside: &'a Supplied,
     read_beside: BTreeSet<graph::BindingId>,
     result: &'a mut execution::Model,
 }
-
-// the path a supplied context value is lowered under, which no author can write
-const CONTEXT_VALUE: &str = "@context";
 
 // how a join combines what arrives, the capability check admits no other join
 fn emission_kind(graph: &graph::Model, kind: &str) -> execution::EmissionKind {
@@ -983,30 +1173,6 @@ fn emission_kind(graph: &graph::Model, kind: &str) -> execution::EmissionKind {
 }
 
 impl<'a> AgentLowering<'a> {
-    // lowers the values of one node that is not walked as an agent
-    fn callable(graph: &'a graph::Model, node: graph::NodeId, beside: &'a Supplied, result: &'a mut execution::Model) -> Self {
-        Self {
-            layout: Layout::default(),
-            graph,
-            agent: node,
-            root: node,
-            order: vec![node],
-            guards: HashMap::new(),
-            parents: HashMap::new(),
-            inputs: HashMap::new(),
-            carried: HashMap::new(),
-            loops: HashMap::new(),
-            building: vec![],
-            across: vec![],
-            readers: vec![],
-            raw_fold: false,
-            callable: true,
-            beside,
-            read_beside: BTreeSet::new(),
-            result,
-        }
-    }
-
     fn new(
         graph: &'a graph::Model,
         agent: graph::NodeId,
@@ -1345,7 +1511,6 @@ impl<'a> AgentLowering<'a> {
             across: vec![],
             readers: vec![],
             raw_fold: false,
-            callable: false,
             beside,
             read_beside: BTreeSet::new(),
             result,
@@ -1409,8 +1574,6 @@ impl<'a> AgentLowering<'a> {
             {
                 bindings.push(execution::Binding {
                     name: format!("binding_{index}"),
-                    label: None,
-                    owner: None,
                     origin: self.origin(graph::BindingId(index)),
                     value: self.binding_value(graph::BindingId(index))?,
                 });
@@ -1424,8 +1587,6 @@ impl<'a> AgentLowering<'a> {
                 if self.graph.bindings[id.0].path == ["value"] {
                     bindings.push(execution::Binding {
                         name: format!("edge_value_{}", id.0),
-                        label: None,
-                        owner: None,
                         origin: None,
                         value: self.binding_value(*id)?,
                     });
@@ -1459,8 +1620,6 @@ impl<'a> AgentLowering<'a> {
             }
             bindings.push(execution::Binding {
                 name: format!("guard_{}", id.0),
-                label: None,
-                owner: None,
                 origin: None,
                 value: self.binding_value(id)?,
             });
@@ -1489,25 +1648,17 @@ impl<'a> AgentLowering<'a> {
             declared.insert(id);
             bindings.push(execution::Binding {
                 name: format!("binding_{}", id.0),
-                label: None,
-                owner: None,
                 origin: self.origin(id),
                 value,
             });
         }
-        let mut trace = execution::Trace {
+        self.name(self.root)?;
+        self.result.traces.push(execution::Trace {
             node: Self::id(self.root),
-            name: self.name(self.root)?,
             fields,
             bindings,
             children,
-        };
-        for binding in &mut trace.bindings {
-            binding.label = self.label(&binding.name);
-            binding.owner = self.owner(&binding.name);
-        }
-        self.label_children(&mut trace.children);
-        self.result.traces.push(trace);
+        });
         let entrypoint = execution::RefId(self.result.refs.len() as u32);
         self.result.refs.push(execution::ResolvedRef {
             module: Some(Self::id(self.root)),
@@ -1528,174 +1679,8 @@ impl<'a> AgentLowering<'a> {
         Ok(())
     }
 
-    fn label_children(&self, children: &mut [execution::Child]) {
-        for child in children {
-            let (bindings, children) = match child {
-                execution::Child::Span(span) => (&mut span.bindings, Some(&mut span.children)),
-                execution::Child::Repeat(repeat) => (&mut repeat.bindings, Some(&mut repeat.children)),
-                execution::Child::Choice(choice) => (&mut choice.bindings, Some(&mut choice.children)),
-                execution::Child::Maybe(maybe) => (&mut maybe.bindings, Some(&mut maybe.children)),
-                execution::Child::Scorer(scorer) => (&mut scorer.bindings, None),
-            };
-            for binding in bindings {
-                binding.label = self.label(&binding.name);
-                binding.owner = self.owner(&binding.name);
-            }
-            if let Some(children) = children {
-                self.label_children(children);
-            }
-        }
-    }
-
-    // a readable name for a scoped value, taken from the graph element it belongs to
-    fn label(&self, name: &str) -> Option<String> {
-        let (role, index) = name.rsplit_once('_')?;
-        let index: usize = index.parse().ok()?;
-        let node = |id: graph::NodeId| {
-            let node = &self.graph.nodes[id.0];
-            node.name.clone().unwrap_or_else(|| node.kind.clone())
-        };
-        match role {
-            "binding" | "guard" | "edge_value" | "fork_input" => {
-                let binding = self.graph.bindings.get(index)?;
-                match (role, binding.owner) {
-                    // a supplied context value is known by its key
-                    ("binding", _) if binding.path.first().is_some_and(|key| key == CONTEXT_VALUE) => {
-                        Some(binding.path[1..].join("_"))
-                    }
-                    // a value from beside the agent is known by what it belongs to
-                    ("binding", graph::ElementId::Node(owner)) if self.beside.walks(owner) => {
-                        Some(format!("{}_{}", self.walked(owner), binding.path.join("_")))
-                    }
-                    // a value a step keeps for itself is known by its own name
-                    ("binding", graph::ElementId::Node(owner)) => {
-                        let own: Vec<_> = (binding.path.iter()).filter(|key| *key != "local").cloned().collect();
-                        Some(if own.is_empty() {
-                            format!("{}_local", node(owner))
-                        } else {
-                            own.join("_")
-                        })
-                    }
-                    ("guard", graph::ElementId::Edge(edge)) => {
-                        let edge = &self.graph.edges[edge.0];
-                        Some(
-                            edge.name
-                                .clone()
-                                .unwrap_or_else(|| format!("runs_{}", node(edge.target.node_end()))),
-                        )
-                    }
-                    ("edge_value", graph::ElementId::Edge(edge)) => {
-                        let edge = &self.graph.edges[edge.0];
-                        let into = (edge.props.iter()).find_map(|id| match self.graph.bindings[id.0].value {
-                            graph::Value::FieldRef(field) if self.graph.bindings[id.0].path == ["into"] => {
-                                Some(self.graph.bindings[field.0].path.join("_"))
-                            }
-                            _ => None,
-                        });
-                        Some(match (into, &edge.name) {
-                            // what a loop-back sends is the value for the round after this one
-                            (Some(into), _) if edge.cycle => format!("next_{}_{into}", node(edge.target.node_end())),
-                            (Some(into), _) => format!("{}_{into}", node(edge.target.node_end())),
-                            (None, Some(name)) => format!("{name}_value"),
-                            (None, None) => format!("{}_value", node(edge.target.node_end())),
-                        })
-                    }
-                    ("fork_input", graph::ElementId::Fork(fork)) => {
-                        let fork = &self.graph.forks[fork.0];
-                        let stem = fork.name.clone().unwrap_or_else(|| node(fork.source.node_end()));
-                        Some(format!("{stem}_{}", binding.path[0]))
-                    }
-                    _ => None,
-                }
-            }
-            "fork_pick" => {
-                let fork = self.graph.forks.get(index)?;
-                Some(format!(
-                    "{}_route",
-                    fork.name.clone().unwrap_or_else(|| node(fork.source.node_end()))
-                ))
-            }
-            "emissions" => Some(format!(
-                "{}_arrivals",
-                node(self.graph.junctions.get(index)?.target.node_end())
-            )),
-            "correlate" => Some(format!("{}_key", node(self.graph.junctions.get(index)?.target.node_end()))),
-            _ => None,
-        }
-    }
-
-    // The step a value belongs to, for a value a step keeps for itself. Two steps may keep values
-    // under one name, and the step tells them apart.
-    fn owner(&self, name: &str) -> Option<execution::NodeId> {
-        let (role, index) = name.rsplit_once('_')?;
-        let binding = self.graph.bindings.get(index.parse::<usize>().ok()?)?;
-        match (role, binding.owner) {
-            ("binding", graph::ElementId::Node(owner))
-                if !self.beside.walks(owner) && binding.path.first().is_none_or(|key| key != CONTEXT_VALUE) =>
-            {
-                Some(Self::id(owner))
-            }
-            _ => None,
-        }
-    }
-
-    // the named step an unnamed step beside the agent is reached from
-    fn reached_from(&self, node: graph::NodeId) -> Option<graph::NodeId> {
-        let mut at = node;
-        let mut seen = HashSet::new();
-        loop {
-            if self.graph.nodes[at.0].name.is_some() {
-                return Some(at);
-            }
-            if !seen.insert(at) {
-                return None;
-            }
-            at = (self.graph.edges.iter())
-                .find(|edge| edge.target.node_end() == at && self.graph.derives(&edge.kind, "next"))?
-                .source
-                .node_end();
-        }
-    }
-
-    // A readable name for a step beside the agent. A step without a name is known by the named step
-    // it is reached from, its kind, and its place among the steps of that kind reached from there.
-    fn walked(&self, node: graph::NodeId) -> String {
-        let own = &self.graph.nodes[node.0];
-        if let Some(name) = &own.name {
-            return name.clone();
-        }
-        let Some(start) = self.reached_from(node) else {
-            return own.kind.clone();
-        };
-        let alike: Vec<usize> = (0..self.graph.nodes.len())
-            .filter(|index| {
-                let other = &self.graph.nodes[*index];
-                other.name.is_none() && other.kind == own.kind && self.reached_from(graph::NodeId(*index)) == Some(start)
-            })
-            .collect();
-        let stem = format!(
-            "{}_{}",
-            self.graph.nodes[start.0].name.as_deref().unwrap_or_default(),
-            own.kind
-        );
-        match alike.iter().position(|index| *index == node.0) {
-            Some(place) if alike.len() > 1 => format!("{stem}_{}", place + 1),
-            _ => stem,
-        }
-    }
-
     fn name(&self, node: graph::NodeId) -> Result<String, Error> {
-        let n = &self.graph.nodes[node.0];
-        for id in &n.props {
-            let binding = &self.graph.bindings[id.0];
-            if binding.path == ["name"] {
-                if let graph::Value::Str(name) = &binding.value {
-                    return Ok(name.clone());
-                }
-                return Err(located(binding.range, "mocking span names must be constant strings"));
-            }
-        }
-        Ok(n.name.clone().unwrap_or_else(|| format!("{}_{}", n.kind, node.0)))
+        span_name(self.graph, node)
     }
 
     fn iterates(&self, fork: &graph::Fork) -> bool {
@@ -1866,8 +1851,6 @@ impl<'a> AgentLowering<'a> {
                 .map(|id| {
                     Ok(execution::Binding {
                         name: format!("fork_input_{}", id.0),
-                        label: None,
-                        owner: None,
                         origin: None,
                         value: self.binding_value(id)?,
                     })
@@ -1997,8 +1980,6 @@ impl<'a> AgentLowering<'a> {
             {
                 bindings.push(execution::Binding {
                     name: format!("guard_{}", id.0),
-                    label: None,
-                    owner: None,
                     origin: None,
                     value: self.binding_value(id)?,
                 });
@@ -2039,8 +2020,6 @@ impl<'a> AgentLowering<'a> {
             }
             bindings.push(execution::Binding {
                 name: format!("fork_pick_{index}"),
-                label: None,
-                owner: None,
                 origin: None,
                 value: execution::Value::Func {
                     func: execution::Func::ForkPick(branches),
@@ -2093,16 +2072,12 @@ impl<'a> AgentLowering<'a> {
                 self.readers.pop();
                 bindings.push(execution::Binding {
                     name,
-                    label: None,
-                    owner: None,
                     origin: None,
                     value: value?,
                 });
             } else {
                 bindings.push(execution::Binding {
                     name,
-                    label: None,
-                    owner: None,
                     origin: None,
                     value: self.binding_value(graph::BindingId(id))?,
                 });
@@ -2125,8 +2100,6 @@ impl<'a> AgentLowering<'a> {
                     self.readers.pop();
                     bindings.push(execution::Binding {
                         name: format!("correlate_{index}"),
-                        label: None,
-                        owner: None,
                         origin: None,
                         value: value?,
                     });
@@ -2164,8 +2137,6 @@ impl<'a> AgentLowering<'a> {
             self.readers.pop();
             bindings.push(execution::Binding {
                 name: format!("emissions_{index}"),
-                label: None,
-                owner: None,
                 origin: None,
                 value: value?,
             });
@@ -2732,30 +2703,18 @@ impl<'a> AgentLowering<'a> {
                 .binding(node, "reason")
                 .map(|id| self.binding_value(id).map(|value| (value, self.graph.bindings[id.0].range)))
                 .transpose()?;
+            self.name(node)?;
             execution::Child::Scorer(execution::ScorerSpan {
                 node: Self::id(node),
-                name: self.name(node)?,
                 score: self.binding_value(score)?,
                 score_range: self.graph.bindings[score.0].range,
                 reason,
                 bindings: self.fork_bindings(node)?,
             })
         } else {
-            let kind = if self.graph.derives(kind, "tool") {
-                execution::SpanKind::Tool
-            } else if self.graph.derives(kind, "llm") {
-                execution::SpanKind::Llm
-            } else if self.graph.derives(kind, "function") {
-                execution::SpanKind::Function
-            } else {
-                // the capability check leaves task and span itself
-                execution::SpanKind::Task
-            };
+            self.name(node)?;
             execution::Child::Span(execution::Span {
                 node: Self::id(node),
-                name: self.name(node)?,
-                label: self.graph.nodes[node.0].name.clone(),
-                kind,
                 fields: self.fields(node)?,
                 bindings: self.fork_bindings(node)?,
                 children: self.children(node)?,
@@ -2953,12 +2912,6 @@ impl<'a> AgentLowering<'a> {
 
     fn reference(&mut self, id: graph::BindingId) -> Result<execution::Value, Error> {
         let binding = &self.graph.bindings[id.0];
-        if self.callable && binding.owner == graph::ElementId::Node(self.root) {
-            return self.binding_value(id);
-        }
-        if self.callable && self.graph.derives(&self.graph.nodes[self.root.0].kind, "scorer") {
-            return Err("callable scorers read external values through context".into());
-        }
         if let graph::ElementId::Node(node) = binding.owner
             && self.beside.walks(node)
         {
@@ -3399,13 +3352,6 @@ impl<'a> AgentLowering<'a> {
                 .first()
                 .is_some_and(|key| key == "item" || key == "index" || key == "count") =>
             {
-                if self.callable {
-                    return Ok(V::CtxRef(if path[0] == "index" {
-                        execution::CtxRef::RepeatIndex
-                    } else {
-                        execution::CtxRef::RepeatCount
-                    }));
-                }
                 let (fork, _) = self.each_ancestor(*node).ok_or("item and index require an each occurrence")?;
                 let innermost = self.enclosing(*node).is_some_and(|(group, _)| group == Group::Round(fork));
                 let mut value = self.round_value(fork, &path[0], innermost, self.graph.nodes[node.0].range)?;
@@ -3422,33 +3368,22 @@ impl<'a> AgentLowering<'a> {
                 let Some(first) = path.first() else {
                     return Err("scorer context needs a field".into());
                 };
-                if self.callable && path == &["count"] {
-                    return Ok(V::CtxRef(execution::CtxRef::RepeatCount));
-                }
                 if path == &["trace_index"] {
                     return Ok(V::CtxRef(execution::CtxRef::TraceIndex));
                 }
-                let arg = match first.as_str() {
-                    "input" => execution::ScorerArg::Input,
-                    "output" => execution::ScorerArg::Output,
-                    "expected" => execution::ScorerArg::Expected,
-                    "metadata" => execution::ScorerArg::Metadata,
-                    _ => return Err(format!("unsupported mocking context field {first:?}").into()),
+                if !matches!(first.as_str(), "input" | "output" | "expected" | "metadata") {
+                    return Err(format!("unsupported mocking context field {first:?}").into());
+                }
+                let graph::ElementId::Node(node) = owner else {
+                    return Err("scorer context requires a node".into());
                 };
-                let mut value = if self.callable {
-                    V::ArgRef(arg)
-                } else {
-                    let graph::ElementId::Node(node) = owner else {
-                        return Err("scorer context requires a node".into());
-                    };
-                    if !self.graph.derives(&self.graph.nodes[node.0].kind, "scorer") {
-                        return Err("this context requires a scorer node".into());
-                    }
-                    let parent = *self.parents.get(node).ok_or("scorer span needs a parent")?;
-                    match self.binding(parent, first) {
-                        Some(id) => self.reference(id)?,
-                        None => V::Null,
-                    }
+                if !self.graph.derives(&self.graph.nodes[node.0].kind, "scorer") {
+                    return Err("this context requires a scorer node".into());
+                }
+                let parent = *self.parents.get(node).ok_or("scorer span needs a parent")?;
+                let mut value = match self.binding(parent, first) {
+                    Some(id) => self.reference(id)?,
+                    None => V::Null,
                 };
                 for key in path.iter().skip(1) {
                     value = V::Index {

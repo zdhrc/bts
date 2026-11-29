@@ -1,5 +1,5 @@
 use bts_lang::semantics::{Source, compile_module_with_provider};
-use bts_lang::walking::{Address, Enabling, Observe, Part, Plan, Rounds, Routing, Site, unfold};
+use bts_lang::walking::{Address, Enabling, Instancing, Observe, Part, Plan, Routing, Site, unfold};
 use bts_lang::{ElementId, KindDef, Model, ProviderSchema, ext, kinds, traits};
 use std::sync::LazyLock;
 
@@ -106,7 +106,7 @@ scope root
 }
 
 #[test]
-fn a_guard_on_an_edge_is_a_choice_that_holds_what_the_edge_leads_to() {
+fn a_guard_on_an_edge_is_a_split_that_holds_what_the_edge_leads_to() {
     let (model, plan) = plan(
         r#"
 (root:node)-|:next|->(a:node) {ok: true};
@@ -119,25 +119,25 @@ fn a_guard_on_an_edge_is_a_choice_that_holds_what_the_edge_leads_to() {
         "\
 scope root
   step a
-  choice a where
+  split a where
     branch :next
       step b
       step c
   step d
 "
     );
-    let Part::Choice(choice) = &plan.root.parts[1] else { panic!() };
-    assert_eq!(choice.by, model.names["a"]);
-    let Routing::Where { conditions, disjoint } = &choice.routing else {
+    let Part::Split(split) = &plan.root.parts[1] else { panic!() };
+    assert_eq!(split.by, model.names["a"]);
+    let Routing::Where { conditions, disjoint } = &split.routing else {
         panic!()
     };
     assert!(!disjoint);
     assert_eq!(model.bindings[conditions[0][0].0].path, ["when"]);
     // a step knows the edge that leads to it
-    let Part::Step(b) = &choice.branches[0].parts[0] else {
+    let Part::Step(b) = &split.branches[0].parts[0] else {
         panic!()
     };
-    assert_eq!(b.via, Some(choice.branches[0].edges[0]));
+    assert_eq!(b.via, Some(split.branches[0].edges[0]));
 }
 
 #[test]
@@ -156,11 +156,11 @@ fn each_split_kind_describes_its_routing() {
     };
     let routing = |text: String| {
         let (_, plan) = plan(&text);
-        let Part::Choice(choice) = &plan.root.parts[1] else {
+        let Part::Split(split) = &plan.root.parts[1] else {
             panic!("{:#?}", plan.root.parts)
         };
-        assert!(matches!(choice.by, ElementId::Fork(_)));
-        choice.routing.clone()
+        assert!(matches!(split.by, ElementId::Fork(_)));
+        split.routing.clone()
     };
     assert_eq!(routing(source("parallel", ["", ""])), Routing::All);
     let Routing::Where { conditions, disjoint } = routing(source("conditional", ["{when: a.n > 0}", ""])) else {
@@ -185,7 +185,7 @@ fn each_split_kind_describes_its_routing() {
 }
 
 #[test]
-fn a_split_that_takes_its_branches_several_times_is_a_repeat_of_its_choice() {
+fn a_split_that_takes_its_branches_several_times_starts_instances_of_itself() {
     let (model, plan) = plan(
         r#"
 (root:node)-|:next|->(a:node) {files: ["x", "y"]};
@@ -203,24 +203,28 @@ fn a_split_that_takes_its_branches_several_times_is_a_repeat_of_its_choice() {
         "\
 scope root
   step a
-    repeat :each items
-      choice :each all
+    instances :each collection
+      split :each all
         branch :calls
           step read
           step parse
-  repeat :repeat count
-    choice :repeat all
+  instances :repeat cardinality
+    split :repeat all
       branch :next
         step again
 "
     );
-    let Part::Repeat(repeat) = &plan.root.parts[1] else { panic!() };
-    let Rounds::Count(count) = &repeat.rounds else { panic!() };
+    let Part::Instances(instances) = &plan.root.parts[1] else {
+        panic!()
+    };
+    let Instancing::Cardinality(count) = &instances.how else {
+        panic!()
+    };
     assert_eq!(model.bindings[count.0].path, ["count"]);
 }
 
 #[test]
-fn a_loop_back_marks_a_repeat_around_its_head_and_is_not_unrolled() {
+fn a_back_edge_marks_a_loop_at_its_header_and_is_not_unrolled() {
     let (model, plan) = plan(
         r#"
 (root:node)-|:next|->(entry:node);
@@ -235,30 +239,30 @@ fn a_loop_back_marks_a_repeat_around_its_head_and_is_not_unrolled() {
 scope root
   step entry
     step before
-    repeat head loop :next
+    loop head :next
       step head
       step body
-      choice body where
+      split body where
         branch :next
       step after
 "
     );
     let Part::Step(entry) = &plan.root.parts[0] else { panic!() };
-    let Part::Repeat(repeat) = &entry.inside.as_ref().unwrap().parts[1] else {
+    let Part::Loop(looped) = &entry.inside.as_ref().unwrap().parts[1] else {
         panic!()
     };
-    assert_eq!(repeat.by, model.names["head"]);
-    let Rounds::Loop(backs) = &repeat.rounds else { panic!() };
+    assert_eq!(looped.header, model.names["head"]);
+    let backs = &looped.back;
     assert_eq!(backs.len(), 1);
-    assert_eq!(model.bindings[backs[0].limit.unwrap().0].path, ["max_traversals"]);
+    assert_eq!(model.bindings[backs[0].bound.unwrap().0].path, ["max_traversals"]);
     // the branch that loops back names the edge and leads to nothing
-    let Part::Choice(choice) = &repeat.parts[2] else { panic!() };
-    assert_eq!(choice.branches[0].edges, [backs[0].edge]);
-    assert!(choice.branches[0].parts.is_empty());
+    let Part::Split(split) = &looped.parts[2] else { panic!() };
+    assert_eq!(split.branches[0].edges, [backs[0].edge]);
+    assert!(split.branches[0].parts.is_empty());
 }
 
 #[test]
-fn a_join_is_a_gate_after_its_split_that_holds_its_target() {
+fn a_join_sits_after_its_split_and_holds_its_target() {
     let (model, plan) = plan(
         r#"
 (root:node)-|:next|->(a:node);
@@ -274,39 +278,39 @@ fn a_join_is_a_gate_after_its_split_that_holds_its_target() {
         "\
 scope root
   step a
-    choice :parallel all
+    split :parallel all
       branch x
         step b
       branch y
         step c
-    gate :accumulate every [x@0.0.0, y@0.0.1]
+    join :accumulate every [x@0.0.0, y@0.0.1]
       step d
       step e
 "
     );
     let Part::Step(a) = &plan.root.parts[0] else { panic!() };
-    let Part::Gate(gate) = &a.inside.as_ref().unwrap().parts[1] else {
+    let Part::Join(join) = &a.inside.as_ref().unwrap().parts[1] else {
         panic!()
     };
-    assert_eq!(gate.enabled.rule, Enabling::Every);
-    assert_eq!(gate.enabled.observe, Observe::Result);
-    assert_eq!(gate.enabled.correlate, None);
-    // it waits on the branches of the choice before it, and goes on once
+    assert_eq!(join.enabled.rule, Enabling::Every);
+    assert_eq!(join.enabled.observe, Observe::Result);
+    assert_eq!(join.enabled.correlate, None);
+    // it waits on the branches of the split before it, and goes on once
     assert!(
-        gate.inputs
+        join.inputs
             .iter()
             .all(|input| input.place.within(a.inside.as_ref().unwrap().parts[0].address()))
     );
-    assert!(gate.rounds(&plan).is_empty());
-    assert!(!gate.repeats(&plan));
+    assert!(join.rounds(&plan).is_empty());
+    assert!(!join.repeats(&plan));
     // the target of a join is reached by no edge
-    let Part::Step(d) = &gate.parts[0] else { panic!() };
+    let Part::Step(d) = &join.parts[0] else { panic!() };
     assert_eq!(d.via, None);
 }
 
 #[test]
 fn each_join_kind_describes_when_it_goes_on() {
-    let gate = |join: &str| {
+    let join = |join: &str| {
         let (_, plan) = plan(&format!(
             r#"
 (root:node)-|:next|->(a:node);
@@ -316,27 +320,27 @@ fn each_join_kind_describes_when_it_goes_on() {
     >|:{join} |x||>>(d:node);
 "#
         ));
-        let Part::Gate(gate) = &plan.root.parts[2] else {
+        let Part::Join(join) = &plan.root.parts[2] else {
             panic!("{:#?}", plan.root.parts)
         };
-        // the gate sits after the repeat and its input sits in it
-        let rounds = gate.rounds(&plan).len();
-        (gate.enabled.clone(), rounds, gate.repeats(&plan))
+        // the join sits after the instances and its input sits in them
+        let rounds = join.rounds(&plan).len();
+        (join.enabled.clone(), rounds, join.repeats(&plan))
     };
-    let (enabled, rounds, repeats) = gate("merge");
+    let (enabled, rounds, repeats) = join("merge");
     assert_eq!((enabled.rule, rounds, repeats), (Enabling::Each, 1, true));
-    let (enabled, _, repeats) = gate("first");
+    let (enabled, _, repeats) = join("first");
     assert_eq!((enabled.rule, repeats), (Enabling::First, true));
-    let (enabled, _, repeats) = gate("accumulate");
+    let (enabled, _, repeats) = join("accumulate");
     assert_eq!((enabled.rule, repeats), (Enabling::Every, true));
-    let (enabled, _, _) = gate("quorum {count: 1}");
+    let (enabled, _, _) = join("quorum {count: 1}");
     assert!(matches!(enabled.rule, Enabling::Count(_)));
     // a fold takes every round into one value, unless a key groups the rounds
-    let (enabled, _, repeats) = gate("reduce {initial: 0, combine: context.accumulator + 1}");
+    let (enabled, _, repeats) = join("reduce {initial: 0, combine: context.accumulator + 1}");
     assert!(matches!(enabled.rule, Enabling::Fold { arrival: false, .. }));
     assert!(!repeats);
     let (enabled, _, repeats) =
-        gate("reduce {initial: 0, combine: context.accumulator + 1, correlate: context.index, order: \"arrival\"}");
+        join("reduce {initial: 0, combine: context.accumulator + 1, correlate: context.index, order: \"arrival\"}");
     assert!(matches!(enabled.rule, Enabling::Fold { arrival: true, .. }));
     assert!(enabled.correlate.is_some());
     assert!(repeats);
@@ -412,7 +416,7 @@ fn several() -> KindDef {
     static SEVERAL: LazyLock<KindDef> = LazyLock::new(|| {
         ext::split("several")
             .extends(kinds::Weighted)
-            .rounds(|site: &Site<'_>| site.property("times").map(Rounds::Count))
+            .instances(|site: &Site<'_>| site.property("times").map(Instancing::Cardinality))
             .build()
             .into()
     });
@@ -465,11 +469,11 @@ fn a_method_a_kind_leaves_out_is_answered_by_the_kind_above_it() {
         .unwrap_or_else(|errors| panic!("{errors:#?}"));
         let plan = unfold(&model, model.names["root"]).unwrap();
         match &plan.root.parts[1] {
-            Part::Repeat(repeat) => {
-                let Part::Choice(choice) = &repeat.parts[0] else { panic!() };
-                (choice.routing.clone(), Some(repeat.rounds.clone()))
+            Part::Instances(instances) => {
+                let Part::Split(split) = &instances.parts[0] else { panic!() };
+                (split.routing.clone(), Some(instances.how.clone()))
             }
-            Part::Choice(choice) => (choice.routing.clone(), None),
+            Part::Split(split) => (split.routing.clone(), None),
             other => panic!("{other:#?}"),
         }
     };
@@ -477,12 +481,12 @@ fn a_method_a_kind_leaves_out_is_answered_by_the_kind_above_it() {
     for kind in ["several", "renamed"] {
         let (route, rounds) = unfolded(kind);
         assert!(matches!(route, Routing::OneOf(_)), "{kind}");
-        assert!(matches!(rounds, Some(Rounds::Count(_))), "{kind}");
+        assert!(matches!(rounds, Some(Instancing::Cardinality(_))), "{kind}");
     }
     // the kind that states its routing keeps the rounds of the kind above it
     let (route, rounds) = unfolded("all");
     assert_eq!(route, Routing::All);
-    assert!(matches!(rounds, Some(Rounds::Count(_))));
+    assert!(matches!(rounds, Some(Instancing::Cardinality(_))));
 }
 
 #[test]

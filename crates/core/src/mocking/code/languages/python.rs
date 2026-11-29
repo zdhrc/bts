@@ -2,16 +2,7 @@ use super::{Error as EmitError, Item as EmitItem, Module, fn_name};
 use crate::mocking::code::lowering::scoring;
 
 pub(super) fn module(items: &[EmitItem<'_>]) -> Result<Module, EmitError> {
-    let inputs = items
-        .iter()
-        .map(|item| scoring::Item {
-            name: item.name,
-            slug: item.slug,
-            score: item.score,
-            steps: item.steps,
-        })
-        .collect::<Vec<_>>();
-    let source = scoring::module(crate::dsl::ScorerLang::Python, &inputs).map_err(|error| match error {
+    let source = scoring::module(crate::dsl::ScorerLang::Python, items).map_err(|error| match error {
         scoring::Error::Unsupported { what } => EmitError::Unsupported { what },
     })?;
     Ok(Module {
@@ -27,7 +18,7 @@ pub(in crate::mocking::code) fn source(items: &[Item]) -> Result<String, Error> 
     let mut emitter = Compiler::new(ScorerLang::Python);
     let mut functions = Vec::with_capacity(items.len());
     for item in items {
-        emitter.next_loop = 0;
+        emitter.scorer(item);
         let name = escape(item.name);
 
         let body = emitter.steps(item.steps, item.name)?;
@@ -80,8 +71,9 @@ fn helper_snippet(helper: Helper) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::{Scorer, ScorerKind, Value};
+    use crate::dsl::{Scorer, ScorerKind};
     use crate::providers::braintrust::mocking::compile;
+    use bts_lang::Value;
 
     fn render(source: &str) -> Result<String, Error> {
         let model = compile(source).unwrap();
@@ -97,6 +89,8 @@ mod tests {
                     slug,
                     score,
                     steps,
+                    graph: &model.walked.graph,
+                    functions: model.functions,
                 }
             })
             .collect();
@@ -292,7 +286,7 @@ def scorer_response_length(output, input=None, expected=None, metadata=None):
         // hand-built: the modeler never lets these through
         let mut emitter = Compiler::new(ScorerLang::Python);
         assert!(matches!(
-            emitter.expr(&Value::VarRef("x".to_owned()), 0),
+            emitter.expr(&Value::FieldRef(bts_lang::BindingId(0)), 0),
             Err(Error::Unsupported { .. })
         ));
     }

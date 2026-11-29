@@ -276,13 +276,13 @@ fn a_weighted_split_takes_the_branch_its_environment_draws() {
     let (model, outcome) = ran_with(source, &last, 0);
     assert_eq!(outcome.failures, []);
     assert_eq!(names(&model, &outcome), ["a", "e"]);
-    // the draw is addressed by the choice, not by a value
+    // the draw is addressed by the split, not by a value
     assert_eq!(*weights.lock().unwrap(), [("1".to_owned(), None, vec![0.0, 0.0, 2.0, 5.0])]);
     assert_eq!(names(&ran(source).0, &ran(source).1), ["a", "d"]);
     // no weight above zero takes no branch
     let none = source.replace("weight: 2", "weight: 0").replace("output: 5", "output: 0");
     assert_eq!(names(&ran(&none).0, &ran(&none).1), ["a"]);
-    // a weight that is not a number from zero up is a failure, and the choice is not made
+    // a weight that is not a number from zero up is a failure, and no branch is taken
     assert_eq!(
         failed(&source.replace("output: 5", "output: range(0, 0) - 1")),
         [FailureKind::InvalidWeight]
@@ -321,7 +321,7 @@ fn the_same_run_gives_the_same_result_and_a_draw_is_fixed_by_its_position() {
 }
 
 #[test]
-fn a_repeat_goes_its_rounds_and_each_round_knows_where_it_is() {
+fn instances_go_their_rounds_and_each_round_knows_where_it_is() {
     assert_eq!(
         pairs(&outputs(
             r#"
@@ -359,7 +359,7 @@ fn a_repeat_goes_its_rounds_and_each_round_knows_where_it_is() {
 }
 
 #[test]
-fn a_step_outside_a_repeat_cannot_read_one_round_of_it() {
+fn a_step_outside_instances_cannot_read_one_of_them() {
     let (model, outcome) = ran(r#"
 (root:task);
 (root)-|:next|->(a:task);
@@ -429,7 +429,7 @@ fn a_loop_stops_at_its_limit_with_a_failure_that_does_not_abort() {
 }
 
 #[test]
-fn history_is_the_earlier_rounds_of_the_repeat_a_step_shares() {
+fn history_is_the_earlier_rounds_of_the_loop_or_instances_a_step_shares() {
     let found = outputs(
         r#"
 (root:task);
@@ -511,7 +511,7 @@ fn rounds(join: &str, sum: &str) -> (Model, Outcome) {
 }
 
 #[test]
-fn a_gate_after_a_repeat_gathers_the_arrivals_of_every_round() {
+fn a_join_after_instances_gathers_the_arrivals_of_every_round() {
     // each arrival goes on by itself, in the order they happened
     let (model, outcome) = rounds(r#"merge {observe: "result"}"#, "null");
     assert_eq!(outcome.failures, []);

@@ -100,7 +100,7 @@ impl Args {
         let target = provider.code(&config);
         let emitter = provider.emitter();
         let assembly = tracing::info_span!("assemble")
-            .in_scope(|| code::assemble(&model.scorers, lang, &emitter, &target))
+            .in_scope(|| code::assemble(&model, &model.scorers, lang, &emitter, &target))
             .map_err(|error| match error {
                 // a function scorer code cannot run is a mistake in the shape, shown where it is called
                 code::AssemblyError::Unsupported(diags) => self.invalid(&source, diags),

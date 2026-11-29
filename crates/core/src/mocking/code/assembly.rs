@@ -1,5 +1,5 @@
 use super::contracts::{Assembly, CodeGroup, Emitter, Item, Judge, Target};
-use crate::dsl::{Scorer, ScorerKind, ScorerLang};
+use crate::dsl::{Model, Scorer, ScorerKind, ScorerLang};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -28,10 +28,14 @@ fn resolve_lang(scorer: &Scorer, lang: Option<ScorerLang>) -> ScorerLang {
 
 /// Assembles scorer source using the supplied emitter and integration target.
 ///
+/// The scorers are those of the model, or some of them. Their expressions are
+/// read in the model they were written in.
+///
 /// Checks export counts, blank names, and duplicate names before passing each
 /// module to the target. The emitter is responsible for valid source and for
 /// returning function identifiers in the same order as the input items.
 pub fn assemble<E: Emitter + ?Sized, T: Target + ?Sized>(
+    model: &Model,
     scorers: &[Scorer],
     lang: Option<ScorerLang>,
     emitter: &E,
@@ -74,12 +78,12 @@ pub fn assemble<E: Emitter + ?Sized, T: Target + ?Sized>(
                     slug: &slugs[member],
                     score,
                     steps,
+                    graph: &model.walked.graph,
+                    functions: model.functions,
                 }
             })
             .collect();
-        let unsupported: bts_lang::Diags = (items.iter())
-            .flat_map(|item| lowering::scoring::unsupported(item.name, item.steps, item.score))
-            .collect();
+        let unsupported: bts_lang::Diags = (items.iter()).flat_map(lowering::scoring::unsupported).collect();
         if !unsupported.is_empty() {
             return Err(AssemblyError::Unsupported(unsupported));
         }
@@ -116,16 +120,22 @@ pub fn assemble<E: Emitter + ?Sized, T: Target + ?Sized>(
     }
 
     for (scorer, slug) in scorers.iter().zip(&slugs) {
-        if let ScorerKind::Judge { model, prompt, options } = &scorer.kind {
+        if let ScorerKind::Judge {
+            model: name,
+            prompt,
+            options,
+        } = &scorer.kind
+        {
             files.push(
                 target
                     .judge(Judge {
                         lang: lang.unwrap_or(ScorerLang::Python),
                         name: &scorer.name,
                         slug,
-                        model,
+                        model: name,
                         prompt,
                         options,
+                        graph: &model.walked.graph,
                     })
                     .map_err(AssemblyError::Target)?,
             );

@@ -2,7 +2,8 @@ use bts_core::mocking::code::{
     self, Assembly, CodeGroup, CodebaseContext, CodebaseFile, CodebasePlan, Emitter, ExistingFiles, Item, Judge, Module,
     SourceFile, Target,
 };
-use bts_core::mocking::{Number, ScorerLang, Value};
+use bts_core::mocking::{Number, ScorerLang};
+use bts_lang::Value;
 use std::{collections::BTreeMap, error::Error as _, fmt, fs, path::Path};
 
 // one fixture calls the world provider's functions, so every source compiles with both providers
@@ -138,7 +139,7 @@ impl ExistingFiles for MemoryFiles {
 #[test]
 fn external_emitter_and_target_build_without_a_provider_dependency() {
     let model = compile(r#"("Answer Quality":scorer) {score: 0.5};"#).unwrap();
-    let assembly = code::assemble(&model.scorers, None, &ConstantEmitter, &PlainTarget).unwrap();
+    let assembly = code::assemble(&model, &model.scorers, None, &ConstantEmitter, &PlainTarget).unwrap();
     assert_eq!(assembly.files[0].slugs, ["answer_quality"]);
     let out = std::env::temp_dir().join(format!("bts-code-target-{}", uuid::Uuid::new_v4()));
     let existing = MemoryFiles(BTreeMap::from([("settings.json".to_owned(), "{\"keep\":true}".to_owned())]));
@@ -169,7 +170,7 @@ fn external_emitter_and_target_build_without_a_provider_dependency() {
 #[test]
 fn external_target_errors_keep_their_concrete_cause() {
     let model = compile(include_str!("fixtures/building.bt")).unwrap();
-    let error = code::assemble(&model.scorers, None, &code::languages::Languages, &PlainTarget)
+    let error = code::assemble(&model, &model.scorers, None, &code::languages::Languages, &PlainTarget)
         .err()
         .unwrap();
     assert!(matches!(error, code::AssemblyError::Target(TargetError::UnsupportedJudge)));
@@ -187,7 +188,7 @@ fn braintrust_target_accepts_an_external_emitters_source_and_exports() {
     )
     .unwrap();
     let target = bts_core::providers::braintrust::mocking::code::CodeTarget::new("test-project");
-    let assembly = code::assemble(&model.scorers, None, &ConstantEmitter, &target).unwrap();
+    let assembly = code::assemble(&model, &model.scorers, None, &ConstantEmitter, &target).unwrap();
     assert_eq!(assembly.files.len(), 2);
     assert_eq!(assembly.files[1].slugs, ["quality", "coverage"]);
     let source = &assembly.files[0].contents;
@@ -207,6 +208,7 @@ fn braintrust_target_accepts_an_external_emitters_source_and_exports() {
 #[test]
 fn built_in_emitters_validate_slugs_for_direct_callers() {
     let score = Value::Num(Number::Float(0.5));
+    let graph = bts_lang::Model::default();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         for slug in ["", "foo_bar", "foo bar", "Upper", "café"] {
             let items = [Item {
@@ -214,6 +216,8 @@ fn built_in_emitters_validate_slugs_for_direct_callers() {
                 slug,
                 score: &score,
                 steps: &[],
+                graph: &graph,
+                functions: &[],
             }];
             let error = code::languages::Languages.emit(lang, &items).err().unwrap();
             assert!(matches!(error, code::EmitError::InvalidSlug { slug: rejected } if rejected == slug));
@@ -225,6 +229,8 @@ fn built_in_emitters_validate_slugs_for_direct_callers() {
                 slug,
                 score: &score,
                 steps: &[],
+                graph: &graph,
+                functions: &[],
             })
             .collect();
         let error = code::languages::Languages.emit(lang, &items).err().unwrap();
@@ -235,6 +241,7 @@ fn built_in_emitters_validate_slugs_for_direct_callers() {
 #[test]
 fn built_in_emitters_preserve_existing_function_names() {
     let score = Value::Num(Number::Float(0.5));
+    let graph = bts_lang::Model::default();
     let items: Vec<_> = ["response-quality", "a-1", "a1", "2fast-2furious"]
         .into_iter()
         .map(|slug| Item {
@@ -242,6 +249,8 @@ fn built_in_emitters_preserve_existing_function_names() {
             slug,
             score: &score,
             steps: &[],
+            graph: &graph,
+            functions: &[],
         })
         .collect();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
@@ -268,9 +277,15 @@ fn built_in_emitters_reject_custom_slugs_that_would_collide() {
     )
     .unwrap();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
-        let error = code::assemble(&model.scorers, Some(lang), &code::languages::Languages, &UncalledTarget)
-            .err()
-            .unwrap();
+        let error = code::assemble(
+            &model,
+            &model.scorers,
+            Some(lang),
+            &code::languages::Languages,
+            &UncalledTarget,
+        )
+        .err()
+        .unwrap();
         assert!(matches!(
             error,
             code::AssemblyError::Emit(code::EmitError::InvalidSlug { slug }) if slug == "foo_bar"
@@ -286,7 +301,7 @@ fn assembly_rejects_invalid_exports_before_invoking_the_target() {
     )
     .unwrap();
     let assemble = |functions: &[&str]| {
-        let error = code::assemble(&model.scorers, None, &FixedExports(functions), &UncalledTarget)
+        let error = code::assemble(&model, &model.scorers, None, &FixedExports(functions), &UncalledTarget)
             .err()
             .unwrap();
         let code::AssemblyError::Plan(error) = error else {
@@ -710,6 +725,8 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
                 slug: &scorer.name,
                 score,
                 steps,
+                graph: &scorer_model.walked.graph,
+                functions: scorer_model.functions,
             }
         })
         .collect::<Vec<_>>();

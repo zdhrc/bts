@@ -544,12 +544,13 @@ pub fn build(
                 if model.scorers.is_empty() {
                     return Err(OperationError::new("build", "the graph declares no scorer nodes"));
                 }
-                let assembly =
-                    code::assemble(&model.scorers, language, &PROVIDER.emitter(), &target).map_err(|error| match error {
+                let assembly = code::assemble(&model, &model.scorers, language, &PROVIDER.emitter(), &target).map_err(
+                    |error| match error {
                         // a function scorer code cannot run is a mistake in the source
                         code::AssemblyError::Unsupported(diagnostics) => invalid(diagnostics),
                         error => OperationError::new("build", error),
-                    })?;
+                    },
+                )?;
                 code::plan_codebase(&assembly, &target, &context).map_err(|error| OperationError::new("build", error))?
             }
             BuildTarget::Agent => {

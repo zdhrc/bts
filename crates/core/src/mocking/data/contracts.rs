@@ -72,11 +72,21 @@ pub struct Model {
     /// The functions the provider supplies, which calls in the model refer to.
     pub functions: &'static [crate::mocking::Function],
     /// The language's own model with the plan of each agent, which data generation runs.
-    pub walked: Option<std::sync::Arc<Walked>>,
+    pub walked: std::sync::Arc<Walked>,
+}
+
+impl Model {
+    /// The step an agent enters, whose span is the root of each of its traces.
+    pub fn entry(&self, agent: &Agent) -> bts_lang::NodeId {
+        let Accessor::Block { node, .. } = self.refs[agent.entrypoint.0 as usize].accessor else {
+            unreachable!("an agent's entrypoint names its entry step")
+        };
+        bts_lang::NodeId(node.0 as usize)
+    }
 }
 
 /// The model as the language compiled it, and what a walk of it needs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Walked {
     /// The compiled model.
     pub graph: bts_lang::Model,
@@ -91,6 +101,8 @@ pub struct Walked {
 pub struct WalkedAgent {
     /// The agent node, the root of the plan.
     pub node: bts_lang::NodeId,
+    /// The name the agent is called by.
+    pub name: String,
     /// The step the agent enters, whose span is the root of each trace.
     pub entry: bts_lang::NodeId,
     /// The agent unfolded from its node.
@@ -223,11 +235,6 @@ pub enum Field {
 pub struct Binding {
     /// The name the expression is declared and read under. Seeded draws depend on it.
     pub name: String,
-    /// A readable name for consumers that print the expression. It has no effect on evaluation.
-    pub label: Option<String>,
-    /// The block the expression belongs to, which need not be the block that declares it.
-    /// A consumer that prints two expressions with one label tells them apart by it. It has no effect on evaluation.
-    pub owner: Option<NodeId>,
     /// The value expression to inspect or evaluate.
     pub value: Value,
     /// Where the author wrote the element this expression belongs to, when a definition supplies the expression.
@@ -238,10 +245,8 @@ pub struct Binding {
 /// A named root definition and the behavior nested beneath it.
 #[derive(Debug, Clone)]
 pub struct Trace {
-    /// This block’s identity within the compiled model.
+    /// The step the agent enters, by its index among the nodes of the compiled model. Its span is named for it.
     pub node: NodeId,
-    /// The name written in source.
-    pub name: String,
     /// Payload fields associated with this block.
     pub fields: SpanFields,
     /// Scoped expressions to evaluate for each instance.
@@ -269,10 +274,8 @@ pub enum Child {
 /// An authored score attached to a generated trace or span.
 #[derive(Debug, Clone)]
 pub struct ScorerSpan {
-    /// This block’s identity within the compiled model.
+    /// The scorer step, by its index among the nodes of the compiled model. Its span is named for it.
     pub node: NodeId,
-    /// The name written in source.
-    pub name: String,
     /// The score expression to evaluate.
     pub score: Value,
     /// The score expression’s source location.
@@ -286,14 +289,8 @@ pub struct ScorerSpan {
 /// A named task, model call, tool call, or function within a trace.
 #[derive(Debug, Clone)]
 pub struct Span {
-    /// This block’s identity within the compiled model.
+    /// The step, by its index among the nodes of the compiled model. Its span's name and kind are the step's.
     pub node: NodeId,
-    /// The name written in source.
-    pub name: String,
-    /// The identifier the step was declared under, which tells apart steps that share a name.
-    pub label: Option<String>,
-    /// The kind of operation represented by this definition.
-    pub kind: SpanKind,
     /// Payload fields associated with this block.
     pub fields: SpanFields,
     /// Scoped expressions to evaluate for each instance.

@@ -117,14 +117,8 @@ pub(crate) fn evals(model: &Model) -> Result<Vec<Evaluation<'_>>, String> {
     let mut plans = Vec::new();
     let mut names = HashSet::new();
     for experiment in &model.experiments {
-        let task = &model.refs[experiment.task.0 as usize].accessor;
-        let matches = model
-            .agents
-            .iter()
-            .filter(|agent| {
-                matches!((task, &model.refs[agent.entrypoint.0 as usize].accessor),
-                (Accessor::Block {node: a, ..}, Accessor::Block {node: b, ..}) if a == b)
-            })
+        let matches = (model.agents.iter())
+            .filter(|agent| model.entry(agent) == experiment.task)
             .collect::<Vec<_>>();
         if matches.len() != 1 {
             return Err(format!(

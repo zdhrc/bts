@@ -1,5 +1,6 @@
 use super::codebase::{CodebaseContext, CodebasePlan};
-use crate::dsl::Value;
+use crate::mocking::Function;
+use bts_lang::{Model as Graph, NodeId, Value};
 
 /// The inputs for one scorer function.
 pub struct Item<'m> {
@@ -9,6 +10,10 @@ pub struct Item<'m> {
     pub slug: &'m str,
     pub score: &'m Value,
     pub steps: &'m [ScorerStep],
+    /// The model the scorer was written in. Its expressions read the scorer's own fields there.
+    pub graph: &'m Graph,
+    /// What runs each function the expressions call.
+    pub functions: &'m [Function],
 }
 
 /// Emits functions for a supported language.
@@ -45,6 +50,8 @@ pub struct Judge<'a> {
     pub model: &'a str,
     pub prompt: &'a Value,
     pub options: &'a [JudgeOption],
+    /// The model the judge was written in. Its prompt reads the scorer's own fields there.
+    pub graph: &'a Graph,
 }
 
 /// Adds integration-specific source and codebase conventions to emitted code.
@@ -98,8 +105,14 @@ pub trait AgentTarget: Target {
 }
 
 /// A reusable scorer definition for a code generation or deployment consumer.
+///
+/// Its expressions are the language's own, as written on the scorer's node. A read
+/// of one of the scorer's fields is followed in the model, and `context.input`,
+/// `output`, `expected` and `metadata` are what the caller passes in.
 #[derive(Debug, Clone)]
 pub struct Scorer {
+    /// The scorer's node in the language model, which its expressions are read against.
+    pub node: NodeId,
     /// The name written in source.
     pub name: String,
     /// The requested output language, or `None` to let the consumer choose.

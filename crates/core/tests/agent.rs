@@ -531,6 +531,8 @@ fn scorer_node_supports_span_and_callable_behaviors() {
                     slug: "quality",
                     score,
                     steps,
+                    graph: &model.walked.graph,
+                    functions: model.functions,
                 }],
             )
             .unwrap();
@@ -3380,6 +3382,8 @@ fn a_scorer_divides_two_integers_as_the_data_does() {
                         slug: name,
                         score: value,
                         steps,
+                        graph: &model.walked.graph,
+                        functions: model.functions,
                     }],
                 )
                 .unwrap();

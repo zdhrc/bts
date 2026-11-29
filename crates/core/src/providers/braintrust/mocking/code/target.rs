@@ -61,19 +61,7 @@ impl Target for CodeTarget {
     fn judge(&self, judge: Judge<'_>) -> Result<SourceFile, Error> {
         Ok(SourceFile {
             name: planning::source_name(judge.slug, judge.lang),
-            contents: registrations::judge(
-                judge.lang,
-                &self.project,
-                judge.name,
-                judge.slug,
-                judge.model,
-                judge.prompt,
-                judge
-                    .options
-                    .iter()
-                    .map(|option| (option.label.as_str(), option.score))
-                    .collect(),
-            ),
+            contents: registrations::judge(&self.project, &judge),
             slugs: vec![judge.slug.to_owned()],
             lang: judge.lang,
         })
@@ -197,7 +185,7 @@ mod tests {
     #[test]
     fn emits_sdk_registrations_for_code_and_judge() {
         let model = compile(include_str!("../../../../../tests/fixtures/building.bt")).unwrap();
-        let built = assemble(&model.scorers, None, &Languages, &CodeTarget::new("demo-project")).unwrap();
+        let built = assemble(&model, &model.scorers, None, &Languages, &CodeTarget::new("demo-project")).unwrap();
         assert_eq!(built.files.len(), 3);
         let code = &built.files[1].contents;
         assert!(code.contains("project.scorers.create("));
@@ -214,6 +202,7 @@ mod tests {
     fn emits_typescript_sdk_registrations() {
         let model = compile(include_str!("../../../../../tests/fixtures/building.bt")).unwrap();
         let built = assemble(
+            &model,
             &model.scorers,
             Some(ScorerLang::Typescript),
             &Languages,
@@ -257,7 +246,7 @@ mod tests {
                 ],
             ),
         ] {
-            let assembly = assemble(&model.scorers, Some(lang), &Languages, &target).unwrap();
+            let assembly = assemble(&model, &model.scorers, Some(lang), &Languages, &target).unwrap();
             assert_eq!(assembly.files.len(), expected.len() * 2);
             for (slug, implementation, registration) in expected {
                 let callable = assembly.files.iter().find(|file| file.name == implementation).unwrap();
@@ -294,11 +283,11 @@ mod writing_tests {
     };
 
     fn assemble(
-        scorers: &[crate::dsl::Scorer],
+        model: &crate::dsl::Model,
         lang: Option<ScorerLang>,
         project: &str,
     ) -> Result<Assembly, code::AssemblyError<code::EmitError, Error>> {
-        code::assemble(scorers, lang, &Languages, &CodeTarget::new(project))
+        code::assemble(model, &model.scorers, lang, &Languages, &CodeTarget::new(project))
     }
 
     fn build(
@@ -329,7 +318,7 @@ mod writing_tests {
     #[test]
     fn writes_code_and_judge_scorers() {
         let model = compile(include_str!("../../../../../tests/fixtures/building.bt")).unwrap();
-        let assembly = assemble(&model.scorers, None, "test-project").unwrap();
+        let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir();
 
         let built = build(&assembly, &out, |_, _| unreachable!()).unwrap();
@@ -360,7 +349,7 @@ mod writing_tests {
     #[test]
     fn packs_scorers_sharing_a_file_stem() {
         let model = compile(include_str!("../../../../../../../examples/code_scorer.bt")).unwrap();
-        let assembly = assemble(&model.scorers, None, "test-project").unwrap();
+        let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir();
 
         let built = build(&assembly, &out, |_, _| unreachable!()).unwrap();
@@ -379,7 +368,7 @@ mod writing_tests {
     #[test]
     fn creates_the_output_directory() {
         let model = compile(include_str!("../../../../../../../examples/code_scorer.bt")).unwrap();
-        let assembly = assemble(&model.scorers, None, "test-project").unwrap();
+        let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir().join("nested");
 
         let built = build(&assembly, &out, |_, _| unreachable!()).unwrap();
@@ -395,7 +384,7 @@ mod writing_tests {
     #[test]
     fn reports_diff_before_replacing_and_skips_identical_files() {
         let model = compile("(\"s\":scorer) {score: 0.5};").unwrap();
-        let assembly = assemble(&model.scorers, None, "test-project").unwrap();
+        let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir();
         let path = out.join("src/scorers/s_scorer.py");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -531,6 +520,7 @@ dependencies = ["braintrust==0.40.0", "requests>=2"]
         let model = compile(&source).unwrap();
         let target = CodeTarget::new("test-project");
         let scorer_assembly = code::assemble(
+            &model,
             &model.scorers,
             Some(ScorerLang::Typescript),
             &code::languages::Languages,

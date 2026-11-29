@@ -1,7 +1,8 @@
-use crate::dsl::{self, Accessor, Child, Dataset, DatasetSource, Model, NodeId, RefId};
+use crate::dsl::{self, Dataset, DatasetSource, Model};
 use crate::mocking::data::Format as _;
 use crate::mocking::data::{self, EventBatch};
 use crate::providers::braintrust::config::Config as Braintrust;
+use crate::providers::braintrust::mocking as braintrust_mocking;
 use crate::providers::braintrust::mocking::data as braintrust_data;
 use crate::selection::filter::WriteFilter;
 use crate::{
@@ -176,33 +177,25 @@ fn prepare_for_project(
                     case.name
                 )));
             }
-            let ids = match &case.source {
-                DatasetSource::Inline(_) => Vec::new(),
-                DatasetSource::Trace(id) | DatasetSource::Span(id) => vec![*id],
-                DatasetSource::Group(ids) => ids.clone(),
+            let steps = match &case.source {
+                DatasetSource::Inline => Vec::new(),
+                DatasetSource::Trace(step) | DatasetSource::Span(step) => vec![*step],
+                DatasetSource::Group(steps) => steps.clone(),
             };
+            let graph = &model.walked.graph;
             let mut sources = Vec::new();
-            for (index, id) in ids.iter().enumerate() {
-                let reference = &model.refs[id.0 as usize];
-                let root_node = reference
-                    .module
-                    .ok_or_else(|| invalid("dataset source must have a module trace anchor"))?;
-                let trace = model
-                    .traces
-                    .iter()
-                    .find(|trace| trace.node == root_node)
-                    .ok_or_else(|| invalid("source trace not found"))?;
+            for (index, step) in steps.iter().enumerate() {
+                let (agent, _) = located(model, *step).ok_or_else(|| invalid("source trace not found"))?;
+                let trace = braintrust_mocking::emitted(graph, agent.entry).ok_or_else(|| invalid("source trace not found"))?;
                 let (source_key, source_seed) = if matches!(case.source, DatasetSource::Group(_)) {
                     (format!("{row_id}/group/{index}"), seed(&format!("{case_key}/group/{index}")))
                 } else {
                     (row_id.clone(), seed(&case_key))
                 };
-                let filter: WriteFilter = format!(
-                    "block.kind != \"trace\" || block.name == {}",
-                    serde_json::to_string(&trace.name)?
-                )
-                .parse()
-                .map_err(Error::from)?;
+                let filter: WriteFilter =
+                    format!("block.kind != \"trace\" || block.name == {}", serde_json::to_string(&trace)?)
+                        .parse()
+                        .map_err(Error::from)?;
                 let mut batch = data::generate_filtered(
                     model.clone(),
                     1,
@@ -222,7 +215,7 @@ fn prepare_for_project(
                     .cloned()
                     .ok_or_else(|| invalid("generated payload has no events"))?;
                 sources.push(Source {
-                    name: trace.name.clone(),
+                    name: trace,
                     batch,
                     events,
                     changed: false,
@@ -230,8 +223,8 @@ fn prepare_for_project(
                     repairs: Vec::new(),
                 });
             }
-            let span_path = if let DatasetSource::Span(id) = case.source {
-                Some(span_path(model, id)?)
+            let span_path = if let DatasetSource::Span(step) = case.source {
+                Some(span_path(model, step)?)
             } else {
                 None
             };
@@ -241,44 +234,40 @@ fn prepare_for_project(
                 data,
                 sources,
                 span_path,
-                default_expected: case.expected.is_none(),
+                default_expected: !(graph.nodes[case.node.0].fields.iter())
+                    .any(|field| graph.bindings[field.0].path == ["expected"]),
             })
         })
         .collect()
 }
-fn span_path(model: &Model, id: RefId) -> Result<Vec<(String, String)>, Error> {
-    let reference = &model.refs[id.0 as usize];
-    let Accessor::Block { node, .. } = reference.accessor else {
-        return Err(invalid("span source is not a block"));
-    };
-    let root = model
-        .traces
-        .iter()
-        .find(|trace| Some(trace.node) == reference.module)
-        .ok_or_else(|| invalid("span source trace not found"))?;
-    fn find(children: &[Child], node: NodeId, path: &mut Vec<(String, String)>) -> bool {
-        for child in children {
-            if let Child::Span(span) = child {
-                let kind = match span.kind {
-                    dsl::SpanKind::Task => "task",
-                    dsl::SpanKind::Llm => "llm",
-                    dsl::SpanKind::Tool => "tool",
-                    dsl::SpanKind::Function => "function",
-                };
-                path.push((kind.to_owned(), span.name.clone()));
-                if span.node == node || find(&span.children, node, path) {
-                    return true;
-                }
-                path.pop();
-            }
+// the agent whose plan arrives at a step, and the spans the step runs inside below the entry
+fn located(model: &Model, step: bts_lang::NodeId) -> Option<(&dsl::WalkedAgent, Vec<bts_lang::NodeId>)> {
+    let graph = &model.walked.graph;
+    (model.walked.agents.iter()).find_map(|agent| {
+        if agent.entry == step {
+            return Some((agent, Vec::new()));
         }
-        false
-    }
-    let mut path = Vec::new();
-    if !find(&root.children, node, &mut path) {
-        return Err(invalid("span source requires a static span path"));
-    }
-    Ok(path)
+        braintrust_mocking::fixed(graph, &agent.plan, step).map(|path| (agent, path))
+    })
+}
+
+// the kind and name of each span from below the entry down to a source span
+fn span_path(model: &Model, step: bts_lang::NodeId) -> Result<Vec<(String, String)>, Error> {
+    let graph = &model.walked.graph;
+    let (_, path) = located(model, step).ok_or_else(|| invalid("span source requires a static span path"))?;
+    (path.into_iter())
+        .map(|node| {
+            let kind = match braintrust_mocking::span_kind(graph, node) {
+                dsl::SpanKind::Task => "task",
+                dsl::SpanKind::Llm => "llm",
+                dsl::SpanKind::Tool => "tool",
+                dsl::SpanKind::Function => "function",
+            };
+            let name =
+                braintrust_mocking::emitted(graph, node).ok_or_else(|| invalid("span source requires a static span path"))?;
+            Ok((kind.to_owned(), name))
+        })
+        .collect()
 }
 fn reconcile(
     dataset: &Dataset,

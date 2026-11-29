@@ -3344,7 +3344,7 @@ pub mod kinds {
         Acyclic, ArrayElem, Connectivity, Construct, Direction, EdgeId, EdgeKind, ElementId, FieldType, Flow, JoinKind,
         KindDef, KindParts, Members, Network, NodeId, Number, SplitKind, ValidationStage, Value, VertexKind, traits,
     };
-    use crate::walking::{self, Enabled, Enabling, Rounds, Routing, Site, Weight};
+    use crate::walking::{self, Enabled, Enabling, Instancing, Routing, Site, Weight};
     use crate::{Check, Diags};
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::{Arc, LazyLock};
@@ -3737,8 +3737,8 @@ pub mod kinds {
             Routing::All
         }
 
-        fn rounds(&self, site: &Site<'_>) -> Option<Rounds> {
-            site.property("count").map(Rounds::Count)
+        fn instances(&self, site: &Site<'_>) -> Option<Instancing> {
+            site.property("count").map(Instancing::Cardinality)
         }
     }
 
@@ -3747,8 +3747,8 @@ pub mod kinds {
             Routing::All
         }
 
-        fn rounds(&self, site: &Site<'_>) -> Option<Rounds> {
-            site.property("items").map(Rounds::Items)
+        fn instances(&self, site: &Site<'_>) -> Option<Instancing> {
+            site.property("items").map(Instancing::Collection)
         }
     }
 

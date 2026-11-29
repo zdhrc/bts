@@ -52,7 +52,8 @@ pub(super) fn assemble(model: &Model, lang: ScorerLang, project: &str, seed: u64
             }
         }
     }
-    let scorers = code::assemble(&scorers, Some(lang), &Languages, &target).map_err(|error| Error::Agent(error.to_string()))?;
+    let scorers =
+        code::assemble(model, &scorers, Some(lang), &Languages, &target).map_err(|error| Error::Agent(error.to_string()))?;
     let exports = target.exports.into_inner();
     let mut files = Vec::new();
     for plan in &plans {
@@ -336,7 +337,7 @@ if (import.meta.main) {{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::{Number, Value};
+    use bts_lang::{Number, Value};
     use code::Item;
 
     #[test]
@@ -425,11 +426,14 @@ mod tests {
             exports: RefCell::default(),
         };
         let score = Value::Num(Number::Int(1));
+        let graph = bts_lang::Model::default();
         let items = [Item {
             name: "quality",
             slug: "quality",
             score: &score,
             steps: &[],
+            graph: &graph,
+            functions: &[],
         }];
         let source = target
             .code(

@@ -40,7 +40,7 @@
 //! ```
 use crate::model::traits::{Call, Connector, Control, Data, Element, Endpoint, Junction, Selection};
 use crate::model::{Directions, EdgeKind, FieldSchema, FieldType, Flow, JoinKind, KindParts, SplitKind, Value, VertexKind};
-use crate::walking::{Arrival, Carry, Enabled, Nesting, Rounds, Routing, Site, Traversal};
+use crate::walking::{Arrival, Carry, Enabled, Instancing, Nesting, Routing, Site, Traversal};
 use crate::{Check, Diags};
 use std::sync::Arc;
 
@@ -365,8 +365,8 @@ impl SplitBuilder {
     }
 
     /// Says how many times a split of this kind takes its branches, when that is more than once.
-    pub fn rounds(mut self, rounds: impl Fn(&Site<'_>) -> Option<Rounds> + Send + Sync + 'static) -> Self {
-        self.0.routes.rounds = Some(Arc::new(rounds));
+    pub fn instances(mut self, instances: impl Fn(&Site<'_>) -> Option<Instancing> + Send + Sync + 'static) -> Self {
+        self.0.routes.instances = Some(Arc::new(instances));
         self.0.junction = Some(Arc::new(self.0.routes.clone()));
         self
     }

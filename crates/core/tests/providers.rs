@@ -272,7 +272,7 @@ impl code::Target for PlainTarget {
 
 fn assemble<B: CodeProvider>(bundle: &B, config: &B::CodeConfig) -> code::Assembly {
     let model = compile(r#"("quality":scorer) {score: 0.5};"#).unwrap();
-    code::assemble(&model.scorers, None, &bundle.emitter(), &bundle.code(config)).unwrap()
+    code::assemble(&model, &model.scorers, None, &bundle.emitter(), &bundle.code(config)).unwrap()
 }
 
 #[test]
@@ -709,13 +709,13 @@ fn a_function_a_consumer_cannot_run_is_reported_where_it_is_called() {
     // a scorer build reports the call in the scorer it generates
     let emitter = braintrust::Bundle.emitter();
     let target = braintrust::Bundle.code(&"local-test".to_owned());
-    let Err(code::AssemblyError::Unsupported(diags)) = code::assemble(&model.scorers, None, &emitter, &target) else {
+    let Err(code::AssemblyError::Unsupported(diags)) = code::assemble(&model, &model.scorers, None, &emitter, &target) else {
         panic!("expected located diagnostics")
     };
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(located(TWO_AGENTS, &diags[0]), "tokens(context.output)");
     assert_eq!(diags[0].what, "function `tokens` is not supported by scorer generation");
-    assert!(code::assemble(&model.scorers[1..], None, &emitter, &target).is_ok());
+    assert!(code::assemble(&model, &model.scorers[1..], None, &emitter, &target).is_ok());
 }
 
 #[test]

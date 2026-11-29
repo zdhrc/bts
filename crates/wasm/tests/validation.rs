@@ -121,6 +121,7 @@ fn build_matches_shared_core_planning_for_both_languages() {
         let model = bts_core::providers::Provider::compile(&bts_core::providers::braintrust::Bundle, source).unwrap();
         let target = bts_core::providers::braintrust::mocking::code::CodeTarget::new("Browser Project");
         let assembly = bts_core::mocking::code::assemble(
+            &model,
             &model.scorers,
             core_language,
             &bts_core::mocking::code::languages::Languages,

@@ -596,6 +596,147 @@ impl Context<'_> {
     }
 }
 
+// the path a supplied context value is lowered under, which no author can write
+const CONTEXT_VALUE: &str = "@context";
+
+// the graph binding a scoped value is named for, with the role its name gives it
+fn scoped_binding<'a>(graph: &'a bts_lang::Model, name: &'a str) -> Option<(&'a str, usize, Option<&'a bts_lang::Binding>)> {
+    let (role, index) = name.rsplit_once('_')?;
+    let index: usize = index.parse().ok()?;
+    Some((role, index, graph.bindings.get(index)))
+}
+
+// A readable name for a scoped value, taken from the graph element it belongs to.
+fn label(walked: &crate::dsl::Walked, name: &str) -> Option<String> {
+    use bts_lang::ElementId;
+    let graph = &walked.graph;
+    let (role, index, binding) = scoped_binding(graph, name)?;
+    let node = |id: bts_lang::NodeId| {
+        let node = &graph.nodes[id.0];
+        node.name.clone().unwrap_or_else(|| node.kind.clone())
+    };
+    match role {
+        "binding" | "guard" | "edge_value" | "fork_input" => {
+            let binding = binding?;
+            match (role, binding.owner) {
+                // a supplied context value is known by its key
+                ("binding", _) if binding.path.first().is_some_and(|key| key == CONTEXT_VALUE) => {
+                    Some(binding.path[1..].join("_"))
+                }
+                // a value from beside the agent is known by what it belongs to
+                ("binding", ElementId::Node(owner)) if walked.supplied.walks(owner) => {
+                    Some(format!("{}_{}", beside_name(graph, owner), binding.path.join("_")))
+                }
+                // a value a step keeps for itself is known by its own name
+                ("binding", ElementId::Node(owner)) => {
+                    let own: Vec<_> = (binding.path.iter()).filter(|key| *key != "local").cloned().collect();
+                    Some(if own.is_empty() {
+                        format!("{}_local", node(owner))
+                    } else {
+                        own.join("_")
+                    })
+                }
+                ("guard", ElementId::Edge(edge)) => {
+                    let edge = &graph.edges[edge.0];
+                    Some(
+                        edge.name
+                            .clone()
+                            .unwrap_or_else(|| format!("runs_{}", node(edge.target.node_end()))),
+                    )
+                }
+                ("edge_value", ElementId::Edge(edge)) => {
+                    let edge = &graph.edges[edge.0];
+                    let into = (edge.props.iter()).find_map(|id| match graph.bindings[id.0].value {
+                        bts_lang::Value::FieldRef(field) if graph.bindings[id.0].path == ["into"] => {
+                            Some(graph.bindings[field.0].path.join("_"))
+                        }
+                        _ => None,
+                    });
+                    Some(match (into, &edge.name) {
+                        // what a loop-back sends is the value for the round after this one
+                        (Some(into), _) if edge.cycle => format!("next_{}_{into}", node(edge.target.node_end())),
+                        (Some(into), _) => format!("{}_{into}", node(edge.target.node_end())),
+                        (None, Some(name)) => format!("{name}_value"),
+                        (None, None) => format!("{}_value", node(edge.target.node_end())),
+                    })
+                }
+                ("fork_input", ElementId::Fork(fork)) => {
+                    let fork = &graph.forks[fork.0];
+                    let stem = fork.name.clone().unwrap_or_else(|| node(fork.source.node_end()));
+                    Some(format!("{stem}_{}", binding.path[0]))
+                }
+                _ => None,
+            }
+        }
+        "fork_pick" => {
+            let fork = graph.forks.get(index)?;
+            Some(format!(
+                "{}_route",
+                fork.name.clone().unwrap_or_else(|| node(fork.source.node_end()))
+            ))
+        }
+        "emissions" => Some(format!("{}_arrivals", node(graph.junctions.get(index)?.target.node_end()))),
+        "correlate" => Some(format!("{}_key", node(graph.junctions.get(index)?.target.node_end()))),
+        _ => None,
+    }
+}
+
+// The step a value belongs to, for a value a step keeps for itself. Two steps may keep values
+// under one name, and the step tells them apart.
+fn owner(walked: &crate::dsl::Walked, name: &str) -> Option<NodeId> {
+    let (role, _, binding) = scoped_binding(&walked.graph, name)?;
+    let binding = binding?;
+    match (role, binding.owner) {
+        ("binding", bts_lang::ElementId::Node(owner))
+            if !walked.supplied.walks(owner) && binding.path.first().is_none_or(|key| key != CONTEXT_VALUE) =>
+        {
+            Some(NodeId(owner.0 as u32))
+        }
+        _ => None,
+    }
+}
+
+// the named step an unnamed step beside the agent is reached from
+fn reached_from(graph: &bts_lang::Model, node: bts_lang::NodeId) -> Option<bts_lang::NodeId> {
+    let mut at = node;
+    let mut seen = HashSet::new();
+    loop {
+        if graph.nodes[at.0].name.is_some() {
+            return Some(at);
+        }
+        if !seen.insert(at) {
+            return None;
+        }
+        at = (graph.edges.iter())
+            .find(|edge| edge.target.node_end() == at && graph.derives(&edge.kind, "next"))?
+            .source
+            .node_end();
+    }
+}
+
+// A readable name for a step beside the agent. A step without a name is known by the named step
+// it is reached from, its kind, and its place among the steps of that kind reached from there.
+fn beside_name(graph: &bts_lang::Model, node: bts_lang::NodeId) -> String {
+    let own = &graph.nodes[node.0];
+    if let Some(name) = &own.name {
+        return name.clone();
+    }
+    let Some(start) = reached_from(graph, node) else {
+        return own.kind.clone();
+    };
+    let alike: Vec<usize> = (0..graph.nodes.len())
+        .filter(|index| {
+            let other = &graph.nodes[*index];
+            other.name.is_none() && other.kind == own.kind && reached_from(graph, bts_lang::NodeId(*index)) == Some(start)
+        })
+        .collect();
+    let stem = format!("{}_{}", graph.nodes[start.0].name.as_deref().unwrap_or_default(), own.kind);
+    match alike.iter().position(|index| *index == node.0) {
+        Some(place) if alike.len() > 1 => format!("{stem}_{}", place + 1),
+        _ => stem,
+    }
+}
+
 fn allocate(base: &str, role: &str, lang: ScorerLang, used: &mut HashSet<String>) -> String {
     let mut stem = crate::mocking::code::planning::identifier_stem(base).unwrap_or_else(|| "activity".into());
     if stem.starts_with(|c: char| c.is_ascii_digit()) {
@@ -664,32 +805,50 @@ fn random_name(lang: ScorerLang) -> &'static str {
     }
 }
 
-fn collect_names(children: &[Child], lang: ScorerLang, used: &mut HashSet<String>) -> Vec<(NodeId, Names)> {
+// the node of the language model a span or a scorer step was written as
+fn step(node: NodeId) -> bts_lang::NodeId {
+    bts_lang::NodeId(node.0 as usize)
+}
+
+// the name a step's span is emitted under
+fn span_name(graph: &bts_lang::Model, node: NodeId) -> String {
+    crate::providers::braintrust::mocking::emitted(graph, step(node)).expect("the provider named every step it walks")
+}
+
+fn collect_names(
+    graph: &bts_lang::Model,
+    children: &[Child],
+    lang: ScorerLang,
+    used: &mut HashSet<String>,
+) -> Vec<(NodeId, Names)> {
     // how many steps print under each name
-    fn count(children: &[Child], shared: &mut HashMap<String, usize>) {
+    fn count(graph: &bts_lang::Model, children: &[Child], shared: &mut HashMap<String, usize>) {
         for child in children {
             match child {
                 Child::Span(span) => {
-                    let stem = crate::mocking::code::planning::identifier_stem(&span.name).unwrap_or_default();
+                    let stem =
+                        crate::mocking::code::planning::identifier_stem(&span_name(graph, span.node)).unwrap_or_default();
                     *shared.entry(stem).or_default() += 1;
-                    count(&span.children, shared);
+                    count(graph, &span.children, shared);
                 }
-                Child::Repeat(repeat) => count(&repeat.children, shared),
-                Child::Choice(choice) => count(&choice.children, shared),
-                Child::Maybe(maybe) => count(&maybe.children, shared),
+                Child::Repeat(repeat) => count(graph, &repeat.children, shared),
+                Child::Choice(choice) => count(graph, &choice.children, shared),
+                Child::Maybe(maybe) => count(graph, &maybe.children, shared),
                 Child::Scorer(_) => {}
             }
         }
     }
     // steps that share a name are told apart by the identifiers they were declared under
-    fn readable<'a>(span: &'a crate::dsl::Span, shared: &HashMap<String, usize>) -> &'a str {
-        let stem = crate::mocking::code::planning::identifier_stem(&span.name).unwrap_or_default();
-        match &span.label {
-            Some(label) if shared.get(&stem).copied().unwrap_or(0) > 1 => label,
-            _ => &span.name,
+    fn readable(graph: &bts_lang::Model, span: &crate::dsl::Span, shared: &HashMap<String, usize>) -> String {
+        let name = span_name(graph, span.node);
+        let stem = crate::mocking::code::planning::identifier_stem(&name).unwrap_or_default();
+        match &graph.nodes[step(span.node).0].name {
+            Some(label) if shared.get(&stem).copied().unwrap_or(0) > 1 => label.clone(),
+            _ => name,
         }
     }
     fn visit(
+        graph: &bts_lang::Model,
         children: &[Child],
         shared: &HashMap<String, usize>,
         lang: ScorerLang,
@@ -699,7 +858,7 @@ fn collect_names(children: &[Child], lang: ScorerLang, used: &mut HashSet<String
         for child in children {
             match child {
                 Child::Span(span) => {
-                    let name = readable(span, shared);
+                    let name = &readable(graph, span, shared);
                     names.push((
                         span.node,
                         Names {
@@ -709,7 +868,7 @@ fn collect_names(children: &[Child], lang: ScorerLang, used: &mut HashSet<String
                             ..Names::default()
                         },
                     ));
-                    visit(&span.children, shared, lang, used, names);
+                    visit(graph, &span.children, shared, lang, used, names);
                 }
                 Child::Repeat(repeat) => {
                     let name = repeat.name.as_deref().unwrap_or("batch");
@@ -724,28 +883,29 @@ fn collect_names(children: &[Child], lang: ScorerLang, used: &mut HashSet<String
                             item: allocate(name, "result", lang, used),
                         },
                     ));
-                    visit(&repeat.children, shared, lang, used, names);
+                    visit(graph, &repeat.children, shared, lang, used, names);
                 }
                 Child::Choice(choice) => {
                     branch_names(choice.node, choice.name.as_deref().unwrap_or("choice"), lang, used, names);
-                    visit(&choice.children, shared, lang, used, names);
+                    visit(graph, &choice.children, shared, lang, used, names);
                 }
                 Child::Maybe(maybe) => {
                     // a path that may not run is named for the step it guards
                     let guarded = match maybe.children.as_slice() {
-                        [Child::Span(span)] => Some(format!("maybe_{}", readable(span, shared))),
+                        [Child::Span(span)] => Some(format!("maybe_{}", readable(graph, span, shared))),
                         _ => None,
                     };
                     let name = maybe.name.clone().or(guarded).unwrap_or_else(|| "optional".into());
                     branch_names(maybe.node, &name, lang, used, names);
-                    visit(&maybe.children, shared, lang, used, names);
+                    visit(graph, &maybe.children, shared, lang, used, names);
                 }
                 Child::Scorer(v) => {
+                    let name = span_name(graph, v.node);
                     names.push((
                         v.node,
                         Names {
-                            function: allocate(&v.name, "", lang, used),
-                            state: allocate(&v.name, "span", lang, used),
+                            function: allocate(&name, "", lang, used),
+                            state: allocate(&name, "span", lang, used),
                             ..Names::default()
                         },
                     ));
@@ -765,9 +925,9 @@ fn collect_names(children: &[Child], lang: ScorerLang, used: &mut HashSet<String
         ));
     }
     let mut shared = HashMap::new();
-    count(children, &mut shared);
+    count(graph, children, &mut shared);
     let mut names = Vec::new();
-    visit(children, &shared, lang, used, &mut names);
+    visit(graph, children, &shared, lang, used, &mut names);
     names
 }
 
@@ -1251,26 +1411,24 @@ mod execution {
         collect(&trace.children, trace.node, &mut parents, &mut bindings, &mut owners)?;
         let mut used: HashSet<String> = "context ExecutionContext input run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf".split_whitespace().map(str::to_owned).collect();
         let reserved = used.clone();
-        let names = collect_names(&trace.children, lang, &mut used);
+        let graph = &model.walked.graph;
+        let trace_name = span_name(graph, trace.node);
+        let names = collect_names(graph, &trace.children, lang, &mut used);
         // values that took a number only because another scope already used their name
         let mut numbered = Vec::new();
-        let plain = |binding: &Binding| {
-            allocate(
-                binding.label.as_deref().unwrap_or(&binding.name),
-                "",
-                lang,
-                &mut HashSet::new(),
-            )
-        };
+        // each scoped value is named for the graph element it belongs to
+        let walked = &*model.walked;
+        let readable = |binding: &Binding| label(walked, &binding.name).unwrap_or_else(|| binding.name.clone());
+        let plain = |binding: &Binding| allocate(&readable(binding), "", lang, &mut HashSet::new());
         // the step a value belongs to: the one that declares it, or the one its provider names
         let owned = |binding: &Binding| -> Option<String> {
             (owners.get(binding.name.as_str()))
                 .and_then(|owner| names.iter().find(|(node, _)| node == owner))
                 .map(|(_, names)| names.function.clone())
                 .or_else(|| {
-                    let owner = binding.owner?;
+                    let owner = owner(walked, &binding.name)?;
                     if owner == trace.node {
-                        return Some(allocate(&trace.name, "", lang, &mut HashSet::new()));
+                        return Some(allocate(&trace_name, "", lang, &mut HashSet::new()));
                     }
                     (names.iter().find(|(node, _)| *node == owner)).map(|(_, names)| names.function.clone())
                 })
@@ -1283,7 +1441,7 @@ mod execution {
         let local_names = bindings
             .iter()
             .map(|binding| {
-                let readable = binding.label.as_deref().unwrap_or(&binding.name);
+                let readable = readable(binding);
                 let plain = plain(binding);
                 // a step's value whose name is taken is told apart by its step, which says more than a number
                 let step = owned(binding).filter(|_| used.contains(&plain) || kept[&plain] > 1);
@@ -1308,9 +1466,9 @@ mod execution {
                     None if names.iter().any(|(_, names)| names.function == plain)
                         && trace.bindings.iter().any(|own| own.name == binding.name) =>
                     {
-                        allocate(&format!("{}_{readable}", trace.name), "", lang, &mut used)
+                        allocate(&format!("{trace_name}_{readable}"), "", lang, &mut used)
                     }
-                    None => allocate(readable, "", lang, &mut used),
+                    None => allocate(&readable, "", lang, &mut used),
                 };
                 if plain != name && !reserved.contains(&plain) {
                     numbered.push((name.clone(), plain));
@@ -1444,7 +1602,7 @@ mod execution {
         };
         parameters.extend(seed.clone());
         let mut function = code::Function::new("_execute", parameters);
-        function.declare("root", scope_expr(&trace.name, "task", Expr::Null))?;
+        function.declare("root", scope_expr(&trace_name, "task", Expr::Null))?;
         function.body.append(&mut body);
         let mut parameters = function.parameters[..2].to_vec();
         parameters.extend(seed);
@@ -1904,10 +2062,17 @@ mod execution {
         child_ctx.site = node;
         child_ctx.frames.push((node, frame.clone()));
         let empty = Vec::new();
+        let graph = &ctx.model.walked.graph;
+        // a span and a scorer are called what their step is called
+        let stepped = match child {
+            Child::Span(v) => Some(span_name(graph, v.node)),
+            Child::Scorer(v) => Some(span_name(graph, v.node)),
+            _ => None,
+        };
         let (name, kind, bindings, children, fields) = match child {
             Child::Span(v) => (
-                v.name.as_str(),
-                match v.kind {
+                stepped.as_deref().unwrap_or_default(),
+                match crate::providers::braintrust::mocking::span_kind(graph, step(v.node)) {
                     SpanKind::Task => "task",
                     SpanKind::Tool => "tool",
                     SpanKind::Llm => "llm",
@@ -1932,7 +2097,7 @@ mod execution {
                 None,
             ),
             Child::Maybe(v) => (v.name.as_deref().unwrap_or("maybe"), "maybe", &v.bindings, &v.children, None),
-            Child::Scorer(v) => (v.name.as_str(), "scorer", &v.bindings, &empty, None),
+            Child::Scorer(v) => (stepped.as_deref().unwrap_or_default(), "scorer", &v.bindings, &empty, None),
         };
         let mut parameters = vec![];
         if matches!(child, Child::Repeat(_)) {
@@ -1972,7 +2137,7 @@ mod execution {
                     vec![
                         frame.clone().into(),
                         parent.into(),
-                        Expr::string(&v.name),
+                        Expr::string(name),
                         expression(&v.score, &child_ctx, lang)?,
                         v.reason
                             .as_ref()
@@ -8185,11 +8350,11 @@ mod expressions {
 }
 
 pub(crate) mod scoring {
-    use crate::dsl::{Number, ScorerArg, ScorerLang, ScorerStep, Value};
+    use crate::dsl::{ScorerArg, ScorerLang, ScorerStep};
+    use bts_lang::{ArrayElem, BinOp, Func, Number, Part, Range, UnaryOp, Value};
     use std::fmt;
 
     use super::code::{Expr, Statement, Variable};
-    use crate::dsl::{ArrayElem, BinOp, CtxRef, Func, Part, Range};
     use std::collections::BTreeSet;
     pub(in crate::mocking::code) fn function(
         item: &Item<'_>,
@@ -8226,7 +8391,7 @@ pub(crate) mod scoring {
             ("metadata".into(), Expr::Object(vec![])),
         ])
     }
-    pub(in crate::mocking::code) struct Compiler {
+    pub(in crate::mocking::code) struct Compiler<'m> {
         pub lang: ScorerLang,
         pub imports: BTreeSet<&'static str>,
         pub helpers: BTreeSet<Helper>,
@@ -8234,8 +8399,14 @@ pub(crate) mod scoring {
         // calls to provider functions, none of which scorer code can run
         pub unsupported: bts_lang::Diags,
         loops: Vec<(String, String)>,
+        // the model the scorer being compiled was written in, where its reads of its own fields lead
+        graph: Option<&'m bts_lang::Model>,
+        // what runs each function the model calls
+        functions: &'m [crate::mocking::Function],
+        // the fields being read, outermost first
+        reading: Vec<bts_lang::BindingId>,
     }
-    impl Compiler {
+    impl<'m> Compiler<'m> {
         pub fn new(lang: ScorerLang) -> Self {
             Self {
                 lang,
@@ -8244,7 +8415,16 @@ pub(crate) mod scoring {
                 next_loop: 0,
                 unsupported: vec![],
                 loops: vec![],
+                graph: None,
+                functions: &[],
+                reading: vec![],
             }
+        }
+        // starts on one scorer, whose expressions are read where it was written
+        pub fn scorer(&mut self, item: &Item<'m>) {
+            self.next_loop = 0;
+            self.graph = Some(item.graph);
+            self.functions = item.functions;
         }
         fn need(&mut self, helper: Helper) {
             match helper {
@@ -8322,13 +8502,60 @@ pub(crate) mod scoring {
                 self.lang,
             ))
         }
+        fn known(&self, value: &Value) -> Known {
+            known(self.graph, value, self.hops())
+        }
+        // no chain of reads is longer than the fields there are
+        fn hops(&self) -> usize {
+            self.graph.map_or(0, |graph| graph.bindings.len())
+        }
+        // a read of a field is what the field holds, written where it is read
+        fn read(
+            &mut self,
+            id: bts_lang::BindingId,
+            lower: fn(&mut Self, &Value) -> Result<Expr, Error>,
+        ) -> Result<Expr, Error> {
+            let graph = self.graph.ok_or(Error::Unsupported {
+                what: "a read of a field",
+            })?;
+            if self.reading.contains(&id) {
+                return Err(Error::Unsupported {
+                    what: "a field that reads itself",
+                });
+            }
+            self.reading.push(id);
+            let read = lower(self, &graph.bindings[id.0].value);
+            self.reading.pop();
+            read
+        }
         pub fn lower(&mut self, value: &Value) -> Result<Expr, Error> {
             Ok(match value {
                 Value::Str(text) => Expr::string(text),
                 Value::Num(number) => Expr::Number(num(number)),
                 Value::Bool(value) => Expr::Bool(*value),
                 Value::Null => Expr::Null,
-                Value::ArgRef(arg) => Expr::from(arg_name(*arg)),
+                Value::BindingRef(id, _) => self.read(*id, Self::lower)?,
+                Value::Context { path, .. } => {
+                    let Some(first) = path.first() else {
+                        return Err(Error::Unsupported {
+                            what: "a context read with no key",
+                        });
+                    };
+                    if let Some(key) = loop_key(&path[..1]) {
+                        let pair = self.loops.last().ok_or(Error::Unsupported {
+                            what: "repeat context outside repeat",
+                        })?;
+                        return Ok(Expr::from(if key == 0 { pair.0.clone() } else { pair.1.clone() }));
+                    }
+                    if first == "trace_index" {
+                        return Err(Error::Unsupported { what: "trace.index" });
+                    }
+                    // the caller's arguments, and further keys read inside one
+                    let argument = argument(first).ok_or(Error::Unsupported {
+                        what: "a context key a scorer is not given",
+                    })?;
+                    (path.iter().skip(1)).fold(Expr::from(arg_name(argument)), |value, key| value.index(Expr::string(key)))
+                }
                 Value::Template(template) => Expr::Template(
                     template
                         .parts
@@ -8336,9 +8563,7 @@ pub(crate) mod scoring {
                         .map(|part| match part {
                             Part::Lit(text) => Ok(Expr::string(text)),
                             Part::Dynamic(value) => self.lower(value),
-                            _ => Err(Error::Unsupported {
-                                what: "a context reference",
-                            }),
+                            Part::BindingRef(id) => self.read(*id, Self::lower),
                         })
                         .collect::<Result<_, _>>()?,
                 ),
@@ -8359,37 +8584,40 @@ pub(crate) mod scoring {
                         .map(|field| Ok((field.key.clone(), self.lower(&field.value)?)))
                         .collect::<Result<_, Error>>()?,
                 ),
-                Value::CtxRef(ctx) => {
-                    let pair = self.loops.last().ok_or(Error::Unsupported {
-                        what: "repeat context outside repeat",
-                    })?;
-                    Expr::from(match ctx {
-                        CtxRef::RepeatIndex => pair.0.clone(),
-                        CtxRef::RepeatCount => pair.1.clone(),
-                        _ => return Err(Error::Unsupported { what: "trace.index" }),
-                    })
-                }
-                // the call is reported with its location and the rest of the scorer is still checked
                 Value::Func {
-                    func: Func::Provider { function, .. },
+                    func: Func::Call { function, args, .. },
                     range,
-                } if !function.runs(crate::mocking::Consumer::Scorer) => {
-                    let diag = super::unsupported_call(function, crate::mocking::Consumer::Scorer, *range);
-                    self.unsupported.push(diag);
-                    Expr::Null
+                } => {
+                    let found = (self.functions.iter())
+                        .find(|known| known.name == function)
+                        .ok_or(Error::Unsupported {
+                            what: "a function with no implementation",
+                        })?;
+                    if found.runs(crate::mocking::Consumer::Scorer) {
+                        self.call(found, args)?
+                    } else {
+                        // the call is reported with its location and the rest of the scorer is still checked
+                        let diag = super::unsupported_call(found, crate::mocking::Consumer::Scorer, *range);
+                        self.unsupported.push(diag);
+                        Expr::Null
+                    }
                 }
                 Value::Func { func, .. } => self.func(func)?,
                 Value::Unary { op, operand, .. } => Expr::Unary {
                     op: *op,
                     value: Box::new(self.lower(operand)?),
                 },
+                // whether something written out is null is plain before anything runs
+                Value::Binary { .. } if matches!(self.known(value), Known::Bool(_)) => {
+                    Expr::Bool(self.known(value) == Known::Bool(true))
+                }
                 // two integers divide to an integer, dropping the remainder toward zero
                 Value::Binary {
                     op: BinOp::Div,
                     lhs,
                     rhs,
                     ..
-                } if integer(lhs) && integer(rhs) => {
+                } if self.integer(lhs) && self.integer(rhs) => {
                     let quotient = self.lower(lhs)?.binary(BinOp::Div, self.lower(rhs)?);
                     if self.lang == ScorerLang::Python {
                         Expr::call("int", vec![quotient])
@@ -8404,19 +8632,24 @@ pub(crate) mod scoring {
                     rhs,
                     ..
                 } if self.lang == ScorerLang::Python
-                    && integer(lhs)
-                    && integer(rhs)
-                    && !(non_negative(lhs) && non_negative(rhs)) =>
+                    && self.integer(lhs)
+                    && self.integer(rhs)
+                    && !(self.non_negative(lhs) && self.non_negative(rhs)) =>
                 {
                     self.imports.insert("math");
                     let remainder = Expr::call(Expr::from("math").member("fmod"), vec![self.lower(lhs)?, self.lower(rhs)?]);
                     Expr::call("int", vec![remainder])
                 }
                 Value::Binary { op, lhs, rhs, .. } => self.lower(lhs)?.binary(*op, self.lower(rhs)?),
-                Value::Cond { cond, then, otherwise } => Expr::Conditional {
-                    condition: Box::new(self.lower(cond)?),
-                    yes: Box::new(self.lower(then)?),
-                    no: Box::new(self.lower(otherwise)?),
+                // a condition that is already decided leaves only the branch it takes
+                Value::Cond { cond, then, otherwise } => match self.known(cond) {
+                    Known::Bool(true) => self.lower(then)?,
+                    Known::Bool(false) => self.lower(otherwise)?,
+                    _ => Expr::Conditional {
+                        condition: Box::new(self.lower(cond)?),
+                        yes: Box::new(self.lower(then)?),
+                        no: Box::new(self.lower(otherwise)?),
+                    },
                 },
                 Value::Index { target, index, .. } => self.lower(target)?.index(self.lower(index)?),
                 Value::Slice { target, start, end, .. } => Expr::Slice {
@@ -8424,18 +8657,23 @@ pub(crate) mod scoring {
                     start: start.as_deref().map(|v| self.lower(v).map(Box::new)).transpose()?,
                     end: end.as_deref().map(|v| self.lower(v).map(Box::new)).transpose()?,
                 },
-                Value::VarRef(_) => {
+                Value::Input { .. } => {
                     return Err(Error::Unsupported {
-                        what: "a variable binding",
+                        what: "a value fed along an edge",
                     });
                 }
-                Value::BlockRef { .. } => {
+                Value::GraphRef { .. } | Value::FieldRef(_) => {
                     return Err(Error::Unsupported {
-                        what: "a block reference",
+                        what: "a reference to a graph element",
                     });
                 }
-                Value::Attachment { .. } => return Err(Error::Unsupported { what: "`attachment`" }),
             })
+        }
+        fn integer(&self, value: &Value) -> bool {
+            integer(self.graph, value, self.hops())
+        }
+        fn non_negative(&self, value: &Value) -> bool {
+            non_negative(self.graph, value, self.hops())
         }
         // keep authored numeric types until render or sample has checked them
         fn language_value(&mut self, value: &Value) -> Result<Expr, Error> {
@@ -8459,10 +8697,15 @@ pub(crate) mod scoring {
                         })
                         .collect::<Result<_, _>>()?,
                 ),
-                Value::Cond { cond, then, otherwise } => Expr::Conditional {
-                    condition: Box::new(self.lower(cond)?),
-                    yes: Box::new(self.language_value(then)?),
-                    no: Box::new(self.language_value(otherwise)?),
+                Value::BindingRef(id, _) => self.read(*id, Self::language_value)?,
+                Value::Cond { cond, then, otherwise } => match self.known(cond) {
+                    Known::Bool(true) => self.language_value(then)?,
+                    Known::Bool(false) => self.language_value(otherwise)?,
+                    _ => Expr::Conditional {
+                        condition: Box::new(self.lower(cond)?),
+                        yes: Box::new(self.language_value(then)?),
+                        no: Box::new(self.language_value(otherwise)?),
+                    },
                 },
                 Value::Index { target, index, .. } => self.language_value(target)?.index(self.lower(index)?),
                 Value::Slice { target, start, end, .. } => Expr::Slice {
@@ -8471,7 +8714,7 @@ pub(crate) mod scoring {
                     end: end.as_deref().map(|value| self.lower(value).map(Box::new)).transpose()?,
                 },
                 Value::Unary {
-                    op: crate::dsl::UnaryOp::Neg,
+                    op: UnaryOp::Neg,
                     operand,
                     ..
                 } => Expr::call(
@@ -8640,15 +8883,10 @@ pub(crate) mod scoring {
                 }
             };
             Ok(match func {
-                Func::Check { .. }
-                | Func::Arrivals { .. }
-                | Func::Fold { .. }
-                | Func::FoldAccumulator
-                | Func::FoldArrival
-                | Func::Emissions(_)
-                | Func::ForkPick(_) => {
+                // the caller looks the function up and goes through `call`
+                Func::Call { .. } => {
                     return Err(Error::Unsupported {
-                        what: "runtime schema checks",
+                        what: "a provider function",
                     });
                 }
                 Func::Choice(options) => {
@@ -8928,33 +9166,34 @@ pub(crate) mod scoring {
                         Expr::call(if hex { "randomHex" } else { "randomAlphanum" }, vec![Expr::number(length)])
                     }
                 }
-                // the capability check reports a call a scorer cannot make first, with its location
-                Func::Provider { function, args } => {
-                    let lang = if python { ScorerLang::Python } else { ScorerLang::Typescript };
-                    let (Some(helper), Some(name)) = (function.helper(lang), function.scorer(lang)) else {
-                        return Err(Error::Unsupported {
-                            what: "a provider function",
-                        });
-                    };
-                    // a scorer file has no runtime module, so the text that defines the call comes along
-                    if let Some(runtime) = helper.runtime {
-                        self.helpers.insert(Helper::Runtime(runtime));
-                    }
-                    let mut args = args.iter().map(|arg| self.lower(arg)).collect::<Result<Vec<_>, _>>()?;
-                    if let Some(operation) = helper.operation {
-                        args = vec![Expr::string(operation), Expr::Array(args)];
-                    }
-                    if helper.random {
-                        args.push(if python {
-                            self.imports.insert("random");
-                            Expr::from("random").member("random")
-                        } else {
-                            Expr::from("Math").member("random")
-                        });
-                    }
-                    Expr::call(name, args)
-                }
             })
+        }
+        // a call to a function a provider supplies, by the name scorer code calls it
+        fn call(&mut self, function: &crate::mocking::Function, args: &[Value]) -> Result<Expr, Error> {
+            let python = self.lang == ScorerLang::Python;
+            // the capability check reports a call a scorer cannot make first, with its location
+            let (Some(helper), Some(name)) = (function.helper(self.lang), function.scorer(self.lang)) else {
+                return Err(Error::Unsupported {
+                    what: "a provider function",
+                });
+            };
+            // a scorer file has no runtime module, so the text that defines the call comes along
+            if let Some(runtime) = helper.runtime {
+                self.helpers.insert(Helper::Runtime(runtime));
+            }
+            let mut args = args.iter().map(|arg| self.lower(arg)).collect::<Result<Vec<_>, _>>()?;
+            if let Some(operation) = helper.operation {
+                args = vec![Expr::string(operation), Expr::Array(args)];
+            }
+            if helper.random {
+                args.push(if python {
+                    self.imports.insert("random");
+                    Expr::from("random").member("random")
+                } else {
+                    Expr::from("Math").member("random")
+                });
+            }
+            Ok(Expr::call(name, args))
         }
     }
 
@@ -8981,20 +9220,15 @@ pub(crate) mod scoring {
         Round,
     }
 
-    // one code scorer's render inputs; several items pack into one module
-    pub(crate) struct Item<'m> {
-        pub(crate) name: &'m str,
-        pub(crate) slug: &'m str,
-        pub(crate) score: &'m Value,
-        pub(crate) steps: &'m [ScorerStep],
-    }
+    pub(crate) use crate::mocking::code::contracts::Item;
 
-    // Every provider function call the scorers would emit, which scorer code cannot run.
-    pub(crate) fn unsupported(name: &str, steps: &[ScorerStep], score: &Value) -> bts_lang::Diags {
+    // Every provider function call the scorer would emit, which scorer code cannot run.
+    pub(crate) fn unsupported(item: &Item<'_>) -> bts_lang::Diags {
         let mut compiler = Compiler::new(ScorerLang::Python);
+        compiler.scorer(item);
         // a failure for another reason is reported when the module is emitted
-        let _ = compiler.steps(steps, name);
-        let _ = compiler.lower(score);
+        let _ = compiler.steps(item.steps, item.name);
+        let _ = compiler.lower(item.score);
         compiler.unsupported
     }
 
@@ -9022,21 +9256,88 @@ pub(crate) mod scoring {
         escaped
     }
 
-    // {:?} keeps a trailing .0 on whole floats, valid in both languages
+    // what a comparison with null comes to before anything runs
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Known {
+        Null,
+        Bool(bool),
+        // something written out that is not null
+        Written,
+        Unknown,
+    }
+
+    // A read of a field is followed, and a condition that is already decided leaves the branch it takes.
+    // The hops bound how many reads are followed, so fields that read each other come to an end.
+    fn known(graph: Option<&bts_lang::Model>, value: &Value, hops: usize) -> Known {
+        match value {
+            Value::Null => Known::Null,
+            Value::Bool(value) => Known::Bool(*value),
+            Value::Str(_) | Value::Num(_) | Value::Array(_) | Value::Object(_) => Known::Written,
+            Value::BindingRef(id, _) => match (graph, hops.checked_sub(1)) {
+                (Some(graph), Some(hops)) => known(Some(graph), &graph.bindings[id.0].value, hops),
+                _ => Known::Unknown,
+            },
+            Value::Cond { cond, then, otherwise } => match known(graph, cond, hops) {
+                Known::Bool(true) => known(graph, then, hops),
+                Known::Bool(false) => known(graph, otherwise, hops),
+                _ => Known::Unknown,
+            },
+            Value::Binary {
+                op: op @ (BinOp::Eq | BinOp::Ne),
+                lhs,
+                rhs,
+                ..
+            } => {
+                let (left, right) = (known(graph, lhs, hops), known(graph, rhs, hops));
+                if left == Known::Unknown || right == Known::Unknown || (left != Known::Null && right != Known::Null) {
+                    return Known::Unknown;
+                }
+                Known::Bool((left == right) == (*op == BinOp::Eq))
+            }
+            _ => Known::Unknown,
+        }
+    }
+
+    // What a condition comes to before anything runs, when that is already plain.
+    pub(crate) fn decided(graph: &bts_lang::Model, condition: &Value) -> Option<bool> {
+        match known(Some(graph), condition, graph.bindings.len()) {
+            Known::Bool(decided) => Some(decided),
+            _ => None,
+        }
+    }
+
+    // the loop value a context key of a scorer names: 0 for the index, 1 for the count
+    fn loop_key(path: &[String]) -> Option<usize> {
+        match path {
+            [key] if key == "index" => Some(0),
+            [key] if key == "count" || key == "item" => Some(1),
+            _ => None,
+        }
+    }
+
     // whether a value is an integer wherever it is computed, as far as the shape alone says
-    fn integer(value: &Value) -> bool {
+    fn integer(graph: Option<&bts_lang::Model>, value: &Value, hops: usize) -> bool {
+        let whole = |value: &Value| integer(graph, value, hops);
         match value {
             Value::Num(Number::Int(_)) => true,
-            Value::CtxRef(CtxRef::RepeatIndex | CtxRef::RepeatCount) => true,
+            Value::Context { path, .. } => loop_key(path).is_some(),
+            Value::BindingRef(id, _) => match (graph, hops.checked_sub(1)) {
+                (Some(graph), Some(hops)) => integer(Some(graph), &graph.bindings[id.0].value, hops),
+                _ => false,
+            },
             Value::Unary {
-                op: crate::dsl::UnaryOp::Neg,
+                op: UnaryOp::Neg,
                 operand,
                 ..
-            } => integer(operand),
+            } => whole(operand),
             Value::Binary { op, lhs, rhs, .. } => {
-                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) && integer(lhs) && integer(rhs)
+                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) && whole(lhs) && whole(rhs)
             }
-            Value::Cond { then, otherwise, .. } => integer(then) && integer(otherwise),
+            Value::Cond { cond, then, otherwise } => match known(graph, cond, hops) {
+                Known::Bool(true) => whole(then),
+                Known::Bool(false) => whole(otherwise),
+                _ => whole(then) && whole(otherwise),
+            },
             Value::Func { func, .. } => match func {
                 Func::Len { .. }
                 | Func::Poisson { .. }
@@ -9044,31 +9345,40 @@ pub(crate) mod scoring {
                 | Func::Floor { .. }
                 | Func::Ceil { .. }
                 | Func::Range(Range::Int { .. }) => true,
-                Func::Abs { value } => integer(value),
-                Func::Clamp { value, min, max } => integer(value) && integer(min) && integer(max),
-                Func::Min(values) | Func::Max(values) | Func::Choice(values) => values.iter().all(integer),
+                Func::Abs { value } => whole(value),
+                Func::Clamp { value, min, max } => whole(value) && whole(min) && whole(max),
+                Func::Min(values) | Func::Max(values) | Func::Choice(values) => values.iter().all(whole),
                 _ => false,
             },
             _ => false,
         }
     }
     // whether an integer is sure not to be negative
-    fn non_negative(value: &Value) -> bool {
+    fn non_negative(graph: Option<&bts_lang::Model>, value: &Value, hops: usize) -> bool {
+        let positive = |value: &Value| non_negative(graph, value, hops);
         match value {
             Value::Num(Number::Int(value)) => *value >= 0,
-            Value::CtxRef(CtxRef::RepeatIndex | CtxRef::RepeatCount) => true,
-            Value::Binary { op, lhs, rhs, .. } => match op {
-                BinOp::Add | BinOp::Mul | BinOp::Div => non_negative(lhs) && non_negative(rhs),
-                BinOp::Rem => non_negative(lhs),
+            Value::Context { path, .. } => loop_key(path).is_some(),
+            Value::BindingRef(id, _) => match (graph, hops.checked_sub(1)) {
+                (Some(graph), Some(hops)) => non_negative(Some(graph), &graph.bindings[id.0].value, hops),
                 _ => false,
             },
-            Value::Cond { then, otherwise, .. } => non_negative(then) && non_negative(otherwise),
+            Value::Binary { op, lhs, rhs, .. } => match op {
+                BinOp::Add | BinOp::Mul | BinOp::Div => positive(lhs) && positive(rhs),
+                BinOp::Rem => positive(lhs),
+                _ => false,
+            },
+            Value::Cond { cond, then, otherwise } => match known(graph, cond, hops) {
+                Known::Bool(true) => positive(then),
+                Known::Bool(false) => positive(otherwise),
+                _ => positive(then) && positive(otherwise),
+            },
             Value::Func { func, .. } => match func {
                 Func::Len { .. } | Func::Poisson { .. } | Func::Abs { .. } => true,
                 Func::Range(Range::Int { min, .. }) => *min >= 0,
-                Func::Clamp { min, .. } => non_negative(min),
-                Func::Min(values) | Func::Choice(values) => values.iter().all(non_negative),
-                Func::Max(values) => values.iter().any(non_negative),
+                Func::Clamp { min, .. } => positive(min),
+                Func::Min(values) | Func::Choice(values) => values.iter().all(positive),
+                Func::Max(values) => values.iter().any(positive),
                 _ => false,
             },
             _ => false,
@@ -9080,6 +9390,17 @@ pub(crate) mod scoring {
             Number::Int(value) => value.to_string(),
             Number::Float(value) => format!("{value:?}"),
         }
+    }
+
+    // the argument a context key of a scorer names
+    pub(crate) fn argument(key: &str) -> Option<ScorerArg> {
+        Some(match key {
+            "input" => ScorerArg::Input,
+            "output" => ScorerArg::Output,
+            "expected" => ScorerArg::Expected,
+            "metadata" => ScorerArg::Metadata,
+            _ => return None,
+        })
     }
 
     pub(in crate::mocking::code) fn arg_name(arg: ScorerArg) -> &'static str {

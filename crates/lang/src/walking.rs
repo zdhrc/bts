@@ -3,15 +3,16 @@
 //! A model is a graph, and a graph says what may follow what without saying what
 //! happens in which order. [`unfold`] starts at a root a provider names, follows the
 //! edges of the control flow graph, and lays the model out as a [`Plan`]: a tree of
-//! five sorts of [`Part`]. Every kind unfolds into those five, and unfold never asks
+//! six sorts of [`Part`]. Every kind unfolds into those six, and unfold never asks
 //! what kind an element is. It asks the kind, through the [traits](crate::traits).
 //!
 //! ```text
 //! step        one element, to be arrived at
 //! scope       the inside of something, holding a sub-plan
-//! choice      a described routing: all, where, or one of
-//! repeat      a sub-plan done several times, or a loop back with its limit
-//! gate        a join: waits on named places in the plan, by its enabled rule
+//! split       a described routing among branches: all, where, or one of
+//! loop        a natural loop: a header, and a body its back edges return from
+//! instances   a sub-plan started several times for one arrival
+//! join        waits on named places in the plan, by its enabled rule
 //! ```
 //!
 //! A plan is finite. A loop is marked and never unrolled.
@@ -136,12 +137,12 @@ pub enum Traversal {
     },
     /// Control returns to an endpoint that led here, which starts another round of a loop.
     Back {
-        /// The endpoint returned to, the head of the loop.
+        /// The endpoint returned to, the header of the loop.
         to: ElementId,
         /// The condition the traversal needs, when it has one.
         when: Option<BindingId>,
         /// The most times the edge may be traversed, when it says.
-        limit: Option<BindingId>,
+        bound: Option<BindingId>,
     },
 }
 
@@ -179,25 +180,23 @@ pub struct Weight {
     pub when: Vec<BindingId>,
 }
 
-/// How many times a sub-plan is done.
+/// How many instances a split starts for one arrival: the multiple instances pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Rounds {
-    /// A number of times, read where the rounds start.
-    Count(BindingId),
-    /// Once for each item of an array, read where the rounds start.
-    Items(BindingId),
-    /// Once, and again each time one of these edges loops back.
-    Loop(Vec<Back>),
+pub enum Instancing {
+    /// A number of instances, read where they start.
+    Cardinality(BindingId),
+    /// One instance for each item of a collection, read where they start.
+    Collection(BindingId),
 }
 
-/// An edge that loops back to the head of a loop.
+/// A back edge: one that returns to the header of a loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Back {
     /// The edge.
     pub edge: EdgeId,
     /// The most times it may be traversed, when it says.
-    pub limit: Option<BindingId>,
+    pub bound: Option<BindingId>,
 }
 
 /// When a join goes on, and what it groups and observes.
@@ -300,7 +299,7 @@ pub(crate) fn traverse(site: &Site<'_>) -> Traversal {
         Traversal::Back {
             to: edge.target,
             when,
-            limit: site.property("max_traversals"),
+            bound: site.property("max_traversals"),
         }
     } else {
         Traversal::Forward { to: edge.target, when }
@@ -348,8 +347,8 @@ pub(crate) fn enabled(site: &Site<'_>) -> Enabled {
 
 /// The position of a part in a plan: the child indexes that lead to it from the root.
 ///
-/// A child of a scope, a repeat or a gate is one of its parts. A child of a step is a
-/// part of its inside. A child of a choice is a branch, and a child of a branch is one
+/// A child of a scope, a loop, instances or a join is one of its parts. A child of a step is a
+/// part of its inside. A child of a split is a branch, and a child of a branch is one
 /// of its parts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Address(Vec<usize>);
@@ -406,11 +405,13 @@ pub enum Part {
     /// The inside of something, holding a sub-plan.
     Scope(Scope),
     /// A described routing among branches.
-    Choice(Choice),
-    /// A sub-plan done several times.
-    Repeat(Repeat),
+    Split(Split),
+    /// A natural loop: a header, and a body the back edges return from.
+    Loop(Loop),
+    /// A sub-plan started several times for one arrival.
+    Instances(Instances),
     /// A join, with what it leads to.
-    Gate(Gate),
+    Join(Join),
 }
 
 impl Part {
@@ -419,9 +420,10 @@ impl Part {
         match self {
             Self::Step(step) => &step.address,
             Self::Scope(scope) => &scope.address,
-            Self::Choice(choice) => &choice.address,
-            Self::Repeat(repeat) => &repeat.address,
-            Self::Gate(gate) => &gate.address,
+            Self::Split(split) => &split.address,
+            Self::Loop(part) => &part.address,
+            Self::Instances(part) => &part.address,
+            Self::Join(join) => &join.address,
         }
     }
 }
@@ -454,10 +456,10 @@ pub struct Step {
 
 /// A routing among branches, as the split describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Choice {
-    /// Where the choice is.
+pub struct Split {
+    /// Where the split is.
     pub address: Address,
-    /// The split, or the step when the choice is over an edge the step states by itself.
+    /// The split, or the step when the split is over an edge the step states by itself.
     pub by: ElementId,
     /// Which branches are taken.
     pub routing: Routing,
@@ -465,10 +467,10 @@ pub struct Choice {
     pub branches: Vec<Branch>,
 }
 
-/// One branch of a choice.
+/// One branch of a split.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branch {
-    /// Where the branch is: the address of its choice and its position.
+    /// Where the branch is: the address of its split and its position.
     pub address: Address,
     /// The edges of the branch.
     pub edges: Vec<EdgeId>,
@@ -476,26 +478,39 @@ pub struct Branch {
     pub parts: Vec<Part>,
 }
 
-/// A sub-plan done several times.
+/// A natural loop: its header, and the body its back edges return from.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Repeat {
-    /// Where the repeat is.
+pub struct Loop {
+    /// Where the loop is.
     pub address: Address,
-    /// The split that takes its branches several times, or the head of a loop.
+    /// The header: the element every back edge returns to.
+    pub header: ElementId,
+    /// The back edges. The body runs once, and again each time one is traversed.
+    pub back: Vec<Back>,
+    /// The body, which one iteration does.
+    pub parts: Vec<Part>,
+}
+
+/// A sub-plan started several times for one arrival: the multiple instances pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instances {
+    /// Where the instances are.
+    pub address: Address,
+    /// The split that starts them.
     pub by: ElementId,
-    /// How many times.
-    pub rounds: Rounds,
-    /// What one round does.
+    /// How many there are.
+    pub how: Instancing,
+    /// What one instance does.
     pub parts: Vec<Part>,
 }
 
 /// A join, with what it leads to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Gate {
-    /// Where the gate is.
+pub struct Join {
+    /// Where the join is.
     pub address: Address,
     /// The join.
-    pub join: JunctionId,
+    pub junction: JunctionId,
     /// When the join goes on.
     pub enabled: Enabled,
     /// The inputs the join waits on, in the order it lists them.
@@ -504,7 +519,7 @@ pub struct Gate {
     pub parts: Vec<Part>,
 }
 
-/// One input of a gate.
+/// One input of a join.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Input {
     /// The edge the join lists.
@@ -513,12 +528,12 @@ pub struct Input {
     pub place: Address,
 }
 
-impl Gate {
-    /// The repeats that an input sits in and the gate does not, outermost first.
+impl Join {
+    /// The loops and instances that an input sits in and the join does not, outermost first, by address.
     ///
-    /// A gate with one gathers arrivals from every round.
-    pub fn rounds<'p>(&self, plan: &'p Plan) -> Vec<&'p Repeat> {
-        let mut found: Vec<&Repeat> = Vec::new();
+    /// A join with one gathers arrivals from every round.
+    pub fn rounds<'p>(&self, plan: &'p Plan) -> Vec<&'p Address> {
+        let mut found: Vec<&Address> = Vec::new();
         for input in &self.inputs {
             let mut parts = &plan.root.parts;
             let mut at = Address::root();
@@ -532,17 +547,17 @@ impl Gate {
                         None => break,
                     },
                     Part::Scope(scope) => &scope.parts,
-                    Part::Repeat(repeat) => {
-                        if !self.address.within(&at) && !found.iter().any(|known| known.address == at) {
-                            found.push(repeat);
+                    Part::Loop(Loop { address, parts, .. }) | Part::Instances(Instances { address, parts, .. }) => {
+                        if !self.address.within(&at) && !found.iter().any(|known| **known == at) {
+                            found.push(address);
                         }
-                        &repeat.parts
+                        parts
                     }
-                    Part::Gate(gate) => &gate.parts,
-                    Part::Choice(choice) => {
+                    Part::Join(join) => &join.parts,
+                    Part::Split(split) => {
                         let Some(branch) = indexes.next().and_then(|index| {
                             at = at.child(*index);
-                            choice.branches.get(*index)
+                            split.branches.get(*index)
                         }) else {
                             break;
                         };
@@ -551,7 +566,7 @@ impl Gate {
                 };
             }
         }
-        found.sort_by(|left, right| left.address.cmp(&right.address));
+        found.sort();
         found
     }
 
@@ -581,9 +596,9 @@ impl Plan {
                         }
                     }
                     Part::Scope(scope) => gather(&scope.parts, found),
-                    Part::Choice(choice) => choice.branches.iter().for_each(|branch| gather(&branch.parts, found)),
-                    Part::Repeat(repeat) => gather(&repeat.parts, found),
-                    Part::Gate(gate) => gather(&gate.parts, found),
+                    Part::Split(split) => split.branches.iter().for_each(|branch| gather(&branch.parts, found)),
+                    Part::Loop(Loop { parts, .. }) | Part::Instances(Instances { parts, .. }) => gather(parts, found),
+                    Part::Join(join) => gather(&join.parts, found),
                 }
             }
         }
@@ -623,49 +638,50 @@ impl Plan {
                         let _ = writeln!(out, "{indent}scope {}", named(model, scope.holder));
                         write(model, &scope.parts, depth + 1, out);
                     }
-                    Part::Choice(choice) => {
-                        let routing = match &choice.routing {
+                    Part::Split(split) => {
+                        let routing = match &split.routing {
                             Routing::All => "all",
                             Routing::Where { disjoint: true, .. } => "one where",
                             Routing::Where { .. } => "where",
                             Routing::OneOf(_) => "one of",
                         };
-                        let _ = writeln!(out, "{indent}choice {} {routing}", named(model, choice.by));
-                        for branch in &choice.branches {
+                        let _ = writeln!(out, "{indent}split {} {routing}", named(model, split.by));
+                        for branch in &split.branches {
                             let _ = writeln!(out, "{indent}  branch {}", edges(model, &branch.edges));
                             write(model, &branch.parts, depth + 2, out);
                         }
                     }
-                    Part::Repeat(repeat) => {
-                        let rounds = match &repeat.rounds {
-                            Rounds::Count(_) => "count".to_owned(),
-                            Rounds::Items(_) => "items".to_owned(),
-                            Rounds::Loop(backs) => {
-                                let backs: Vec<_> = backs.iter().map(|back| back.edge).collect();
-                                format!("loop {}", edges(model, &backs))
-                            }
-                        };
-                        let _ = writeln!(out, "{indent}repeat {} {rounds}", named(model, repeat.by));
-                        write(model, &repeat.parts, depth + 1, out);
+                    Part::Loop(part) => {
+                        let backs: Vec<_> = part.back.iter().map(|back| back.edge).collect();
+                        let _ = writeln!(out, "{indent}loop {} {}", named(model, part.header), edges(model, &backs));
+                        write(model, &part.parts, depth + 1, out);
                     }
-                    Part::Gate(gate) => {
-                        let rule = match gate.enabled.rule {
+                    Part::Instances(part) => {
+                        let how = match &part.how {
+                            Instancing::Cardinality(_) => "cardinality",
+                            Instancing::Collection(_) => "collection",
+                        };
+                        let _ = writeln!(out, "{indent}instances {} {how}", named(model, part.by));
+                        write(model, &part.parts, depth + 1, out);
+                    }
+                    Part::Join(join) => {
+                        let rule = match join.enabled.rule {
                             Enabling::Every => "every",
                             Enabling::Each => "each",
                             Enabling::First => "first",
                             Enabling::Count(_) => "count",
                             Enabling::Fold { .. } => "fold",
                         };
-                        let inputs: Vec<_> = (gate.inputs.iter())
+                        let inputs: Vec<_> = (join.inputs.iter())
                             .map(|input| format!("{}@{}", named(model, ElementId::Edge(input.edge)), input.place))
                             .collect();
                         let _ = writeln!(
                             out,
-                            "{indent}gate {} {rule} [{}]",
-                            named(model, ElementId::Junction(gate.join)),
+                            "{indent}join {} {rule} [{}]",
+                            named(model, ElementId::Junction(join.junction)),
                             inputs.join(", ")
                         );
-                        write(model, &gate.parts, depth + 1, out);
+                        write(model, &join.parts, depth + 1, out);
                     }
                 }
             }
@@ -681,7 +697,7 @@ impl Plan {
 /// The root is the element whose inside the plan is. The edges of the control flow
 /// graph that leave it are the entries, and the root is not a step itself. Unfold
 /// follows control from there and keeps the order things were written in. A split
-/// becomes a choice, a join becomes a gate, the target of a call edge goes inside
+/// becomes a split, a join becomes a join, the target of a call edge goes inside
 /// its source, and a loop is marked and not unrolled, so the plan is finite. A step
 /// that control reaches by two routes with no join appears at two addresses.
 ///
@@ -700,10 +716,10 @@ pub fn unfold(model: &Model, root: ElementId) -> Result<Plan, Diags> {
     let mut parts = left.inside;
     parts.extend(left.after);
     if !backs.is_empty() {
-        parts = vec![Part::Repeat(Repeat {
+        parts = vec![Part::Loop(Loop {
             address: Address::root(),
-            by: root,
-            rounds: Rounds::Loop(backs),
+            header: root,
+            back: backs,
             parts,
         })];
     }
@@ -819,10 +835,10 @@ impl Unfolder<'_> {
         let mut parts = vec![Part::Step(step)];
         parts.extend(left.after);
         if !backs.is_empty() {
-            parts = vec![Part::Repeat(Repeat {
+            parts = vec![Part::Loop(Loop {
                 address: Address::root(),
-                by: to,
-                rounds: Rounds::Loop(backs),
+                header: to,
+                back: backs,
                 parts,
             })];
         }
@@ -832,7 +848,7 @@ impl Unfolder<'_> {
     }
 
     // notes an edge that loops back to a step still open
-    fn back(&mut self, edge: EdgeId, to: ElementId, limit: Option<BindingId>) -> Result<(), Diags> {
+    fn back(&mut self, edge: EdgeId, to: ElementId, bound: Option<BindingId>) -> Result<(), Diags> {
         let head = to.node().and_then(|node| self.open.iter_mut().find(|open| open.node == node));
         let Some(head) = head else {
             return Err(fail(
@@ -840,7 +856,7 @@ impl Unfolder<'_> {
                 "a loop-back returns to a step that leads to it",
             ));
         };
-        head.backs.push(Back { edge, limit });
+        head.backs.push(Back { edge, bound });
         Ok(())
     }
 
@@ -889,7 +905,7 @@ impl Unfolder<'_> {
             return Ok(());
         };
         let guarded = |when: Option<BindingId>, parts: Vec<Part>| {
-            Part::Choice(Choice {
+            Part::Split(Split {
                 address: Address::root(),
                 by: from,
                 routing: match when {
@@ -920,8 +936,8 @@ impl Unfolder<'_> {
                     left.after.extend(parts);
                 }
             }
-            Traversal::Back { to, when, limit } => {
-                self.back(edge, to, limit)?;
+            Traversal::Back { to, when, bound } => {
+                self.back(edge, to, bound)?;
                 left.after.push(guarded(when, Vec::new()));
             }
         }
@@ -931,8 +947,8 @@ impl Unfolder<'_> {
     fn split(&mut self, fork: ForkId, left: &mut Left) -> Result<(), Diags> {
         let element = ElementId::Fork(fork);
         let kind = self.model.kind_of(element);
-        let (routing, rounds) = match kind.junction() {
-            Some(junction) => (junction.route(&self.site(element)), junction.rounds(&self.site(element))),
+        let (routing, instancing) = match kind.junction() {
+            Some(junction) => (junction.route(&self.site(element)), junction.instances(&self.site(element))),
             None => (route(&self.site(element)), None),
         };
         let mut branches = Vec::new();
@@ -956,7 +972,7 @@ impl Unfolder<'_> {
                             parts.extend(arrived);
                         }
                     }
-                    Some(Traversal::Back { to, limit, .. }) => self.back(*edge, to, limit)?,
+                    Some(Traversal::Back { to, bound, .. }) => self.back(*edge, to, bound)?,
                     None => {}
                 }
             }
@@ -972,17 +988,17 @@ impl Unfolder<'_> {
                 "the branches of one split go the same way, all inside their source or all after it",
             ));
         }
-        let mut part = Part::Choice(Choice {
+        let mut part = Part::Split(Split {
             address: Address::root(),
             by: element,
             routing,
             branches,
         });
-        if let Some(rounds) = rounds {
-            part = Part::Repeat(Repeat {
+        if let Some(how) = instancing {
+            part = Part::Instances(Instances {
                 address: Address::root(),
                 by: element,
-                rounds,
+                how,
                 parts: vec![part],
             });
         }
@@ -1006,11 +1022,11 @@ impl Unfolder<'_> {
         left.reached.joins.insert(join);
         let (parts, reached) = self.arrive(target, None)?;
         left.reached.extend(reached);
-        // the gate sits where its inputs are traversed: inside the step when they all are
+        // the join sits where its inputs are traversed: inside the step when they all are
         let within = !left.inside.is_empty() && inputs.iter().all(|input| traversed(&left.inside, *input).is_some());
-        let gate = Part::Gate(Gate {
+        let join = Part::Join(Join {
             address: Address::root(),
-            join,
+            junction: join,
             enabled,
             inputs: (inputs.into_iter())
                 .map(|edge| Input {
@@ -1021,9 +1037,9 @@ impl Unfolder<'_> {
             parts,
         });
         if within {
-            left.inside.push(gate);
+            left.inside.push(join);
         } else {
-            left.after.push(gate);
+            left.after.push(join);
         }
         Ok(())
     }
@@ -1045,20 +1061,20 @@ fn address(parts: &mut [Part], at: &Address) {
                 address(&mut scope.parts, &own);
                 scope.address = own;
             }
-            Part::Choice(choice) => {
-                for (position, branch) in choice.branches.iter_mut().enumerate() {
+            Part::Split(split) => {
+                for (position, branch) in split.branches.iter_mut().enumerate() {
                     branch.address = own.child(position);
                     address(&mut branch.parts, &branch.address);
                 }
-                choice.address = own;
+                split.address = own;
             }
-            Part::Repeat(repeat) => {
-                address(&mut repeat.parts, &own);
-                repeat.address = own;
+            Part::Loop(Loop { address: at, parts, .. }) | Part::Instances(Instances { address: at, parts, .. }) => {
+                address(parts, &own);
+                *at = own;
             }
-            Part::Gate(gate) => {
-                address(&mut gate.parts, &own);
-                gate.address = own;
+            Part::Join(join) => {
+                address(&mut join.parts, &own);
+                join.address = own;
             }
         }
     }
@@ -1072,11 +1088,11 @@ fn traversed(parts: &[Part], edge: EdgeId) -> Option<&Address> {
                 .and_then(|inside| traversed(&inside.parts, edge))
                 .or_else(|| (step.via == Some(edge) || step.takes.contains(&edge)).then_some(&step.address)),
             Part::Scope(scope) => traversed(&scope.parts, edge),
-            Part::Choice(choice) => choice.branches.iter().rev().find_map(|branch| {
+            Part::Split(split) => split.branches.iter().rev().find_map(|branch| {
                 (branch.edges.contains(&edge).then_some(&branch.address)).or_else(|| traversed(&branch.parts, edge))
             }),
-            Part::Repeat(repeat) => traversed(&repeat.parts, edge),
-            Part::Gate(gate) => traversed(&gate.parts, edge),
+            Part::Loop(Loop { parts, .. }) | Part::Instances(Instances { parts, .. }) => traversed(parts, edge),
+            Part::Join(join) => traversed(&join.parts, edge),
         };
         if found.is_some() {
             return found;
@@ -1085,7 +1101,7 @@ fn traversed(parts: &[Part], edge: EdgeId) -> Option<&Address> {
     None
 }
 
-// names the place of every input of every gate, once every part has its address
+// names the place of every input of every join, once every part has its address
 fn place(model: &Model, parts: &mut [Part]) -> Result<(), Diags> {
     for index in 0..parts.len() {
         let (before, rest) = parts.split_at_mut(index);
@@ -1096,22 +1112,22 @@ fn place(model: &Model, parts: &mut [Part]) -> Result<(), Diags> {
                 }
             }
             Part::Scope(scope) => place(model, &mut scope.parts)?,
-            Part::Choice(choice) => {
-                for branch in &mut choice.branches {
+            Part::Split(split) => {
+                for branch in &mut split.branches {
                     place(model, &mut branch.parts)?;
                 }
             }
-            Part::Repeat(repeat) => place(model, &mut repeat.parts)?,
-            Part::Gate(gate) => {
-                for input in &mut gate.inputs {
+            Part::Loop(Loop { parts, .. }) | Part::Instances(Instances { parts, .. }) => place(model, parts)?,
+            Part::Join(join) => {
+                for input in &mut join.inputs {
                     input.place = traversed(before, input.edge).cloned().ok_or_else(|| {
                         fail(
-                            model.junctions[gate.join.0].range,
+                            model.junctions[join.junction.0].range,
                             "a join waits on an edge that control never traverses",
                         )
                     })?;
                 }
-                place(model, &mut gate.parts)?;
+                place(model, &mut join.parts)?;
             }
         }
     }
@@ -1124,7 +1140,7 @@ fn place(model: &Model, parts: &mut [Part]) -> Result<(), Diags> {
 pub enum Resolved {
     /// The reader itself, or something it sits inside: the same occurrence.
     Same,
-    /// A step in the reader's own round of every repeat around both.
+    /// A step in the reader's own round of every loop and instances around both.
     Round,
     /// The round before the reader's, for a value carried round a loop.
     Previous,
@@ -1132,7 +1148,7 @@ pub enum Resolved {
     Last,
     /// Every round before the reader's.
     History,
-    /// Nothing: the step is on another branch of a choice that takes one.
+    /// Nothing: the step is on another branch of a split that takes one.
     Nothing,
     /// A step that occurs several times, with nothing to say which is meant.
     Ambiguous,
@@ -1148,7 +1164,7 @@ pub struct Reach {
     /// The step or scope read, when the plan has it.
     pub target: Option<Address>,
     /// The part the search goes down from: the deepest part that holds the reader and the target.
-    /// For a round before or every earlier round, the repeat or gate whose rounds they are.
+    /// For a round before or every earlier round, the loop, instances or join whose rounds they are.
     pub from: Address,
     /// Whether the target may not have occurred, because a branch or a join lies on the way down.
     pub optional: bool,
@@ -1173,10 +1189,11 @@ pub struct Ambiguous;
 enum Stop<'p> {
     Step(&'p Step),
     Scope(&'p Scope),
-    Choice(&'p Choice),
+    Split(&'p Split),
     Branch,
-    Repeat(&'p Repeat),
-    Gate(&'p Gate),
+    Loop(&'p Loop),
+    Instances,
+    Join(&'p Join),
 }
 
 impl Plan {
@@ -1196,21 +1213,25 @@ impl Plan {
                     stops.push(Stop::Scope(scope));
                     &scope.parts
                 }
-                Part::Choice(choice) => {
-                    stops.push(Stop::Choice(choice));
-                    let Some(branch) = indexes.next().and_then(|index| choice.branches.get(*index)) else {
+                Part::Split(split) => {
+                    stops.push(Stop::Split(split));
+                    let Some(branch) = indexes.next().and_then(|index| split.branches.get(*index)) else {
                         break;
                     };
                     stops.push(Stop::Branch);
                     &branch.parts
                 }
-                Part::Repeat(repeat) => {
-                    stops.push(Stop::Repeat(repeat));
-                    &repeat.parts
+                Part::Loop(part) => {
+                    stops.push(Stop::Loop(part));
+                    &part.parts
                 }
-                Part::Gate(gate) => {
-                    stops.push(Stop::Gate(gate));
-                    &gate.parts
+                Part::Instances(part) => {
+                    stops.push(Stop::Instances);
+                    &part.parts
+                }
+                Part::Join(join) => {
+                    stops.push(Stop::Join(join));
+                    &join.parts
                 }
             };
         }
@@ -1236,19 +1257,18 @@ impl Plan {
         for stop in stops.iter().take(stops.len().saturating_sub(1)).skip(depth) {
             match stop {
                 Stop::Branch => optional = true,
-                Stop::Repeat(repeat) => match repeat.rounds {
-                    Rounds::Loop(_) if how == Resolved::Round => how = Resolved::Last,
-                    Rounds::Loop(_) => {}
-                    _ => how = Resolved::Ambiguous,
-                },
-                Stop::Gate(gate) => {
-                    if gate.repeats(self) {
+                // a step after a loop reads the iteration the loop ended on
+                Stop::Loop(_) if how == Resolved::Round => how = Resolved::Last,
+                Stop::Loop(_) => {}
+                Stop::Instances => how = Resolved::Ambiguous,
+                Stop::Join(join) => {
+                    if join.repeats(self) {
                         how = Resolved::Ambiguous;
                     } else {
                         optional = true;
                     }
                 }
-                Stop::Step(_) | Stop::Scope(_) | Stop::Choice(_) => {}
+                Stop::Step(_) | Stop::Scope(_) | Stop::Split(_) => {}
             }
         }
         (how, optional)
@@ -1258,7 +1278,7 @@ impl Plan {
     ///
     /// The reader, or a step or scope it sits inside, is the same occurrence. Any other
     /// step is found by going down from the deepest part that holds both: in the
-    /// reader's own round of every repeat around both, in the last round of a loop the
+    /// reader's own round of every loop and instances around both, in the last round of a loop the
     /// reader comes after, and not at all when the way down enters rounds the reader
     /// is outside of. An element that is a step at several places is read at the one
     /// nearest the reader.
@@ -1289,13 +1309,12 @@ impl Plan {
         };
         let depth = shared(&target, reader);
         let from = Address(target.0[..depth].to_vec());
-        // the two sit on different branches of one choice
+        // the two sit on different branches of one split
         let apart = match depth.checked_sub(1).and_then(|index| stops.get(index)) {
-            Some(Stop::Choice(choice)) if reader.0.len() > depth => Some(choice),
+            Some(Stop::Split(split)) if reader.0.len() > depth => Some(split),
             _ => None,
         };
-        let one =
-            apart.is_some_and(|choice| matches!(choice.routing, Routing::OneOf(_) | Routing::Where { disjoint: true, .. }));
+        let one = apart.is_some_and(|split| matches!(split.routing, Routing::OneOf(_) | Routing::Where { disjoint: true, .. }));
         let (how, optional) = self.below(depth, &target);
         Reach {
             how: if one { Resolved::Nothing } else { how },
@@ -1315,21 +1334,23 @@ impl Plan {
             return None;
         };
         let depth = (stops.iter().enumerate().rev()).find_map(|(index, stop)| match stop {
-            Stop::Repeat(repeat) if matches!(repeat.rounds, Rounds::Loop(_)) && repeat.by == step.element => Some(index + 1),
+            Stop::Loop(part) if part.header == step.element => Some(index + 1),
             _ => None,
         })?;
         Some(self.rounds_before(reader, depth, source, Resolved::Previous))
     }
 
     /// Where a read of the history of an element resolves: the step in every round
-    /// before the reader's, of the innermost repeat or gate that holds both.
+    /// before the reader's, of the innermost loop, instances or join that holds both.
     ///
-    /// Nothing when the plan does not reach the element or no repeat or gate holds both.
+    /// Nothing when the plan does not reach the element or no loop, instances or join holds both.
     pub fn history(&self, reader: &Address, element: ElementId) -> Option<Reach> {
         let target = self.nearest(reader, element)?;
         let stops = self.trail(reader);
         let depth = (stops.iter().enumerate().rev()).find_map(|(index, stop)| match stop {
-            Stop::Repeat(_) | Stop::Gate(_) if target.0.len() > index + 1 && target.0[..=index] == reader.0[..=index] => {
+            Stop::Loop(_) | Stop::Instances | Stop::Join(_)
+                if target.0.len() > index + 1 && target.0[..=index] == reader.0[..=index] =>
+            {
                 Some(index + 1)
             }
             _ => None,
@@ -1337,7 +1358,7 @@ impl Plan {
         Some(self.rounds_before(reader, depth, element, Resolved::History))
     }
 
-    // a read of an element in other rounds of the repeat or gate at a prefix of the reader's address
+    // a read of an element in other rounds of the loop, instances or join at a prefix of the reader's address
     fn rounds_before(&self, reader: &Address, depth: usize, element: ElementId, how: Resolved) -> Reach {
         let from = Address(reader.0[..depth].to_vec());
         let Some(target) = self.nearest(reader, element) else {
@@ -1406,18 +1427,18 @@ impl Resolver<'_> {
                     }
                 }
                 Part::Scope(scope) => self.parts(&scope.parts),
-                Part::Choice(choice) => choice.branches.iter().for_each(|branch| self.parts(&branch.parts)),
-                Part::Repeat(repeat) => self.parts(&repeat.parts),
-                Part::Gate(gate) => {
+                Part::Split(split) => split.branches.iter().for_each(|branch| self.parts(&branch.parts)),
+                Part::Loop(Loop { parts, .. }) | Part::Instances(Instances { parts, .. }) => self.parts(parts),
+                Part::Join(join) => {
                     // a join computes its own values where it is, and its key where each input arrives
-                    let join = ElementId::Junction(gate.join);
-                    for binding in properties(self.model, join).to_vec() {
-                        self.follow(&gate.address, binding);
-                        for input in &gate.inputs {
+                    let element = ElementId::Junction(join.junction);
+                    for binding in properties(self.model, element).to_vec() {
+                        self.follow(&join.address, binding);
+                        for input in &join.inputs {
                             self.follow(&input.place, binding);
                         }
                     }
-                    self.parts(&gate.parts);
+                    self.parts(&join.parts);
                 }
             }
         }
@@ -1579,26 +1600,26 @@ fn earlier(occurrences: &[Occurrence], reader: usize, reach: &Reach) -> Result<V
 
 // Follows an address down the occurrences from one of them that holds it. Nothing
 // means the target did not occur, as on a branch not taken. Of the rounds of a
-// repeat it takes the last, and of a gate the one time it went on.
+// loop or of instances it takes the last, and of a join the one time it went on.
 fn down(occurrences: &[Occurrence], from: usize, target: &Address) -> Result<Option<usize>, Ambiguous> {
     let indexes = target.indexes();
     let mut at = from;
     loop {
         let occurrence = &occurrences[at];
         match (&occurrence.what, occurrence.children.as_slice()) {
-            (Occurred::Repeat, rounds) => match rounds.last() {
+            (Occurred::Loop | Occurred::Instances, rounds) => match rounds.last() {
                 Some(last) => {
                     at = *last;
                     continue;
                 }
                 None => return Ok(None),
             },
-            (Occurred::Gate, []) => return Ok(None),
-            (Occurred::Gate, [only]) => {
+            (Occurred::Join, []) => return Ok(None),
+            (Occurred::Join, [only]) => {
                 at = *only;
                 continue;
             }
-            (Occurred::Gate, _) => return Err(Ambiguous),
+            (Occurred::Join, _) => return Err(Ambiguous),
             _ => {}
         }
         let depth = occurrence.address.indexes().len();
@@ -1626,7 +1647,7 @@ fn around(occurrences: &[Occurrence], from: usize, address: &Address) -> Option<
     None
 }
 
-// the rounds of a repeat, or the firings of a gate, before the one an occurrence sits in
+// the rounds of a loop or of instances, or the firings of a join, before the one an occurrence sits in
 fn before(occurrences: &[Occurrence], from: usize, rounds: &Address) -> Vec<usize> {
     let mut at = Some(from);
     while let Some(index) = at {
@@ -1787,7 +1808,7 @@ impl Datum {
     }
 }
 
-/// Where in a run something is computed: a place in the plan, in one round of each repeat around it.
+/// Where in a run something is computed: a place in the plan, in one round of each loop and instances around it.
 ///
 /// The same position names the same computation in every run, which is what makes a
 /// draw repeatable.
@@ -1797,9 +1818,9 @@ pub struct Position {
     pub run: usize,
     /// The part of the plan.
     pub address: Address,
-    /// The round of each repeat and the firing of each gate around the part, outermost first.
+    /// The round of each loop and instances and the firing of each join around the part, outermost first.
     pub rounds: Vec<usize>,
-    /// The field or property being computed, or nothing for a choice among branches.
+    /// The field or property being computed, or nothing for a split among branches.
     pub binding: Option<BindingId>,
     /// The position of a draw among the draws of the one computation.
     pub draw: usize,
@@ -2064,8 +2085,8 @@ pub struct Outcome {
 /// One thing that happened in a run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Occurrence {
-    /// The part of the plan that occurred. A round has the address of its repeat and
-    /// a firing that of its gate.
+    /// The part of the plan that occurred. A round has the address of its loop or instances and
+    /// a firing that of its join.
     pub address: Address,
     /// The occurrence this one sits inside, or nothing for the root.
     pub parent: Option<usize>,
@@ -2095,25 +2116,27 @@ pub enum Occurred {
         /// The content fields of the element, each with the value it came to.
         yielded: Vec<(String, Datum)>,
     },
-    /// A choice was made. Each branch taken is a child.
-    Choice,
-    /// A branch of a choice was taken.
+    /// A split was made. Each branch taken is a child.
+    Split,
+    /// A branch of a split was taken.
     Branch {
-        /// The position of the branch in its choice.
+        /// The position of the branch in its split.
         index: usize,
     },
-    /// A repeat was reached. Each round is a child.
-    Repeat,
-    /// One round of a repeat.
+    /// A loop was reached. Each iteration is a round, and a child.
+    Loop,
+    /// Instances were started. Each instance is a round, and a child.
+    Instances,
+    /// One round: an iteration of a loop, or one instance.
     Round {
         /// The position of the round, from zero.
         index: usize,
         /// The number of rounds, or for a loop the number so far.
         count: usize,
     },
-    /// A gate was reached. Each time it went on is a child.
-    Gate,
-    /// A gate went on once.
+    /// A join was reached. Each time it went on is a child.
+    Join,
+    /// A join went on once.
     Firing {
         /// The position of the firing, from zero.
         index: usize,
@@ -2185,11 +2208,11 @@ fn written(value: &Value) -> Option<SrcRange> {
 ///
 /// The plan is one [`unfold`] made of the same model. The result is a tree of
 /// occurrences: which steps were arrived at and what each yielded, which branches
-/// were taken, how many rounds each repeat went, and when each gate went on. The same
+/// were taken, how many rounds each loop and instances went, and when each join went on. The same
 /// model, plan, environment and index always give the same result. Running many
 /// times is the caller's loop.
 ///
-/// A choice, a number of rounds and a loop's condition are computed when control
+/// A split, a number of rounds and a loop's condition are computed when control
 /// reaches them. What a step yields is computed once every occurrence exists, so a
 /// field may read a step that comes later. A value is computed once where it is and
 /// kept. A failure is recorded and stops the part it happened in. A run in which a
@@ -2247,7 +2270,8 @@ enum Slot {
 // the parts of the plan an occurrence holds
 #[derive(Clone, Copy)]
 enum Held<'a> {
-    Repeat(&'a Repeat),
+    Loop(&'a Loop),
+    Instances,
     Step(&'a Step),
     Nothing,
 }
@@ -2274,7 +2298,7 @@ struct Runner<'a> {
     failures: Vec<Failure>,
     // each value, by where it was computed
     values: HashMap<(usize, BindingId), Slot>,
-    // the items of each repeat that goes once for each item, by its occurrence
+    // the collection of each instances part that has one, by its occurrence
     items: HashMap<usize, Vec<Datum>>,
     // the loop-back edges traversed in each round of a loop
     again: HashMap<usize, Vec<EdgeId>>,
@@ -2334,7 +2358,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    // computes something at a site that is not a value of its own, such as the rule of a choice
+    // computes something at a site that is not a value of its own, such as the rule of a split
     fn at<T>(&mut self, site: usize, range: SrcRange, compute: impl FnOnce(&mut Self) -> T) -> T {
         let outer = std::mem::replace(
             &mut self.cx,
@@ -2350,7 +2374,7 @@ impl<'a> Runner<'a> {
         computed
     }
 
-    // the round of each repeat and the firing of each gate around an occurrence, outermost first
+    // the round of each loop and instances and the firing of each join around an occurrence, outermost first
     fn rounds(&self, site: usize) -> Vec<usize> {
         let mut rounds = Vec::new();
         let mut at = Some(site);
@@ -2401,9 +2425,10 @@ impl<'a> Runner<'a> {
                     );
                     self.parts(&scope.parts, inside);
                 }
-                Part::Choice(choice) => self.choice(choice, frame),
-                Part::Repeat(repeat) => self.repeat(repeat, frame),
-                Part::Gate(gate) => self.gate(gate, frame),
+                Part::Split(split) => self.split(split, frame),
+                Part::Loop(part) => self.looped(part, frame),
+                Part::Instances(part) => self.instances(part, frame),
+                Part::Join(join) => self.join(join, frame),
             }
         }
     }
@@ -2438,16 +2463,16 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn choice(&mut self, choice: &'a Choice, frame: usize) {
-        let at = range(self.model, choice.by);
-        let taken = self.at(frame, at, |this| this.route(choice));
+    fn split(&mut self, split: &'a Split, frame: usize) {
+        let at = range(self.model, split.by);
+        let taken = self.at(frame, at, |this| this.route(split));
         let taken = match taken {
             Ok(taken) => taken,
             Err(failure) => return self.record(failure),
         };
-        let occurrence = self.add(Some(frame), choice.address.clone(), Occurred::Choice, Held::Nothing);
+        let occurrence = self.add(Some(frame), split.address.clone(), Occurred::Split, Held::Nothing);
         for index in taken {
-            let branch = &choice.branches[index];
+            let branch = &split.branches[index];
             let inside = self.add(
                 Some(occurrence),
                 branch.address.clone(),
@@ -2464,8 +2489,8 @@ impl<'a> Runner<'a> {
         }
     }
 
-    // the branches a choice takes, computed where the choice is
-    fn route(&mut self, choice: &'a Choice) -> Computed<Vec<usize>> {
+    // the branches a split takes, computed where the split is
+    fn route(&mut self, split: &'a Split) -> Computed<Vec<usize>> {
         let site = self.cx.site;
         let holds = |this: &mut Self, conditions: &[BindingId]| -> Computed<bool> {
             for condition in conditions {
@@ -2478,8 +2503,8 @@ impl<'a> Runner<'a> {
             }
             Ok(true)
         };
-        match &choice.routing {
-            Routing::All => Ok((0..choice.branches.len()).collect()),
+        match &split.routing {
+            Routing::All => Ok((0..split.branches.len()).collect()),
             Routing::Where { conditions, .. } => {
                 let mut taken = Vec::new();
                 for (index, conditions) in conditions.iter().enumerate() {
@@ -2510,7 +2535,7 @@ impl<'a> Runner<'a> {
                 }
                 let position = Position {
                     run: self.run,
-                    address: choice.address.clone(),
+                    address: split.address.clone(),
                     rounds: self.rounds(site),
                     binding: None,
                     draw: 0,
@@ -2531,9 +2556,8 @@ impl<'a> Runner<'a> {
     fn loop_round(&self, from: usize, edge: EdgeId) -> Option<usize> {
         let mut at = Some(from);
         while let Some(index) = at {
-            if let (Occurred::Round { .. }, Held::Repeat(repeat)) = (&self.occurrences[index].what, self.held[index])
-                && let Rounds::Loop(backs) = &repeat.rounds
-                && backs.iter().any(|back| back.edge == edge)
+            if let (Occurred::Round { .. }, Held::Loop(part)) = (&self.occurrences[index].what, self.held[index])
+                && part.back.iter().any(|back| back.edge == edge)
             {
                 return Some(index);
             }
@@ -2542,99 +2566,93 @@ impl<'a> Runner<'a> {
         None
     }
 
-    fn repeat(&mut self, repeat: &'a Repeat, frame: usize) {
-        let at = range(self.model, repeat.by);
-        let occurrence = self.add(Some(frame), repeat.address.clone(), Occurred::Repeat, Held::Nothing);
-        let round = |this: &mut Self, index: usize, count: usize| {
-            let round = this.add(
-                Some(occurrence),
-                repeat.address.clone(),
-                Occurred::Round { index, count },
-                Held::Repeat(repeat),
-            );
-            this.parts(&repeat.parts, round);
-            round
-        };
-        match &repeat.rounds {
-            Rounds::Count(binding) => {
-                let count = self.at(frame, at, |this| {
-                    let range = this.model.bindings[binding.0].range;
-                    match this.read(frame, *binding)? {
-                        Datum::Int(count) => {
-                            usize::try_from(count).map_err(|_| this.failure(FailureKind::NegativeCount, range))
-                        }
-                        Datum::Float(_) => Err(this.failure(FailureKind::NonIntegerCount, range)),
-                        _ => Err(this.failure(FailureKind::Shape, range)),
-                    }
-                });
-                match count {
-                    Ok(count) => {
-                        for index in 0..count {
-                            round(self, index, count);
-                        }
-                    }
-                    Err(failure) => self.record(failure),
+    fn instances(&mut self, part: &'a Instances, frame: usize) {
+        let at = range(self.model, part.by);
+        let occurrence = self.add(Some(frame), part.address.clone(), Occurred::Instances, Held::Nothing);
+        let count = match &part.how {
+            Instancing::Cardinality(binding) => self.at(frame, at, |this| {
+                let range = this.model.bindings[binding.0].range;
+                match this.read(frame, *binding)? {
+                    Datum::Int(count) => usize::try_from(count).map_err(|_| this.failure(FailureKind::NegativeCount, range)),
+                    Datum::Float(_) => Err(this.failure(FailureKind::NonIntegerCount, range)),
+                    _ => Err(this.failure(FailureKind::Shape, range)),
                 }
-            }
-            Rounds::Items(binding) => {
-                let items = self.at(frame, at, |this| {
+            }),
+            Instancing::Collection(binding) => self
+                .at(frame, at, |this| {
                     let range = this.model.bindings[binding.0].range;
                     match this.read(frame, *binding)? {
                         Datum::Array(items) => Ok(items),
                         _ => Err(this.failure(FailureKind::Shape, range)),
                     }
-                });
-                match items {
-                    Ok(items) => {
-                        let count = items.len();
-                        self.items.insert(occurrence, items);
-                        for index in 0..count {
-                            round(self, index, count);
-                        }
-                    }
-                    Err(failure) => self.record(failure),
+                })
+                .map(|items| {
+                    let count = items.len();
+                    self.items.insert(occurrence, items);
+                    count
+                }),
+        };
+        match count {
+            Ok(count) => {
+                for index in 0..count {
+                    let round = self.add(
+                        Some(occurrence),
+                        part.address.clone(),
+                        Occurred::Round { index, count },
+                        Held::Instances,
+                    );
+                    self.parts(&part.parts, round);
                 }
             }
-            Rounds::Loop(backs) => {
-                for index in 0.. {
-                    let ran = round(self, index, index + 1);
-                    let Some(traversed) = self.again.remove(&ran) else { break };
-                    // going round again past a limit is a failure, and so is going round with none for too long
-                    let mut over = None;
-                    for back in backs.iter().filter(|back| traversed.contains(&back.edge)) {
-                        let at = self.model.edges[back.edge.0].range;
-                        let checked = self.at(ran, at, |this| {
-                            let limit = match back.limit {
-                                Some(limit) => match this.read(ran, limit)? {
-                                    Datum::Int(limit) if limit >= 0 => Some(limit as usize),
-                                    _ => return Err(this.failure(FailureKind::LoopLimit, at)),
-                                },
-                                None => None,
-                            };
-                            match limit {
-                                Some(limit) if index >= limit => Err(this.failure(FailureKind::LoopLimit, at)),
-                                None if index + 1 >= LOOP_BUDGET => Err(this.failure(FailureKind::LoopBudget, at)),
-                                _ => Ok(()),
-                            }
-                        });
-                        if let Err(failure) = checked {
-                            over = Some(failure);
-                            break;
-                        }
+            Err(failure) => self.record(failure),
+        }
+    }
+
+    fn looped(&mut self, part: &'a Loop, frame: usize) {
+        let occurrence = self.add(Some(frame), part.address.clone(), Occurred::Loop, Held::Nothing);
+        for index in 0.. {
+            let ran = self.add(
+                Some(occurrence),
+                part.address.clone(),
+                Occurred::Round { index, count: index + 1 },
+                Held::Loop(part),
+            );
+            self.parts(&part.parts, ran);
+            let Some(traversed) = self.again.remove(&ran) else { break };
+            // going round again past a bound is a failure, and so is going round with none for too long
+            let mut over = None;
+            for back in part.back.iter().filter(|back| traversed.contains(&back.edge)) {
+                let at = self.model.edges[back.edge.0].range;
+                let checked = self.at(ran, at, |this| {
+                    let bound = match back.bound {
+                        Some(bound) => match this.read(ran, bound)? {
+                            Datum::Int(bound) if bound >= 0 => Some(bound as usize),
+                            _ => return Err(this.failure(FailureKind::LoopLimit, at)),
+                        },
+                        None => None,
+                    };
+                    match bound {
+                        Some(bound) if index >= bound => Err(this.failure(FailureKind::LoopLimit, at)),
+                        None if index + 1 >= LOOP_BUDGET => Err(this.failure(FailureKind::LoopBudget, at)),
+                        _ => Ok(()),
                     }
-                    if let Some(failure) = over {
-                        self.record(failure);
-                        break;
-                    }
+                });
+                if let Err(failure) = checked {
+                    over = Some(failure);
+                    break;
                 }
+            }
+            if let Some(failure) = over {
+                self.record(failure);
+                break;
             }
         }
     }
 
-    fn gate(&mut self, gate: &'a Gate, frame: usize) {
-        let at = self.model.junctions[gate.join.0].range;
-        let occurrence = self.add(Some(frame), gate.address.clone(), Occurred::Gate, Held::Nothing);
-        let fired = self.at(occurrence, at, |this| this.firings(gate, frame));
+    fn join(&mut self, join: &'a Join, frame: usize) {
+        let at = self.model.junctions[join.junction.0].range;
+        let occurrence = self.add(Some(frame), join.address.clone(), Occurred::Join, Held::Nothing);
+        let fired = self.at(occurrence, at, |this| this.firings(join, frame));
         let firings = match fired {
             Ok(firings) => firings,
             Err(failure) => return self.record(failure),
@@ -2642,7 +2660,7 @@ impl<'a> Runner<'a> {
         for (index, arrivals) in firings.into_iter().enumerate() {
             let firing = self.add(
                 Some(occurrence),
-                gate.address.clone(),
+                join.address.clone(),
                 Occurred::Firing {
                     index,
                     arrivals: arrivals.clone(),
@@ -2650,7 +2668,7 @@ impl<'a> Runner<'a> {
                 },
                 Held::Nothing,
             );
-            if let Enabling::Fold { initial, combine, .. } = gate.enabled.rule {
+            if let Enabling::Fold { initial, combine, .. } = join.enabled.rule {
                 let folded = self.at(firing, at, |this| this.fold(firing, arrivals, initial, combine));
                 match folded {
                     Ok(value) => {
@@ -2664,7 +2682,7 @@ impl<'a> Runner<'a> {
                     }
                 }
             }
-            self.parts(&gate.parts, firing);
+            self.parts(&join.parts, firing);
         }
     }
 
@@ -2691,18 +2709,18 @@ impl<'a> Runner<'a> {
         Ok(accumulator)
     }
 
-    // the arrivals each firing of a gate goes on with, taken in the order they happened
-    fn firings(&mut self, gate: &'a Gate, frame: usize) -> Computed<Vec<Vec<Datum>>> {
+    // the arrivals each firing of a join goes on with, taken in the order they happened
+    fn firings(&mut self, join: &'a Join, frame: usize) -> Computed<Vec<Vec<Datum>>> {
         let at = self.cx.range;
         let gate_site = self.cx.site;
-        // every time an input's place occurred under the frame the gate is in
+        // every time an input's place occurred under the frame the join is in
         let mut arrived: Vec<(usize, usize)> = Vec::new();
-        for (position, input) in gate.inputs.iter().enumerate() {
+        for (position, input) in join.inputs.iter().enumerate() {
             for index in frame + 1..self.occurrences.len() {
                 if self.occurrences[index].address == input.place
                     && !matches!(
                         self.occurrences[index].what,
-                        Occurred::Choice | Occurred::Repeat | Occurred::Gate
+                        Occurred::Split | Occurred::Loop | Occurred::Instances | Occurred::Join
                     )
                     && self.inside(index, frame)
                 {
@@ -2711,7 +2729,7 @@ impl<'a> Runner<'a> {
             }
         }
         arrived.sort();
-        let count = match gate.enabled.rule {
+        let count = match join.enabled.rule {
             Enabling::Count(binding) => match self.force(gate_site, binding)? {
                 Datum::Int(count) if count >= 0 => count as usize,
                 _ => return Err(self.failure(FailureKind::Shape, self.model.bindings[binding.0].range)),
@@ -2726,26 +2744,26 @@ impl<'a> Runner<'a> {
         }
         let group = |key: Datum| Group {
             key,
-            queues: vec![VecDeque::new(); gate.inputs.len()],
+            queues: vec![VecDeque::new(); join.inputs.len()],
             seen: Vec::new(),
             emitted: false,
         };
         // without a key the one group is there even when nothing arrives
-        let mut groups = match gate.enabled.correlate {
+        let mut groups = match join.enabled.correlate {
             Some(_) => Vec::new(),
             None => vec![group(Datum::Null)],
         };
         let mut firings: Vec<Vec<Datum>> = Vec::new();
         for (place, position) in arrived {
-            let input = &gate.inputs[position];
+            let input = &join.inputs[position];
             let edge = &self.model.edges[input.edge.0];
             let name = match &edge.name {
                 Some(name) => Datum::Str(name.clone()),
                 None => Datum::Int(input.edge.0 as i64),
             };
-            let value = self.observed(gate, input.edge, place)?;
+            let value = self.observed(join, input.edge, place)?;
             let arrival = Datum::Object(vec![("edge".to_owned(), name), ("value".to_owned(), value)]);
-            let key = match gate.enabled.correlate {
+            let key = match join.enabled.correlate {
                 Some(binding) => self.force(place, binding)?,
                 None => Datum::Null,
             };
@@ -2757,7 +2775,7 @@ impl<'a> Runner<'a> {
                 }
             };
             let group = &mut groups[index];
-            match gate.enabled.rule {
+            match join.enabled.rule {
                 Enabling::Each => firings.push(vec![arrival]),
                 Enabling::First => {
                     if !group.emitted {
@@ -2792,9 +2810,9 @@ impl<'a> Runner<'a> {
             }
             group.emitted = true;
         }
-        // what is left when the gate closes
+        // what is left when the join closes
         for group in groups {
-            match gate.enabled.rule {
+            match join.enabled.rule {
                 Enabling::Every if !group.emitted || group.queues.iter().any(|queue| !queue.is_empty()) => {
                     let failure = self.failure(FailureKind::MissingArrival, at);
                     self.record(failure);
@@ -2818,9 +2836,9 @@ impl<'a> Runner<'a> {
     }
 
     // what a join observes for one arrival: the result of the step reached, or the value the edge carries
-    fn observed(&mut self, gate: &Gate, edge: EdgeId, place: usize) -> Computed {
+    fn observed(&mut self, join: &Join, edge: EdgeId, place: usize) -> Computed {
         let element = ElementId::Edge(edge);
-        match gate.enabled.observe {
+        match join.enabled.observe {
             Observe::Result => {
                 // the last time the edge was followed to a step, at or under the place
                 let reached = (place..self.occurrences.len()).rev().find(|index| {
@@ -3069,9 +3087,7 @@ impl<'a> Runner<'a> {
     fn split_round(&self, from: usize) -> Option<usize> {
         let mut at = Some(from);
         while let Some(index) = at {
-            if let (Occurred::Round { .. }, Held::Repeat(repeat)) = (&self.occurrences[index].what, self.held[index])
-                && !matches!(repeat.rounds, Rounds::Loop(_))
-            {
+            if let (Occurred::Round { .. }, Held::Instances) = (&self.occurrences[index].what, self.held[index]) {
                 return Some(index);
             }
             at = self.occurrences[index].parent;
@@ -3227,7 +3243,7 @@ impl<'a> Runner<'a> {
     }
 
     // The records of a named step in the rounds before the reader's, of the innermost
-    // repeat or gate they share. A round the step did not occur in gives null.
+    // loop, instances or join they share. A round the step did not occur in gives null.
     fn history(&mut self, site: usize, name: &str) -> Computed {
         let at = self.cx.range;
         let Some(element) = self.model.names.get(name).copied() else {

@@ -1,6 +1,6 @@
 pub mod filter;
 
-use crate::dsl::{self, Accessor, Automation, AutomationKind, Dataset, Model};
+use crate::dsl::{self, Automation, AutomationKind, Dataset, Model};
 use std::{collections::BTreeSet, str::FromStr};
 
 #[derive(Debug, Clone)]
@@ -172,12 +172,7 @@ pub fn agents(model: &Model, selectors: &[ResourceSelector]) -> Result<Model, Er
         })?;
         selected.1.insert(index);
     }
-    let matches = |experiment: &dsl::Experiment, agent: &dsl::Agent| {
-        matches!(
-            (&model.refs[experiment.task.0 as usize].accessor, &model.refs[agent.entrypoint.0 as usize].accessor),
-            (Accessor::Block { node: task, .. }, Accessor::Block { node: entrypoint, .. }) if task == entrypoint
-        )
-    };
+    let matches = |experiment: &dsl::Experiment, agent: &dsl::Agent| model.entry(agent) == experiment.task;
     for (index, experiment) in model.experiments.iter().enumerate() {
         if selected_agents.iter().any(|&agent| matches(experiment, &model.agents[agent])) {
             selected_experiments.insert(index);
@@ -187,11 +182,8 @@ pub fn agents(model: &Model, selectors: &[ResourceSelector]) -> Result<Model, Er
     let mut pending = selected_experiments.iter().copied().collect::<Vec<_>>();
     while let Some(index) = pending.pop() {
         let experiment = &model.experiments[index];
-        let candidates = model
-            .agents
-            .iter()
-            .enumerate()
-            .filter_map(|(index, agent)| matches(experiment, agent).then_some(index))
+        let candidates = (0..model.agents.len())
+            .filter(|agent| matches(experiment, &model.agents[*agent]))
             .collect::<Vec<_>>();
         let explicit = candidates
             .iter()

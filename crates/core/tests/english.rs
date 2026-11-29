@@ -1625,6 +1625,8 @@ mod parity {
             slug: "corpus",
             score,
             steps,
+            graph: &model.walked.graph,
+            functions: model.functions,
         }];
         let ScorerKind::Code { score, steps } = &model.scorers[1].kind else {
             panic!("code scorer")
@@ -1637,6 +1639,8 @@ mod parity {
                 slug: "styled",
                 score,
                 steps,
+                graph: &model.walked.graph,
+                functions: model.functions,
             },
         ];
         let [corpus, styled] = items;
@@ -1651,6 +1655,8 @@ mod parity {
                 slug: "procedural",
                 score,
                 steps,
+                graph: &model.walked.graph,
+                functions: model.functions,
             },
         ];
         let root = std::env::temp_dir().join(format!("bts-english-parity-{}", uuid::Uuid::new_v4()));

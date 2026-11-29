@@ -98,7 +98,11 @@ pub fn generate_filtered(
     if model.traces.is_empty() {
         return Err(Error::EmptyShape);
     }
-    if !model.traces.iter().any(|trace| filter.matches("trace", Some(&trace.name))) {
+    // a trace is known by the name of the span its agent enters
+    let named = |trace: &crate::dsl::Trace| {
+        crate::providers::braintrust::mocking::emitted(&model.walked.graph, bts_lang::NodeId(trace.node.0 as usize))
+    };
+    if !(model.traces.iter()).any(|trace| filter.matches("trace", named(trace).as_deref())) {
         return Err(Error::NoMatchingTraces);
     }
 
@@ -112,13 +116,13 @@ pub fn generate_filtered(
 
 /// Generates a validated experiment task using a dataset row as its root inputs.
 ///
-/// `task` must be a static task reference from an experiment in this same compiled
-/// model. The row supplies input, expected, metadata, and tags. Authored scorer
+/// `task` must be the task of an experiment in this same compiled model: the step
+/// an agent enters, or a span it always arrives at. The row supplies input, expected, metadata, and tags. Authored scorer
 /// spans are excluded. This evaluates the task locally without invoking scorers
 /// or resolving attachment paths.
 pub fn experiment_result(
     model: &Model,
-    task: crate::dsl::RefId,
+    task: bts_lang::NodeId,
     row: &serde_json::Value,
     index: usize,
     seed: u64,

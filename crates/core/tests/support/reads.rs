@@ -2,7 +2,7 @@
 //! is found again in the occurrences of a run, by rules that look only at what happened.
 #![allow(dead_code)]
 use bts_lang::walking::{
-    Address, Datum, Draw, Environment, Occurred, Outcome, Part, Plan, Position, Resolved, Rounds, resolve, run, unfold,
+    Address, Datum, Draw, Environment, Occurred, Outcome, Part, Plan, Position, Resolved, resolve, run, unfold,
 };
 use bts_lang::{ElementId, Model, NodeId, Range};
 use std::collections::HashMap;
@@ -41,10 +41,11 @@ fn part<'p>(plan: &'p Plan, address: &[usize]) -> Option<&'p Part> {
         parts = match part {
             Part::Step(step) => step.inside.as_ref().map_or(&[][..], |inside| &inside.parts),
             Part::Scope(scope) => &scope.parts,
-            Part::Repeat(repeat) => &repeat.parts,
-            Part::Gate(gate) => &gate.parts,
-            Part::Choice(choice) => match indexes.next() {
-                Some(index) => &choice.branches.get(*index)?.parts,
+            Part::Loop(part) => &part.parts,
+            Part::Instances(part) => &part.parts,
+            Part::Join(join) => &join.parts,
+            Part::Split(split) => match indexes.next() {
+                Some(index) => &split.branches.get(*index)?.parts,
                 None => return found,
             },
             _ => return None,
@@ -62,7 +63,7 @@ enum Found {
 }
 
 // The occurrence of an element one occurrence sees, by following what happened: its
-// own round of each repeat it sits in, the last round of a loop it comes after, the
+// own round of each loop and instances it sits in, the last round of a loop it comes after, the
 // one time a join went on.
 fn seen(plan: &Plan, outcome: &Outcome, reader: usize, element: ElementId) -> Found {
     let occurrences = &outcome.occurrences;
@@ -105,17 +106,15 @@ fn seen(plan: &Plan, outcome: &Outcome, reader: usize, element: ElementId) -> Fo
         let Some(child) = child else { return Found::Nothing };
         depth += 1;
         occurrence = match occurrences[child].what {
-            Occurred::Repeat => match (inside(reader, child), part(plan, &indexes[..depth])) {
+            Occurred::Loop | Occurred::Instances => match (inside(reader, child), part(plan, &indexes[..depth])) {
                 (Some(round), _) => round,
-                (None, Some(Part::Repeat(repeat))) if matches!(repeat.rounds, Rounds::Loop(_)) => {
-                    match occurrences[child].children.last() {
-                        Some(last) => *last,
-                        None => return Found::Nothing,
-                    }
-                }
+                (None, Some(Part::Loop(_))) => match occurrences[child].children.last() {
+                    Some(last) => *last,
+                    None => return Found::Nothing,
+                },
                 _ => return Found::Ambiguous,
             },
-            Occurred::Gate => match (inside(reader, child), occurrences[child].children.as_slice()) {
+            Occurred::Join => match (inside(reader, child), occurrences[child].children.as_slice()) {
                 (Some(firing), _) => firing,
                 (None, []) => return Found::Nothing,
                 (None, [only]) => *only,
@@ -147,7 +146,7 @@ pub fn agree(name: &str, model: &Model) -> usize {
             }
             let mut readers: HashMap<&Address, Vec<usize>> = HashMap::new();
             for (reader, occurrence) in outcome.occurrences.iter().enumerate() {
-                if !matches!(occurrence.what, Occurred::Repeat | Occurred::Gate) {
+                if !matches!(occurrence.what, Occurred::Loop | Occurred::Instances | Occurred::Join) {
                     readers.entry(&occurrence.address).or_default().push(reader);
                 }
             }

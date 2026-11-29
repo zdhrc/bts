@@ -2,16 +2,7 @@ use super::{Error as EmitError, Item as EmitItem, Module, fn_name};
 use crate::mocking::code::lowering::scoring;
 
 pub(super) fn module(items: &[EmitItem<'_>]) -> Result<Module, EmitError> {
-    let inputs = items
-        .iter()
-        .map(|item| scoring::Item {
-            name: item.name,
-            slug: item.slug,
-            score: item.score,
-            steps: item.steps,
-        })
-        .collect::<Vec<_>>();
-    let source = scoring::module(crate::dsl::ScorerLang::Typescript, &inputs).map_err(|error| match error {
+    let source = scoring::module(crate::dsl::ScorerLang::Typescript, items).map_err(|error| match error {
         scoring::Error::Unsupported { what } => EmitError::Unsupported { what },
     })?;
     Ok(Module {
@@ -26,7 +17,7 @@ pub(in crate::mocking::code) fn source(items: &[Item]) -> Result<String, Error> 
     let mut emitter = Compiler::new(ScorerLang::Typescript);
     let mut functions = Vec::with_capacity(items.len());
     for item in items {
-        emitter.next_loop = 0;
+        emitter.scorer(item);
         let name = escape(item.name);
 
         let body = emitter.steps(item.steps, item.name)?;
@@ -125,6 +116,8 @@ mod tests {
                     slug,
                     score,
                     steps,
+                    graph: &model.walked.graph,
+                    functions: model.functions,
                 }
             })
             .collect();
