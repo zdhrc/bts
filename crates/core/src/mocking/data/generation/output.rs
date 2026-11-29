@@ -84,19 +84,16 @@ enum Emits {
 }
 
 fn emits(graph: &bts_lang::Model, node: NodeId) -> Emits {
-    let kind = &graph.nodes[node.0].kind;
-    if !graph.derives(kind, "span") {
-        Emits::Nothing
-    } else if graph.derives(kind, "scorer") {
-        Emits::Scorer
-    } else if graph.derives(kind, "tool") {
-        Emits::Span(EventKind::Tool)
-    } else if graph.derives(kind, "llm") {
-        Emits::Span(EventKind::Llm)
-    } else if graph.derives(kind, "function") {
-        Emits::Span(EventKind::Function)
-    } else {
-        Emits::Span(EventKind::Task)
+    use crate::providers::braintrust::kinds::{Output, SpanKind};
+    match graph.nodes[node.0].def.detail::<Output>() {
+        None => Emits::Nothing,
+        Some(Output::Score) => Emits::Scorer,
+        Some(Output::Span(kind)) => Emits::Span(match kind {
+            SpanKind::Task => EventKind::Task,
+            SpanKind::Tool => EventKind::Tool,
+            SpanKind::Llm => EventKind::Llm,
+            SpanKind::Function => EventKind::Function,
+        }),
     }
 }
 
@@ -508,18 +505,11 @@ pub(super) fn plan_with_filter(
 ) -> Result<Plan, Error> {
     let walked = walked(model);
     let graph = &walked.graph;
-    // the agents the model still declares, since a selection may have pruned some
-    let declared = |agent: &&WalkedAgent| model.traces.iter().any(|trace| trace.node.0 as usize == agent.entry.0);
     let selected: Vec<&WalkedAgent> = (walked.agents.iter())
-        .filter(declared)
         .filter(|agent| filter.matches("trace", Some(&span_name(graph, agent.entry))))
         .collect();
     debug_assert!(!selected.is_empty());
-    let scorer_postlude = walked
-        .agents
-        .iter()
-        .filter(declared)
-        .any(|agent| has_scorer(graph, &agent.plan));
+    let scorer_postlude = walked.agents.iter().any(|agent| has_scorer(graph, &agent.plan));
     let mut events = Vec::new();
     let mut traces = Vec::with_capacity(count);
     let mut attachments = Vec::new();

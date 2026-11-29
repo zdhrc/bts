@@ -74,7 +74,7 @@ pub(crate) fn agents(model: &Model, lang: ScorerLang) -> Result<Vec<Agent<'_>>, 
             if !names.insert(file.clone()) {
                 return Err(format!("multiple agents generate {file}"));
             }
-            let entry = model.entry(agent);
+            let entry = agent.entry;
             let walked = (model.walked.agents.iter())
                 .find(|walked| walked.entry == entry)
                 .ok_or_else(|| format!("agent {:?} has no plan", agent.name))?;
@@ -117,7 +117,7 @@ pub(crate) fn evals(model: &Model) -> Result<Vec<Evaluation<'_>>, String> {
     let mut names = HashSet::new();
     for experiment in &model.experiments {
         let matches = (model.agents.iter())
-            .filter(|agent| model.entry(agent) == experiment.task)
+            .filter(|agent| agent.entry == experiment.task)
             .collect::<Vec<_>>();
         if matches.len() != 1 {
             return Err(format!(

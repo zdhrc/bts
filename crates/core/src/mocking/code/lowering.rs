@@ -836,7 +836,6 @@ mod native {
         Unknown,
         Span(HashMap<String, Type>, HashMap<String, Type>),
         List(Box<Type>),
-        Record(Box<Branch>),
         Product(Box<Step>),
         Value,
         Optional(Box<Type>),
@@ -863,15 +862,11 @@ mod native {
         pending: HashMap<String, Expr>,
         captured: HashSet<String>,
         returns: HashMap<String, Type>,
-        records: HashMap<String, Record>,
         exports: HashMap<String, Vec<String>>,
         // the steps inside a step that are read from outside it
         nested: HashMap<String, Vec<String>>,
         // what each step that ran here hands back
         steps: HashMap<String, Type>,
-        // the records whose steps are sure to have run
-        present: HashSet<String>,
-        collections: HashMap<String, (Expr, Branch)>,
         input: Option<Type>,
         types: std::rc::Rc<std::cell::RefCell<HashMap<String, Type>>>,
         // what the provider helpers return
@@ -958,7 +953,7 @@ mod native {
     fn told(kind: &Type) -> crate::mocking::Known {
         use crate::mocking::Known;
         match kind {
-            Type::Unknown | Type::Deferred(_) | Type::Span(..) | Type::Record(_) | Type::Product(_) => Known::Unknown,
+            Type::Unknown | Type::Deferred(_) | Type::Span(..) | Type::Product(_) => Known::Unknown,
             Type::Value => Known::Plain,
             Type::Null => Known::Null,
             Type::Bool => Known::Bool,
@@ -1004,11 +999,6 @@ mod native {
             },
         }
     }
-    #[derive(Clone, Debug)]
-    struct Branch {
-        fields: HashMap<String, Type>,
-        children: HashMap<String, (String, Type)>,
-    }
     // what a step hands back, which is its output alone unless something else of it is read
     #[derive(Clone, Debug)]
     struct Step {
@@ -1017,13 +1007,6 @@ mod native {
         children: HashMap<String, (String, Type)>,
     }
     impl Step {
-        fn plain(output: Type) -> Self {
-            Step {
-                output,
-                fields: HashMap::new(),
-                children: HashMap::new(),
-            }
-        }
         fn bundled(&self) -> bool {
             self.fields.keys().any(|key| key != "output") || !self.children.is_empty()
         }
@@ -1039,20 +1022,6 @@ mod native {
             )
         }
     }
-    impl Branch {
-        // a step that hands nothing back has no place in what its scope returns
-        fn silent(&self, kind: &Type) -> bool {
-            !self.fields.is_empty() && matches!(kind, Type::Null)
-        }
-        fn results(&self) -> impl Iterator<Item = &(String, Type)> {
-            self.children.values().filter(|(_, kind)| !self.silent(kind))
-        }
-    }
-    #[derive(Clone)]
-    struct Record {
-        value: Expr,
-        shape: Branch,
-    }
     struct Lifted {
         frame: String,
         constructor: Expr,
@@ -1060,8 +1029,6 @@ mod native {
         span: Type,
         step: Step,
     }
-    // recorded among the types when a plan has no ordered form after all
-    const UNPRINTABLE: &str = "!unprintable";
     fn schema(value: &Expr, nullable: &HashSet<String>) -> Option<Json> {
         Some(match value {
             Expr::String(_) => json!({"type":"string"}),
@@ -1458,9 +1425,6 @@ mod native {
             env.names.insert("input".into(), Type::Value);
             function.body = block(std::mem::take(&mut function.body), &mut env, lang, None);
         }
-        if types.borrow().contains_key(UNPRINTABLE) {
-            return None;
-        }
         own_traces(functions);
         for function in functions.iter_mut() {
             code::rewrite(&mut function.body, &mut |value| {
@@ -1517,80 +1481,6 @@ mod native {
                         *value = Expr::Name(kept.clone());
                     }
                 });
-            }
-        }
-        // A step that only holds values does nothing when it runs, since its values are computed
-        // where they are read. Its function and the calls nobody reads the result of are dropped.
-        fn holds_values(function: &code::Function) -> bool {
-            matches!(
-                function.body.as_slice(),
-                [
-                    Statement::Variable(Variable::Declare { name, value: Expr::Call { function: callee, args, keywords }, .. }),
-                    Statement::If { condition: Expr::Name(tested), then_body, else_body },
-                    Statement::Return(Expr::Object(fields)),
-                ] if matches!(&**callee, Expr::Member(_, member) if member == "chance")
-                    && matches!(args.as_slice(), [Expr::Number(always)] if always == "1")
-                    && keywords.is_empty()
-                    && tested == name
-                    && then_body.is_empty()
-                    && else_body.is_empty()
-                    && matches!(fields.as_slice(), [(_, Expr::Name(returned))] if returned == name)
-            )
-        }
-        fn drop_calls(body: &mut Vec<Statement>, holder: &str, read: &HashSet<String>) {
-            body.retain(|statement| {
-                !matches!(
-                    statement,
-                    Statement::Variable(Variable::Declare { name, value: Expr::Call { function, .. }, .. })
-                        if matches!(&**function, Expr::Name(called) if called == holder) && !read.contains(name)
-                )
-            });
-            for statement in body.iter_mut() {
-                match statement {
-                    Statement::If {
-                        then_body, else_body, ..
-                    } => {
-                        drop_calls(then_body, holder, read);
-                        drop_calls(else_body, holder, read);
-                    }
-                    Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => drop_calls(body, holder, read),
-                    _ => {}
-                }
-            }
-        }
-        let holders: Vec<String> = (functions.iter())
-            .filter(|function| !function.exported && !function.name.starts_with('_') && holds_values(function))
-            .map(|function| function.name.clone())
-            .collect();
-        for holder in holders {
-            for function in functions.iter_mut() {
-                // a result is read when its name appears anywhere but where it is declared
-                let mut read = HashSet::new();
-                code::rewrite(&mut function.body.clone(), &mut |value| {
-                    if let Expr::Name(name) = value {
-                        read.insert(name.clone());
-                    }
-                });
-                drop_calls(&mut function.body, &holder, &read);
-            }
-            let called = functions.iter().any(|function| {
-                function.name != holder && code::references(&function.body).contains(&Dependency::Variable(holder.clone()))
-            });
-            if !called {
-                // the result type goes with the function, unless something else still names it
-                let result = (functions.iter())
-                    .find(|function| function.name == holder)
-                    .and_then(|function| function.returns.clone());
-                functions.retain(|function| function.name != holder);
-                if let Some(result) = result {
-                    let named = functions.iter().any(|function| {
-                        function.returns.as_deref() == Some(result.as_str())
-                            || format!("{:?}", (&function.parameters, &function.body)).contains(&format!("\"{result}\""))
-                    });
-                    if !named {
-                        contracts.retain(|(name, _)| *name != result);
-                    }
-                }
             }
         }
         // A parameter its function never reads is not passed.
@@ -1741,14 +1631,6 @@ mod native {
                 json!({"type":"object", "properties": fields.iter().map(|(k,v)|(k.clone(),type_schema(v))).collect::<serde_json::Map<_,_>>()})
             }
             Type::Product(step) => type_schema(&step.shape()),
-            Type::Record(branch) => {
-                if branch.fields.is_empty() && branch.children.len() == 1 {
-                    return type_schema(&branch.children.values().next().unwrap().1);
-                }
-                let mut fields = branch.fields.clone();
-                fields.extend(branch.results().cloned());
-                type_schema(&Type::Object(fields))
-            }
             Type::List(item) => json!({"type":"array","items":type_schema(item)}),
             Type::Rest(item) => type_schema(item),
             Type::Array(items) => {
@@ -3165,7 +3047,7 @@ mod native {
                                     pure = false
                                 }
                                 Expr::Member(_, field)
-                                    if ["fields", "children", "iterations", "output", "input"].contains(&field.as_str()) =>
+                                    if ["fields", "children", "output", "input"].contains(&field.as_str()) =>
                                 {
                                     pure = false
                                 }
@@ -3229,12 +3111,10 @@ mod native {
                 }
             })
             .collect();
-        let mut traverses = functions
-            .iter()
-            .any(|function| code::references(&function.body).contains(&Dependency::Variable("_history".into())));
+        let mut traverses = false;
         for function in functions.iter_mut() {
             code::rewrite(&mut function.body, &mut |e| {
-                if matches!(e, Expr::Member(_, member) if member == "children" || member == "iterations") {
+                if matches!(e, Expr::Member(_, member) if member == "children") {
                     traverses = true;
                 }
             });
@@ -3602,109 +3482,7 @@ mod native {
         });
     }
 
-    // Trace records observe the execution; application results never come from
-    // the collector. Structural control-flow scopes are not SDK spans.
     fn observe(functions: &mut [code::Function], lang: ScorerLang) {
-        let history = functions
-            .iter()
-            .any(|function| code::references(&function.body).contains(&Dependency::Variable("_history".into())));
-        fn scopes(body: &mut Vec<Statement>, history: bool, lang: ScorerLang) {
-            let mut structural = HashSet::new();
-            for statement in body.iter() {
-                if let Statement::Variable(Variable::Declare {
-                    name,
-                    value: Expr::Call { function, args, .. },
-                    ..
-                }) = statement
-                    && matches!(&**function, Expr::Member(_, method) if method == "trace")
-                    && matches!(args.get(1), Some(Expr::String(kind)) if ["maybe", "choice", "repeat"].contains(&kind.as_str()))
-                {
-                    structural.insert(name.clone());
-                }
-            }
-            // Keep a compatibility scope only if a remaining traversal needs it.
-            let mut needed = HashSet::new();
-            code::rewrite(body, &mut |value| {
-                if let Expr::Member(target, field) = value
-                    && ["children", "iterations"].contains(&field.as_str())
-                    && let Expr::Name(name) = &**target
-                {
-                    needed.insert(name.clone());
-                }
-            });
-            // a scope that stays still hands its values back as locals
-            let kept: HashSet<String> = (structural.iter())
-                .filter(|name| history || needed.contains(*name))
-                .cloned()
-                .collect();
-            structural.retain(|name| !history && !needed.contains(name));
-            let mut output = Vec::new();
-            for mut statement in std::mem::take(body) {
-                match &mut statement {
-                    Statement::Variable(Variable::Declare { name, .. }) if structural.contains(name) => continue,
-                    Statement::TraceScope {
-                        scope: Expr::Name(name),
-                        body,
-                    } if structural.contains(name) || kept.contains(name) => {
-                        let frame = name.clone();
-                        fn fields(body: &mut [Statement], frame: &str, lang: ScorerLang) {
-                            for statement in body {
-                                match statement {
-                                    Statement::Variable(Variable::Assign {
-                                        name: Expr::Index(target, field),
-                                        value,
-                                    }) if matches!(&**target, Expr::Member(target, member) if member == "fields" && matches!(&**target, Expr::Name(n) if n == frame)) => {
-                                        if let Expr::String(field) = &**field {
-                                            *statement = Statement::Variable(Variable::constant(
-                                                field_local(frame, field, lang),
-                                                value.clone(),
-                                            ));
-                                        }
-                                    }
-                                    Statement::If {
-                                        then_body, else_body, ..
-                                    } => {
-                                        fields(then_body, frame, lang);
-                                        fields(else_body, frame, lang);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        fields(body, &frame, lang);
-                        code::rewrite(body, &mut |value| {
-                            if let Expr::Member(target, field) = value
-                                && matches!(&**target, Expr::Name(n) if n == &frame)
-                                && !["children", "iterations", "fields", "log"].contains(&field.as_str())
-                            {
-                                *value = Expr::Name(field_local(&frame, field, lang));
-                            }
-                        });
-                        scopes(body, history, lang);
-                        if kept.contains(&frame) {
-                            output.push(Statement::TraceScope {
-                                scope: Expr::Name(frame),
-                                body: std::mem::take(body),
-                            });
-                        } else {
-                            output.append(body);
-                        }
-                        continue;
-                    }
-                    Statement::Function(f) => scopes(&mut f.body, history, lang),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => scopes(body, history, lang),
-                    Statement::If {
-                        then_body, else_body, ..
-                    } => {
-                        scopes(then_body, history, lang);
-                        scopes(else_body, history, lang);
-                    }
-                    _ => {}
-                }
-                output.push(statement);
-            }
-            *body = output;
-        }
         for function in functions {
             if function.name != "_execute" {
                 continue;
@@ -3734,7 +3512,6 @@ mod native {
                 }
                 _ => {}
             });
-            scopes(&mut function.body, history, lang);
             function.body.insert(
                 0,
                 Statement::Variable(Variable::constant(
@@ -3922,12 +3699,6 @@ mod native {
                 };
                 if used.contains(&old) && !used.contains(suffix) {
                     names.insert(old, suffix.to_string());
-                }
-            }
-            for (field, local) in [("included", "included"), ("chosen", "selection")] {
-                let old = field_local(&function.name, field, lang);
-                if used.contains(&old) && !used.contains(local) {
-                    names.insert(old, local.into());
                 }
             }
             // Prefer the request's role over the generated name of its owning span.
@@ -4276,11 +4047,7 @@ mod native {
             if field == "request" || field == "result" {
                 continue;
             }
-            let (value, kind) = if let Some(record) = env.records.get(key) {
-                (record.value.clone(), Type::Record(Box::new(record.shape.clone())))
-            } else if let Some((value, shape)) = env.collections.get(key) {
-                (value.clone(), Type::List(Box::new(Type::Record(Box::new(shape.clone())))))
-            } else if let Some(kind) = env.steps.get(key) {
+            let (value, kind) = if let Some(kind) = env.steps.get(key) {
                 let result = label(env, key, "output", lang);
                 // a step that hands nothing back, or ran where its result cannot be seen from here, is not carried
                 if matches!(kind, Type::Product(step) if !step.bundled() && matches!(step.output, Type::Null))
@@ -5197,7 +4964,7 @@ mod native {
     }
     fn materialized(kind: &Type) -> bool {
         match kind {
-            Type::Unknown | Type::Deferred(_) | Type::Span(..) | Type::Record(_) | Type::Product(_) => false,
+            Type::Unknown | Type::Deferred(_) | Type::Span(..) | Type::Product(_) => false,
             Type::List(kind) | Type::Rest(kind) => materialized(kind),
             Type::Optional(kind) => materialized(kind),
             Type::Array(items) => items.iter().all(materialized),
@@ -5388,22 +5155,7 @@ mod native {
                 (Expr::Number(v), t)
             }
             Expr::Read { dependency, value } => {
-                if let Dependency::Child(_, child) = &dependency
-                    && let Some((value, shape)) = env.collections.get(child)
-                {
-                    return (value.clone(), Type::List(Box::new(Type::Record(Box::new(shape.clone())))));
-                }
-                if let Dependency::Child(_, child) = &dependency
-                    && let Some(record) = env.records.get(child)
-                {
-                    return (record.value.clone(), Type::Record(Box::new(record.shape.clone())));
-                }
                 if let Dependency::Field(frame, key) = &dependency {
-                    if let Some(record) = env.records.get(frame)
-                        && let Some(kind) = record.shape.fields.get(key)
-                    {
-                        return (record.value.clone().index(Expr::string(key)), kind.clone());
-                    }
                     if let Some(v) = env.fields.get(&(frame.clone(), key.clone())) {
                         return v.clone();
                     }
@@ -5430,50 +5182,6 @@ mod native {
                         unwrapped(value)
                     } else {
                         value
-                    }
-                }
-                if callee.as_deref() == Some("_at")
-                    && args.len() == 2
-                    && let Expr::Call {
-                        function,
-                        args: children,
-                        ..
-                    } = unwrapped(&args[0])
-                    && matches!(&**function, Expr::Name(n) if n == "_child")
-                    && let Some(Expr::String(key)) = children.get(1)
-                    && let Some(record) = env.records.get(key)
-                    && let Expr::Lambda { parameters, value } = &args[1]
-                    && let Some(parameter) = parameters.first()
-                {
-                    if let Expr::Member(target, field) = unwrapped(value)
-                        && matches!(&**target, Expr::Name(n) if n == &parameter.name)
-                        && let Some(kind) = record.shape.fields.get(field)
-                    {
-                        return (record.value.clone().index(Expr::string(field)), kind.clone());
-                    }
-                    if let Expr::Call {
-                        function,
-                        args: selection,
-                        ..
-                    } = unwrapped(value)
-                        && matches!(&**function, Expr::Name(n) if n == "_at")
-                        && selection.len() == 2
-                        && let Expr::Call {
-                            function, args: child, ..
-                        } = unwrapped(&selection[0])
-                        && matches!(&**function, Expr::Name(n) if n == "_child")
-                        && matches!(child.first(), Some(Expr::Name(n)) if n == &parameter.name)
-                        && let Some(Expr::String(key)) = child.get(1)
-                        && let Some((field, kind)) = record.shape.children.get(key)
-                        && !carries(kind)
-                        && let Expr::Lambda { parameters, value } = &selection[1]
-                        && let Some(parameter) = parameters.first()
-                        && matches!(unwrapped(value), Expr::Member(target, field) if field == "output" && matches!(&**target, Expr::Name(n) if n == &parameter.name))
-                    {
-                        if record.shape.silent(kind) {
-                            return (Expr::Null, Type::Null);
-                        }
-                        return (record.value.clone().index(Expr::string(field)), kind.clone());
                     }
                 }
                 // a step that already ran is read through the values it produced
@@ -5766,25 +5474,9 @@ mod native {
                                 );
                             }
                         }
-                        ("_iteration", [value, index], [Type::List(kind), _]) => {
-                            return (Expr::call("_index", vec![value.clone(), index.clone()]), (**kind).clone());
-                        }
                         ("_index", _, [Type::List(kind), _]) => return (call, (**kind).clone()),
-                        ("_read", [value, Expr::String(key)], [Type::Record(branch), _]) => {
-                            if let Some(kind) = branch.fields.get(key) {
-                                return (value.clone().index(Expr::string(key)), kind.clone());
-                            }
-                        }
                         ("_len", [Expr::Map { iterable, .. }], _) => {
                             return expression(Expr::call("_len", vec![(**iterable).clone()]), env, lang);
-                        }
-                        ("_last", [value], [Type::List(kind)]) => {
-                            let position = if lang == ScorerLang::Python {
-                                Expr::number(-1)
-                            } else {
-                                value.clone().member("length").binary(BinOp::Sub, Expr::number(1))
-                            };
-                            return (value.clone().index(position), (**kind).clone());
                         }
                         ("_slice", [value, start, end], [kind @ Type::List(_), _, _])
                             if matches!(start, Expr::Null) && matches!(end, Expr::Null) =>
@@ -5792,32 +5484,6 @@ mod native {
                             return (value.clone(), kind.clone());
                         }
                         ("_slice", _, [kind @ Type::List(_), ..]) => return (call, kind.clone()),
-                        ("_child", [scope, Expr::String(key)], [Type::Record(branch), _]) => {
-                            if let Some((field, kind)) = branch.children.get(key) {
-                                return (
-                                    if branch.silent(kind) {
-                                        Expr::Null
-                                    } else if branch.fields.is_empty() && branch.children.len() == 1 {
-                                        scope.clone()
-                                    } else {
-                                        scope.clone().index(Expr::string(field))
-                                    },
-                                    // a nested scope keeps its own shape, a step is its result
-                                    match kind {
-                                        Type::Record(_) | Type::List(_) | Type::Product(_) => kind.clone(),
-                                        // a step that ran whenever this is read is there to read
-                                        Type::Optional(step)
-                                            if carries(step)
-                                                && matches!(scope, Expr::Name(name) if env.present.contains(name)) =>
-                                        {
-                                            (**step).clone()
-                                        }
-                                        _ if carries(kind) => kind.clone(),
-                                        _ => Type::Product(Box::new(Step::plain(kind.clone()))),
-                                    },
-                                );
-                            }
-                        }
                         // a step that ran here and carries the steps inside it is read by its result
                         ("_child", [Expr::Name(_), Expr::String(key)], [Type::Span(..), _])
                             if env.steps.get(key).is_some_and(carries)
@@ -5865,7 +5531,7 @@ mod native {
                                 return result.clone();
                             }
                             let (span, optional) = match kind {
-                                Type::Span(..) | Type::List(_) | Type::Record(_) | Type::Product(_) => (kind.clone(), false),
+                                Type::Span(..) | Type::List(_) | Type::Product(_) => (kind.clone(), false),
                                 Type::Optional(inner) if matches!(&**inner, Type::Span(..) | Type::Product(_)) => {
                                     ((**inner).clone(), true)
                                 }
@@ -5876,9 +5542,6 @@ mod native {
                             {
                                 let mut local = env.clone();
                                 local.names.insert(parameter.name.clone(), span);
-                                if matches!(scope, Expr::Name(name) if env.present.contains(name)) {
-                                    local.present.insert(parameter.name.clone());
-                                }
                                 let (mut result, kind) = expression((**value).clone(), &local, lang);
                                 code::rewrite_expr(&mut result, &mut |value| {
                                     if matches!(value, Expr::Name(name) if name == &parameter.name) {
@@ -5966,7 +5629,7 @@ mod native {
                         "len" => Type::Integer(0, 9_007_199_254_740_991),
                         // these return what they were given, or resolve it first
                         "_slice" | "_array" if kinds.first().is_some_and(materialized) => Type::Value,
-                        "_history" | "_emissions" | "_firings" => Type::Value,
+                        "_emissions" | "_firings" => Type::Value,
                         // a fold resolves what it returns
                         "_fold" => Type::Value,
                         "_range" => match args.as_slice() {
@@ -6122,9 +5785,6 @@ mod native {
             }
             Expr::Member(value, key) => {
                 let (value, t) = expression(*value, env, lang);
-                if key == "iterations" && matches!(t, Type::List(_)) {
-                    return (value, t);
-                }
                 if let Type::Product(step) = &t {
                     if !step.bundled() && key == "output" {
                         return (value, step.output.clone());

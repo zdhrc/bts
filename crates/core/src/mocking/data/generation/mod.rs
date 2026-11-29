@@ -95,14 +95,14 @@ pub fn generate_filtered(
     filter: &WriteFilter,
     format: &dyn AttachmentFormat,
 ) -> Result<EventBatch, Error> {
-    if model.traces.is_empty() {
+    if model.walked.agents.is_empty() {
         return Err(Error::EmptyShape);
     }
     // a trace is known by the name of the span its agent enters
-    let named = |trace: &crate::dsl::Trace| {
-        crate::providers::braintrust::mocking::emitted(&model.walked.graph, bts_lang::NodeId(trace.node.0 as usize))
-    };
-    if !(model.traces.iter()).any(|trace| filter.matches("trace", named(trace).as_deref())) {
+    if !model.walked.agents.iter().any(|agent| {
+        let name = crate::providers::braintrust::mocking::emitted(&model.walked.graph, agent.entry);
+        filter.matches("trace", name.as_deref())
+    }) {
         return Err(Error::NoMatchingTraces);
     }
 

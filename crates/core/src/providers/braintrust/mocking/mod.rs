@@ -8,6 +8,7 @@ pub mod code;
 pub mod data;
 pub mod walk;
 
+use super::kinds::{Output, Resource};
 use crate::mocking as execution;
 use crate::providers::Supplied;
 use bts_lang as graph;
@@ -22,7 +23,7 @@ pub fn compile(source: &str) -> Result<execution::Model, String> {
 pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     id: "braintrust",
     name: "Braintrust mocking",
-    definitions: &[super::defs::SOURCE],
+    definitions: &[],
     // a span and the kinds derived from it emit spans, node and vars carry values without one
     nodes: &["span", "node", "vars"],
     // calls derives from next
@@ -45,7 +46,7 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
         "metadata",
     ],
     functions: super::functions::DESCRIPTORS,
-    kinds: &[super::kinds::calls],
+    kinds: super::kinds::KINDS,
 };
 
 /// The elements the mocking consumers walk.
@@ -56,10 +57,10 @@ pub fn elements(model: &graph::Model) -> Vec<graph::ElementId> {
     let mut elements = BTreeSet::new();
     for (index, node) in model.nodes.iter().enumerate() {
         let id = graph::NodeId(index);
-        if model.derives(&node.kind, "scorer") {
+        if node.def.detail::<Output>() == Some(&Output::Score) {
             elements.insert(graph::ElementId::Node(id));
         }
-        if !model.derives(&node.kind, "agent") {
+        if node.def.detail::<Resource>() != Some(&Resource::Agent) {
             continue;
         }
         // a broken structure is reported by the lowering itself
@@ -177,34 +178,20 @@ fn lower_model(
         functions,
         ..Default::default()
     };
+    let mut agents = Vec::new();
     for (index, node) in model.nodes.iter().enumerate() {
-        if !model.derives(&node.kind, "agent") {
+        if node.def.detail::<Resource>() != Some(&Resource::Agent) {
             continue;
         }
         let agent = graph::NodeId(index);
-        let mut lowerer = AgentLowering::new(model, agent, supplied, &mut result).at(node.range)?;
-        lowerer.lower().at(node.range)?;
+        let check = AgentCheck::new(model, agent, supplied, &mut result).at(node.range)?;
+        agents.push(check.check().at(node.range)?);
     }
     for (index, node) in model.nodes.iter().enumerate() {
-        if !model.derives(&node.kind, "scorer") {
+        if node.def.detail::<Output>() != Some(&Output::Score) {
             continue;
         }
         result.scorers.push(scorer(model, graph::NodeId(index), functions)?);
-    }
-    // the plan of each agent, which data generation runs
-    let mut agents = Vec::new();
-    for (trace, agent) in result.traces.iter().zip(&result.agents) {
-        let entry = graph::NodeId(trace.node.0 as usize);
-        let found = (0..model.nodes.len()).map(graph::NodeId).find_map(|node| {
-            if !model.derives(&model.nodes[node.0].kind, "agent") {
-                return None;
-            }
-            let plan = graph::walking::unfold(model, graph::ElementId::Node(node)).ok()?;
-            let enters = (plan.steps().first()).is_some_and(|step| step.element == graph::ElementId::Node(entry));
-            let name = agent.name.clone();
-            enters.then_some(execution::WalkedAgent { node, name, entry, plan })
-        });
-        agents.push(found.ok_or_else(|| located(model.nodes[entry.0].range, "this agent cannot be laid out as a plan"))?);
     }
     for (index, node) in model.nodes.iter().enumerate() {
         resource(model, graph::NodeId(index), &agents, functions, &mut result).at(node.range)?;
@@ -246,20 +233,22 @@ fn resolved<'a>(graph: &'a graph::Model, mut value: &'a graph::Value) -> &'a gra
     value
 }
 
-fn node_ref(graph: &graph::Model, value: &graph::Value, kind: Option<&str>) -> Result<graph::NodeId, Error> {
+fn node_ref(graph: &graph::Model, value: &graph::Value, kind: Option<Resource>) -> Result<graph::NodeId, Error> {
     let graph::Value::GraphRef { ref_id, .. } = resolved(graph, value) else {
         return Err("expected a node reference".into());
     };
     let graph::ElementId::Node(node) = graph.refs[ref_id.0].target else {
         return Err("expected a node reference".into());
     };
-    if kind.is_some_and(|kind| !graph.derives(&graph.nodes[node.0].kind, kind)) {
-        return Err(format!("expected a {} node", kind.unwrap()).into());
+    if let Some(role) = kind
+        && graph.nodes[node.0].def.detail::<Resource>() != Some(&role)
+    {
+        return Err(format!("expected a {} node", role.name()).into());
     }
     Ok(node)
 }
 
-fn node_refs(graph: &graph::Model, value: &graph::Value, kind: Option<&str>) -> Result<Vec<graph::NodeId>, Error> {
+fn node_refs(graph: &graph::Model, value: &graph::Value, kind: Option<Resource>) -> Result<Vec<graph::NodeId>, Error> {
     let graph::Value::Array(array) = resolved(graph, value) else {
         return Err("expected an array of node references".into());
     };
@@ -291,7 +280,7 @@ fn node_name(graph: &graph::Model, node: graph::NodeId) -> Result<String, Error>
 // The step a resource names: an agent's entry, or a span an agent always arrives at.
 // The flag says whether it is an entry, which stands for the whole trace.
 fn task(graph: &graph::Model, node: graph::NodeId, agents: &[execution::WalkedAgent]) -> Result<(graph::NodeId, bool), Error> {
-    if graph.derives(&graph.nodes[node.0].kind, "agent") {
+    if graph.nodes[node.0].def.detail::<Resource>() == Some(&Resource::Agent) {
         return (agents.iter())
             .find(|agent| agent.node == node)
             .map(|agent| (agent.entry, true))
@@ -319,10 +308,7 @@ fn task(graph: &graph::Model, node: graph::NodeId, agents: &[execution::WalkedAg
 pub(crate) fn fixed(graph: &graph::Model, plan: &graph::walking::Plan, node: graph::NodeId) -> Option<Vec<graph::NodeId>> {
     use graph::walking::{Enabling, Part, Routing};
     // a step that emits a span of its own, which a scorer and a holder of values do not
-    let emits = |node: graph::NodeId| {
-        let kind = &graph.nodes[node.0].kind;
-        kind != "node" && !graph.derives(kind, "vars") && !graph.derives(kind, "scorer")
-    };
+    let emits = |node: graph::NodeId| matches!(graph.nodes[node.0].def.detail::<Output>(), Some(Output::Span(_)));
     fn find(
         graph: &graph::Model,
         plan: &graph::walking::Plan,
@@ -378,16 +364,9 @@ pub(crate) fn emitted(graph: &graph::Model, node: graph::NodeId) -> Option<Strin
 
 /// The kind of span a step emits.
 pub(crate) fn span_kind(graph: &graph::Model, node: graph::NodeId) -> execution::SpanKind {
-    let kind = &graph.nodes[node.0].kind;
-    if graph.derives(kind, "tool") {
-        execution::SpanKind::Tool
-    } else if graph.derives(kind, "llm") {
-        execution::SpanKind::Llm
-    } else if graph.derives(kind, "function") {
-        execution::SpanKind::Function
-    } else {
-        // the capability check leaves task and span itself
-        execution::SpanKind::Task
+    match graph.nodes[node.0].def.detail::<Output>() {
+        Some(Output::Span(kind)) => *kind,
+        _ => execution::SpanKind::Task,
     }
 }
 
@@ -400,12 +379,11 @@ fn resource(
     result: &mut execution::Model,
 ) -> Result<(), Error> {
     let node = &graph.nodes[id.0];
-    if !["dataset", "experiment", "facet", "automation"]
-        .iter()
-        .any(|kind| graph.derives(&node.kind, kind))
-    {
+    let Some(resource @ (Resource::Dataset | Resource::Experiment | Resource::Facet | Resource::Automation)) =
+        node.def.detail::<Resource>()
+    else {
         return Ok(());
-    }
+    };
     let name = node_name(graph, id)?;
     let required = |key| field(graph, id, key).ok_or_else(|| format!("{name} needs {key}"));
     let description = field(graph, id, "description")
@@ -448,14 +426,14 @@ fn resource(
             })
             .collect()
     };
-    if graph.derives(&node.kind, "facet") {
+    if *resource == Resource::Facet {
         result.facets.push(execution::Facet {
             prompt: string("prompt")?.ok_or_else(|| format!("{name} needs prompt"))?,
             no_match_pattern: string("no_match_pattern")?,
             name,
             description,
         });
-    } else if graph.derives(&node.kind, "automation") {
+    } else if *resource == Resource::Automation {
         let kind = match string("type")?.as_deref() {
             Some("scorer") => {
                 let scorers = strings("scorers")?;
@@ -508,9 +486,9 @@ fn resource(
             sampling_rate,
             enabled,
         });
-    } else if graph.derives(&node.kind, "dataset") {
+    } else if *resource == Resource::Dataset {
         let mut cases = Vec::new();
-        for case in node_refs(graph, required("cases")?, Some("case"))? {
+        for case in node_refs(graph, required("cases")?, Some(Resource::Case))? {
             let range = graph.nodes[case.0].range;
             let stated = |name: &str| field(graph, case, name).is_some();
             let source = if stated("input") {
@@ -561,14 +539,14 @@ fn resource(
             cases,
         });
     } else {
-        let dataset = node_name(graph, node_ref(graph, required("dataset")?, Some("dataset"))?)?;
+        let dataset = node_name(graph, node_ref(graph, required("dataset")?, Some(Resource::Dataset))?)?;
         let (task, _) = task(graph, node_ref(graph, required("task")?, None)?, agents)?;
-        let scorers = node_refs(graph, required("scorers")?, Some("scorer"))?
+        let scorers = node_refs(graph, required("scorers")?, Some(Resource::Scorer))?
             .into_iter()
             .map(|id| node_name(graph, id))
             .collect::<Result<_, _>>()?;
         let baseline = field(graph, id, "baseline")
-            .map(|value| node_ref(graph, value, Some("experiment")).and_then(|id| node_name(graph, id)))
+            .map(|value| node_ref(graph, value, Some(Resource::Experiment)).and_then(|id| node_name(graph, id)))
             .transpose()?;
         result.experiments.push(execution::Experiment {
             name,
@@ -858,13 +836,13 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         None => "this step".to_owned(),
     };
     for edge in graph.edges.iter().filter(|edge| edge.source.node_end() == agent) {
-        if graph.derives(&edge.kind, "contains") {
+        if edge.def.detail::<graph::Membership>() == Some(&graph::Membership::Contains) {
             return Err(located(
                 edge.range,
                 "agent membership comes from the entry edge, remove this `contains` edge",
             ));
         }
-        if graph.derives(&edge.kind, "calls") {
+        if edge.def.call().is_some() {
             return Err(located(
                 edge.range,
                 "an agent emits no span, enter its first step with a `next` edge",
@@ -874,7 +852,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     let entries: Vec<_> = graph
         .edges
         .iter()
-        .filter(|edge| edge.source.node_end() == agent && graph.derives(&edge.kind, "next"))
+        .filter(|edge| edge.source.node_end() == agent && edge.def.control().is_some())
         .map(|edge| edge.target.node_end())
         .collect();
     // members are the nodes the entry leads to along next edges and through junctions
@@ -886,7 +864,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         }
         pending.extend(
             (graph.edges.iter())
-                .filter(|edge| edge.source.node_end() == node && graph.derives(&edge.kind, "next"))
+                .filter(|edge| edge.source.node_end() == node && edge.def.control().is_some())
                 .map(|edge| edge.target.node_end()),
         );
         pending.extend(
@@ -954,9 +932,9 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     // without a calls edge out of the entry, its first step would be a second root
     if let [entry] = entries.as_slice() {
         let missing = |node: &graph::NodeId| node != entry && !parents.contains_key(node);
-        if let Some(edge) = (graph.edges.iter()).find(|edge| {
-            edge.source.node_end() == *entry && graph.derives(&edge.kind, "next") && missing(&edge.target.node_end())
-        }) {
+        if let Some(edge) = (graph.edges.iter())
+            .find(|edge| edge.source.node_end() == *entry && edge.def.control().is_some() && missing(&edge.target.node_end()))
+        {
             return Err(located(
                 edge.range,
                 format!(
@@ -997,17 +975,6 @@ enum Scope {
     Group(Group),
 }
 
-// how a reference reads a group other than at the reader's own iteration
-#[derive(Clone, Copy)]
-enum Across {
-    // every iteration
-    All,
-    // the iterations before the reader's
-    Before,
-    // the iteration before the reader's
-    Previous,
-}
-
 // where a route through the plan ends
 #[derive(Clone, Copy)]
 enum End {
@@ -1015,9 +982,6 @@ enum End {
     Guard,
     Iteration(Group),
 }
-
-// a child of a span with the groups it runs in on that level, widest first
-type Member = (Vec<Group>, execution::Child);
 
 // a loop-back edge and the step it leaves
 struct LoopBack {
@@ -1132,8 +1096,34 @@ impl Layout {
     }
 }
 
-struct AgentLowering<'a> {
+const SPREAD_TAG: &str = "tags are listed one by one, a spread is not supported";
+
+// Only these distinctions affect which fields mocking accepts.
+#[derive(Clone, Copy)]
+enum Written {
+    Text,
+    Number,
+    Bool(bool),
+    Null,
+    Array(Option<&'static str>),
+    Object,
+    Payload,
+    Computed,
+}
+
+impl Written {
+    fn null(self) -> Option<bool> {
+        match self {
+            Self::Null => Some(true),
+            Self::Computed | Self::Payload => None,
+            _ => Some(false),
+        }
+    }
+}
+
+struct AgentCheck<'a> {
     // what the plan of the agent says of each step
+    plan: graph::walking::Plan,
     layout: Layout,
     graph: &'a graph::Model,
     agent: graph::NodeId,
@@ -1147,32 +1137,38 @@ struct AgentLowering<'a> {
     // loop-backs by the step they return to
     loops: HashMap<graph::NodeId, LoopBack>,
     building: Vec<graph::BindingId>,
-    across: Vec<(Group, Across)>,
+    across: Vec<Group>,
+    bare_arrival: bool,
     // the groups a value is read in, when that is not where the value being built is declared
     readers: Vec<Vec<Group>>,
-    // whether a fold hands its combine expression bare values, not arrival records
-    raw_fold: bool,
     // what contributors built beside the agent, and the fields of it the agent reads
     beside: &'a Supplied,
     read_beside: BTreeSet<graph::BindingId>,
     result: &'a mut execution::Model,
 }
 
-// how a join combines what arrives, the capability check admits no other join
-fn emission_kind(graph: &graph::Model, kind: &str) -> execution::EmissionKind {
-    use execution::EmissionKind as Kind;
-    [
-        ("merge", Kind::Merge),
-        ("first", Kind::First),
-        ("quorum", Kind::Quorum),
-        ("reduce", Kind::Reduce),
-    ]
-    .into_iter()
-    .find(|(base, _)| graph.derives(kind, base))
-    .map_or(Kind::Accumulate, |(_, found)| found)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmissionKind {
+    Merge,
+    First,
+    Accumulate,
+    Quorum,
+    Reduce,
 }
 
-impl<'a> AgentLowering<'a> {
+// how a join combines what arrives, the capability check admits no other join
+fn emission_kind(graph: &graph::Model, join: &graph::Junction) -> EmissionKind {
+    use graph::walking::Enabling;
+    match join.enabling(graph).rule {
+        Enabling::Each => EmissionKind::Merge,
+        Enabling::First => EmissionKind::First,
+        Enabling::Count(_) => EmissionKind::Quorum,
+        Enabling::Fold { .. } => EmissionKind::Reduce,
+        _ => EmissionKind::Accumulate,
+    }
+}
+
+impl<'a> AgentCheck<'a> {
     fn new(
         graph: &'a graph::Model,
         agent: graph::NodeId,
@@ -1183,12 +1179,12 @@ impl<'a> AgentLowering<'a> {
         if members.is_empty() {
             return Err("agent needs one next entry edge".into());
         }
-        let iterates = |fork: &graph::Fork| graph.derives(&fork.kind, "each") || graph.derives(&fork.kind, "repeat");
+        let iterates = |fork: &graph::Fork| fork.instances(graph).is_some();
         for fork in &graph.forks {
             if fork.source.node_end() != agent && !members.contains(&fork.source.node_end()) {
                 continue;
             }
-            if fork.source.node_end() == agent && graph.derives(&fork.kind, "weighted") {
+            if fork.source.node_end() == agent && matches!(fork.routing(graph), graph::walking::Routing::OneOf(_)) {
                 return Err(located(
                     fork.range,
                     "agent entry must be unconditional, not a weighted selection",
@@ -1206,7 +1202,7 @@ impl<'a> AgentLowering<'a> {
         }
         let weighted = |edge: &graph::Edge| {
             edge.fork
-                .is_some_and(|fork| graph.derives(&graph.forks[fork.0].kind, "weighted"))
+                .is_some_and(|fork| matches!(graph.forks[fork.0].routing(graph), graph::walking::Routing::OneOf(_)))
         };
         let mut next: HashMap<graph::NodeId, Vec<(graph::NodeId, Vec<graph::BindingId>)>> = HashMap::new();
         let mut inputs = HashMap::new();
@@ -1222,7 +1218,7 @@ impl<'a> AgentLowering<'a> {
             if !members.contains(&edge.target.node_end()) {
                 return Err(located(edge.range, "agent edges must target a member of the same agent"));
             }
-            if graph.derives(&edge.kind, "next") {
+            if edge.def.control().is_some() {
                 let mut guards = Vec::new();
                 for id in &edge.props {
                     match graph.bindings[id.0].path[0].as_str() {
@@ -1265,7 +1261,7 @@ impl<'a> AgentLowering<'a> {
                     ));
                 }
                 targets.push((edge.target.node_end(), guards));
-            } else if graph.derives(&edge.kind, "feeds") {
+            } else if edge.def.data().is_some() {
                 let mut value = None;
                 let mut into = None;
                 for id in &edge.props {
@@ -1346,9 +1342,9 @@ impl<'a> AgentLowering<'a> {
                 let supported = match binding.path[0].as_str() {
                     "observe" => text(&["arrival", "result"]),
                     "correlate" => true,
-                    "count" => graph.derives(&junction.kind, "quorum"),
-                    "initial" | "combine" => graph.derives(&junction.kind, "reduce"),
-                    "order" => graph.derives(&junction.kind, "reduce") && text(&["source", "arrival"]),
+                    "count" => emission_kind(graph, junction) == EmissionKind::Quorum,
+                    "initial" | "combine" => emission_kind(graph, junction) == EmissionKind::Reduce,
+                    "order" => emission_kind(graph, junction) == EmissionKind::Reduce && text(&["source", "arrival"]),
                     _ => false,
                 };
                 if !supported {
@@ -1395,7 +1391,7 @@ impl<'a> AgentLowering<'a> {
         }
         walk(graph, root, vec![], &next, &mut order, &mut guards, &mut ranges)?;
         for edge in &graph.edges {
-            if members.contains(&edge.source.node_end()) && graph.derives(&edge.kind, "feeds") && !edge.cycle {
+            if members.contains(&edge.source.node_end()) && edge.def.data().is_some() && !edge.cycle {
                 let source = order.iter().position(|node| *node == edge.source.node_end());
                 let target = order.iter().position(|node| *node == edge.target.node_end());
                 if source >= target {
@@ -1497,6 +1493,7 @@ impl<'a> AgentLowering<'a> {
         let parents = layout.parents.clone();
         let (order, guards) = (layout.order.clone(), layout.guards.clone());
         Ok(Self {
+            plan,
             layout,
             graph,
             agent,
@@ -1509,16 +1506,12 @@ impl<'a> AgentLowering<'a> {
             loops,
             building: vec![],
             across: vec![],
+            bare_arrival: false,
             readers: vec![],
-            raw_fold: false,
             beside,
             read_beside: BTreeSet::new(),
             result,
         })
-    }
-
-    fn id(node: graph::NodeId) -> execution::NodeId {
-        execution::NodeId(node.0 as u32)
     }
 
     fn binding(&self, node: graph::NodeId, name: &str) -> Option<graph::BindingId> {
@@ -1529,17 +1522,20 @@ impl<'a> AgentLowering<'a> {
             .find(|id| self.graph.bindings[id.0].path == [name])
     }
 
-    fn lower(&mut self) -> Result<(), Error> {
-        let agent = &self.graph.nodes[self.agent.0];
+    fn check(mut self) -> Result<execution::WalkedAgent, Error> {
         let name = node_name(self.graph, self.agent)?;
-        let root_kind = &self.graph.nodes[self.root.0].kind;
-        if self.result.traces.iter().any(|trace| trace.node == Self::id(self.root)) {
+        let root = &self.graph.nodes[self.root.0];
+        if self.result.agents.iter().any(|agent| agent.entry == self.root) {
             return Err(located(
                 self.graph.nodes[self.root.0].range,
                 "shared agent entry spans are not supported by mocking yet",
             ));
         }
-        if !self.graph.derives(root_kind, "task") && root_kind != "span" {
+        if !root
+            .def
+            .detail::<super::kinds::Entry>()
+            .is_some_and(|entry| entry.accepts(&root.def))
+        {
             return Err(located(
                 self.graph.nodes[self.root.0].range,
                 "the first mocking span must be a task or span",
@@ -1557,26 +1553,19 @@ impl<'a> AgentLowering<'a> {
             ));
         }
         let agent_output = self.binding(self.agent, "output").ok_or("agent needs an output field")?;
-        let output = self.binding_value(agent_output)?;
-        let mut fields = self.fields(self.root)?;
-        fields.input = Some(self.binding_value(agent_input)?);
-        let children = self.children(self.root)?;
-        let mut bindings = vec![];
-        // custom fields retain one cached value per graph binding and invocation
+        self.binding_value(agent_output)?;
+        self.fields(self.root)?;
+        self.binding_value(agent_input)?;
+        self.check_children(self.root)?;
         for (index, binding) in self.graph.bindings.iter().enumerate() {
             if let graph::ElementId::Node(node) = binding.owner
                 && self.order.contains(&node)
                 && self.enclosing(node).is_none()
                 && !binding.property
                 && !matches!(resolved(self.graph, &binding.value), graph::Value::GraphRef { .. })
-                && (!self.graph.derives(&self.graph.nodes[node.0].kind, "span")
-                    || Self::field(binding.path.first().map(String::as_str).unwrap_or("")).is_none())
+                && (self.graph.nodes[node.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
             {
-                bindings.push(execution::Binding {
-                    name: format!("binding_{index}"),
-                    origin: self.origin(graph::BindingId(index)),
-                    value: self.binding_value(graph::BindingId(index))?,
-                });
+                self.binding_value(graph::BindingId(index))?;
             }
         }
         for edge in &self.graph.edges {
@@ -1585,15 +1574,11 @@ impl<'a> AgentLowering<'a> {
             }
             for id in &edge.props {
                 if self.graph.bindings[id.0].path == ["value"] {
-                    bindings.push(execution::Binding {
-                        name: format!("edge_value_{}", id.0),
-                        origin: None,
-                        value: self.binding_value(*id)?,
-                    });
+                    self.binding_value(*id)?;
                 }
             }
         }
-        bindings.extend(self.fork_bindings(self.root)?);
+        self.check_fork_values(self.root)?;
         let guard_ids: std::collections::BTreeSet<_> = self
             .guards
             .values()
@@ -1603,7 +1588,10 @@ impl<'a> AgentLowering<'a> {
                 self.graph
                     .forks
                     .iter()
-                    .filter(|fork| self.order.contains(&fork.source.node_end()) && self.graph.derives(&fork.kind, "weighted"))
+                    .filter(|fork| {
+                        self.order.contains(&fork.source.node_end())
+                            && matches!(fork.routing(self.graph), graph::walking::Routing::OneOf(_))
+                    })
                     .flat_map(|fork| fork.branches.iter().flatten())
                     .flat_map(|edge| self.graph.edges[edge.0].props.iter().copied())
                     .filter(|id| self.graph.bindings[id.0].path == ["when"]),
@@ -1618,65 +1606,42 @@ impl<'a> AgentLowering<'a> {
             {
                 continue;
             }
-            bindings.push(execution::Binding {
-                name: format!("guard_{}", id.0),
-                origin: None,
-                value: self.binding_value(id)?,
-            });
+            self.binding_value(id)?;
         }
         // a field read from beside the agent may read others, so keep going until none is new
-        let mut beside: Vec<(graph::BindingId, execution::Value, BTreeSet<graph::BindingId>)> = Vec::new();
+        let mut beside: Vec<(graph::BindingId, BTreeSet<graph::BindingId>)> = Vec::new();
         let mut pending: Vec<_> = self.read_beside.iter().copied().collect();
         while let Some(id) = pending.pop() {
             if beside.iter().any(|(known, ..)| *known == id) {
                 continue;
             }
             let others = std::mem::take(&mut self.read_beside);
-            let value = self.binding_value(id)?;
+            self.binding_value(id)?;
             let reads = std::mem::replace(&mut self.read_beside, others);
             pending.extend(reads.iter().copied());
-            beside.push((id, value, reads));
+            beside.push((id, reads));
         }
         // each is declared after what it reads, and otherwise in the order the shape declares them
         beside.sort_by_key(|(id, ..)| *id);
         let mut declared = BTreeSet::new();
         while !beside.is_empty() {
             let ready = (beside.iter())
-                .position(|(_, _, reads)| reads.iter().all(|read| declared.contains(read)))
+                .position(|(_, reads)| reads.iter().all(|read| declared.contains(read)))
                 .ok_or("values beside the agent read each other in a circle")?;
-            let (id, value, _) = beside.remove(ready);
+            let (id, _) = beside.remove(ready);
             declared.insert(id);
-            bindings.push(execution::Binding {
-                name: format!("binding_{}", id.0),
-                origin: self.origin(id),
-                value,
-            });
         }
         self.name(self.root)?;
-        self.result.traces.push(execution::Trace {
-            node: Self::id(self.root),
-            fields,
-            bindings,
-            children,
-        });
-        let entrypoint = execution::RefId(self.result.refs.len() as u32);
-        self.result.refs.push(execution::ResolvedRef {
-            module: Some(Self::id(self.root)),
-            up: 0,
-            steps: vec![],
-            accessor: execution::Accessor::Block {
-                node: Self::id(self.root),
-                kind: "trace",
-            },
-            path: vec![],
-            range: agent.range,
-        });
         self.result.agents.push(execution::Agent {
-            name,
-            entrypoint,
-            output,
+            name: name.clone(),
+            entry: self.root,
         });
-        Ok(())
+        Ok(execution::WalkedAgent {
+            node: self.agent,
+            name,
+            entry: self.root,
+            plan: self.plan,
+        })
     }
 
     fn name(&self, node: graph::NodeId) -> Result<String, Error> {
@@ -1684,7 +1649,7 @@ impl<'a> AgentLowering<'a> {
     }
 
     fn iterates(&self, fork: &graph::Fork) -> bool {
-        self.graph.derives(&fork.kind, "each") || self.graph.derives(&fork.kind, "repeat")
+        fork.instances(self.graph).is_some()
     }
 
     // the each or repeat fork whose round a step runs in, inside its parent
@@ -1695,16 +1660,6 @@ impl<'a> AgentLowering<'a> {
         })
     }
 
-    fn group_id(&self, group: Group) -> execution::NodeId {
-        let nodes = self.graph.nodes.len();
-        let forks = self.graph.forks.len();
-        execution::NodeId(match group {
-            Group::Round(index) => nodes * 2 + index,
-            Group::Loop(target) => nodes * 2 + forks + target.0,
-            Group::Emit(junction) => nodes * 3 + forks + junction,
-        } as u32)
-    }
-
     fn junction_index(&self, node: graph::NodeId) -> Option<usize> {
         self.graph
             .junctions
@@ -1712,8 +1667,8 @@ impl<'a> AgentLowering<'a> {
             .position(|junction| junction.target.node_end() == node)
     }
 
-    fn junction_kind(&self, junction: &graph::Junction) -> execution::EmissionKind {
-        emission_kind(self.graph, &junction.kind)
+    fn junction_kind(&self, junction: &graph::Junction) -> EmissionKind {
+        emission_kind(self.graph, junction)
     }
 
     fn junction_prop(&self, junction: &graph::Junction, name: &str) -> Option<graph::BindingId> {
@@ -1728,7 +1683,7 @@ impl<'a> AgentLowering<'a> {
 
     // whether a junction can fire more than once, so its target runs once for each emission
     fn emits(&self, index: usize) -> bool {
-        use execution::EmissionKind as Kind;
+        use self::EmissionKind as Kind;
         let junction = &self.graph.junctions[index];
         let kind = self.junction_kind(junction);
         kind == Kind::Merge
@@ -1792,51 +1747,34 @@ impl<'a> AgentLowering<'a> {
     }
 
     // the number of rounds of an each or repeat fork, read where the fork starts
-    fn round_count(&self, index: usize) -> Result<(execution::Value, graph::SrcRange), Error> {
+    fn round_count(&self, index: usize) -> Result<(), Error> {
         let fork = &self.graph.forks[index];
-        let repeated = self.graph.derives(&fork.kind, "repeat");
+        let repeated = matches!(fork.instances(self.graph), Some(graph::walking::Instancing::Cardinality(_)));
         let property = if repeated { "count" } else { "items" };
-        let input = *fork
-            .props
+        fork.props
             .iter()
             .find(|id| self.graph.bindings[id.0].path == [property])
             .ok_or("iteration fork needs its input")
             .at(fork.range)?;
-        let range = self.graph.bindings[input.0].range;
-        let value = execution::Value::VarRef(format!("fork_input_{}", input.0));
-        let count = if repeated {
-            value
-        } else {
-            execution::Value::Func {
-                func: execution::Func::Len { target: Box::new(value) },
-                range,
-            }
-        };
-        Ok((count, range))
+        Ok(())
     }
 
-    // the item, index or count of a round, read from a step inside it
-    fn round_value(&self, fork: usize, key: &str, innermost: bool, range: graph::SrcRange) -> Result<execution::Value, Error> {
-        use execution::Value as V;
-        let index = V::CtxRef(execution::CtxRef::RepeatIndexAt(self.group_id(Group::Round(fork))));
-        Ok(match key {
-            "index" => index,
-            "count" if innermost => V::CtxRef(execution::CtxRef::RepeatCount),
-            "count" => self.round_count(fork)?.0,
-            _ => {
-                let items = *(self.graph.forks[fork].props.iter())
-                    .find(|id| self.graph.bindings[id.0].path == ["items"])
-                    .ok_or("item requires an each fork")?;
-                V::Index {
-                    target: Box::new(V::VarRef(format!("fork_input_{}", items.0))),
-                    index: Box::new(index),
-                    range,
-                }
+    fn round_value(&self, fork: usize, key: &str, innermost: bool) -> Result<(), Error> {
+        match key {
+            "count" if !innermost => self.round_count(fork),
+            "item"
+                if !self.graph.forks[fork]
+                    .props
+                    .iter()
+                    .any(|id| self.graph.bindings[id.0].path == ["items"]) =>
+            {
+                Err("item requires an each fork".into())
             }
-        })
+            _ => Ok(()),
+        }
     }
 
-    fn fork_bindings(&mut self, node: graph::NodeId) -> Result<Vec<execution::Binding>, Error> {
+    fn check_fork_values(&mut self, node: graph::NodeId) -> Result<(), Error> {
         let ids: Vec<_> = self
             .graph
             .forks
@@ -1845,20 +1783,11 @@ impl<'a> AgentLowering<'a> {
             .flat_map(|fork| fork.props.iter().copied())
             .filter(|id| matches!(self.graph.bindings[id.0].path[0].as_str(), "count" | "items"))
             .collect();
-        let mut bindings = self.weighted_bindings(Scope::Span(node))?;
-        bindings.extend(
-            ids.into_iter()
-                .map(|id| {
-                    Ok(execution::Binding {
-                        name: format!("fork_input_{}", id.0),
-                        origin: None,
-                        value: self.binding_value(id)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, Error>>()?,
-        );
-        bindings.extend(self.emission_bindings(Scope::Span(node))?);
-        Ok(bindings)
+        self.check_weights(Scope::Span(node))?;
+        for id in ids {
+            self.binding_value(id)?;
+        }
+        self.check_joins(Scope::Span(node))
     }
 
     // every branch of a weighted split on the way to a step, as the plan nests them
@@ -1867,10 +1796,6 @@ impl<'a> AgentLowering<'a> {
     }
 
     // whether a step runs at all: every guard and weighted pick on the way to it
-    fn node_condition(&self, node: graph::NodeId) -> execution::Value {
-        self.selected(&self.guards[&node], &self.weighted_branches(node), node)
-    }
-
     // the guards and weighted picks that decide a step beyond those that decide its parent span
     fn own_gates(&self, node: graph::NodeId) -> (Vec<graph::BindingId>, Vec<(usize, usize)>) {
         let guards = &self.guards[&node];
@@ -1888,37 +1813,16 @@ impl<'a> AgentLowering<'a> {
     }
 
     // whether a step runs, given that its parent span does
-    fn gate_condition(&self, node: graph::NodeId) -> execution::Value {
-        let (guards, picks) = self.own_gates(node);
-        self.selected(&guards, &picks, node)
-    }
-
-    fn selected(&self, guards: &[graph::BindingId], picks: &[(usize, usize)], node: graph::NodeId) -> execution::Value {
-        let mut condition = self.condition(guards);
-        for (fork, branch) in picks {
-            let selected = execution::Value::Binary {
-                op: execution::BinOp::Eq,
-                lhs: Box::new(execution::Value::VarRef(format!("fork_pick_{fork}"))),
-                rhs: Box::new(execution::Value::Num(execution::Number::Int(*branch as i64))),
-                range: self.graph.forks[*fork].range,
-            };
-            condition = execution::Value::Binary {
-                op: execution::BinOp::And,
-                lhs: Box::new(condition),
-                rhs: Box::new(selected),
-                range: self.graph.nodes[node.0].range,
-            };
-        }
-        condition
-    }
-
     fn weighted_guard(&self, id: graph::BindingId) -> bool {
         let graph::ElementId::Edge(edge) = self.graph.bindings[id.0].owner else {
             return false;
         };
-        self.graph.edges[edge.0]
-            .fork
-            .is_some_and(|fork| self.graph.derives(&self.graph.forks[fork.0].kind, "weighted"))
+        self.graph.edges[edge.0].fork.is_some_and(|fork| {
+            matches!(
+                self.graph.forks[fork.0].routing(self.graph),
+                graph::walking::Routing::OneOf(_)
+            )
+        })
     }
 
     // the innermost scope that holds a weighted fork and every step it may select
@@ -1955,102 +1859,63 @@ impl<'a> AgentLowering<'a> {
         }
     }
 
-    fn weighted_bindings(&mut self, owner: Scope) -> Result<Vec<execution::Binding>, Error> {
-        let forks: Vec<_> = self
-            .graph
-            .forks
-            .iter()
-            .enumerate()
-            .filter(|(_, fork)| {
-                self.order.contains(&fork.source.node_end())
-                    && self.graph.derives(&fork.kind, "weighted")
-                    && self.weighted_owner(fork) == owner
-            })
-            .map(|(i, fork)| (i, fork.clone()))
-            .collect();
-        let mut bindings = Vec::new();
-        for (index, fork) in forks {
+    fn check_weights(&mut self, owner: Scope) -> Result<(), Error> {
+        for fork in &self.graph.forks {
+            if !self.order.contains(&fork.source.node_end())
+                || !matches!(fork.routing(self.graph), graph::walking::Routing::OneOf(_))
+                || self.weighted_owner(fork) != owner
+            {
+                continue;
+            }
             for id in fork
                 .branches
                 .iter()
                 .flatten()
-                .flat_map(|edge| self.graph.edges[edge.0].props.clone())
-                .filter(|id| self.graph.bindings[id.0].path == ["when"])
-                .collect::<Vec<_>>()
+                .flat_map(|edge| &self.graph.edges[edge.0].props)
             {
-                bindings.push(execution::Binding {
-                    name: format!("guard_{}", id.0),
-                    origin: None,
-                    value: self.binding_value(id)?,
-                });
+                if self.graph.bindings[id.0].path == ["when"] {
+                    self.binding_value(*id)?;
+                }
             }
-            let mut branches = Vec::new();
             for branch in &fork.branches {
-                let mut guard = execution::Value::Bool(true);
+                let mut weighted = false;
                 for edge in branch {
-                    for id in &self.graph.edges[edge.0].props {
-                        if self.graph.bindings[id.0].path == ["when"] {
-                            guard = execution::Value::Binary {
-                                op: execution::BinOp::And,
-                                lhs: Box::new(guard),
-                                rhs: Box::new(execution::Value::VarRef(format!("guard_{}", id.0))),
-                                range: fork.range,
-                            };
-                        }
+                    if let Some(id) = self.graph.edges[edge.0]
+                        .props
+                        .iter()
+                        .find(|id| self.graph.bindings[id.0].path == ["weight"])
+                    {
+                        self.binding_value(*id)?;
+                        weighted = true;
                     }
                 }
-                let mut weights = Vec::new();
-                for edge in branch {
-                    // a feeds edge beside a branch shares the weight of its next edge
-                    let Some(id) = (self.graph.edges[edge.0].props.iter().copied())
-                        .find(|id| self.graph.bindings[id.0].path == ["weight"])
-                    else {
-                        continue;
-                    };
-                    weights.push(execution::Value::Cond {
-                        cond: Box::new(guard.clone()),
-                        then: Box::new(self.binding_value(id)?),
-                        otherwise: Box::new(execution::Value::Num(execution::Number::Int(0))),
-                    });
-                }
-                if weights.is_empty() {
+                if !weighted {
                     return Err(located(fork.range, "weighted branch needs weight"));
                 }
-                branches.push(weights);
             }
-            bindings.push(execution::Binding {
-                name: format!("fork_pick_{index}"),
-                origin: None,
-                value: execution::Value::Func {
-                    func: execution::Func::ForkPick(branches),
-                    range: fork.range,
-                },
-            });
         }
-        Ok(bindings)
+        Ok(())
     }
 
     // the values evaluated once for each iteration of a group
-    fn iteration_bindings(&mut self, group: Group) -> Result<Vec<execution::Binding>, Error> {
-        let mut bindings = Vec::new();
+    fn check_round_values(&mut self, group: Group) -> Result<(), Error> {
         for id in 0..self.graph.bindings.len() {
             let binding = &self.graph.bindings[id];
-            let (name, reader) = match binding.owner {
+            let reader = match binding.owner {
                 graph::ElementId::Node(node)
                     if self.within(node, group)
                         && !binding.property
                         && !matches!(resolved(self.graph, &binding.value), graph::Value::GraphRef { .. })
-                        && (!self.graph.derives(&self.graph.nodes[node.0].kind, "span")
-                            || Self::field(&binding.path[0]).is_none()) =>
+                        && (self.graph.nodes[node.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0])) =>
                 {
-                    (format!("binding_{id}"), None)
+                    None
                 }
                 graph::ElementId::Edge(edge) => {
                     let edge = &self.graph.edges[edge.0];
-                    let carried = edge.cycle && self.graph.derives(&edge.kind, "feeds");
+                    let carried = edge.cycle && edge.def.data().is_some();
                     match binding.path[0].as_str() {
                         "when" if !self.weighted_guard(graph::BindingId(id)) && self.within(edge.source.node_end(), group) => {
-                            (format!("guard_{id}"), None)
+                            None
                         }
                         // a value fed along a loop-back is kept by the round that sends it
                         "value"
@@ -2058,9 +1923,9 @@ impl<'a> AgentLowering<'a> {
                                 && group == Group::Loop(edge.target.node_end())
                                 && self.order.contains(&edge.source.node_end()) =>
                         {
-                            (format!("edge_value_{id}"), Some(self.all_groups(edge.target.node_end())))
+                            Some(self.all_groups(edge.target.node_end()))
                         }
-                        "value" if !carried && self.within(edge.source.node_end(), group) => (format!("edge_value_{id}"), None),
+                        "value" if !carried && self.within(edge.source.node_end(), group) => None,
                         _ => continue,
                     }
                 }
@@ -2070,20 +1935,12 @@ impl<'a> AgentLowering<'a> {
                 self.readers.push(reader);
                 let value = self.binding_value(graph::BindingId(id));
                 self.readers.pop();
-                bindings.push(execution::Binding {
-                    name,
-                    origin: None,
-                    value: value?,
-                });
+                value?;
             } else {
-                bindings.push(execution::Binding {
-                    name,
-                    origin: None,
-                    value: self.binding_value(graph::BindingId(id))?,
-                });
+                self.binding_value(graph::BindingId(id))?;
             }
         }
-        bindings.extend(self.weighted_bindings(Scope::Group(group))?);
+        self.check_weights(Scope::Group(group))?;
         if let Group::Round(fork) = group {
             // a correlation key is read in the round whose arrivals it groups
             for index in 0..self.graph.junctions.len() {
@@ -2098,16 +1955,12 @@ impl<'a> AgentLowering<'a> {
                         .push(member.map(|member| self.all_groups(member)).unwrap_or_default());
                     let value = self.binding_value(id);
                     self.readers.pop();
-                    bindings.push(execution::Binding {
-                        name: format!("correlate_{index}"),
-                        origin: None,
-                        value: value?,
-                    });
+                    value?;
                 }
             }
         }
-        bindings.extend(self.emission_bindings(Scope::Group(group))?);
-        Ok(bindings)
+        self.check_joins(Scope::Group(group))?;
+        Ok(())
     }
 
     // the scope that holds the repeat a junction's emissions run in
@@ -2120,8 +1973,7 @@ impl<'a> AgentLowering<'a> {
         }
     }
 
-    fn emission_bindings(&mut self, scope: Scope) -> Result<Vec<execution::Binding>, Error> {
-        let mut bindings = Vec::new();
+    fn check_joins(&mut self, scope: Scope) -> Result<(), Error> {
         for index in 0..self.graph.junctions.len() {
             let target = self.graph.junctions[index].target.node_end();
             if !self.order.contains(&target) || !self.emits(index) || self.emission_scope(index) != scope {
@@ -2135,49 +1987,12 @@ impl<'a> AgentLowering<'a> {
             self.readers.push(reader);
             let value = self.emissions(index);
             self.readers.pop();
-            bindings.push(execution::Binding {
-                name: format!("emissions_{index}"),
-                origin: None,
-                value: value?,
-            });
+            value?;
         }
-        Ok(bindings)
+        Ok(())
     }
 
-    fn condition(&self, guards: &[graph::BindingId]) -> execution::Value {
-        guards
-            .iter()
-            .fold(execution::Value::Bool(true), |lhs, id| execution::Value::Binary {
-                op: execution::BinOp::And,
-                lhs: Box::new(lhs),
-                rhs: Box::new(execution::Value::VarRef(format!("guard_{}", id.0))),
-                range: self.graph.bindings[id.0].range,
-            })
-    }
-
-    // appends a reference to the plan and returns the value that reads it
-    fn block(
-        &mut self,
-        steps: Vec<execution::Step>,
-        accessor: execution::Accessor,
-        path: Vec<execution::Selection>,
-        range: graph::SrcRange,
-    ) -> execution::Value {
-        let ref_id = execution::RefId(self.result.refs.len() as u32);
-        self.result.refs.push(execution::ResolvedRef {
-            module: Some(Self::id(self.root)),
-            up: 0,
-            steps,
-            accessor,
-            path,
-            range,
-        });
-        execution::Value::BlockRef { ref_id, range }
-    }
-
-    // the steps from the entry span to a member, its gate or the iteration of one of its groups
-    fn route(&mut self, node: graph::NodeId, end: End) -> Result<Vec<execution::Step>, Error> {
-        use execution::{Step, Value as V};
+    fn route(&mut self, node: graph::NodeId, end: End) -> Result<(), Error> {
         let mut nodes = vec![];
         let mut cursor = node;
         while cursor != self.root {
@@ -2193,35 +2008,12 @@ impl<'a> AgentLowering<'a> {
             Some(name) => format!("`{name}`"),
             None => "this step".to_owned(),
         };
-        let child = |id: execution::NodeId| Step::Child {
-            candidates: vec![id],
-            position: None,
-        };
-        let mut steps = Vec::new();
         for current in nodes {
             for group in self.level_groups(current) {
-                let id = self.group_id(group);
-                steps.push(child(id));
-                let index = V::CtxRef(execution::CtxRef::RepeatIndexAt(id));
-                let across = (self.across.iter().rev())
-                    .find(|(found, _)| *found == group)
-                    .map(|(_, across)| *across);
-                steps.push(match across {
-                    Some(Across::All) => Step::Iterations { start: None, end: None },
-                    Some(Across::Before) => Step::Iterations {
-                        start: None,
-                        end: Some(index),
-                    },
-                    Some(Across::Previous) => Step::Iteration(V::Binary {
-                        op: execution::BinOp::Sub,
-                        lhs: Box::new(index),
-                        rhs: Box::new(V::Num(execution::Number::Int(1))),
-                        range,
-                    }),
-                    None if reader.contains(&group) => Step::Iteration(index),
-                    // a step after a loop reads the round the loop ended on
-                    None if matches!(group, Group::Loop(_)) => Step::Last,
-                    None if matches!(group, Group::Round(_)) => {
+                match group {
+                    _ if self.across.contains(&group) || reader.contains(&group) => {}
+                    Group::Loop(_) => {}
+                    Group::Round(_) => {
                         return Err(located(
                             range,
                             format!(
@@ -2229,82 +2021,51 @@ impl<'a> AgentLowering<'a> {
                             ),
                         ));
                     }
-                    None => {
+                    Group::Emit(_) => {
                         return Err(located(
                             range,
-                            format!("{named} runs once for each arrival at its junction, read it from a step that runs with it"),
+                            format!(
+                                "{named} runs once for each arrival at its junction, read it from a step that runs with it"
+                            ),
                         ));
                     }
-                });
+                }
                 if current == node && matches!(end, End::Iteration(found) if found == group) {
-                    return Ok(steps);
+                    return Ok(());
                 }
             }
-            if self.gated(current) {
-                steps.push(child(self.guard_id(current)));
-                if current == node && matches!(end, End::Guard) {
-                    return Ok(steps);
-                }
+            if current == node && matches!(end, End::Guard) && self.gated(current) {
+                return Ok(());
             }
-            steps.push(child(Self::id(current)));
         }
-        Ok(steps)
+        Ok(())
     }
 
     // reads a value declared in the scope of a member, by name when the reader shares that scope
-    fn scoped(&mut self, name: String, member: graph::NodeId, range: graph::SrcRange) -> Result<execution::Value, Error> {
-        let Some((group, holder)) = self.enclosing(member) else {
-            return Ok(execution::Value::VarRef(name));
-        };
-        let crossed = self.across.iter().any(|(found, _)| *found == group);
-        if !crossed && self.reader().contains(&group) {
-            return Ok(execution::Value::VarRef(name));
+    fn scoped(&mut self, member: graph::NodeId) -> Result<Written, Error> {
+        if let Some((group, holder)) = self.enclosing(member)
+            && (self.across.contains(&group) || !self.reader().contains(&group))
+        {
+            self.route(holder, End::Iteration(group))?;
+            return Ok(Written::Payload);
         }
-        let steps = self.route(holder, End::Iteration(group))?;
-        Ok(self.block(steps, execution::Accessor::Binding(name), vec![], range))
+        Ok(Written::Computed)
     }
 
-    // the record a junction target reads for one arrival
-    fn arrival(name: execution::Value, value: execution::Value) -> execution::Value {
-        execution::Value::Object(execution::Object {
-            elem: vec![
-                execution::ObjectField {
-                    key: "edge".into(),
-                    value: name,
-                },
-                execution::ObjectField {
-                    key: "value".into(),
-                    value,
-                },
-            ],
-        })
-    }
-
-    fn edge_name(&self, id: graph::EdgeId) -> execution::Value {
-        (self.graph.edges[id.0].name.clone())
-            .map(execution::Value::Str)
-            .unwrap_or(execution::Value::Num(execution::Number::Int(id.0 as i64)))
-    }
-
-    // what a junction observes on one input: the result of the step it reaches or the value it carries
-    fn observed(&mut self, junction: &graph::Junction, id: graph::EdgeId) -> Result<Option<execution::Value>, Error> {
+    fn observed(&mut self, junction: &graph::Junction, id: graph::EdgeId) -> Result<(), Error> {
         let edge = &self.graph.edges[id.0];
-        let result = (junction.props.iter())
-            .any(|id| matches!(&self.graph.bindings[id.0].value, graph::Value::Str(value) if value == "result"));
-        if result {
-            return (self.binding(edge.target.node_end(), "output"))
-                .map(|binding| self.reference(binding))
-                .transpose();
+        if (junction.props.iter())
+            .any(|id| matches!(&self.graph.bindings[id.0].value, graph::Value::Str(value) if value == "result"))
+        {
+            if let Some(id) = self.binding(edge.target.node_end(), "output") {
+                self.reference(id)?;
+            }
+        } else if edge.props.iter().any(|id| self.graph.bindings[id.0].path == ["value"]) {
+            self.scoped(edge.source.node_end())?;
         }
-        let source = edge.source.node_end();
-        let range = edge.range;
-        match edge.props.iter().find(|id| self.graph.bindings[id.0].path == ["value"]) {
-            Some(id) => Ok(Some(self.scoped(format!("edge_value_{}", id.0), source, range)?)),
-            None => Ok(None),
-        }
+        Ok(())
     }
 
-    // the inputs of a junction in the order their branches run
     fn arrival_order(&self, junction: &graph::Junction) -> Vec<usize> {
         let branches: Vec<_> = match junction.fork {
             Some(fork) => self.graph.forks[fork.0].branches.iter().flatten().copied().collect(),
@@ -2316,161 +2077,77 @@ impl<'a> AgentLowering<'a> {
     }
 
     // every emission of a junction, each one the arrivals that fire together
-    fn emissions(&mut self, index: usize) -> Result<execution::Value, Error> {
-        let junction = self.graph.junctions[index].clone();
-        let round = self.junction_round(&junction);
-        let range = junction.range;
+    fn emissions(&mut self, index: usize) -> Result<(), Error> {
+        let junction = &self.graph.junctions[index];
+        let round = self.junction_round(junction);
         if let Some(group) = round {
-            self.across.push((group, Across::All));
+            self.across.push(group);
         }
-        let mut inputs = Vec::new();
-        let mut failure = None;
         for id in &junction.inputs {
             let target = self.graph.edges[id.0].target.node_end();
-            let arrived = if !self.gated(target) {
-                Ok(None)
-            } else if round.is_some() {
-                (self.route(target, End::Guard))
-                    .map(|steps| Some(self.block(steps, execution::Accessor::Included, vec![], range)))
-            } else {
-                Ok(Some(self.node_condition(target)))
-            };
-            let value = self.observed(&junction, *id);
-            match (arrived, value) {
-                (Ok(arrived), Ok(value)) => inputs.push(execution::EmissionInput {
-                    edge: self.edge_name(*id),
-                    arrived,
-                    shared: !matches!(value, Some(execution::Value::BlockRef { .. })),
-                    value,
-                }),
-                (Err(error), _) | (_, Err(error)) => {
-                    failure = Some(error);
-                    break;
-                }
+            if round.is_some() && self.gated(target) {
+                self.route(target, End::Guard)?;
             }
+            self.observed(junction, *id)?;
         }
-        let keys = match (round, self.junction_prop(&junction, "correlate")) {
-            (Some(group), Some(_)) if failure.is_none() => {
-                let Group::Round(fork) = group else { unreachable!() };
-                let member = (self.graph.forks[fork].branches.iter().flatten().next())
-                    .map(|edge| self.graph.edges[edge.0].target.node_end())
-                    .ok_or("a correlated junction needs a fork branch");
-                match member.at(range).and_then(|member| self.route(member, End::Iteration(group))) {
-                    Ok(steps) => Some(self.block(
-                        steps,
-                        execution::Accessor::Binding(format!("correlate_{index}")),
-                        vec![],
-                        range,
-                    )),
-                    Err(error) => {
-                        failure = Some(error);
-                        None
-                    }
-                }
+        if let Some(Group::Round(fork)) = round {
+            if self.junction_prop(junction, "correlate").is_some() {
+                let edge = self.graph.forks[fork]
+                    .branches
+                    .iter()
+                    .flatten()
+                    .next()
+                    .ok_or("a correlated junction needs a fork branch")
+                    .at(junction.range)?;
+                self.route(self.graph.edges[edge.0].target.node_end(), End::Iteration(Group::Round(fork)))?;
             }
-            _ => None,
-        };
-        if round.is_some() {
             self.across.pop();
+            self.round_count(fork)?;
         }
-        if let Some(error) = failure {
-            return Err(error);
+        if let Some(count) = self.junction_prop(junction, "count") {
+            self.binding_value(count)?;
         }
-        let rounds = match round {
-            Some(Group::Round(fork)) => Some(self.round_count(fork)?.0),
-            _ => None,
-        };
-        let count = (self.junction_prop(&junction, "count"))
-            .map(|id| self.binding_value(id))
-            .transpose()?;
-        Ok(execution::Value::Func {
-            func: execution::Func::Emissions(Box::new(execution::Emissions {
-                kind: self.junction_kind(&junction),
-                order: self.arrival_order(&junction),
-                inputs,
-                rounds,
-                keys,
-                count,
-            })),
-            range,
-        })
+        Ok(())
     }
 
-    fn arrivals(&mut self, node: graph::NodeId) -> Result<execution::Value, Error> {
-        use execution::{EmissionKind as Kind, Value as V};
+    fn arrivals(&mut self, node: graph::NodeId) -> Result<Written, Error> {
         let index = self
             .junction_index(node)
             .ok_or("context.arrivals requires a junction target")?;
-        let junction = self.graph.junctions[index].clone();
-        let range = junction.range;
+        let junction = &self.graph.junctions[index];
         if self.emits(index) {
-            // the target runs once for each emission and reads its own
-            return Ok(V::Index {
-                target: Box::new(V::VarRef(format!("emissions_{index}"))),
-                index: Box::new(V::CtxRef(execution::CtxRef::RepeatIndexAt(self.group_id(Group::Emit(index))))),
-                range,
-            });
+            return Ok(Written::Computed);
         }
-        let kind = self.junction_kind(&junction);
-        if kind == Kind::Quorum || (kind == Kind::Reduce && self.junction_round(&junction).is_some()) {
-            return Ok(V::Index {
-                target: Box::new(self.emissions(index)?),
-                index: Box::new(V::Num(execution::Number::Int(0))),
-                range,
-            });
+        let kind = self.junction_kind(junction);
+        if kind == EmissionKind::Quorum || (kind == EmissionKind::Reduce && self.junction_round(junction).is_some()) {
+            self.emissions(index)?;
+            return Ok(Written::Computed);
         }
-        // one activation: accumulate lists its inputs as declared, the others in the order they arrive
-        let positions = match kind {
-            Kind::Accumulate => (0..junction.inputs.len()).collect(),
-            _ => self.arrival_order(&junction),
+        let mut result = Written::Array(None);
+        let positions = if kind == EmissionKind::Accumulate {
+            (0..junction.inputs.len()).collect()
+        } else {
+            self.arrival_order(junction)
         };
-        let mut records = Vec::new();
         for position in positions {
             let id = junction.inputs[position];
-            let target = self.graph.edges[id.0].target.node_end();
-            let condition = self.gated(target).then(|| self.node_condition(target));
-            let value = self.observed(&junction, id)?.unwrap_or(V::Null);
-            records.push((condition, Self::arrival(self.edge_name(id), value)));
+            self.observed(junction, id)?;
         }
-        let single = |record: V| {
-            V::Array(execution::Array {
-                elem: vec![execution::ArrayElem::Item(record)],
-            })
-        };
-        let empty = || V::Array(execution::Array { elem: vec![] });
-        Ok(match kind {
-            Kind::First => {
-                let mut value = empty();
-                for (condition, record) in records.into_iter().rev() {
-                    value = match condition {
-                        Some(cond) => V::Cond {
-                            cond: Box::new(cond),
-                            then: Box::new(single(record)),
-                            otherwise: Box::new(value),
-                        },
-                        None => single(record),
-                    };
-                }
-                value
+        for id in self
+            .arrival_order(junction)
+            .iter()
+            .map(|&position| junction.inputs[position])
+            .rev()
+        {
+            let guarded = self.gated(self.graph.edges[id.0].target.node_end());
+            if kind == EmissionKind::First {
+                result = if guarded { Written::Computed } else { Written::Array(None) };
             }
-            Kind::Reduce => V::Array(execution::Array {
-                elem: (records.into_iter())
-                    .map(|(condition, record)| match condition {
-                        Some(cond) => execution::ArrayElem::Spread(V::Cond {
-                            cond: Box::new(cond),
-                            then: Box::new(single(record)),
-                            otherwise: Box::new(empty()),
-                        }),
-                        None => execution::ArrayElem::Item(record),
-                    })
-                    .collect(),
-            }),
-            _ => V::Array(execution::Array {
-                elem: (records.into_iter())
-                    .map(|(_, record)| execution::ArrayElem::Item(record))
-                    .collect(),
-            }),
-        })
+            if kind == EmissionKind::Reduce && guarded {
+                result = Written::Array(Some(SPREAD_TAG));
+            }
+        }
+        Ok(result)
     }
 
     // the values upstream elements supply for a context key that reaches a node
@@ -2494,7 +2171,7 @@ impl<'a> AgentLowering<'a> {
         }
         // a step waits for the joins it comes after, and a reduce always goes on
         let waits = (self.waits_for(node).iter())
-            .any(|index| self.junction_kind(&self.graph.junctions[*index]) != execution::EmissionKind::Reduce);
+            .any(|index| self.junction_kind(&self.graph.junctions[*index]) != EmissionKind::Reduce);
         guarded || waits
     }
 
@@ -2505,10 +2182,10 @@ impl<'a> AgentLowering<'a> {
     }
 
     // the folded value a reduce junction hands its target
-    fn accumulator(&mut self, node: graph::NodeId) -> Result<execution::Value, Error> {
+    fn accumulator(&mut self, node: graph::NodeId) -> Result<(), Error> {
         let index = self
             .junction_index(node)
-            .filter(|index| self.graph.derives(&self.graph.junctions[*index].kind, "reduce"))
+            .filter(|index| emission_kind(self.graph, &self.graph.junctions[*index]) == EmissionKind::Reduce)
             .ok_or("context.accumulator requires a reduce junction target")?;
         let junction = self.graph.junctions[index].clone();
         let initial = self.junction_prop(&junction, "initial").ok_or("reduce needs initial")?;
@@ -2521,396 +2198,170 @@ impl<'a> AgentLowering<'a> {
         };
         // one step observed across the rounds of its fork folds its results directly
         let round = self.junction_round(&junction).filter(|_| !self.emits(index));
-        let (items, raw) = match (round, output) {
-            (Some(group), Some(output)) => {
-                self.across.push((group, Across::All));
-                let items = self.reference(output);
-                self.across.pop();
-                (items?, true)
-            }
-            _ => (self.arrivals(node)?, false),
-        };
-        let outer = std::mem::replace(&mut self.raw_fold, raw);
-        let combine = self.binding_value(combine);
-        self.raw_fold = outer;
-        Ok(execution::Value::Func {
-            func: execution::Func::Fold {
-                items: Box::new(items),
-                initial: Box::new(self.binding_value(initial)?),
-                combine: Box::new(combine?),
-            },
-            range: junction.range,
-        })
-    }
-
-    fn guard_id(&self, node: graph::NodeId) -> execution::NodeId {
-        execution::NodeId((self.graph.nodes.len() + node.0) as u32)
-    }
-
-    // whether a loop runs another round, read in the round that just ran
-    fn again(&mut self, target: graph::NodeId) -> Result<execution::Value, Error> {
-        use execution::Value as V;
-        let (id, source) = (self.loops[&target].edge, self.loops[&target].source);
-        let edge = self.graph.edges[id.0].clone();
-        let both = |lhs: V, rhs: V| V::Binary {
-            op: execution::BinOp::And,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
-            range: edge.range,
-        };
-        // the loop-back is only reached in a round where its source ran
-        let level = self.parents[&target];
-        let mut chain = vec![source];
-        while self.parents[chain.last().unwrap()] != level {
-            chain.push(self.parents[chain.last().unwrap()]);
+        if let (Some(group), Some(output)) = (round, output) {
+            self.across.push(group);
+            self.reference(output)?;
+            self.across.pop();
+        } else {
+            self.arrivals(node)?;
         }
-        let mut condition = V::Bool(true);
-        if let Some(gate) = chain.into_iter().find(|node| self.gated(*node)) {
-            let steps = self.route(gate, End::Guard)?;
-            let included = self.block(steps, execution::Accessor::Included, vec![], edge.range);
-            condition = V::Binary {
-                op: execution::BinOp::Eq,
-                lhs: Box::new(included),
-                rhs: Box::new(V::Bool(true)),
-                range: edge.range,
-            };
+        let outer = std::mem::replace(&mut self.bare_arrival, round.is_some() && output.is_some());
+        let checked = self.binding_value(combine);
+        self.bare_arrival = outer;
+        self.binding_value(initial)?;
+        checked?;
+        Ok(())
+    }
+
+    fn check_back_edge(&mut self, target: graph::NodeId) -> Result<(), Error> {
+        let back = &self.loops[&target];
+        let source = back.source;
+        let edge = &self.graph.edges[back.edge.0];
+        let level = self.parents[&target];
+        let mut node = source;
+        loop {
+            if self.gated(node) {
+                self.route(node, End::Guard)?;
+                break;
+            }
+            if self.parents[&node] == level {
+                break;
+            }
+            node = self.parents[&node];
         }
         for id in &edge.props {
             if self.graph.bindings[id.0].path == ["when"] && !self.weighted_guard(*id) {
-                condition = both(condition, self.scoped(format!("guard_{}", id.0), source, edge.range)?);
+                self.scoped(source)?;
             }
         }
-        if let Some(fork) = edge.fork
-            && self.graph.derives(&self.graph.forks[fork.0].kind, "weighted")
-        {
-            let branch = (self.graph.forks[fork.0].branches.iter())
-                .position(|branch| branch.contains(&id))
-                .unwrap_or(0);
-            let picked = V::Binary {
-                op: execution::BinOp::Eq,
-                lhs: Box::new(V::VarRef(format!("fork_pick_{}", fork.0))),
-                rhs: Box::new(V::Num(execution::Number::Int(branch as i64))),
-                range: edge.range,
-            };
-            condition = both(condition, picked);
-        }
-        Ok(condition)
+        Ok(())
     }
 
-    // the repeat that runs the steps of a group
-    fn repeat(&mut self, group: Group, children: Vec<execution::Child>) -> Result<execution::Child, Error> {
-        use execution::Value as V;
-        let node = self.group_id(group);
-        let bindings = self.iteration_bindings(group)?;
-        let named = |this: &Self, node: graph::NodeId, role: &str| {
-            let step = &this.graph.nodes[node.0];
-            Some(format!("{}_{role}", step.name.clone().unwrap_or_else(|| step.kind.clone())))
-        };
-        Ok(execution::Child::Repeat(match group {
+    fn check_group(&mut self, group: Group) -> Result<(), Error> {
+        self.check_round_values(group)?;
+        match group {
             Group::Round(index) => {
-                let (count, count_range) = self.round_count(index)?;
-                execution::Repeat {
-                    node,
-                    name: self.graph.forks[index].name.clone(),
-                    count,
-                    count_range,
-                    again: None,
-                    bindings,
-                    children,
-                }
+                self.round_count(index)?;
             }
             Group::Loop(target) => {
-                let edge = self.graph.edges[self.loops[&target].edge.0].clone();
+                let edge = self.loops[&target].edge;
                 let inside = self.all_groups(target);
                 self.readers.push(inside.clone());
-                let condition = self.again(target);
+                self.check_back_edge(target)?;
                 self.readers.pop();
-                let limit = edge
-                    .props
-                    .iter()
-                    .copied()
-                    .find(|id| self.graph.bindings[id.0].path == ["max_traversals"]);
                 self.readers
                     .push(inside.into_iter().filter(|found| *found != group).collect());
-                let limit = limit.map(|id| self.binding_value(id)).transpose();
+                if let Some(id) = self.graph.edges[edge.0]
+                    .props
+                    .iter()
+                    .find(|id| self.graph.bindings[id.0].path == ["max_traversals"])
+                {
+                    self.binding_value(*id)?;
+                }
                 self.readers.pop();
-                execution::Repeat {
-                    node,
-                    name: named(self, target, "round"),
-                    count: V::Num(execution::Number::Int(1)),
-                    count_range: edge.range,
-                    again: Some(execution::Again {
-                        condition: condition?,
-                        limit: limit?,
-                        range: edge.range,
-                    }),
-                    bindings,
-                    children,
-                }
             }
-            Group::Emit(index) => {
-                let junction = &self.graph.junctions[index];
-                let target = junction.target.node_end();
-                let range = junction.range;
-                let mut count = V::Func {
-                    func: execution::Func::Len {
-                        target: Box::new(V::VarRef(format!("emissions_{index}"))),
-                    },
-                    range,
-                };
-                let (guards, picks) = self.own_gates(target);
-                if !guards.is_empty() || !picks.is_empty() {
-                    count = V::Cond {
-                        cond: Box::new(self.gate_condition(target)),
-                        then: Box::new(count),
-                        otherwise: Box::new(V::Num(execution::Number::Int(0))),
-                    };
-                }
-                execution::Repeat {
-                    node,
-                    name: named(self, target, "arrival"),
-                    count,
-                    count_range: range,
-                    again: None,
-                    bindings,
-                    children,
-                }
-            }
-        }))
+            Group::Emit(_) => {}
+        }
+        Ok(())
     }
 
-    // the span of a member, under a gate when it may not run
-    fn child(&mut self, node: graph::NodeId) -> Result<execution::Child, Error> {
-        use execution::{EmissionKind as Kind, Value as V};
-        let kind = &self.graph.nodes[node.0].kind;
-        let range = self.graph.nodes[node.0].range;
-        // the root node kind and a holder of values emit no span
-        let span = if kind == "node" || self.graph.derives(&self.graph.nodes[node.0].kind, "vars") {
-            execution::Child::Maybe(execution::Maybe {
-                node: Self::id(node),
-                name: self.graph.nodes[node.0].name.clone(),
-                chance: V::Num(execution::Number::Int(1)),
-                chance_range: self.graph.nodes[node.0].range,
-                bindings: self.fork_bindings(node)?,
-                children: self.children(node)?,
-            })
-        } else if self.graph.derives(kind, "scorer") {
-            if self.parents.values().any(|parent| *parent == node) {
-                return Err(located(range, "scorer spans cannot contain child spans yet"));
-            }
-            let score = self.binding(node, "score").ok_or("scorer needs a score field").at(range)?;
-            let reason = self
-                .binding(node, "reason")
-                .map(|id| self.binding_value(id).map(|value| (value, self.graph.bindings[id.0].range)))
-                .transpose()?;
-            self.name(node)?;
-            execution::Child::Scorer(execution::ScorerSpan {
-                node: Self::id(node),
-                score: self.binding_value(score)?,
-                score_range: self.graph.bindings[score.0].range,
-                reason,
-                bindings: self.fork_bindings(node)?,
-            })
-        } else {
-            self.name(node)?;
-            execution::Child::Span(execution::Span {
-                node: Self::id(node),
-                fields: self.fields(node)?,
-                bindings: self.fork_bindings(node)?,
-                children: self.children(node)?,
-            })
-        };
-        if !self.gated(node) {
-            return Ok(span);
-        }
-        let condition = self.gate_condition(node);
-        let one = || V::Num(execution::Number::Int(1));
-        let zero = || V::Num(execution::Number::Int(0));
-        // whether each join the step waits for went on, as a count that is zero when it did not
-        let mut active = None;
-        for index in self.waits_for(node) {
-            let went = {
-                let junction = self.graph.junctions[index].clone();
-                let ready = |this: &Self, all: bool| {
-                    (junction.inputs.iter()).fold(V::Bool(all), |ready, id| V::Binary {
-                        op: if all { execution::BinOp::And } else { execution::BinOp::Or },
-                        lhs: Box::new(ready),
-                        rhs: Box::new(this.node_condition(this.graph.edges[id.0].target.node_end())),
-                        range: junction.range,
-                    })
-                };
-                match self.junction_kind(&junction) {
-                    // accumulate needs every listed input
-                    Kind::Accumulate => V::Func {
-                        func: execution::Func::Arrivals {
-                            ready: Box::new(ready(self, true)),
-                        },
-                        range: junction.range,
-                    },
-                    // first needs any one of them
-                    Kind::First => V::Cond {
-                        cond: Box::new(ready(self, false)),
-                        then: Box::new(one()),
-                        otherwise: Box::new(zero()),
-                    },
-                    // a quorum fires once or fails
-                    Kind::Quorum => V::Func {
-                        func: execution::Func::Len {
-                            target: Box::new(self.emissions(index)?),
-                        },
-                        range: junction.range,
-                    },
-                    _ => one(),
-                }
-            };
-            active = Some(match active {
-                None => went,
-                Some(outer) => V::Binary {
-                    op: execution::BinOp::Mul,
-                    lhs: Box::new(outer),
-                    rhs: Box::new(went),
-                    range,
-                },
-            });
-        }
-        let active = active.unwrap_or_else(one);
-        Ok(execution::Child::Maybe(execution::Maybe {
-            node: self.guard_id(node),
-            name: None,
-            chance: V::Cond {
-                cond: Box::new(condition),
-                then: Box::new(active),
-                otherwise: Box::new(zero()),
-            },
-            chance_range: self.graph.nodes[node.0].range,
-            bindings: vec![],
-            children: vec![span],
-        }))
-    }
-
-    fn children(&mut self, parent: graph::NodeId) -> Result<Vec<execution::Child>, Error> {
-        let nodes: Vec<_> = (self.order.iter().copied())
+    fn check_children(&mut self, parent: graph::NodeId) -> Result<(), Error> {
+        let nodes: Vec<_> = self
+            .order
+            .iter()
+            .copied()
             .filter(|node| self.parents.get(node) == Some(&parent))
             .collect();
-        let mut members = Vec::new();
-        for node in nodes {
-            let groups = self.level_groups(node);
-            if let Some(Group::Round(index)) = groups.first()
+        for &node in &nodes {
+            let range = self.graph.nodes[node.0].range;
+            let rounds = self.level_groups(node);
+            if let Some(Group::Round(index)) = rounds.first()
                 && self.graph.forks[*index].source.node_end() != parent
             {
-                return Err(located(
-                    self.graph.nodes[node.0].range,
-                    "each branch spans must be children of the fork source",
-                ));
+                return Err(located(range, "each branch spans must be children of the fork source"));
             }
-            members.push((groups, self.child(node)?));
-        }
-        self.nest(members, 0)
-    }
-
-    // gathers the steps of each group into one repeat, placed where the group starts
-    fn nest(&mut self, members: Vec<Member>, depth: usize) -> Result<Vec<execution::Child>, Error> {
-        let mut result: Vec<Option<execution::Child>> = Vec::new();
-        let mut gathered: Vec<(Group, usize, Vec<Member>)> = Vec::new();
-        for (groups, child) in members {
-            let Some(group) = groups.get(depth).copied() else {
-                result.push(Some(child));
-                continue;
-            };
-            match gathered.iter_mut().find(|(found, _, _)| *found == group) {
-                Some((_, _, members)) => members.push((groups, child)),
-                None => {
-                    gathered.push((group, result.len(), vec![(groups, child)]));
-                    result.push(None);
+            let output = self.graph.nodes[node.0].def.detail::<Output>();
+            if output == Some(&Output::Score) {
+                if self.parents.values().any(|parent| *parent == node) {
+                    return Err(located(range, "scorer spans cannot contain child spans yet"));
+                }
+                let score = self.binding(node, "score").ok_or("scorer needs a score field").at(range)?;
+                if let Some(reason) = self.binding(node, "reason") {
+                    self.binding_value(reason)?;
+                }
+                self.name(node)?;
+                self.binding_value(score)?;
+                self.check_fork_values(node)?;
+            } else {
+                if matches!(output, Some(Output::Span(_))) {
+                    self.name(node)?;
+                    self.fields(node)?;
+                }
+                self.check_fork_values(node)?;
+                self.check_children(node)?;
+            }
+            if self.gated(node) {
+                for index in self.waits_for(node) {
+                    if self.junction_kind(&self.graph.junctions[index]) == EmissionKind::Quorum {
+                        self.emissions(index)?;
+                    }
                 }
             }
         }
-        for (group, position, members) in gathered {
-            let children = self.nest(members, depth + 1)?;
-            result[position] = Some(self.repeat(group, children)?);
+        self.check_groups(&nodes, 0)
+    }
+
+    fn check_groups(&mut self, nodes: &[graph::NodeId], depth: usize) -> Result<(), Error> {
+        let mut groups = Vec::<(Group, Vec<graph::NodeId>)>::new();
+        for node in nodes {
+            if let Some(&group) = self.layout.groups.get(node).and_then(|groups| groups.get(depth)) {
+                if let Some((_, members)) = groups.iter_mut().find(|(found, _)| *found == group) {
+                    members.push(*node);
+                } else {
+                    groups.push((group, vec![*node]));
+                }
+            }
         }
-        Ok(result.into_iter().flatten().collect())
+        for (group, members) in groups {
+            self.check_groups(&members, depth + 1)?;
+            self.check_group(group)?;
+        }
+        Ok(())
     }
 
-    fn field(name: &str) -> Option<execution::Field> {
-        use execution::Field;
-        Some(match name {
-            "input" => Field::Input,
-            "output" => Field::Output,
-            "expected" => Field::Expected,
-            "error" => Field::Error,
-            "metadata" => Field::Metadata,
-            "metrics" => Field::Metrics,
-            "tags" => Field::Tags,
-            _ => return None,
-        })
+    fn payload(name: &str) -> bool {
+        matches!(
+            name,
+            "input" | "output" | "expected" | "error" | "metadata" | "metrics" | "tags"
+        )
     }
 
-    fn fields(&mut self, node: graph::NodeId) -> Result<execution::SpanFields, Error> {
-        let mut fields = execution::SpanFields::default();
-        for id in self.graph.nodes[node.0].fields.clone() {
+    fn fields(&mut self, node: graph::NodeId) -> Result<(), Error> {
+        for &id in &self.graph.nodes[node.0].fields {
             let binding = &self.graph.bindings[id.0];
             let name = binding.path[0].as_str();
-            if Self::field(name).is_none() && !matches!(name, "duration" | "wait" | "scores") {
+            if !Self::payload(name) && !matches!(name, "duration" | "wait" | "scores") {
                 continue;
             }
             let value = self.binding_value(id)?;
-            match name {
-                "input" => fields.input = Some(value),
-                "output" => fields.output = Some(value),
-                "expected" => fields.expected = Some(value),
-                "error" => fields.error = Some(value),
-                "metadata" | "metrics" => {
-                    let execution::Value::Object(object) = value else {
-                        return Err(located(
-                            binding.range,
-                            format!("{name} must be an object expression for mocking"),
-                        ));
-                    };
-                    if name == "metadata" {
-                        fields.metadata = Some(object);
-                    } else {
-                        fields.metrics = Some(object);
-                    }
+            match (name, value) {
+                ("metadata" | "metrics", value) if !matches!(value, Written::Object) => {
+                    return Err(located(
+                        binding.range,
+                        format!("{name} must be an object expression for mocking"),
+                    ));
                 }
-                "tags" => {
-                    let execution::Value::Array(array) = value else {
-                        return Err(located(binding.range, "tags must be an array expression for mocking"));
-                    };
-                    for item in array.elem {
-                        fields.tags.push(match item {
-                            execution::ArrayElem::Item(execution::Value::Str(text)) => execution::Template {
-                                parts: vec![execution::Part::Lit(text)],
-                            },
-                            execution::ArrayElem::Item(execution::Value::Template(template)) => template,
-                            // a tag that is computed is put into text when a trace reads it
-                            execution::ArrayElem::Item(
-                                execution::Value::Num(_) | execution::Value::Bool(_) | execution::Value::Null,
-                            ) => return Err(located(binding.range, "a tag is a string, written or computed")),
-                            execution::ArrayElem::Item(value) => execution::Template {
-                                parts: vec![execution::Part::Dynamic(value)],
-                            },
-                            _ => {
-                                return Err(located(
-                                    binding.range,
-                                    "tags are listed one by one, a spread is not supported",
-                                ));
-                            }
-                        });
-                    }
-                }
-                "duration" => fields.duration = Some((execution::Value::VarRef(format!("binding_{}", id.0)), binding.range)),
-                "wait" => fields.wait = Some((execution::Value::VarRef(format!("binding_{}", id.0)), binding.range)),
-                "scores" => {
-                    return Err(located(binding.range, "span scores are not supported by agent mocking yet"));
-                }
+                ("tags", Written::Array(None)) => {}
+                ("tags", Written::Array(Some(error))) => return Err(located(binding.range, error)),
+                ("tags", _) => return Err(located(binding.range, "tags must be an array expression for mocking")),
+                ("scores", _) => return Err(located(binding.range, "span scores are not supported by agent mocking yet")),
                 _ => {}
             }
         }
-        Ok(fields)
+        Ok(())
     }
 
-    fn reference(&mut self, id: graph::BindingId) -> Result<execution::Value, Error> {
+    fn reference(&mut self, id: graph::BindingId) -> Result<Written, Error> {
         let binding = &self.graph.bindings[id.0];
         if let graph::ElementId::Node(node) = binding.owner
             && self.beside.walks(node)
@@ -2920,7 +2371,7 @@ impl<'a> AgentLowering<'a> {
             }
             // one value for the whole trace, whoever reads it
             self.read_beside.insert(id);
-            return Ok(execution::Value::VarRef(format!("binding_{}", id.0)));
+            return Ok(Written::Computed);
         }
         if let graph::ElementId::Node(node) = binding.owner
             && !self.order.contains(&node)
@@ -2929,7 +2380,9 @@ impl<'a> AgentLowering<'a> {
             let mut owners = Vec::new();
             for (index, candidate) in self.graph.nodes.iter().enumerate() {
                 let agent = graph::NodeId(index);
-                if self.graph.derives(&candidate.kind, "agent") && structure(self.graph, agent)?.members.contains(&node) {
+                if candidate.def.detail::<Resource>() == Some(&Resource::Agent)
+                    && structure(self.graph, agent)?.members.contains(&node)
+                {
                     owners.push(agent);
                 }
             }
@@ -2947,28 +2400,21 @@ impl<'a> AgentLowering<'a> {
                 }
                 .into());
             }
-            let mut owner = AgentLowering::new(self.graph, owners[0], self.beside, self.result)?;
+            let mut owner = AgentCheck::new(self.graph, owners[0], self.beside, self.result)?;
             let value = owner.reference(id)?;
             let read = std::mem::take(&mut owner.read_beside);
             self.read_beside.extend(read);
             return Ok(value);
         }
-        let range = binding.range;
         let graph::ElementId::Node(mut node) = binding.owner else {
-            return match binding.owner {
-                graph::ElementId::Fork(_) if matches!(binding.path[0].as_str(), "items" | "count") => {
-                    Ok(execution::Value::VarRef(format!("fork_input_{}", id.0)))
+            match binding.owner {
+                graph::ElementId::Fork(_) if matches!(binding.path[0].as_str(), "items" | "count") => {}
+                graph::ElementId::Edge(edge) if matches!(binding.path.as_slice(),[key] if key == "when" || key == "value") => {
+                    return self.scoped(self.graph.edges[edge.0].source.node_end());
                 }
-                graph::ElementId::Edge(edge) if binding.path == ["value"] => self.scoped(
-                    format!("edge_value_{}", id.0),
-                    self.graph.edges[edge.0].source.node_end(),
-                    range,
-                ),
-                graph::ElementId::Edge(edge) if binding.path == ["when"] => {
-                    self.scoped(format!("guard_{}", id.0), self.graph.edges[edge.0].source.node_end(), range)
-                }
-                _ => self.binding_value(id),
-            };
+                _ => return self.binding_value(id),
+            }
+            return Ok(Written::Computed);
         };
         if node == self.agent {
             // the input or a key of it, which the entry span holds
@@ -2983,33 +2429,14 @@ impl<'a> AgentLowering<'a> {
         if binding.property {
             return self.value(&binding.value.clone());
         }
-        // a step's own values live in the scope the step runs in
-        if !self.graph.derives(&self.graph.nodes[node.0].kind, "span") {
-            return self.scoped(format!("binding_{}", id.0), node, range);
+        if self.graph.nodes[node.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]) {
+            return self.scoped(node);
         }
-        let Some(field) = Self::field(&binding.path[0]) else {
-            return self.scoped(format!("binding_{}", id.0), node, range);
-        };
-        let path = (binding.path.iter().skip(1))
-            .map(|key| execution::Selection::Index(execution::Value::Str(key.clone())))
-            .collect();
-        let steps = self.route(node, End::Span)?;
-        Ok(self.block(steps, execution::Accessor::Field(field), path, range))
+        self.route(node, End::Span)?;
+        Ok(Written::Payload)
     }
 
-    // where the author wrote the element a definition computes this binding for
-    fn origin(&self, id: graph::BindingId) -> Option<graph::SrcRange> {
-        let binding = &self.graph.bindings[id.0];
-        let written = match binding.owner {
-            graph::ElementId::Node(node) => self.graph.nodes[node.0].range,
-            graph::ElementId::Edge(edge) => self.graph.edges[edge.0].range,
-            graph::ElementId::Fork(fork) => self.graph.forks[fork.0].range,
-            graph::ElementId::Junction(junction) => self.graph.junctions[junction.0].range,
-        };
-        (binding.range.source != 0 && written.source == 0).then_some(written)
-    }
-
-    fn binding_value(&mut self, id: graph::BindingId) -> Result<execution::Value, Error> {
+    fn binding_value(&mut self, id: graph::BindingId) -> Result<Written, Error> {
         if self.building.contains(&id) {
             return Err(located(self.graph.bindings[id.0].range, "circular value propagation"));
         }
@@ -3019,8 +2446,7 @@ impl<'a> AgentLowering<'a> {
         value.at(self.graph.bindings[id.0].range)
     }
 
-    fn value(&mut self, value: &graph::Value) -> Result<execution::Value, Error> {
-        use execution::Value as V;
+    fn value(&mut self, value: &graph::Value) -> Result<Written, Error> {
         use graph::Value as G;
         Ok(match value {
             G::Context { path, .. } if path.first().is_some_and(|key| key == "parent") => {
@@ -3032,15 +2458,8 @@ impl<'a> AgentLowering<'a> {
             } if path.first().is_some_and(|key| self.beside.value(*node, key).is_some()) => {
                 // the contributor that walks this node says what the key holds
                 let supplied = self.beside.value(*node, &path[0]).unwrap().clone();
-                let mut value = self.value(&supplied)?;
-                for key in path.iter().skip(1) {
-                    value = V::Index {
-                        target: Box::new(value),
-                        index: Box::new(V::Str(key.clone())),
-                        range: self.graph.nodes[node.0].range,
-                    };
-                }
-                value
+                let value = self.value(&supplied)?;
+                if path.len() == 1 { value } else { Written::Computed }
             }
             G::Context {
                 owner: graph::ElementId::Node(node),
@@ -3055,62 +2474,29 @@ impl<'a> AgentLowering<'a> {
                     self.graph.bindings[binding.0].owner,
                     graph::ElementId::Node(owner) if self.order.contains(&owner)
                 );
-                let mut value = if member {
+                let value = if member {
                     self.reference(*binding)?
                 } else {
                     self.binding_value(*binding)?
                 };
-                for key in path.iter().skip(1) {
-                    value = V::Index {
-                        target: Box::new(value),
-                        index: Box::new(V::Str(key.clone())),
-                        range: self.graph.nodes[node.0].range,
+                if path.len() == 1 { value } else { Written::Computed }
+            }
+            G::Input { binding, .. } => {
+                if !self.inputs.contains_key(binding) {
+                    return Err("upstream field has no feeds edge".into());
+                }
+                if self.carried.contains_key(binding) {
+                    let graph::ElementId::Node(target) = self.graph.bindings[binding.0].owner else {
+                        return Err("a fed field belongs to a node".into());
                     };
+                    let group = Group::Loop(target);
+                    self.across.push(group);
+                    self.route(target, End::Iteration(group))?;
+                    self.across.pop();
                 }
-                value
+                Written::Computed
             }
-            G::Input { binding, ty } => {
-                let entry = self.inputs.get(binding).copied();
-                let range = self.graph.bindings[binding.0].range;
-                let value = match (entry, self.carried.get(binding).copied()) {
-                    (Some(entry), None) => V::VarRef(format!("edge_value_{}", entry.0)),
-                    (Some(entry), Some(carried)) => {
-                        // the first round takes the entry value, a later one what the round before it sent
-                        let graph::ElementId::Node(target) = self.graph.bindings[binding.0].owner else {
-                            return Err("a fed field belongs to a node".into());
-                        };
-                        let group = Group::Loop(target);
-                        self.across.push((group, Across::Previous));
-                        let steps = self.route(target, End::Iteration(group));
-                        self.across.pop();
-                        let name = format!("edge_value_{}", carried.0);
-                        let previous = self.block(steps?, execution::Accessor::Binding(name), vec![], range);
-                        V::Cond {
-                            cond: Box::new(V::Binary {
-                                op: execution::BinOp::Eq,
-                                lhs: Box::new(V::CtxRef(execution::CtxRef::RepeatIndexAt(self.group_id(group)))),
-                                rhs: Box::new(V::Num(execution::Number::Int(0))),
-                                range,
-                            }),
-                            then: Box::new(V::VarRef(format!("edge_value_{}", entry.0))),
-                            otherwise: Box::new(previous),
-                        }
-                    }
-                    (None, _) => return Err("upstream field has no feeds edge".into()),
-                };
-                if *ty == graph::FieldType::Any {
-                    value
-                } else {
-                    V::Func {
-                        func: execution::Func::Check {
-                            value: Box::new(value),
-                            ty: *ty,
-                        },
-                        range,
-                    }
-                }
-            }
-            G::BindingRef(id, range) => {
+            G::BindingRef(id, _) => {
                 let child = &self.graph.bindings[id.0];
                 let internal = self.building.last().is_some_and(|parent| {
                     let parent = &self.graph.bindings[parent.0];
@@ -3122,110 +2508,78 @@ impl<'a> AgentLowering<'a> {
                 if internal {
                     self.binding_value(*id)?
                 } else {
-                    let mut value = self.reference(*id)?;
-                    if let V::BlockRef { ref_id, range: source } = &mut value {
-                        *source = *range;
-                        self.result.refs[ref_id.0 as usize].range = *range;
-                    }
-                    value
+                    self.reference(*id)?
                 }
             }
-            G::Str(value) => V::Str(value.clone()),
-            G::Num(value) => V::Num(value.clone()),
-            G::Bool(value) => V::Bool(*value),
-            G::Null => V::Null,
-            G::Array(array) => V::Array(execution::Array {
-                elem: array
-                    .elem
-                    .iter()
-                    .map(|item| {
-                        Ok(match item {
-                            graph::ArrayElem::Item(value) => execution::ArrayElem::Item(self.value(value)?),
-                            graph::ArrayElem::Spread(value) => execution::ArrayElem::Spread(self.value(value)?),
-                        })
-                    })
-                    .collect::<Result<_, Error>>()?,
-            }),
-            G::Object(object) => V::Object(execution::Object {
-                elem: object
-                    .elem
-                    .iter()
-                    .map(|field| {
-                        Ok(execution::ObjectField {
-                            key: field.key.clone(),
-                            value: self.value(&field.value)?,
-                        })
-                    })
-                    .collect::<Result<_, Error>>()?,
-            }),
-            G::Template(template) => V::Template(execution::Template {
-                parts: template
-                    .parts
-                    .iter()
-                    .map(|part| {
-                        Ok(match part {
-                            graph::Part::Lit(text) => execution::Part::Lit(text.clone()),
-                            graph::Part::BindingRef(id) => execution::Part::Dynamic(self.reference(*id)?),
-                            graph::Part::Dynamic(value) => execution::Part::Dynamic(self.value(value)?),
-                        })
-                    })
-                    .collect::<Result<_, Error>>()?,
-            }),
-            G::Unary { op, operand, range } => V::Unary {
-                op: *op,
-                operand: Box::new(self.value(operand)?),
-                range: *range,
-            },
-            G::Binary { op, lhs, rhs, range } => {
-                let (lhs, rhs) = (self.value(lhs)?, self.value(rhs)?);
-                // whether something written out is null is plain before anything runs
-                let written = |value: &V| match value {
-                    V::Null => Some(true),
-                    V::Object(_) | V::Array(_) | V::Str(_) | V::Num(_) | V::Bool(_) => Some(false),
-                    _ => None,
-                };
-                let null = |value: &V| matches!(value, V::Null);
-                match (op, written(&lhs), written(&rhs)) {
-                    (execution::BinOp::Eq, Some(left), Some(right)) if null(&lhs) || null(&rhs) => V::Bool(left == right),
-                    (execution::BinOp::Ne, Some(left), Some(right)) if null(&lhs) || null(&rhs) => V::Bool(left != right),
-                    _ => V::Binary {
-                        op: *op,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                        range: *range,
-                    },
+            G::Str(_) => Written::Text,
+            G::Num(_) => Written::Number,
+            G::Bool(value) => Written::Bool(*value),
+            G::Null => Written::Null,
+            G::Array(array) => {
+                let mut error = None;
+                for item in &array.elem {
+                    match item {
+                        graph::ArrayElem::Item(value) => {
+                            if matches!(self.value(value)?, Written::Number | Written::Bool(_) | Written::Null) {
+                                error.get_or_insert("a tag is a string, written or computed");
+                            }
+                        }
+                        graph::ArrayElem::Spread(value) => {
+                            self.value(value)?;
+                            error.get_or_insert(SPREAD_TAG);
+                        }
+                    }
+                }
+                Written::Array(error)
+            }
+            G::Template(template) => {
+                for part in &template.parts {
+                    match part {
+                        graph::Part::BindingRef(id) => {
+                            self.reference(*id)?;
+                        }
+                        graph::Part::Dynamic(value) => {
+                            self.value(value)?;
+                        }
+                        _ => {}
+                    }
+                }
+                Written::Computed
+            }
+            G::Binary { op, lhs, rhs, .. } => {
+                let left = self.value(lhs)?;
+                let right = self.value(rhs)?;
+                match (op, left.null(), right.null()) {
+                    (graph::BinOp::Eq, Some(a), Some(b)) if a || b => Written::Bool(a == b),
+                    (graph::BinOp::Ne, Some(a), Some(b)) if a || b => Written::Bool(a != b),
+                    _ => Written::Computed,
                 }
             }
             G::Cond { cond, then, otherwise } => match self.value(cond)? {
-                // a condition that is already decided leaves only the branch it takes
-                V::Bool(true) => self.value(then)?,
-                V::Bool(false) => self.value(otherwise)?,
-                cond => V::Cond {
-                    cond: Box::new(cond),
-                    then: Box::new(self.value(then)?),
-                    otherwise: Box::new(self.value(otherwise)?),
-                },
+                Written::Bool(true) => self.value(then)?,
+                Written::Bool(false) => self.value(otherwise)?,
+                _ => {
+                    self.value(then)?;
+                    self.value(otherwise)?;
+                    Written::Computed
+                }
             },
-            G::Index { target, index, range } => V::Index {
-                target: Box::new(self.value(target)?),
-                index: Box::new(self.value(index)?),
-                range: *range,
-            },
-            G::Slice {
-                target,
-                start,
-                end,
-                range,
-            } => V::Slice {
-                target: Box::new(self.value(target)?),
-                start: start.as_ref().map(|v| self.value(v).map(Box::new)).transpose()?,
-                end: end.as_ref().map(|v| self.value(v).map(Box::new)).transpose()?,
-                range: *range,
-            },
-            G::Func { func, range } => V::Func {
-                func: self.function(func)?,
-                range: *range,
-            },
+            G::Func {
+                func: graph::Func::Call { function, .. },
+                ..
+            } if !self.result.functions.iter().any(|known| known.name == function) => {
+                return Err(format!("function `{function}` has no implementation").into());
+            }
+            G::Object(_) | G::Func { .. } | G::Unary { .. } | G::Index { .. } | G::Slice { .. } => {
+                for operand in value.operands() {
+                    self.value(operand)?;
+                }
+                if matches!(value, G::Object(_)) {
+                    Written::Object
+                } else {
+                    Written::Computed
+                }
+            }
             G::Context {
                 owner: graph::ElementId::Node(node),
                 path,
@@ -3245,82 +2599,46 @@ impl<'a> AgentLowering<'a> {
                 }
                 // any payload field locates the step, a field of its own such as local does not
                 let binding = (self.graph.nodes[target.0].fields.iter().copied())
-                    .find(|id| Self::field(&self.graph.bindings[id.0].path[0]).is_some())
+                    .find(|id| Self::payload(&self.graph.bindings[id.0].path[0]))
                     .ok_or("history target needs a payload field")?;
-                self.across.push((group, Across::Before));
+                self.across.push(group);
                 let reference = self.reference(binding);
                 self.across.pop();
-                let V::BlockRef { ref_id, range } = reference? else {
+                let Written::Payload = reference? else {
                     return Err("history target needs a payload field".into());
                 };
-                let reference = &mut self.result.refs[ref_id.0 as usize];
-                reference.accessor = execution::Accessor::Record;
-                reference.path.clear();
-                let mut value = V::BlockRef { ref_id, range };
-                for key in path.iter().skip(2) {
-                    value = V::Index {
-                        target: Box::new(value),
-                        index: Box::new(V::Str(key.clone())),
-                        range,
-                    };
-                }
-                value
+                Written::Computed
             }
             G::Context {
                 owner: graph::ElementId::Node(node),
                 path,
             } if path.first().is_some_and(|key| key == "arrivals") => {
-                let mut value = self.arrivals(*node)?;
-                for key in path.iter().skip(1) {
-                    value = V::Index {
-                        target: Box::new(value),
-                        index: Box::new(V::Str(key.clone())),
-                        range: self.graph.nodes[node.0].range,
-                    };
-                }
-                value
+                let value = self.arrivals(*node)?;
+                if path.len() == 1 { value } else { Written::Computed }
             }
             G::Context {
                 owner: graph::ElementId::Node(node),
                 path,
             } if path.first().is_some_and(|key| key == "accumulator") => {
-                let mut value = self.accumulator(*node)?;
-                for key in path.iter().skip(1) {
-                    value = V::Index {
-                        target: Box::new(value),
-                        index: Box::new(V::Str(key.clone())),
-                        range: self.graph.nodes[node.0].range,
-                    };
-                }
-                value
+                self.accumulator(*node)?;
+                Written::Computed
             }
             G::Context {
-                owner: graph::ElementId::Junction(junction),
+                owner: graph::ElementId::Junction(id),
                 path,
             } if path.first().is_some_and(|key| key == "accumulator" || key == "arrival") => {
-                let range = self.graph.junctions[junction.0].range;
-                let read = |func: execution::Func| V::Func { func, range };
-                let (mut value, skip) = if path[0] == "accumulator" {
-                    (read(execution::Func::FoldAccumulator), 1)
-                } else if !self.raw_fold {
-                    (read(execution::Func::FoldArrival), 1)
-                } else {
-                    // a fold over bare results reads the result where a record would hold it
-                    let edge = self.graph.junctions[junction.0].inputs[0];
-                    match path.get(1).map(String::as_str) {
-                        Some("value") => (read(execution::Func::FoldArrival), 2),
-                        Some("edge") => (self.edge_name(edge), 2),
-                        _ => (Self::arrival(self.edge_name(edge), read(execution::Func::FoldArrival)), 1),
+                if self.bare_arrival && path == &["arrival"] {
+                    Written::Object
+                } else if self.bare_arrival && path == &["arrival", "edge"] {
+                    let edge = self.graph.junctions[id.0].inputs[0];
+                    if self.graph.edges[edge.0].name.is_some() {
+                        Written::Text
+                    } else {
+                        Written::Number
                     }
-                };
-                for key in path.iter().skip(skip) {
-                    value = V::Index {
-                        target: Box::new(value),
-                        index: Box::new(V::Str(key.clone())),
-                        range,
-                    };
+                } else {
+                    Written::Computed
                 }
-                value
             }
             G::Context {
                 owner: graph::ElementId::Junction(junction),
@@ -3331,19 +2649,11 @@ impl<'a> AgentLowering<'a> {
             {
                 // a junction reads the round of its own fork
                 let junction = &self.graph.junctions[junction.0];
-                let range = junction.range;
                 let Some(Group::Round(fork)) = self.junction_round(junction) else {
                     return Err("item, index and count require a junction on an each or repeat fork".into());
                 };
-                let mut value = self.round_value(fork, &path[0], false, range)?;
-                for key in path.iter().skip(1) {
-                    value = V::Index {
-                        target: Box::new(value),
-                        index: Box::new(V::Str(key.clone())),
-                        range,
-                    };
-                }
-                value
+                self.round_value(fork, &path[0], false)?;
+                Written::Computed
             }
             G::Context {
                 owner: graph::ElementId::Node(node),
@@ -3354,22 +2664,15 @@ impl<'a> AgentLowering<'a> {
             {
                 let (fork, _) = self.each_ancestor(*node).ok_or("item and index require an each occurrence")?;
                 let innermost = self.enclosing(*node).is_some_and(|(group, _)| group == Group::Round(fork));
-                let mut value = self.round_value(fork, &path[0], innermost, self.graph.nodes[node.0].range)?;
-                for key in path.iter().skip(1) {
-                    value = V::Index {
-                        target: Box::new(value),
-                        index: Box::new(V::Str(key.clone())),
-                        range: self.graph.nodes[node.0].range,
-                    };
-                }
-                value
+                self.round_value(fork, &path[0], innermost)?;
+                Written::Computed
             }
             G::Context { owner, path } => {
                 let Some(first) = path.first() else {
                     return Err("scorer context needs a field".into());
                 };
                 if path == &["trace_index"] {
-                    return Ok(V::CtxRef(execution::CtxRef::TraceIndex));
+                    return Ok(Written::Computed);
                 }
                 if !matches!(first.as_str(), "input" | "output" | "expected" | "metadata") {
                     return Err(format!("unsupported mocking context field {first:?}").into());
@@ -3377,158 +2680,19 @@ impl<'a> AgentLowering<'a> {
                 let graph::ElementId::Node(node) = owner else {
                     return Err("scorer context requires a node".into());
                 };
-                if !self.graph.derives(&self.graph.nodes[node.0].kind, "scorer") {
+                if self.graph.nodes[node.0].def.detail::<Output>() != Some(&Output::Score) {
                     return Err("this context requires a scorer node".into());
                 }
                 let parent = *self.parents.get(node).ok_or("scorer span needs a parent")?;
-                let mut value = match self.binding(parent, first) {
+                let value = match self.binding(parent, first) {
                     Some(id) => self.reference(id)?,
-                    None => V::Null,
+                    None => Written::Null,
                 };
-                for key in path.iter().skip(1) {
-                    value = V::Index {
-                        target: Box::new(value),
-                        index: Box::new(V::Str(key.clone())),
-                        range: self.graph.nodes[self.root.0].range,
-                    };
-                }
-                value
+                if path.len() == 1 { value } else { Written::Computed }
             }
             G::GraphRef { .. } | G::FieldRef(_) => {
                 return Err("graph identities and context values are not supported by agent mocking yet".into());
             }
-        })
-    }
-
-    fn function(&mut self, func: &graph::Func) -> Result<execution::Func, Error> {
-        Ok(match func {
-            graph::Func::Call { function, args, .. } => {
-                let implementation = (self.result.functions.iter())
-                    .find(|known| known.name == function)
-                    .ok_or_else(|| format!("function `{function}` has no implementation"))?;
-                execution::Func::Provider {
-                    function: implementation,
-                    args: args.iter().map(|v| self.value(v)).collect::<Result<_, Error>>()?,
-                }
-            }
-            graph::Func::Choice(values) => {
-                execution::Func::Choice(values.iter().map(|v| self.value(v)).collect::<Result<_, Error>>()?)
-            }
-            graph::Func::Range(values) => execution::Func::Range(match values {
-                graph::Range::Int { min, max } => execution::Range::Int { min: *min, max: *max },
-                graph::Range::Float { min, max } => execution::Range::Float { min: *min, max: *max },
-            }),
-            graph::Func::Weighted(values) => execution::Func::Weighted(
-                values
-                    .iter()
-                    .map(|v| {
-                        Ok(execution::WeightedOption {
-                            value: self.value(&v.value)?,
-                            weight: v.weight,
-                        })
-                    })
-                    .collect::<Result<_, Error>>()?,
-            ),
-            graph::Func::Normal { mean, stddev } => execution::Func::Normal {
-                mean: *mean,
-                stddev: *stddev,
-            },
-            graph::Func::Lognormal { median, sigma } => execution::Func::Lognormal {
-                median: *median,
-                sigma: *sigma,
-            },
-            graph::Func::Exponential { mean } => execution::Func::Exponential { mean: *mean },
-            graph::Func::Pareto { min, shape } => execution::Func::Pareto {
-                min: *min,
-                shape: *shape,
-            },
-            graph::Func::Beta { alpha, beta } => execution::Func::Beta {
-                alpha: *alpha,
-                beta: *beta,
-            },
-            graph::Func::Poisson { mean } => execution::Func::Poisson { mean: *mean },
-            graph::Func::Chance { probability } => execution::Func::Chance {
-                probability: *probability,
-            },
-            graph::Func::Upper { text } => execution::Func::Upper {
-                text: Box::new(self.value(text)?),
-            },
-            graph::Func::Lower { text } => execution::Func::Lower {
-                text: Box::new(self.value(text)?),
-            },
-            graph::Func::Trim { text } => execution::Func::Trim {
-                text: Box::new(self.value(text)?),
-            },
-            graph::Func::Replace { text, from, to } => execution::Func::Replace {
-                text: Box::new(self.value(text)?),
-                from: Box::new(self.value(from)?),
-                to: Box::new(self.value(to)?),
-            },
-            graph::Func::Split { text, separator } => execution::Func::Split {
-                text: Box::new(self.value(text)?),
-                separator: Box::new(self.value(separator)?),
-            },
-            graph::Func::Join { array, separator } => execution::Func::Join {
-                array: Box::new(self.value(array)?),
-                separator: Box::new(self.value(separator)?),
-            },
-            graph::Func::Render { template, values } => execution::Func::Render {
-                template: Box::new(self.value(template)?),
-                values: Box::new(self.value(values)?),
-            },
-            graph::Func::Compose { array, separator } => execution::Func::Compose {
-                array: Box::new(self.value(array)?),
-                separator: Box::new(self.value(separator)?),
-            },
-            graph::Func::Sample { array, count } => execution::Func::Sample {
-                array: Box::new(self.value(array)?),
-                count: Box::new(self.value(count)?),
-            },
-            graph::Func::Contains { target, needle } => execution::Func::Contains {
-                target: Box::new(self.value(target)?),
-                needle: Box::new(self.value(needle)?),
-            },
-            graph::Func::StartsWith { text, prefix } => execution::Func::StartsWith {
-                text: Box::new(self.value(text)?),
-                prefix: Box::new(self.value(prefix)?),
-            },
-            graph::Func::EndsWith { text, suffix } => execution::Func::EndsWith {
-                text: Box::new(self.value(text)?),
-                suffix: Box::new(self.value(suffix)?),
-            },
-            graph::Func::Len { target } => execution::Func::Len {
-                target: Box::new(self.value(target)?),
-            },
-            graph::Func::Format { pieces, args } => execution::Func::Format {
-                pieces: pieces.clone(),
-                args: args.iter().map(|v| self.value(v)).collect::<Result<_, Error>>()?,
-            },
-            graph::Func::Clamp { value, min, max } => execution::Func::Clamp {
-                value: Box::new(self.value(value)?),
-                min: Box::new(self.value(min)?),
-                max: Box::new(self.value(max)?),
-            },
-            graph::Func::Round { value } => execution::Func::Round {
-                value: Box::new(self.value(value)?),
-            },
-            graph::Func::Floor { value } => execution::Func::Floor {
-                value: Box::new(self.value(value)?),
-            },
-            graph::Func::Ceil { value } => execution::Func::Ceil {
-                value: Box::new(self.value(value)?),
-            },
-            graph::Func::Abs { value } => execution::Func::Abs {
-                value: Box::new(self.value(value)?),
-            },
-            graph::Func::Min(values) => {
-                execution::Func::Min(values.iter().map(|v| self.value(v)).collect::<Result<_, Error>>()?)
-            }
-            graph::Func::Max(values) => {
-                execution::Func::Max(values.iter().map(|v| self.value(v)).collect::<Result<_, Error>>()?)
-            }
-            graph::Func::Uuid => execution::Func::Uuid,
-            graph::Func::Hex { length } => execution::Func::Hex { length: *length },
-            graph::Func::Alphanum { length } => execution::Func::Alphanum { length: *length },
         })
     }
 }

@@ -36,13 +36,11 @@ enum Sort {
 }
 
 fn sort(graph: &graph::Model, node: graph::NodeId) -> Sort {
-    let kind = &graph.nodes[node.0].kind;
-    if kind == "node" || graph.derives(kind, "vars") {
-        Sort::Holder
-    } else if graph.derives(kind, "scorer") {
-        Sort::Scorer
-    } else {
-        Sort::Span
+    use crate::providers::braintrust::kinds::Output;
+    match graph.nodes[node.0].def.detail::<Output>() {
+        Some(Output::Span(_)) => Sort::Span,
+        Some(Output::Score) => Sort::Scorer,
+        None => Sort::Holder,
     }
 }
 
@@ -234,7 +232,7 @@ pub(super) fn body(
         cycles.push((part.address.clone(), allocate(&header, "round", lang, &mut used)));
         // what a back edge feeds a field of the header is carried round the loop
         for (index, edge) in graph.edges.iter().enumerate() {
-            if !edge.cycle || edge.target != part.header || !graph.derives(&edge.kind, "feeds") {
+            if !edge.cycle || edge.target != part.header || !edge.def.data().is_some() {
                 continue;
             }
             let prop = |name: &str| (edge.props.iter().copied()).find(|id| graph.bindings[id.0].path == [name]);
@@ -250,7 +248,7 @@ pub(super) fn body(
             }
             // the first round takes what an edge that is not a back edge feeds the field
             let entry = (graph.edges.iter())
-                .filter(|other| !other.cycle && graph.derives(&other.kind, "feeds"))
+                .filter(|other| !other.cycle && other.def.data().is_some())
                 .find_map(|other| {
                     let prop = |name: &str| (other.props.iter().copied()).find(|id| graph.bindings[id.0].path == [name]);
                     let target = prop("into")?;
@@ -646,7 +644,7 @@ fn reached_from(graph: &graph::Model, node: graph::NodeId) -> Option<graph::Node
             return None;
         }
         at = (graph.edges.iter())
-            .find(|edge| edge.target.node_end() == at && graph.derives(&edge.kind, "next"))?
+            .find(|edge| edge.target.node_end() == at && edge.def.control().is_some())?
             .source
             .node_end();
     }
@@ -774,7 +772,11 @@ impl Emitter<'_> {
     fn own(&self, id: BindingId) -> bool {
         let binding = &self.graph.bindings[id.0];
         let ElementId::Node(node) = binding.owner else { return false };
-        !self.graph.derives(&self.graph.nodes[node.0].kind, "span") || !PAYLOAD.contains(&binding.path[0].as_str())
+        !self.graph.nodes[node.0]
+            .def
+            .detail::<crate::providers::braintrust::kinds::Output>()
+            .is_some()
+            || !PAYLOAD.contains(&binding.path[0].as_str())
     }
 
     // The values declared under a name of their own, in the order they are named: what each step
@@ -1289,7 +1291,7 @@ impl Emitter<'_> {
     fn fed(&self, into: BindingId) -> Option<BindingId> {
         let steps = self.steps();
         (self.graph.edges.iter())
-            .filter(|edge| !edge.cycle && self.graph.derives(&edge.kind, "feeds"))
+            .filter(|edge| !edge.cycle && edge.def.data().is_some())
             .filter(|edge| (edge.source.node()).is_some_and(|source| source == self.agent || steps.contains(&source)))
             .find_map(|edge| {
                 let prop = |name: &str| (edge.props.iter().copied()).find(|id| self.graph.bindings[id.0].path == [name]);

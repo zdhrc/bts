@@ -137,8 +137,7 @@ impl std::error::Error for Error {}
 /// Agent selectors include evaluations of their entrypoints. Experiment selectors
 /// include their agents and baseline chains, without adding unrelated evaluations.
 /// An explicitly selected agent can disambiguate an entrypoint shared by several agents.
-/// Empty selectors retain the full model. Traces, scorer definitions, bindings,
-/// and reference indexes remain unchanged so generation can resolve source traces
+/// Empty selectors retain the full model. The shared language model and plans let generation resolve source traces
 /// and preserve scorers packed into the same output module.
 pub fn agents(model: &Model, selectors: &[ResourceSelector]) -> Result<Model, Error> {
     if selectors.is_empty() {
@@ -172,7 +171,7 @@ pub fn agents(model: &Model, selectors: &[ResourceSelector]) -> Result<Model, Er
         })?;
         selected.1.insert(index);
     }
-    let matches = |experiment: &dsl::Experiment, agent: &dsl::Agent| model.entry(agent) == experiment.task;
+    let matches = |experiment: &dsl::Experiment, agent: &dsl::Agent| agent.entry == experiment.task;
     for (index, experiment) in model.experiments.iter().enumerate() {
         if selected_agents.iter().any(|&agent| matches(experiment, &model.agents[agent])) {
             selected_experiments.insert(index);
@@ -509,7 +508,7 @@ mod tests {
 (experiment_other:experiment {name: "other"}) {task: (other_root), dataset: (dataset_other), scorers: [("unrelated")]};"#;
 
     #[test]
-    fn experiment_selection_keeps_baseline_dependencies_and_trace_reference_indexes() {
+    fn experiment_selection_keeps_baseline_dependencies_and_source_plans() {
         let model = crate::providers::braintrust::mocking::compile(AGENTS).unwrap();
         let selected = agents(&model, &["experiment.candidate".parse().unwrap()]).unwrap();
         assert_eq!(
@@ -530,20 +529,10 @@ mod tests {
             selected.scorers.iter().map(|scorer| scorer.name.as_str()).collect::<Vec<_>>(),
             ["quality", "unrelated"]
         );
+        assert!(std::sync::Arc::ptr_eq(&selected.walked, &model.walked));
         assert_eq!(
-            selected.traces.iter().map(|trace| trace.node).collect::<Vec<_>>(),
-            model.traces.iter().map(|trace| trace.node).collect::<Vec<_>>()
-        );
-        assert_eq!(format!("{:?}", selected.refs), format!("{:?}", model.refs));
-        assert_eq!(format!("{:?}", selected.bindings), format!("{:?}", model.bindings));
-        assert_eq!(
-            selected.agents[2].entrypoint,
-            model
-                .agents
-                .iter()
-                .find(|agent| agent.name == "candidate")
-                .unwrap()
-                .entrypoint
+            selected.agents[2].entry,
+            model.agents.iter().find(|agent| agent.name == "candidate").unwrap().entry
         );
     }
 
