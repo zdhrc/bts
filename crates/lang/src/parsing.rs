@@ -1,7 +1,7 @@
 use crate::ast::{Attr, BinOp, Expr, ExprKind, ObjectItem, TemplatePart, UnaryOp};
 use crate::ast::{
-    GraphDocument, GraphEdgeStep, GraphFork, GraphHeader, GraphJunction, GraphNode, GraphNodeDecl, GraphOrigin, GraphPath,
-    GraphReferenceKind, GraphStep,
+    GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphNode, GraphNodeDecl, GraphOrigin, GraphPath, GraphReferenceKind,
+    GraphSplit, GraphStep,
 };
 use crate::ast::{GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep};
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
@@ -104,21 +104,25 @@ impl<'src> Parser<'src> {
     fn parse_graph_path(&mut self) -> Option<GraphPath> {
         let start_offset = self.peek().range.start;
         let indent = self.graph_indent()?;
-        let start = if self.check(token!(Gt)) {
-            GraphOrigin::Junction(self.parse_junction()?)
+        if self.check(token!(Gt)) {
+            self.errors.push(Error::new(ErrorKind::OldJoin, self.peek().range));
+            return None;
+        }
+        let start = if self.check(token!(LBrack)) {
+            GraphOrigin::Join(self.parse_join()?)
         } else {
             GraphOrigin::Node(self.parse_graph_node()?)
         };
         let steps = self.parse_graph_steps(indent)?;
         let end = self.peek().range.end;
-        if matches!(self.peek().kind, TokenKind::Arrow | TokenKind::Gt) {
+        if matches!(self.peek().kind, TokenKind::Arrow | TokenKind::LBrack | TokenKind::Gt) {
             self.errors
                 .push(Error::new(ErrorKind::UnattachedContinuation, self.peek().range));
             return None;
         }
         if matches!(self.peek().kind, TokenKind::Minus | TokenKind::Tilde | TokenKind::Equals) {
-            let kind = if ends_in_fork(&steps) {
-                ErrorKind::ForkNeedsSelection
+            let kind = if ends_in_split(&steps) {
+                ErrorKind::SplitNeedsSelection
             } else {
                 ErrorKind::GraphIndentation
             };
@@ -139,7 +143,7 @@ impl<'src> Parser<'src> {
         // steps on the current line chain from the preceding node
         while self.at_graph_step() && !self.starts_line() {
             if self.check(token!(Equals)) {
-                steps.push(GraphStep::Fork(self.parse_fork()?));
+                steps.push(GraphStep::Split(self.parse_split()?));
                 return Some(steps);
             }
             steps.push(GraphStep::Edge(self.parse_graph_edge()?));
@@ -155,19 +159,20 @@ impl<'src> Parser<'src> {
         let mut arms = Vec::new();
         loop {
             let arm = if self.check(token!(Equals)) {
-                vec![GraphStep::Fork(self.parse_fork()?)]
+                vec![GraphStep::Split(self.parse_split()?)]
             } else {
                 let mut arm = vec![GraphStep::Edge(self.parse_graph_edge()?)];
                 arm.extend(self.parse_graph_steps(indent)?);
                 arm
             };
-            let forked = matches!(arm.last(), Some(GraphStep::Fork(_)));
+            let splited = matches!(arm.last(), Some(GraphStep::Split(_)));
             arms.push(arm);
             if !self.at_graph_step() {
                 break;
             }
             if !self.starts_line() {
-                self.errors.push(Error::new(ErrorKind::ForkNeedsSelection, self.peek().range));
+                self.errors
+                    .push(Error::new(ErrorKind::SplitNeedsSelection, self.peek().range));
                 return None;
             }
             let next = self.graph_indent()?;
@@ -175,9 +180,9 @@ impl<'src> Parser<'src> {
                 break;
             }
             if next != indent {
-                // deeper lines can only follow a fork here, shallower ones match no established level
-                let kind = if next > indent && forked {
-                    ErrorKind::ForkNeedsSelection
+                // deeper lines can only follow a split here, shallower ones match no established level
+                let kind = if next > indent && splited {
+                    ErrorKind::SplitNeedsSelection
                 } else {
                     ErrorKind::GraphIndentation
                 };
@@ -217,7 +222,7 @@ impl<'src> Parser<'src> {
         Some(indent)
     }
 
-    fn parse_fork(&mut self) -> Option<GraphFork> {
+    fn parse_split(&mut self) -> Option<GraphSplit> {
         let start = self.peek().range.start;
         let indent = self.graph_indent()?;
         self.expect(token!(Equals), ErrorKind::UnexpectedToken)?;
@@ -229,7 +234,7 @@ impl<'src> Parser<'src> {
         let mut entries = Vec::new();
         loop {
             if !matches!(self.peek().kind, TokenKind::Minus | TokenKind::Tilde) {
-                self.errors.push(Error::new(ErrorKind::ExpectedForkEntry, self.peek().range));
+                self.errors.push(Error::new(ErrorKind::ExpectedSplitEntry, self.peek().range));
                 return None;
             }
             self.graph_indent()?;
@@ -246,7 +251,7 @@ impl<'src> Parser<'src> {
         let mut continuations = Vec::new();
         let mut sibling_indent = None;
         let mut previous_line = None;
-        while matches!(self.peek().kind, TokenKind::Arrow | TokenKind::Gt) {
+        while matches!(self.peek().kind, TokenKind::Arrow | TokenKind::LBrack | TokenKind::Gt) {
             let line = self.peek().line_start;
             let child_indent = self.graph_indent()?;
             if previous_line == Some(line) {
@@ -280,7 +285,7 @@ impl<'src> Parser<'src> {
                 };
                 GraphOrigin::Selector(reference)
             } else {
-                GraphOrigin::Junction(self.parse_junction()?)
+                GraphOrigin::Join(self.parse_join()?)
             };
             let steps = self.parse_graph_steps(child_indent)?;
             let end = self.tokens[self.index - 1].range.end;
@@ -292,7 +297,7 @@ impl<'src> Parser<'src> {
             });
         }
         let end = self.tokens[self.index - 1].range.end;
-        Some(GraphFork {
+        Some(GraphSplit {
             header,
             entries,
             continuations,
@@ -300,40 +305,56 @@ impl<'src> Parser<'src> {
         })
     }
 
-    fn parse_junction(&mut self) -> Option<GraphJunction> {
+    fn parse_join(&mut self) -> Option<GraphJoin> {
         let start = self.peek().range.start;
-        self.expect(token!(Gt), ErrorKind::UnexpectedToken)?;
-        self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
-        self.expect(token!(Colon), ErrorKind::ExpectedGraphKind)?;
-        let kind_range = self.peek().range;
-        let kind = self.expect(token!(Ident(value)), ErrorKind::ExpectedGraphKind)?;
-        let props = if self.check(token!(LBrace)) {
-            Some(self.parse_graph_fields()?)
-        } else {
-            None
-        };
-        let mut inputs = vec![self.parse_qualified_edge_reference()?];
-        while self.consume(token!(Comma)).is_some()
-            && !(self.check(token!(Pipe)) && self.peek_ahead().kind == TokenKind::Junction)
-        {
-            inputs.push(self.parse_qualified_edge_reference()?);
+        if self.check(token!(Gt)) {
+            self.errors.push(Error::new(ErrorKind::OldJoin, self.peek().range));
+            return None;
         }
+        self.expect(token!(LBrack), ErrorKind::UnexpectedToken)?;
+        let mut inputs = Vec::new();
+        loop {
+            let input = if self.check(token!(LParen)) {
+                let source = self.parse_graph_node()?;
+                self.expect(token!(Minus), ErrorKind::UnexpectedToken)?;
+                self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
+                let mut edges = vec![self.parse_graph_header()?];
+                while self.consume(token!(Comma)).is_some() && !self.check(token!(Pipe)) {
+                    edges.push(self.parse_graph_header()?);
+                }
+                self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
+                self.expect(token!(Arrow), ErrorKind::UnexpectedToken)?;
+                crate::ast::GraphJoinInput::Arc { source, edges }
+            } else {
+                crate::ast::GraphJoinInput::Reference(self.parse_qualified_edge_reference()?)
+            };
+            inputs.push(input);
+            if self.consume(token!(Comma)).is_none() || self.check(token!(RBrack)) {
+                break;
+            }
+        }
+        self.expect(token!(RBrack), ErrorKind::UnexpectedToken)?;
+        self.expect(token!(Equals), ErrorKind::UnexpectedToken)?;
         self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
-        self.expect(token!(Junction), ErrorKind::UnexpectedToken)?;
+        let header = self.parse_graph_header()?;
+        self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
+        self.expect(token!(FatArrow), ErrorKind::UnexpectedToken)?;
         let target = self.parse_graph_node()?;
         let end = self.tokens[self.index - 1].range.end;
-        Some(GraphJunction {
-            kind,
-            kind_range,
+        Some(GraphJoin {
+            name: header.name,
+            name_range: header.name_range,
+            kind: header.kind,
+            kind_range: header.kind_range,
             inputs,
-            props,
+            props: header.props,
             target,
             range: self.range(start, end),
         })
     }
 
     fn parse_qualified_edge_reference(&mut self) -> Option<Expr> {
-        if self.check(token!(PatternOpen)) {
+        if self.check(token!(Slash)) {
             return self.parse_pattern_reference();
         }
         let start = self.peek().range.start;
@@ -357,13 +378,15 @@ impl<'src> Parser<'src> {
 
     fn parse_pattern_reference(&mut self) -> Option<Expr> {
         let start = self.peek().range.start;
-        self.expect(token!(PatternOpen), ErrorKind::UnexpectedToken)?;
+        self.expect(token!(Slash), ErrorKind::UnexpectedToken)?;
+        self.expect(token!(Colon), ErrorKind::ExpectedGraphKind)?;
+        let kind = self.expect(token!(Ident(value)), ErrorKind::ExpectedGraphKind)?;
+        if kind != "all" {
+            self.errors
+                .push(Error::new(ErrorKind::PatternKind, self.tokens[self.index - 1].range));
+            return None;
+        }
         let first = self.parse_pattern_node()?;
-        let selected_node = |node: &GraphPatternNode| match node {
-            GraphPatternNode::Constraint(constraint) => usize::from(constraint.selected),
-            GraphPatternNode::Reference(_) => 0,
-        };
-        let mut selections = selected_node(&first);
         let mut steps = Vec::new();
         while matches!(self.peek().kind, TokenKind::Minus | TokenKind::Tilde) {
             let step_start = self.peek().range.start;
@@ -376,7 +399,6 @@ impl<'src> Parser<'src> {
             self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
             let direction = self.parse_connection_direction(cycle)?;
             let target = self.parse_pattern_node()?;
-            selections += edges.iter().filter(|edge| edge.selected).count() + selected_node(&target);
             steps.push(GraphPatternStep {
                 edges,
                 direction,
@@ -385,15 +407,42 @@ impl<'src> Parser<'src> {
                 range: self.range(step_start, self.tokens[self.index - 1].range.end),
             });
         }
-        let end = self.peek().range.end;
-        self.expect(token!(PatternClose), ErrorKind::UnexpectedToken)?;
-        let range = self.range(start, end);
-        if selections != 1 {
-            self.errors.push(Error::new(ErrorKind::PatternSelection, range));
-            return None;
-        }
+        self.expect(token!(Slash), ErrorKind::UnexpectedToken)?;
+        let access = if self.check(token!(Dot)) && matches!(self.peek_ahead().kind, TokenKind::LParen | TokenKind::Pipe) {
+            self.next();
+            let vertex = self.consume(token!(LParen)).is_some();
+            if !vertex {
+                self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
+            }
+            let name_at = self.peek().range;
+            let name = self.parse_graph_name()?;
+            let position = if vertex {
+                self.expect(token!(RParen), ErrorKind::UnexpectedToken)?;
+                std::iter::once(&first)
+                    .chain(steps.iter().map(|step| &step.target))
+                    .position(|node| matches!(node, GraphPatternNode::Constraint(c) if c.name.as_ref() == Some(&name)))
+                    .map(crate::ast::PatternPosition::Vertex)
+            } else {
+                self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
+                steps.iter().enumerate().find_map(|(index, step)| {
+                    step.edges
+                        .iter()
+                        .position(|edge| edge.name.as_ref() == Some(&name))
+                        .map(|edge| crate::ast::PatternPosition::Edge(index, edge))
+                })
+            };
+            if position.is_none() {
+                self.errors.push(Error::new(ErrorKind::PatternSelection, name_at));
+                return None;
+            }
+            position
+        } else {
+            None
+        };
+        let range = self.range(start, self.tokens[self.index - 1].range.end);
         Some(Expr::new(
             ExprKind::PatternRef(Box::new(GraphPattern {
+                access,
                 start: first,
                 steps,
                 range,
@@ -405,7 +454,10 @@ impl<'src> Parser<'src> {
     fn parse_pattern_node(&mut self) -> Option<GraphPatternNode> {
         let start = self.peek().range.start;
         self.expect(token!(LParen), ErrorKind::ExpectedGraphNode)?;
-        if matches!(self.peek().kind, TokenKind::At | TokenKind::Colon) {
+        if self.check(token!(Colon))
+            || (matches!(self.peek().kind, TokenKind::String(_) | TokenKind::Ident(_))
+                && self.peek_ahead().kind == TokenKind::Colon)
+        {
             let constraint = self.parse_pattern_constraint()?;
             self.expect(token!(RParen), ErrorKind::UnexpectedToken)?;
             Some(GraphPatternNode::Constraint(constraint))
@@ -417,7 +469,11 @@ impl<'src> Parser<'src> {
 
     fn parse_pattern_constraint(&mut self) -> Option<GraphPatternConstraint> {
         let start = self.peek().range.start;
-        let selected = self.consume(token!(At)).is_some();
+        let name = if self.check(token!(Colon)) {
+            None
+        } else {
+            Some(self.parse_graph_name()?)
+        };
         self.expect(token!(Colon), ErrorKind::ExpectedGraphKind)?;
         let kind = self.expect(token!(Ident(value)), ErrorKind::ExpectedGraphKind)?;
         let props = if self.check(token!(LBrace)) {
@@ -427,7 +483,7 @@ impl<'src> Parser<'src> {
         };
         let end = self.tokens[self.index - 1].range.end;
         Some(GraphPatternConstraint {
-            selected,
+            name,
             kind,
             props,
             range: self.range(start, end),
@@ -443,6 +499,18 @@ impl<'src> Parser<'src> {
                 && self.peek_ahead().kind == TokenKind::Colon);
         if declaration {
             let header = self.parse_graph_header()?;
+            let mut members = Vec::new();
+            while !self.check(token!(RParen)) {
+                members.push(self.parse_expr()?);
+                if self.consume(token!(Comma)).is_none() {
+                    if !self.check(token!(RParen)) {
+                        self.errors
+                            .push(Error::new(ErrorKind::ExpectedMemberComma, self.peek().range));
+                        return None;
+                    }
+                    break;
+                }
+            }
             let mut end = self.peek().range.end;
             self.expect(token!(RParen), ErrorKind::UnexpectedToken)?;
             let body = if self.check(token!(LBrace)) {
@@ -453,6 +521,7 @@ impl<'src> Parser<'src> {
                 None
             };
             Some(GraphNode::Declaration(GraphNodeDecl {
+                members,
                 header,
                 body,
                 range: self.range(start, end),
@@ -583,15 +652,166 @@ impl<'src> Parser<'src> {
 
     fn parse_attr(&mut self, key: String, range: SrcRange) -> Option<Attr> {
         self.expect(token!(Colon), ErrorKind::UnexpectedToken)?;
-        let value = if self.check(token!(Upstream)) {
-            let token = self.next();
-            Expr::new(ExprKind::Upstream, token.range)
-        } else {
-            self.parse_expr()?
-        };
+        let value =
+            if self.check(token!(Upstream)) || (self.check(token!(Minus)) && self.peek_ahead().kind == TokenKind::LBrace) {
+                self.parse_port(&key)?
+            } else {
+                self.parse_expr()?
+            };
         let range = self.range(range.start, value.range.end);
 
         Some(Attr { key, value, range })
+    }
+
+    fn parse_port(&mut self, field: &str) -> Option<Expr> {
+        use crate::ast::{Port, PortDirection, PortSource};
+        let first = self.next().clone();
+        let start = first.range.start;
+        let takes = first.kind == TokenKind::Upstream;
+        let source = PortSource {
+            wire: None,
+            vertex: None,
+            field: field.to_owned(),
+        };
+        if takes && !self.check(token!(LBrace)) {
+            return Some(Expr::new(
+                ExprKind::Port(Box::new(Port {
+                    header: None,
+                    direction: PortDirection::Take(vec![source]),
+                })),
+                first.range,
+            ));
+        }
+        self.expect(token!(LBrace), ErrorKind::UnexpectedToken)?;
+        let header_start = self.peek().range;
+        let named = matches!(self.peek().kind, TokenKind::Ident(_) | TokenKind::String(_))
+            && self.peek_ahead().kind == TokenKind::Colon;
+        let mut header = if !takes && (named || self.check(token!(Colon))) {
+            let name = if named { Some(self.parse_graph_name()?) } else { None };
+            self.expect(token!(Colon), ErrorKind::ExpectedGraphKind)?;
+            let kind_range = self.peek().range;
+            let kind = self.expect(token!(Ident(value)), ErrorKind::ExpectedGraphKind)?;
+            Some(GraphHeader {
+                name,
+                name_range: named.then_some(header_start),
+                kind,
+                kind_range,
+                props: None,
+                range: self.range(header_start.start, kind_range.end),
+            })
+        } else {
+            None
+        };
+        let mut given = None;
+        if !takes && self.check(token!(LBrace)) {
+            // An object expression can be the value itself or the properties before it.
+            let checkpoint = (self.index, self.errors.len());
+            given = self.parse_expr().filter(|_| self.check(token!(RBrace)));
+            if given.is_none() {
+                self.index = checkpoint.0;
+                self.errors.truncate(checkpoint.1);
+                let props = self.parse_graph_fields()?;
+                let end = self.tokens[self.index - 1].range.end;
+                let header = header.get_or_insert_with(|| GraphHeader {
+                    name: None,
+                    name_range: None,
+                    kind: "data".to_owned(),
+                    kind_range: header_start,
+                    props: None,
+                    range: self.range(header_start.start, end),
+                });
+                header.props = Some(props);
+                header.range.end = end;
+            }
+        }
+        let direction = if takes {
+            let inputs = if matches!(&self.peek().kind, TokenKind::Ident(key) if key == "inputs")
+                && self.peek_ahead().kind == TokenKind::Colon
+            {
+                self.next();
+                self.next();
+                self.parse_port_inputs()?
+            } else if self.check(token!(RBrace)) {
+                vec![source]
+            } else {
+                vec![self.parse_port_source()?]
+            };
+            self.expect(token!(RBrace), ErrorKind::UnexpectedToken)?;
+            if self.consume(token!(Arrow)).is_some() {
+                PortDirection::Relay(inputs)
+            } else {
+                self.expect(token!(Minus), ErrorKind::UnexpectedToken)?;
+                PortDirection::Take(inputs)
+            }
+        } else {
+            let value = given.or_else(|| self.parse_expr())?;
+            self.expect(token!(RBrace), ErrorKind::UnexpectedToken)?;
+            self.expect(token!(Arrow), ErrorKind::UnexpectedToken)?;
+            PortDirection::Give(value)
+        };
+        Some(Expr::new(
+            ExprKind::Port(Box::new(Port { header, direction })),
+            self.range(start, self.tokens[self.index - 1].range.end),
+        ))
+    }
+
+    fn parse_port_source(&mut self) -> Option<crate::ast::PortSource> {
+        let vertex = if self.check(token!(LParen)) {
+            let start = self.next().range.start;
+            let vertex = self.parse_graph_reference(start, GraphReferenceKind::Node)?;
+            self.expect(token!(Dot), ErrorKind::UnexpectedToken)?;
+            Some(vertex)
+        } else {
+            None
+        };
+        let field = self.expect(token!(Ident(value)), ErrorKind::ExpectedIdentifier)?;
+        Some(crate::ast::PortSource {
+            vertex,
+            field,
+            wire: None,
+        })
+    }
+
+    fn parse_port_inputs(&mut self) -> Option<Vec<crate::ast::PortSource>> {
+        self.expect(token!(LBrack), ErrorKind::UnexpectedToken)?;
+        let mut inputs = Vec::new();
+        loop {
+            self.expect(token!(LBrace), ErrorKind::UnexpectedToken)?;
+            let mut from = None;
+            let mut wire = None;
+            loop {
+                let key_at = self.peek().range;
+                let key = self.expect(token!(Ident(value)), ErrorKind::ExpectedIdentifier)?;
+                self.expect(token!(Colon), ErrorKind::UnexpectedToken)?;
+                match key.as_str() {
+                    "from" if from.is_none() => from = Some(self.parse_port_source()?),
+                    "wire" if wire.is_none() => {
+                        self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
+                        wire = Some(self.parse_graph_name()?);
+                        self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
+                    }
+                    _ => {
+                        self.errors.push(Error::new(ErrorKind::InvalidPortInput, key_at));
+                        return None;
+                    }
+                }
+                if self.consume(token!(Comma)).is_none() || self.check(token!(RBrace)) {
+                    break;
+                }
+            }
+            let Some(mut source) = from else {
+                self.errors.push(Error::new(ErrorKind::InvalidPortInput, self.peek().range));
+                return None;
+            };
+            source.wire = wire;
+            inputs.push(source);
+            self.expect(token!(RBrace), ErrorKind::UnexpectedToken)?;
+            if self.consume(token!(Comma)).is_none() || self.check(token!(RBrack)) {
+                break;
+            }
+        }
+        self.expect(token!(RBrack), ErrorKind::UnexpectedToken)?;
+        Some(inputs)
     }
 
     // one expression that must consume all input
@@ -810,7 +1030,7 @@ impl<'src> Parser<'src> {
 
     fn parse_primary(&mut self) -> Option<Expr> {
         match &self.peek().kind {
-            TokenKind::PatternOpen => self.parse_pattern_reference(),
+            TokenKind::Slash => self.parse_pattern_reference(),
             TokenKind::LParen => {
                 let start = self.peek().range.start;
                 self.next();
@@ -1069,11 +1289,12 @@ fn bin_op(kind: &TokenKind) -> Option<(BinOp, u8)> {
         TokenKind::LtEq => Some((BinOp::Le, 4)),
         TokenKind::Gt => Some((BinOp::Gt, 4)),
         TokenKind::GtEq => Some((BinOp::Ge, 4)),
-        TokenKind::Plus => Some((BinOp::Add, 5)),
-        TokenKind::Minus => Some((BinOp::Sub, 5)),
-        TokenKind::Star => Some((BinOp::Mul, 6)),
-        TokenKind::Slash => Some((BinOp::Div, 6)),
-        TokenKind::Percent => Some((BinOp::Rem, 6)),
+        TokenKind::Interval => Some((BinOp::Interval, 5)),
+        TokenKind::Plus => Some((BinOp::Add, 6)),
+        TokenKind::Minus => Some((BinOp::Sub, 6)),
+        TokenKind::Star => Some((BinOp::Mul, 7)),
+        TokenKind::Slash => Some((BinOp::Div, 7)),
+        TokenKind::Percent => Some((BinOp::Rem, 7)),
         _ => None,
     }
 }
@@ -1100,22 +1321,26 @@ pub(super) type Errors = Vec<Error>;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(super) enum ErrorKind {
+    OldJoin,
     ExpectedGraphNode,
     ExpectedGraphName,
     ExpectedGraphKind,
     ExpectedDefinitionHead,
     ExpectedStatementEnd,
     ExpectedFieldComma,
+    ExpectedMemberComma,
     ReferenceBody,
     UnattachedContinuation,
     GraphIndentation,
     InlineSibling,
     SelectorDeclaration,
-    ExpectedForkEntry,
-    ForkNeedsSelection,
+    ExpectedSplitEntry,
+    SplitNeedsSelection,
     PatternSelection,
+    PatternKind,
     UnexpectedToken,
     ExpectedIdentifier,
+    InvalidPortInput,
     ExpectedStringLiteral,
     ExpectedNumberLiteral,
     ExpectedExpression,
@@ -1137,16 +1362,20 @@ impl fmt::Display for ErrorKind {
             Self::ExpectedGraphKind => "expected a required graph kind after `:`",
             Self::ExpectedDefinitionHead => "expected a definition head such as `(name:node)` after `+`",
             Self::ExpectedStatementEnd => "expected `;` after a graph statement",
+            Self::ExpectedMemberComma => "expected a comma between subgraph members or a closing parenthesis",
             Self::ExpectedFieldComma => "expected `,` between fields",
             Self::ReferenceBody => "a node reference cannot attach a body",
-            Self::UnattachedContinuation => "selector or junction has no fork at this indentation level",
+            Self::UnattachedContinuation => "selector or join has no split at this indentation level",
             Self::GraphIndentation => "graph continuations require spaces and aligned sibling indentation",
             Self::InlineSibling => "sibling continuations must start on separate aligned lines",
-            Self::SelectorDeclaration => "a fork selector must reference a node, not declare one",
-            Self::ExpectedForkEntry => "expected one edge step with a target in the fork entry",
-            Self::ForkNeedsSelection => "select a fork target or add a junction before continuing the path",
-            Self::PatternSelection => "a pattern reference requires exactly one `@` selection marker",
+            Self::SelectorDeclaration => "a split selector must reference a node, not declare one",
+            Self::ExpectedSplitEntry => "expected one edge step with a target in the split entry",
+            Self::SplitNeedsSelection => "select a split target or add a join before continuing the path",
+            Self::PatternSelection => "pattern access requires a matching vertex or edge name",
+            Self::PatternKind => "expected all for a fixed path pattern",
+            Self::OldJoin => "write join inputs before the connector, as in [|edge|]=|:synchronize|=>(target)",
             Self::UnexpectedToken => "unexpected token",
+            Self::InvalidPortInput => "a port input requires from and accepts an optional wire reference",
             Self::ExpectedIdentifier => "expected identifier",
             Self::ExpectedStringLiteral => "expected string",
             Self::ExpectedNumberLiteral => "expected number",
@@ -1193,11 +1422,11 @@ impl From<Error> for Diag {
     }
 }
 
-// whether the last authored step, through any arms, is a fork
-fn ends_in_fork(steps: &[GraphStep]) -> bool {
+// whether the last authored step, through any arms, is a split
+fn ends_in_split(steps: &[GraphStep]) -> bool {
     match steps.last() {
-        Some(GraphStep::Fork(_)) => true,
-        Some(GraphStep::Arms(arms)) => arms.last().is_some_and(|arm| ends_in_fork(arm)),
+        Some(GraphStep::Split(_)) => true,
+        Some(GraphStep::Arms(arms)) => arms.last().is_some_and(|arm| ends_in_split(arm)),
         _ => false,
     }
 }

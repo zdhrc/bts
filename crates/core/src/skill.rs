@@ -225,7 +225,7 @@ fn render_kind(output: &mut String, kind: &bts_lang::KindDef) {
         writeln!(output, "{}\n", desc.summary).unwrap();
     }
     let inherited = base.map(|base| base.description());
-    if desc.construct == bts_lang::Construct::Node && inherited.is_none_or(|base| base.open != desc.open) {
+    if desc.construct == bts_lang::Construct::Vertex && inherited.is_none_or(|base| base.open != desc.open) {
         let fields = if desc.open {
             "Additional content fields are allowed"
         } else {
@@ -346,7 +346,7 @@ mod tests {
         assert!(skill.contains(crate::providers::braintrust::skill::WORKFLOW));
         assert!(skill.contains(crate::providers::braintrust::skill::PRESENTATION));
         assert!(!reference(&DSL_SPEC).contains("## Authoring realistic Braintrust data"));
-        assert!(skill.contains("### `llm` (node)"));
+        assert!(skill.contains("### `llm` (vertex)"));
         assert!(skill.contains("computed from `{"));
         assert!(skill.contains("Field `cases` (array, required)"));
         assert!(skill.contains(EXAMPLES_PREAMBLE));

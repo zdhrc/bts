@@ -10,7 +10,7 @@
     metadata: {product: "billing", escalated: self.local.escalated},
     tags: ["support", "orders"],
 }
-    =|:conditional|=>[
+    =|:inclusive|=>[
         -|:calls {when: source.local.turns > 0}|->(turn0),
         -|:calls {when: source.local.turns > 1}|->(turn1),
         -|:calls {when: source.local.turns > 2}|->(turn2),
@@ -23,7 +23,7 @@
     ];
 (session)-|:calls {when: source.local.escalated}|->(handoff:task) {input: session.input, output: "queued"};
 (support:agent) {input: {request: "Where is my order?", customer: "acct-42"}, output: session.output};
-(support)-|:next|->(session);
+(support)-|:control|->(session);
 (turn0:task {name: "turn"}) {
     input: {index: 0, request: session.input.request},
     output: "answer 0",

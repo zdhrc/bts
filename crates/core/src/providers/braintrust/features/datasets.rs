@@ -192,10 +192,9 @@ fn prepare_for_project(
                 } else {
                     (row_id.clone(), seed(&case_key))
                 };
-                let filter: WriteFilter =
-                    format!("block.kind != \"trace\" || block.name == {}", serde_json::to_string(&trace)?)
-                        .parse()
-                        .map_err(Error::from)?;
+                let filter: WriteFilter = format!("part.kind != \"entry\" || part.name == {}", serde_json::to_string(&trace)?)
+                    .parse()
+                    .map_err(Error::from)?;
                 let mut batch = data::generate_filtered(
                     model.clone(),
                     1,
@@ -1120,7 +1119,7 @@ mod tests {
         let model = crate::providers::braintrust::mocking::compile(
             r#"(one_root:task {name: "one"}) {input: one.input};
 (one:agent) {input: "question", output: null};
-(one)-|:next|->(one_root);
+(one)-|:control|->(one_root);
 (dataset_cases_group:case {name: "group"}) {traces: [(one_root) , (one_root)]};
 (dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_group)]};"#,
         )
@@ -1234,7 +1233,7 @@ mod tests {
         let model = crate::providers::braintrust::mocking::compile(
             r#"(one_root:task {name: "one"}) {input: one.input};
 (one:agent) {input: null, output: null};
-(one)-|:next|->(one_root);
+(one)-|:control|->(one_root);
 (dataset_cases_one:case {name: "one"}) {source: (one_root)};
 (dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};"#,
         )

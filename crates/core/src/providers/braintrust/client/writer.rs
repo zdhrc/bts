@@ -796,7 +796,7 @@ mod tests {
 (third:task {name: "third"}) {};
 (fourth:task {name: "fourth"}) {};
 (send:agent) {input: null, output: null};
-(send)-|:next|->(send_root)-|:calls|->(first)-|:next|->(second)-|:next|->(third)-|:next|->(fourth);"#,
+(send)-|:control|->(send_root)-|:calls|->(first)-|:control|->(second)-|:control|->(third)-|:control|->(fourth);"#,
         )
         .unwrap();
         let events = data::generate(
@@ -832,7 +832,7 @@ mod tests {
         let model = compile(
             r#"(example_root:task {name: "example"}) {input: example.input};
 (example:agent) {input: null, output: null};
-(example)-|:next|->(example_root);"#,
+(example)-|:control|->(example_root);"#,
         )
         .unwrap();
         let events = data::generate(

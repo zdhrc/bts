@@ -58,10 +58,10 @@ pub fn check<P: Contributor>(provider: &P) -> Vec<String> {
     };
 
     let listed = [
-        (Construct::Node, schema.nodes),
+        (Construct::Vertex, schema.nodes),
         (Construct::Edge, schema.edges),
-        (Construct::Fork, schema.forks),
-        (Construct::Junction, schema.junctions),
+        (Construct::Split, schema.splits),
+        (Construct::Join, schema.joins),
     ];
     for (construct, kinds) in listed {
         for kind in kinds {
@@ -72,7 +72,7 @@ pub fn check<P: Contributor>(provider: &P) -> Vec<String> {
             let found = match (defined, primitive) {
                 (Some(defined), _) => Some(defined.name()),
                 (None, Some(primitive)) => Some(primitive),
-                (None, None) if *kind == construct.name() => Some(construct.name()),
+                (None, None) if *kind == bts_lang::kinds::root(construct).name() => Some(construct.name()),
                 (None, None) => None,
             };
             match found {

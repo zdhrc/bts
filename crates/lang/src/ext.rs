@@ -38,7 +38,7 @@
 //!
 //! vertex("escalates").build();
 //! ```
-use crate::model::traits::{Call, Connector, Control, Data, Element, Endpoint, Junction, Selection};
+use crate::model::traits::{Call, Connector, Control, Data, Element, Endpoint, Join, Selection, Split};
 use crate::model::{Directions, EdgeKind, FieldSchema, FieldType, Flow, JoinKind, KindParts, SplitKind, Value, VertexKind};
 use crate::walking::{Arrival, Carry, Enabled, Instancing, Nesting, Routing, Site, Traversal};
 use crate::{Check, Diags};
@@ -385,41 +385,38 @@ where
 }
 
 impl SplitBuilder {
+    /// Sets the split behavior for this kind.
+    pub fn split(mut self, answers: impl Split) -> Self {
+        self.0.split = Some(Arc::new(answers));
+        self
+    }
+
     /// Says which branches a split of this kind takes.
     pub fn route(mut self, route: impl Fn(&Site<'_>) -> Routing + Send + Sync + 'static) -> Self {
         self.0.routes.route = Some(Arc::new(route));
-        self.0.junction = Some(Arc::new(self.0.routes.clone()));
+        self.0.split = Some(Arc::new(self.0.routes.clone()));
         self
     }
 
     /// Says how many times a split of this kind takes its branches, when that is more than once.
     pub fn instances(mut self, instances: impl Fn(&Site<'_>) -> Option<Instancing> + Send + Sync + 'static) -> Self {
         self.0.routes.instances = Some(Arc::new(instances));
-        self.0.junction = Some(Arc::new(self.0.routes.clone()));
+        self.0.split = Some(Arc::new(self.0.routes.clone()));
         self
     }
 }
 
 impl JoinBuilder {
+    /// Sets the join behavior for this kind.
+    pub fn join(mut self, answers: impl Join) -> Self {
+        self.0.join = Some(Arc::new(answers));
+        self
+    }
+
     /// Says when a join of this kind has seen enough of its inputs to go on.
     pub fn enabled(mut self, enabled: impl Fn(&Site<'_>) -> Enabled + Send + Sync + 'static) -> Self {
         self.0.routes.enabled = Some(Arc::new(enabled));
-        self.0.junction = Some(Arc::new(self.0.routes.clone()));
+        self.0.join = Some(Arc::new(self.0.routes.clone()));
         self
     }
 }
-
-// what a split and a join can answer
-macro_rules! junction {
-    ($builder:ident) => {
-        impl $builder {
-            /// Answers [`Junction`] for this kind with a type that implements it.
-            pub fn junction(mut self, answers: impl Junction) -> Self {
-                self.0.junction = Some(Arc::new(answers));
-                self
-            }
-        }
-    };
-}
-junction!(SplitBuilder);
-junction!(JoinBuilder);

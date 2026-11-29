@@ -55,7 +55,7 @@ pub struct Args {
     #[arg(long, value_name = "SEED")]
     seed: Option<u64>,
 
-    /// Select generated blocks by kind or name, for example `block.kind != "scorer"`.
+    /// Select plan parts by kind or name, for example `part.kind != "scorer"`.
     #[arg(long, value_name = "EXPR", value_parser = crate::cmd::parse_filter)]
     filter: Option<bts_core::selection::filter::WriteFilter>,
 

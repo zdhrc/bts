@@ -118,7 +118,7 @@ fn generate_and_send<B: DataProvider>(bundle: &B, client: &B::Client) -> RunResu
         model: compile(
             r#"(flow_root:task {name: "flow"}) {output: "ok", input: flow.input};
 (flow:agent) {input: null, output: flow_root.output};
-(flow)-|:next|->(flow_root);"#,
+(flow)-|:control|->(flow_root);"#,
         )
         .unwrap(),
         count: 1,
@@ -297,15 +297,15 @@ fn world_conforms_to_the_provider_contract() {
     // it walks its own graphs, so it lists the walk, what a walk follows and the keys a walk reads
     // a step is any node that gives something, so no step kind is listed
     let schema = world::Bundle.schema();
-    assert_eq!(schema.nodes, ["walk", "series", "relation", "network"]);
-    assert_eq!(schema.edges, ["next", "incidence"]);
-    assert_eq!(schema.forks, ["weighted", "exclusive", "repeat"]);
-    assert!(schema.junctions.is_empty());
+    assert_eq!(schema.nodes, ["walk", "series", "hyperedge", "subgraph"]);
+    assert_eq!(schema.edges, ["control", "incidence"]);
+    assert_eq!(schema.splits, ["exclusive", "each"]);
+    assert!(schema.joins.is_empty());
     assert_eq!(
         schema.context,
         ["steps", "trace_index", "place", "identity", "draws", "related", "members"]
     );
-    // the twelve English functions, merge, conversation and paragraph are declared, and what a fork and a series lower to is internal
+    // the twelve English functions, merge, conversation and paragraph are declared, and what a split and a series lower to is internal
     assert_eq!(schema.functions.len(), 15);
     assert_eq!(world::Bundle.functions().len(), 19);
     let internal = ["world.pick", "world.turn", "world.id", "world.draws"];
@@ -337,7 +337,7 @@ fn a_provider_joined_by_a_contributor_has_the_kinds_and_functions_of_both() {
 
     // a shape uses the kinds of both, and a call finds what runs it whichever declared it
     let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:next|->(t:task) {input: a.input, output: {said: s.text, counted: tokens(s.text)}};
+(a)-|:control|->(t:task) {input: a.input, output: {said: s.text, counted: tokens(s.text)}};
 (t)-|:calls|->(s:statement {subject: "the desk", verb: "open"});"#;
     let model = joined.compile(source).unwrap();
     let batch = data::generate(
@@ -379,8 +379,8 @@ fn a_function_two_providers_declare_fails_the_conformance_check() {
                 definitions: &[],
                 nodes: &[],
                 edges: &[],
-                forks: &[],
-                junctions: &[],
+                splits: &[],
+                joins: &[],
                 context: &[],
                 functions: DECLARED,
                 kinds: &[],
@@ -515,10 +515,10 @@ impl Contributor for Inconsistent {
                 name: "inconsistent.bt",
                 text: "+(widget:node);",
             }],
-            nodes: &["widget", "gadget", "next"],
-            edges: &["next"],
-            forks: &[],
-            junctions: &[],
+            nodes: &["widget", "gadget", "control"],
+            edges: &["control"],
+            splits: &[],
+            joins: &[],
             context: &[],
             functions: INCONSISTENT_DESCRIPTORS,
             kinds: &[],
@@ -552,8 +552,8 @@ fn the_conformance_check_reports_each_inconsistency() {
         conformance::check(&Inconsistent),
         [
             "schema id `other` is not the bundle id `inconsistent`",
-            "node kind `gadget` is neither a primitive nor defined by the provider",
-            "`next` is listed under node kinds and belongs to edge kinds",
+            "vertex kind `gadget` is neither a primitive nor defined by the provider",
+            "`control` is listed under vertex kinds and belongs to edge kinds",
             "function `measure` is declared twice",
             "function `upper` is a built-in function",
             "function `weigh` accepts no type for `value`",
@@ -584,8 +584,8 @@ fn the_conformance_check_locates_definitions_that_do_not_compile() {
                 }],
                 nodes: &[],
                 edges: &[],
-                forks: &[],
-                junctions: &[],
+                splits: &[],
+                joins: &[],
                 context: &[],
                 functions: &[],
                 kinds: &[],
@@ -617,13 +617,13 @@ fn a_provider_compiles_source_against_its_own_definitions() {
 }
 
 const TWO_AGENTS: &str = r#"(files:agent) {input: null, output: work.output};
-(files)-|:next|->(work);
+(files)-|:control|->(work);
 (work:task {name: "work"}) {
     input: files.input,
     output: {report: attachment("report.pdf", "application/pdf"), size: tokens("four words of text")},
 };
 (other:agent) {input: null, output: plain.output};
-(other)-|:next|->(plain);
+(other)-|:control|->(plain);
 (plain:task {name: "plain"}) {input: other.input, output: noise(8)};
 ("length":scorer {lang: "python"}) {score: clamp(tokens(context.output) / 400, 0.1, 0.9)};
 ("fixed":scorer {lang: "python"}) {score: 0.5};
@@ -731,9 +731,9 @@ fn a_computed_field_a_consumer_cannot_run_is_reported_at_its_call() {
     let source = r#"+(reporting:node) {output: {value: {report: attachment("report.pdf", "application/pdf")}}}
     -|:extends|->(task);
 (files:agent) {input: null, output: work.output};
-(files)-|:next|->(work:reporting {name: "work"}) {input: files.input};
+(files)-|:control|->(work:reporting {name: "work"}) {input: files.input};
 (other:agent) {input: null, output: plain.output};
-(other)-|:next|->(plain:task {name: "plain"}) {input: other.input, output: "plain"};
+(other)-|:control|->(plain:task {name: "plain"}) {input: other.input, output: "plain"};
 "#;
     let model = compile(source).unwrap();
     let target = braintrust::mocking::code::CodeTarget::new("local-test");
@@ -755,11 +755,11 @@ fn an_llm_span_counts_its_own_tokens() {
     use braintrust::functions::count_tokens;
     // no step writes a token count: the llm kind computes them, and an object in metrics is merged over them
     let source = r#"(chat:agent) {input: "How do I rotate API keys?", output: full.output};
-(chat)-|:next|->(request:task {name: "request"}) {input: chat.input, output: full.output};
+(chat)-|:control|->(request:task {name: "request"}) {input: chat.input, output: full.output};
 (request)-|:calls|->(bare:llm {name: "bare"})
-    -|:next|->(full:llm {name: "full"}) {input: request.input, output: "Under Settings."}
-        -|:next|->(timed:llm {name: "timed"}) {input: request.input, output: "Under Settings.", metrics: {time_to_first_token: 0.25}}
-            -|:next|->(cached:llm {name: "cached"}) {input: request.input, output: "Under Settings.", metrics: {prompt_tokens: 0}};
+    -|:control|->(full:llm {name: "full"}) {input: request.input, output: "Under Settings."}
+        -|:control|->(timed:llm {name: "timed"}) {input: request.input, output: "Under Settings.", metrics: {time_to_first_token: 0.25}}
+            -|:control|->(cached:llm {name: "cached"}) {input: request.input, output: "Under Settings.", metrics: {prompt_tokens: 0}};
 "#;
     let model = compile(source).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);

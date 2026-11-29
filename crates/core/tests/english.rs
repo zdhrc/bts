@@ -1441,7 +1441,7 @@ mod parity {
                 .join(",")
         );
         let source = format!(
-            "(corpus_root:task {{name: \"corpus\"}}) {{input: corpus.input, output: {call}}};\n(corpus:agent) {{input: {{args: []}}, output: corpus_root.output}};\n(corpus)-|:next|->(corpus_root);\n(one:case) {{input: null}};\n(rows:dataset) {{cases: [(one)]}};\n(judge:scorer) {{score: 1}};\n(parity:experiment) {{dataset: (rows), task: (corpus_root), scorers: [(judge)]}};"
+            "(corpus_root:task {{name: \"corpus\"}}) {{input: corpus.input, output: {call}}};\n(corpus:agent) {{input: {{args: []}}, output: corpus_root.output}};\n(corpus)-|:control|->(corpus_root);\n(one:case) {{input: null}};\n(rows:dataset) {{cases: [(one)]}};\n(judge:scorer) {{score: 1}};\n(parity:experiment) {{dataset: (rows), task: (corpus_root), scorers: [(judge)]}};"
         );
         let model = compile(&source).unwrap_or_else(|errors| panic!("{} did not compile: {errors:?}\n{source}", case.name));
         let mut results = BTreeSet::new();

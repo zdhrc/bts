@@ -629,7 +629,7 @@ pub static FUNCTIONS: &[Function] = &[
         python: Some(walked("_world_paragraph", "join_sentences", PY_PARAGRAPH).known(joins, joined)),
         typescript: Some(walked("_world_paragraph", "joinSentences", TS_PARAGRAPH).known(joins, joined)),
     },
-    // what a weighted fork in a walk lowers to, which no author calls
+    // what a weighted split in a walk lowers to, which no author calls
     Function {
         name: super::walk::PICK,
         check: None,

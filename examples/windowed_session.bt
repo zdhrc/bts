@@ -3,7 +3,7 @@
 
 # a selected window carries its own question, answer and prior context
 (copilot:agent) {input: null, output: request.output};
-(copilot)-|:next|->(request:task {name: "copilot-window"}) {
+(copilot)-|:control|->(request:task {name: "copilot-window"}) {
     input: copilot.input,
     local: {position: session.turn},
     output: self.local.position == 0 ? opening.output : later.output,

@@ -18,8 +18,8 @@
 //! A plan is finite. A loop is marked and never unrolled.
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
 use crate::model::{
-    Array, ArrayElem, BinOp, BindingId, EdgeId, ElementId, FieldType, ForkId, Func, JunctionId, KindDef, KindParts, Model,
-    NodeId, Number, Part as Piece, Range, Template, UnaryOp, Value,
+    Array, ArrayElem, BinOp, BindingId, EdgeId, ElementId, FieldType, Func, JoinId, KindDef, KindParts, Model, NodeId, Number,
+    Part as Piece, Range, SplitId, Template, UnaryOp, Value,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -110,8 +110,8 @@ fn properties(model: &Model, element: ElementId) -> &[BindingId] {
     match element {
         ElementId::Node(id) => &model.nodes[id.0].props,
         ElementId::Edge(id) => &model.edges[id.0].props,
-        ElementId::Fork(id) => &model.forks[id.0].props,
-        ElementId::Junction(id) => &model.junctions[id.0].props,
+        ElementId::Split(id) => &model.splits[id.0].props,
+        ElementId::Join(id) => &model.joins[id.0].props,
     }
 }
 
@@ -119,8 +119,8 @@ fn range(model: &Model, element: ElementId) -> SrcRange {
     match element {
         ElementId::Node(id) => model.nodes[id.0].range,
         ElementId::Edge(id) => model.edges[id.0].range,
-        ElementId::Fork(id) => model.forks[id.0].range,
-        ElementId::Junction(id) => model.junctions[id.0].range,
+        ElementId::Split(id) => model.splits[id.0].range,
+        ElementId::Join(id) => model.joins[id.0].range,
     }
 }
 
@@ -266,24 +266,24 @@ pub struct Carry {
     pub back: bool,
 }
 
-impl crate::Fork {
+impl crate::Split {
     /// The routing rule this split supplies at its position in the model.
     pub fn routing(&self, model: &Model) -> Routing {
-        let site = Site::new(model, ElementId::Fork(self.id));
-        self.def.junction().map_or_else(|| route(&site), |split| split.route(&site))
+        let site = Site::new(model, ElementId::Split(self.id));
+        self.def.split().map_or_else(|| route(&site), |split| split.route(&site))
     }
 
     /// The instance group this split starts, if any.
     pub fn instances(&self, model: &Model) -> Option<Instancing> {
-        self.def.junction()?.instances(&Site::new(model, ElementId::Fork(self.id)))
+        self.def.split()?.instances(&Site::new(model, ElementId::Split(self.id)))
     }
 }
 
-impl crate::Junction {
+impl crate::Join {
     /// The rule that enables this join to emit.
     pub fn enabling(&self, model: &Model) -> Enabled {
-        let site = Site::new(model, ElementId::Junction(self.id));
-        self.def.junction().map_or_else(|| enabled(&site), |join| join.enabled(&site))
+        let site = Site::new(model, ElementId::Join(self.id));
+        self.def.join().map_or_else(|| enabled(&site), |join| join.enabled(&site))
     }
 }
 
@@ -292,20 +292,21 @@ pub(crate) fn arrive(site: &Site<'_>) -> Arrival {
     match site.element() {
         ElementId::Node(_) => Arrival::Runs,
         ElementId::Edge(_) => Arrival::Traversed,
-        ElementId::Fork(_) | ElementId::Junction(_) => Arrival::Counted,
+        ElementId::Split(_) | ElementId::Join(_) => Arrival::Counted,
     }
 }
 
 // the language's answer for an edge of the data flow graph
 pub(crate) fn carry(site: &Site<'_>) -> Carry {
-    let into = (site.property("into")).and_then(|id| match site.model().bindings[id.0].value {
-        Value::FieldRef(field) => Some(field),
+    let edge = match site.element() {
+        ElementId::Edge(id) => Some(&site.model().edges[id.0]),
         _ => None,
-    });
+    };
+    let wire = edge.and_then(|edge| edge.wire.as_ref());
     Carry {
-        value: site.property("value"),
-        into,
-        back: matches!(site.element(), ElementId::Edge(id) if site.model().edges[id.0].cycle),
+        value: wire.map(|wire| wire.give),
+        into: wire.map(|wire| wire.take),
+        back: edge.is_some_and(|edge| edge.cycle),
     }
 }
 
@@ -329,10 +330,10 @@ pub(crate) fn traverse(site: &Site<'_>) -> Traversal {
 
 // the conditions each branch of a split states
 pub(crate) fn conditions(site: &Site<'_>) -> Vec<Vec<BindingId>> {
-    let ElementId::Fork(id) = site.element() else {
+    let ElementId::Split(id) = site.element() else {
         return Vec::new();
     };
-    (site.model().forks[id.0].branches.iter())
+    (site.model().splits[id.0].branches.iter())
         .map(|branch| {
             (branch.iter())
                 .filter_map(|edge| site.at(ElementId::Edge(*edge)).property("when"))
@@ -542,7 +543,7 @@ pub struct Join {
     /// Where the join is.
     pub address: Address,
     /// The join.
-    pub junction: JunctionId,
+    pub join: JoinId,
     /// When the join goes on.
     pub enabled: Enabled,
     /// The inputs the join waits on, in the order it lists them.
@@ -647,8 +648,8 @@ impl Plan {
             let (name, kind) = match element {
                 ElementId::Node(id) => (model.nodes[id.0].name.as_ref(), &model.nodes[id.0].kind),
                 ElementId::Edge(id) => (model.edges[id.0].name.as_ref(), &model.edges[id.0].kind),
-                ElementId::Fork(id) => (model.forks[id.0].name.as_ref(), &model.forks[id.0].kind),
-                ElementId::Junction(id) => (None, &model.junctions[id.0].kind),
+                ElementId::Split(id) => (model.splits[id.0].name.as_ref(), &model.splits[id.0].kind),
+                ElementId::Join(id) => (model.joins[id.0].name.as_ref(), &model.joins[id.0].kind),
             };
             name.cloned().unwrap_or_else(|| format!(":{kind}"))
         }
@@ -710,7 +711,7 @@ impl Plan {
                         let _ = writeln!(
                             out,
                             "{indent}join {} {rule} [{}]",
-                            named(model, ElementId::Junction(join.junction)),
+                            named(model, ElementId::Join(join.join)),
                             inputs.join(", ")
                         );
                         write(model, &join.parts, depth + 1, out);
@@ -783,13 +784,32 @@ pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) ->
 /// an environment supplies a different value.
 pub fn unroll(model: &Model, mut plan: Plan, limit: usize) -> Plan {
     fn count(model: &Model, how: &Instancing) -> Option<usize> {
-        let Instancing::Cardinality(id) = how else { return None };
+        let id = match how {
+            Instancing::Collection(id) | Instancing::Cardinality(id) => id,
+        };
         let mut value = &model.bindings[id.0].value;
         while let Value::BindingRef(id, _) = value {
             value = &model.bindings[id.0].value;
         }
-        match value {
-            Value::Num(Number::Int(number)) => usize::try_from(*number).ok(),
+        match (how, value) {
+            (Instancing::Cardinality(_), Value::Num(Number::Int(number))) => usize::try_from(*number).ok(),
+            (Instancing::Collection(_), Value::Array(array))
+                if array.elem.iter().all(|item| matches!(item, ArrayElem::Item(_))) =>
+            {
+                Some(array.elem.len())
+            }
+            (
+                Instancing::Collection(_),
+                Value::Func {
+                    func: Func::Sequence { start, end },
+                    ..
+                },
+            ) => {
+                let (Value::Num(Number::Int(start)), Value::Num(Number::Int(end))) = (&**start, &**end) else {
+                    return None;
+                };
+                usize::try_from((i128::from(*end) - i128::from(*start) + 1).max(0)).ok()
+            }
             _ => None,
         }
     }
@@ -856,7 +876,7 @@ struct Left {
 #[derive(Default)]
 struct Reached {
     nodes: BTreeSet<NodeId>,
-    joins: BTreeSet<JunctionId>,
+    joins: BTreeSet<JoinId>,
 }
 
 impl Reached {
@@ -869,7 +889,7 @@ impl Reached {
 // one way out of a step: an edge it states by itself, or a split
 enum Way {
     Edge(EdgeId),
-    Split(ForkId),
+    Split(SplitId),
 }
 
 struct Unfolder<'a> {
@@ -964,14 +984,14 @@ impl Unfolder<'_> {
         let from = ElementId::Node(node);
         let mut ways: Vec<(usize, Way)> = Vec::new();
         for (index, edge) in self.model.edges.iter().enumerate() {
-            if edge.source == from && edge.fork.is_none() {
+            if edge.source == from && edge.split.is_none() {
                 ways.push((index, Way::Edge(EdgeId(index))));
             }
         }
-        for (index, fork) in self.model.forks.iter().enumerate() {
-            if fork.source == from {
-                let first = fork.branches.iter().flatten().map(|edge| edge.0).min();
-                ways.push((first.unwrap_or(usize::MAX), Way::Split(ForkId(index))));
+        for (index, split) in self.model.splits.iter().enumerate() {
+            if split.source == from {
+                let first = split.branches.iter().flatten().map(|edge| edge.0).min();
+                ways.push((first.unwrap_or(usize::MAX), Way::Split(SplitId(index))));
             }
         }
         ways.sort_by_key(|(position, _)| *position);
@@ -979,21 +999,21 @@ impl Unfolder<'_> {
         for (_, way) in ways {
             match way {
                 Way::Edge(edge) => self.edge(from, edge, &mut left)?,
-                Way::Split(fork) => self.split(fork, &mut left)?,
+                Way::Split(split) => self.split(split, &mut left)?,
             }
         }
         left.reached.nodes.insert(node);
         // a join goes after the innermost step that leads to all of its inputs
         loop {
-            let ready = (self.model.junctions.iter().enumerate()).find(|(index, junction)| {
-                !left.reached.joins.contains(&JunctionId(*index))
-                    && !junction.inputs.is_empty()
-                    && (junction.inputs.iter()).all(|input| {
+            let ready = (self.model.joins.iter().enumerate()).find(|(index, join)| {
+                !left.reached.joins.contains(&JoinId(*index))
+                    && !join.inputs.is_empty()
+                    && (join.inputs.iter()).all(|input| {
                         (self.model.edges[input.0].source.node()).is_some_and(|source| left.reached.nodes.contains(&source))
                     })
             });
             let Some((index, _)) = ready else { break };
-            self.join(JunctionId(index), &mut left)?;
+            self.join(JoinId(index), &mut left)?;
         }
         Ok(left)
     }
@@ -1022,6 +1042,12 @@ impl Unfolder<'_> {
             })
         };
         match traversal {
+            Traversal::Forward {
+                to: ElementId::Join(_),
+                when,
+            } => {
+                left.after.push(guarded(when, Vec::new()));
+            }
             Traversal::Forward { to, when } => {
                 let (parts, reached) = self.arrive(to, Some(edge))?;
                 left.reached.extend(reached);
@@ -1043,16 +1069,16 @@ impl Unfolder<'_> {
         Ok(())
     }
 
-    fn split(&mut self, fork: ForkId, left: &mut Left) -> Result<(), Diags> {
-        let element = ElementId::Fork(fork);
+    fn split(&mut self, split: SplitId, left: &mut Left) -> Result<(), Diags> {
+        let element = ElementId::Split(split);
         let kind = self.model.kind_of(element);
-        let (routing, instancing) = match kind.junction() {
-            Some(junction) => (junction.route(&self.site(element)), junction.instances(&self.site(element))),
+        let (routing, instancing) = match kind.split() {
+            Some(join) => (join.route(&self.site(element)), join.instances(&self.site(element))),
             None => (route(&self.site(element)), None),
         };
         let mut branches = Vec::new();
         let (mut inside, mut after) = (false, false);
-        for edges in self.model.forks[fork.0].branches.clone() {
+        for edges in self.model.splits[split.0].branches.clone() {
             let mut parts = Vec::new();
             let mut targets = Vec::new();
             for edge in &edges {
@@ -1083,7 +1109,7 @@ impl Unfolder<'_> {
         }
         if inside && after {
             return Err(fail(
-                self.model.forks[fork.0].range,
+                self.model.splits[split.0].range,
                 "the branches of one split go the same way, all inside their source or all after it",
             ));
         }
@@ -1110,23 +1136,23 @@ impl Unfolder<'_> {
         Ok(())
     }
 
-    fn join(&mut self, join: JunctionId, left: &mut Left) -> Result<(), Diags> {
-        let element = ElementId::Junction(join);
-        let junction = &self.model.junctions[join.0];
-        let (inputs, target) = (junction.inputs.clone(), junction.target);
+    fn join(&mut self, id: JoinId, left: &mut Left) -> Result<(), Diags> {
+        let element = ElementId::Join(id);
+        let join = &self.model.joins[id.0];
+        let (inputs, target) = (join.inputs.clone(), join.target);
         let kind = self.model.kind_of(element);
-        let enabled = match kind.junction() {
-            Some(junction) => junction.enabled(&self.site(element)),
+        let enabled = match kind.join() {
+            Some(join) => join.enabled(&self.site(element)),
             None => enabled(&self.site(element)),
         };
-        left.reached.joins.insert(join);
+        left.reached.joins.insert(id);
         let (parts, reached) = self.arrive(target, None)?;
         left.reached.extend(reached);
         // the join sits where its inputs are traversed: inside the step when they all are
         let within = !left.inside.is_empty() && inputs.iter().all(|input| traversed(&left.inside, *input).is_some());
         let join = Part::Join(Join {
             address: Address::root(),
-            junction: join,
+            join: id,
             enabled,
             inputs: (inputs.into_iter())
                 .map(|edge| Input {
@@ -1222,7 +1248,7 @@ fn place(model: &Model, parts: &mut [Part]) -> Result<(), Diags> {
                 for input in &mut join.inputs {
                     input.place = traversed(before, input.edge).cloned().ok_or_else(|| {
                         fail(
-                            model.junctions[join.junction.0].range,
+                            model.joins[join.join.0].range,
                             "a join waits on an edge that control never traverses",
                         )
                     })?;
@@ -1531,7 +1557,7 @@ impl Resolver<'_> {
                 Part::Loop(Loop { parts, .. }) | Part::Instances(Instances { parts, .. }) => self.parts(parts),
                 Part::Join(join) => {
                     // a join computes its own values where it is, and its key where each input arrives
-                    let element = ElementId::Junction(join.junction);
+                    let element = ElementId::Join(join.join);
                     for binding in properties(self.model, element).to_vec() {
                         self.follow(&join.address, binding);
                         for input in &join.inputs {
@@ -1549,10 +1575,10 @@ impl Resolver<'_> {
         for (index, binding) in self.model.bindings.iter().enumerate() {
             let site = match binding.owner {
                 ElementId::Edge(edge) => self.model.edges[edge.0].source,
-                ElementId::Fork(fork) => self.model.forks[fork.0].source,
+                ElementId::Split(split) => self.model.splits[split.0].source,
                 owner => owner,
             };
-            if site == element && !matches!(binding.owner, ElementId::Junction(_)) {
+            if site == element && !matches!(binding.owner, ElementId::Join(_)) {
                 self.follow(at, BindingId(index));
             }
         }
@@ -1571,8 +1597,8 @@ impl Resolver<'_> {
         let owner = self.model.bindings[binding.0].owner;
         let site = match owner {
             ElementId::Edge(edge) => Some(self.model.edges[edge.0].source),
-            ElementId::Fork(fork) => Some(self.model.forks[fork.0].source),
-            ElementId::Junction(_) => None,
+            ElementId::Split(split) => Some(self.model.splits[split.0].source),
+            ElementId::Join(_) => None,
             owner => Some(owner),
         };
         let reach = match site {
@@ -2720,7 +2746,9 @@ impl<'a> Runner<'a> {
                 Held::Loop(part),
             );
             self.parts(&part.parts, ran);
-            let Some(traversed) = self.again.remove(&ran) else { break };
+            let Some(traversed) = self.again.get(&ran).cloned() else {
+                break;
+            };
             // going round again past a bound is a failure, and so is going round with none for too long
             let mut over = None;
             for back in part.back.iter().filter(|back| traversed.contains(&back.edge)) {
@@ -2752,7 +2780,7 @@ impl<'a> Runner<'a> {
     }
 
     fn join(&mut self, join: &'a Join, frame: usize) {
-        let at = self.model.junctions[join.junction.0].range;
+        let at = self.model.joins[join.join.0].range;
         let occurrence = self.add(Some(frame), join.address.clone(), Occurred::Join, Held::Nothing);
         let fired = self.at(occurrence, at, |this| this.firings(join, frame));
         let firings = match fired {
@@ -3101,9 +3129,9 @@ impl<'a> Runner<'a> {
             ElementId::Node(_) => self.occurrence_of(reader, owner),
             // an edge and a split are read where their source is
             ElementId::Edge(edge) => self.site(reader, self.model.edges[edge.0].source),
-            ElementId::Fork(fork) => self.site(reader, self.model.forks[fork.0].source),
+            ElementId::Split(split) => self.site(reader, self.model.splits[split.0].source),
             // a join is read where it is asked
-            ElementId::Junction(_) => Ok(Some(reader)),
+            ElementId::Join(_) => Ok(Some(reader)),
         }
     }
 
@@ -3142,6 +3170,51 @@ impl<'a> Runner<'a> {
             };
             if data.into != Some(binding) {
                 continue;
+            }
+            if !data.back
+                && let Some(wire) = &self.model.edges[edge.0].wire
+                && !wire.arrivals.is_empty()
+            {
+                let arrived = if let Some(via) = step.via {
+                    wire.arrivals.contains(&via)
+                } else if let Some(firing) = self.firing(site)
+                    && let Occurred::Firing { arrivals, .. } = &self.occurrences[firing].what
+                {
+                    wire.arrivals.iter().any(|id| {
+                        let name = self.model.edges[id.0]
+                            .name
+                            .as_ref()
+                            .map_or(Datum::Int(id.0 as i64), |name| Datum::Str(name.clone()));
+                        arrivals.iter().any(|arrival| arrival.get("edge") == Some(&name))
+                    })
+                } else {
+                    false
+                };
+                if !arrived {
+                    continue;
+                }
+            }
+            if data.back
+                && let Some(wire) = &self.model.edges[edge.0].wire
+                && !wire.arrivals.is_empty()
+            {
+                let traversed = wire.arrivals.iter().any(|arrival| {
+                    let Some(round) = self.loop_round(site, *arrival) else {
+                        return false;
+                    };
+                    let Occurred::Round { index, .. } = self.occurrences[round].what else {
+                        return false;
+                    };
+                    let Some(previous) = index.checked_sub(1) else { return false };
+                    let Some(parent) = self.occurrences[round].parent else {
+                        return false;
+                    };
+                    let previous = self.occurrences[parent].children[previous];
+                    self.again.get(&previous).is_some_and(|edges| edges.contains(arrival))
+                });
+                if !traversed {
+                    continue;
+                }
             }
             match (data.back, data.value) {
                 (false, Some(value)) => forward = forward.or(Some(value)),
@@ -3233,11 +3306,11 @@ impl<'a> Runner<'a> {
             self.read(site, binding)?
         } else {
             match (owner, key.as_str()) {
-                (ElementId::Junction(_), "accumulator") => match self.folds.last() {
+                (ElementId::Join(_), "accumulator") => match self.folds.last() {
                     Some((accumulator, _)) => accumulator.clone(),
                     None => return Err(self.failure(FailureKind::Unsupplied, at)),
                 },
-                (ElementId::Junction(_), "arrival") => match self.folds.last() {
+                (ElementId::Join(_), "arrival") => match self.folds.last() {
                     Some((_, arrival)) => arrival.clone(),
                     None => return Err(self.failure(FailureKind::Unsupplied, at)),
                 },
@@ -3715,6 +3788,19 @@ impl<'a> Runner<'a> {
                     },
                     _ => return Err(shape(self)),
                 }
+            }
+            Func::Sequence { start, end } => {
+                let (Datum::Int(start), Datum::Int(end)) = (self.eval(start)?, self.eval(end)?) else {
+                    return Err(self.failure(FailureKind::Shape, range));
+                };
+                let length = (i128::from(end) - i128::from(start) + 1).max(0);
+                let mut items = Vec::new();
+                let length = usize::try_from(length).map_err(|_| self.failure(FailureKind::Shape, range))?;
+                items
+                    .try_reserve_exact(length)
+                    .map_err(|_| self.failure(FailureKind::Shape, range))?;
+                items.extend((start..=end).map(Datum::Int));
+                Datum::Array(items)
             }
             Func::Range(bounds) => self.draw(Draw::Range(*bounds), range)?,
             Func::Normal { mean, stddev } => self.draw(

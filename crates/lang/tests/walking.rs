@@ -20,12 +20,12 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     name: "Test",
     definitions: &[Source {
         name: "test.bt",
-        text: r#"+(calls:edge {direction: "directed"})-|:extends|->(next);"#,
+        text: r#"+(calls:edge {direction: "directed"})-|:extends|->(control);"#,
     }],
     nodes: &[],
     edges: &[],
-    forks: &[],
-    junctions: &[],
+    splits: &[],
+    joins: &[],
     context: &[],
     functions: &[],
     kinds: &[calls],
@@ -66,9 +66,9 @@ fn an_address_is_a_position_in_the_tree() {
 
     let (_, plan) = plan(
         r#"
-(root:node)-|:next|->(a:node);
-(a)-|:calls|->(b:node)-|:next|->(c:node);
-(a)-|:next|->(d:node);
+(root:node)-|:control|->(a:node);
+(a)-|:calls|->(b:node)-|:control|->(c:node);
+(a)-|:control|->(d:node);
 "#,
     );
     let steps = plan.steps();
@@ -86,10 +86,10 @@ fn control_edges_unfold_in_the_order_written_and_calls_go_inside() {
     assert_eq!(
         outline(
             r#"
-(root:node)-|:next|->(entry:node);
-(entry)-|:calls|->(first:node)-|:next|->(second:node)-|:calls|->(deep:node);
-(second)-|:next|->(third:node);
-(entry)-|:next|->(last:node);
+(root:node)-|:control|->(entry:node);
+(entry)-|:calls|->(first:node)-|:control|->(second:node)-|:calls|->(deep:node);
+(second)-|:control|->(third:node);
+(entry)-|:control|->(last:node);
 (first)-|:link|->(aside:node);
 "#
         ),
@@ -109,9 +109,9 @@ scope root
 fn a_guard_on_an_edge_is_a_split_that_holds_what_the_edge_leads_to() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:next|->(a:node) {ok: true};
-(a)-|:next {when: a.ok}|->(b:node)-|:next|->(c:node);
-(a)-|:next|->(d:node);
+(root:node)-|:control|->(a:node) {ok: true};
+(a)-|:control {when: a.ok}|->(b:node)-|:control|->(c:node);
+(a)-|:control|->(d:node);
 "#,
     );
     assert_eq!(
@@ -120,7 +120,7 @@ fn a_guard_on_an_edge_is_a_split_that_holds_what_the_edge_leads_to() {
 scope root
   step a
   split a where
-    branch :next
+    branch :control
       step b
       step c
   step d
@@ -145,10 +145,10 @@ fn each_split_kind_describes_its_routing() {
     let source = |kind: &str, guards: [&str; 2]| {
         format!(
             r#"
-(root:node)-|:next|->(a:node) {{n: 1}};
+(root:node)-|:control|->(a:node) {{n: 1}};
 (a) =|:{kind}|=>[
-    -|:next {}|->(b:node),
-    -|:next {}|->(c:node),
+    -|:control {}|->(b:node),
+    -|:control {}|->(c:node),
 ];
 "#,
             guards[0], guards[1]
@@ -159,11 +159,11 @@ fn each_split_kind_describes_its_routing() {
         let Part::Split(split) = &plan.root.parts[1] else {
             panic!("{:#?}", plan.root.parts)
         };
-        assert!(matches!(split.by, ElementId::Fork(_)));
+        assert!(matches!(split.by, ElementId::Split(_)));
         split.routing.clone()
     };
     assert_eq!(routing(source("parallel", ["", ""])), Routing::All);
-    let Routing::Where { conditions, disjoint } = routing(source("conditional", ["{when: a.n > 0}", ""])) else {
+    let Routing::Where { conditions, disjoint } = routing(source("inclusive", ["{when: a.n > 0}", ""])) else {
         panic!()
     };
     assert_eq!((conditions[0].len(), conditions[1].len(), disjoint), (1, 0, false));
@@ -171,14 +171,14 @@ fn each_split_kind_describes_its_routing() {
         panic!()
     };
     assert_eq!((conditions[0].len(), conditions[1].len(), disjoint), (1, 1, true));
-    let Routing::OneOf(weights) = routing(source("weighted", ["{weight: 1, when: a.n > 0}", "{weight: 3}"])) else {
+    let Routing::OneOf(weights) = routing(source("exclusive", ["{weight: 1, when: a.n > 0}", "{weight: 3}"])) else {
         panic!()
     };
     assert_eq!(weights.len(), 2);
     assert_eq!((weights[0].weights.len(), weights[0].when.len()), (1, 1));
     assert_eq!((weights[1].weights.len(), weights[1].when.len()), (1, 0));
     // the root split takes every branch whose conditions hold
-    let Routing::Where { disjoint, .. } = routing(source("fork", ["", ""])) else {
+    let Routing::Where { disjoint, .. } = routing(source("split", ["", ""])) else {
         panic!()
     };
     assert!(!disjoint);
@@ -188,13 +188,13 @@ fn each_split_kind_describes_its_routing() {
 fn a_split_that_takes_its_branches_several_times_starts_instances_of_itself() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:next|->(a:node) {files: ["x", "y"]};
+(root:node)-|:control|->(a:node) {files: ["x", "y"]};
 (a) =|:each {items: a.files}|=>[
     -|:calls|->(read:node),
 ];
-(read)-|:next|->(parse:node);
-(a) =|:repeat {count: 2}|=>[
-    -|:next|->(again:node),
+(read)-|:control|->(parse:node);
+(a) =|:each {items: 0..1}|=>[
+    -|:control|->(again:node),
 ];
 "#,
     );
@@ -208,29 +208,29 @@ scope root
         branch :calls
           step read
           step parse
-  instances :repeat cardinality
-    split :repeat all
-      branch :next
+  instances :each collection
+    split :each all
+      branch :control
         step again
 "
     );
     let Part::Instances(instances) = &plan.root.parts[1] else {
         panic!()
     };
-    let Instancing::Cardinality(count) = &instances.how else {
+    let Instancing::Collection(items) = &instances.how else {
         panic!()
     };
-    assert_eq!(model.bindings[count.0].path, ["count"]);
+    assert_eq!(model.bindings[items.0].path, ["items"]);
 }
 
 #[test]
 fn a_back_edge_marks_a_loop_at_its_header_and_is_not_unrolled() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:next|->(entry:node);
-(entry)-|:calls|->(before:node)-|:next|->(head:node) {again: true}-|:next|->(body:node);
-(body)~|:next {when: head.again, max_traversals: 3}|~>(head);
-(body)-|:next|->(after:node);
+(root:node)-|:control|->(entry:node);
+(entry)-|:calls|->(before:node)-|:control|->(head:node) {again: true}-|:control|->(body:node);
+(body)~|:control {when: head.again, max_traversals: 3}|~>(head);
+(body)-|:control|->(after:node);
 "#,
     );
     assert_eq!(
@@ -239,11 +239,11 @@ fn a_back_edge_marks_a_loop_at_its_header_and_is_not_unrolled() {
 scope root
   step entry
     step before
-    loop head :next
+    loop head :control
       step head
       step body
       split body where
-        branch :next
+        branch :control
       step after
 "
     );
@@ -265,12 +265,12 @@ scope root
 fn a_join_sits_after_its_split_and_holds_its_target() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:next|->(a:node);
+(root:node)-|:control|->(a:node);
 (a) =|:parallel|=>[
     -|x:calls|->(b:node),
     -|y:calls|->(c:node),
 ]
-    >|:accumulate {observe: "result"} |x|, |y||>>(d:node)-|:next|->(e:node);
+    [|x|, |y|]=|:synchronize {observe: "result"}|=>(d:node)-|:control|->(e:node);
 "#,
     );
     assert_eq!(
@@ -283,7 +283,7 @@ scope root
         step b
       branch y
         step c
-    join :accumulate every [x@0.0.0, y@0.0.1]
+    join :synchronize every [x@0.0.0, y@0.0.1]
       step d
       step e
 "
@@ -313,11 +313,11 @@ fn each_join_kind_describes_when_it_goes_on() {
     let join = |join: &str| {
         let (_, plan) = plan(&format!(
             r#"
-(root:node)-|:next|->(a:node);
-(a) =|:repeat {{count: 2}}|=>[
-    -|x:next|->(b:node),
+(root:node)-|:control|->(a:node);
+(a) =|:each {{items: 0..1}}|=>[
+    -|x:control|->(b:node),
 ]
-    >|:{join} |x||>>(d:node);
+    [|x|]=|:{join}|=>(d:node);
 "#
         ));
         let Part::Join(join) = &plan.root.parts[2] else {
@@ -327,11 +327,11 @@ fn each_join_kind_describes_when_it_goes_on() {
         let rounds = join.rounds(&plan).len();
         (join.enabled.clone(), rounds, join.repeats(&plan))
     };
-    let (enabled, rounds, repeats) = join("merge");
+    let (enabled, rounds, repeats) = join("multimerge");
     assert_eq!((enabled.rule, rounds, repeats), (Enabling::Each, 1, true));
-    let (enabled, _, repeats) = join("first");
+    let (enabled, _, repeats) = join("discriminator");
     assert_eq!((enabled.rule, repeats), (Enabling::First, true));
-    let (enabled, _, repeats) = join("accumulate");
+    let (enabled, _, repeats) = join("synchronize");
     assert_eq!((enabled.rule, repeats), (Enabling::Every, true));
     let (enabled, _, _) = join("quorum {count: 1}");
     assert!(matches!(enabled.rule, Enabling::Count(_)));
@@ -350,8 +350,8 @@ fn each_join_kind_describes_when_it_goes_on() {
 fn a_data_edge_is_recorded_on_the_step_that_takes_the_value() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:next|->(a:node) {out: 1};
-(a)-|:next, :feeds {value: source.out, into: target.given}|->(b:node) {given: <-};
+(root:node)-|:control|->(a:node) {out: -{1}->};
+(a)-|:control|->(b:node) {given: <-{out}-};
 "#,
     );
     let steps = plan.steps();
@@ -365,9 +365,9 @@ fn a_step_reached_by_two_routes_with_no_join_appears_twice() {
     assert_eq!(
         outline(
             r#"
-(root:node)-|:next|->(a:node);
-(a)-|:next|->(b:node)-|:next|->(d:node);
-(a)-|:next|->(c:node)-|:next|->(d);
+(root:node)-|:control|->(a:node);
+(a)-|:control|->(b:node)-|:control|->(d:node);
+(a)-|:control|->(c:node)-|:control|->(d);
 "#
         ),
         "\
@@ -384,15 +384,15 @@ scope root
 #[test]
 fn unfold_refuses_what_has_no_finite_plan() {
     assert_eq!(
-        refused("(root:node)-|:next|->(a:node)-|:next|->(b:node)-|:next|->(a);"),
+        refused("(root:node)-|:control|->(a:node)-|:control|->(b:node)-|:control|->(a);"),
         "this returns to a step it came through, which only a loop-back edge can do"
     );
     assert_eq!(
         refused(
             r#"
-(root:node)-|:next|->(a:node);
-(a)-|:next|->(b:node);
-(a)-|:next|->(c:node)~|:next|~>(b);
+(root:node)-|:control|->(a:node);
+(a)-|:control|->(b:node);
+(a)-|:control|->(c:node)~|:control|~>(b);
 "#
         ),
         "a loop-back returns to a step that leads to it"
@@ -400,10 +400,10 @@ fn unfold_refuses_what_has_no_finite_plan() {
     assert_eq!(
         refused(
             r#"
-(root:node)-|:next|->(a:node);
+(root:node)-|:control|->(a:node);
 (a) =|:parallel|=>[
     -|:calls|->(b:node),
-    -|:next|->(c:node),
+    -|:control|->(c:node),
 ];
 "#
         ),
@@ -415,7 +415,7 @@ fn unfold_refuses_what_has_no_finite_plan() {
 fn several() -> KindDef {
     static SEVERAL: LazyLock<KindDef> = LazyLock::new(|| {
         ext::split("several")
-            .extends(kinds::Weighted)
+            .extends(kinds::Exclusive)
             .instances(|site: &Site<'_>| site.property("times").map(Instancing::Cardinality))
             .build()
             .into()
@@ -438,9 +438,9 @@ fn a_method_a_kind_leaves_out_is_answered_by_the_kind_above_it() {
         definitions: &[Source {
             name: "test.bt",
             text: r#"
-+(several:fork {times: {type: "number"}})-|:extends|->(weighted);
-+(renamed:fork)-|:extends|->(several);
-+(all:fork)-|:extends|->(several);
++(several:split {times: {type: "number"}})-|:extends|->(exclusive);
++(renamed:split)-|:extends|->(several);
++(all:split)-|:extends|->(several);
 "#,
         }],
         kinds: &[several, all],
@@ -449,9 +449,9 @@ fn a_method_a_kind_leaves_out_is_answered_by_the_kind_above_it() {
     let source = |kind: &str| {
         format!(
             r#"
-(root:node)-|:next|->(a:node);
+(root:node)-|:control|->(a:node);
 (a) =|:{kind} {{times: 2}}|=>[
-    -|:next {{weight: 1}}|->(b:node),
+    -|:control {{weight: 1}}|->(b:node),
 ];
 "#
         )
@@ -494,7 +494,7 @@ fn a_built_kind_must_extend_what_its_definition_extends() {
     let provider = ProviderSchema {
         definitions: &[Source {
             name: "test.bt",
-            text: "+(several:fork)-|:extends|->(parallel);",
+            text: "+(several:split)-|:extends|->(parallel);",
         }],
         kinds: &[several],
         ..PROVIDER

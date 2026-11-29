@@ -104,13 +104,13 @@ mod tests {
     #[test]
     fn emits_nested_scorer_repeats() {
         let generated = emit(
-            r#"("s":scorer) {score: 0, steps: [{repeat: len(context.output), steps: [{when: context.output [context.index] == context.expected, score: 1}, {repeat: context.index + 1, steps: [{when: context.index < context.count, score: 0.5}]}]}]};"#,
+            r#"("s":scorer) {score: 0, steps: [{instances: len(context.output), steps: [{when: context.output [context.index] == context.expected, score: 1}, {instances: context.index + 1, steps: [{when: context.index < context.count, score: 0.5}]}]}]};"#,
         );
-        assert!(generated.contains("repeat_count = len(output)"));
-        assert!(generated.contains("for repeat_index in range(repeat_count):"));
-        assert!(generated.contains("if output[repeat_index] == expected:"));
-        assert!(generated.contains("repeat_count_1 = repeat_index + 1"));
-        assert!(generated.contains("if repeat_index_1 < repeat_count_1:"));
+        assert!(generated.contains("instance_count = len(output)"));
+        assert!(generated.contains("for instance_index in range(instance_count):"));
+        assert!(generated.contains("if output[instance_index] == expected:"));
+        assert!(generated.contains("instance_count_1 = instance_index + 1"));
+        assert!(generated.contains("if instance_index_1 < instance_count_1:"));
     }
 
     #[test]

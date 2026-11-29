@@ -269,8 +269,8 @@ impl<P: Provider + 'static, C: Contributor + 'static> With<P, C> {
                 definitions: both(base.definitions, added.definitions),
                 nodes: both(base.nodes, added.nodes),
                 edges: both(base.edges, added.edges),
-                forks: both(base.forks, added.forks),
-                junctions: both(base.junctions, added.junctions),
+                splits: both(base.splits, added.splits),
+                joins: both(base.joins, added.joins),
                 context: both(base.context, added.context),
                 functions: both(base.functions, added.functions),
                 kinds: both(base.kinds, added.kinds),
@@ -336,8 +336,8 @@ impl<P: Provider + 'static, C: Contributor + 'static> Contributor for With<P, C>
             let range = match element {
                 ElementId::Node(id) => model.nodes[id.0].range,
                 ElementId::Edge(id) => model.edges[id.0].range,
-                ElementId::Fork(id) => model.forks[id.0].range,
-                ElementId::Junction(id) => model.junctions[id.0].range,
+                ElementId::Split(id) => model.splits[id.0].range,
+                ElementId::Join(id) => model.joins[id.0].range,
             };
             diags.push(Diag {
                 when: DiagPhase::Validation,

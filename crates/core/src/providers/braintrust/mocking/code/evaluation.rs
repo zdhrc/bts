@@ -345,7 +345,7 @@ mod tests {
         let model = crate::providers::braintrust::mocking::compile(
             r#"(task_root:task {name: "task"}) {input: task.input, output: self.input};
 (task:agent) {input: "hello", output: task_root.output};
-(task)-|:next|->(task_root);
+(task)-|:control|->(task_root);
 (dataset_cases_one:case {name: "one"}) {input: "hello"};
 (dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};
 ("first":scorer {file: "a-b"}) {score: 1};
@@ -379,7 +379,7 @@ mod tests {
         let model = crate::providers::braintrust::mocking::compile(
             r#"(task_root:task {name: "task"}) {input: task.input, output: self.input};
 (task:agent) {input: "hello", output: task_root.output};
-(task)-|:next|->(task_root);
+(task)-|:control|->(task_root);
 (dataset_cases_one:case {name: "one"}) {input: "hello"};
 (dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};
 ("quality":scorer) {score: 1};
@@ -464,10 +464,10 @@ mod tests {
         let model = crate::providers::braintrust::mocking::compile(
             r#"(baseline_root:task {name: "baseline"}) {input: baseline.input, output: "baseline"};
 (baseline:agent) {input: "question", output: baseline_root.output};
-(baseline)-|:next|->(baseline_root);
+(baseline)-|:control|->(baseline_root);
 (candidate_root:task {name: "candidate"}) {input: candidate.input, output: "candidate"};
 (candidate:agent) {input: "question", output: candidate_root.output};
-(candidate)-|:next|->(candidate_root);
+(candidate)-|:control|->(candidate_root);
 (dataset_cases_one:case {name: "one"}) {input: "question", expected: "answer"};
 (dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};
 ("helpful":scorer) {judge: {model: "gpt-4o-mini", prompt: "Check ${context.output} for ${context.input}", options: {yes: 1, no: 0}}};

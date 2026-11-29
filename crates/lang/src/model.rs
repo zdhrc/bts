@@ -11,20 +11,20 @@ pub struct Model {
     pub kinds: Vec<Kind>,
     /// Kind names live separately from graph instance names.
     pub kind_names: BTreeMap<String, KindId>,
-    /// Resolved traits with inherited entries.
-    pub traits: Vec<Trait>,
-    /// Trait names share the kind namespace, so no name is in both maps.
-    pub trait_names: BTreeMap<String, TraitId>,
+    /// Resolved schemas with inherited entries.
+    pub schemas: Vec<Schema>,
+    /// Schema names share the kind namespace, so no name is in both maps.
+    pub schema_names: BTreeMap<String, SchemaId>,
     /// Node definitions in declaration order.
     pub nodes: Vec<Node>,
     /// Directed and undirected connections, including explicit loop-back edges.
     pub edges: Vec<Edge>,
-    /// Fork definitions and their attached continuations.
-    pub forks: Vec<Fork>,
+    /// Split definitions and their attached continuations.
+    pub splits: Vec<Split>,
     /// Explicit convergence definitions.
-    pub junctions: Vec<Junction>,
-    /// Resolved network memberships and structural validation policies.
-    pub networks: Vec<Network>,
+    pub joins: Vec<Join>,
+    /// Resolved subgraph memberships and structural validation policies.
+    pub subgraphs: Vec<Subgraph>,
     /// Authored root paths.
     pub paths: Vec<GraphPath>,
     /// Field and property expressions indexed by binding identity.
@@ -96,34 +96,40 @@ macro_rules! identity {
 }
 identity!(NodeId, "A node index within its owning model.");
 identity!(EdgeId, "An edge index within its owning model.");
-identity!(ForkId, "A fork index within its owning model.");
-identity!(JunctionId, "A junction index within its owning model.");
+identity!(SplitId, "A split index within its owning model.");
+identity!(JoinId, "A join index within its owning model.");
 identity!(BindingId, "A binding index within its owning model.");
 identity!(RefId, "A reference index within its owning model.");
 
 identity!(KindId, "A kind schema index within its owning model.");
-identity!(TraitId, "A trait index within its owning model.");
+identity!(SchemaId, "A schema index within its owning model.");
 
 /// The graph construct described by a kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Construct {
-    /// A node.
-    Node,
+    /// A vertex.
+    Vertex,
     /// An edge.
     Edge,
-    /// A fork.
-    Fork,
-    /// A junction.
-    Junction,
+    /// A split.
+    Split,
+    /// A join.
+    Join,
 }
 impl Construct {
-    /// The root kind name for this construct.
+    /// The name of the graph construct.
     pub fn name(self) -> &'static str {
         match self {
-            Self::Node => "node",
+            Self::Vertex => "vertex",
             Self::Edge => "edge",
-            Self::Fork => "fork",
-            Self::Junction => "junction",
+            Self::Split => "split",
+            Self::Join => "join",
+        }
+    }
+    pub(crate) fn root_name(self) -> &'static str {
+        match self {
+            Self::Vertex => "node",
+            construct => construct.name(),
         }
     }
 }
@@ -208,7 +214,7 @@ impl Directions {
     }
 }
 
-/// When a network's structural constraints must be checked.
+/// When a subgraph's structural constraints must be checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationStage {
     /// Check the authored graph during compilation.
@@ -219,7 +225,7 @@ pub enum ValidationStage {
     Both,
 }
 
-/// Which cycles a network prohibits, independently of loop punctuation.
+/// Which cycles a subgraph prohibits, independently of loop punctuation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Acyclic {
     /// Cycles are allowed.
@@ -230,7 +236,7 @@ pub enum Acyclic {
     Underlying,
 }
 
-/// Required reachability within a network.
+/// Required reachability within a subgraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connectivity {
     /// Disconnected components are allowed.
@@ -257,9 +263,9 @@ impl DegreeBounds {
     }
 }
 
-/// A network node's resolved selection and enforcement contract.
+/// A subgraph node's resolved selection and enforcement contract.
 #[derive(Debug, Clone)]
-pub struct Network {
+pub struct Subgraph {
     /// The node carrying this configuration.
     pub node: NodeId,
     /// Explicit participating nodes, including isolated nodes.
@@ -303,34 +309,34 @@ pub struct Kind {
     pub fields: Vec<FieldSchema>,
     /// Whether a node of this kind accepts content fields the kind does not declare.
     pub open: bool,
-    /// Context keys an instance supplies to what it leads to, including inherited and trait entries.
+    /// Context keys an instance supplies to what it leads to, including inherited and attached schema entries.
     pub provides: Vec<FieldSchema>,
-    /// Context keys an instance reads itself, including inherited and trait entries.
+    /// Context keys an instance reads itself, including inherited and attached schema entries.
     pub requires: Vec<FieldSchema>,
-    /// Every trait this kind has, including those of its base and the traits they extend.
-    pub traits: Vec<TraitId>,
+    /// All schemas attached to this kind, including inherited schemas.
+    pub schemas: Vec<SchemaId>,
     /// The kind as the language reads it: its description and its answer for each trait.
     pub def: KindDef,
     /// Declaration location.
     pub range: SrcRange,
 }
 
-/// A resolved trait: a schema that kinds attach, with no behavior of its own.
+/// An authored schema that kinds can attach.
 #[derive(Debug, Clone)]
-pub struct Trait {
-    /// Declared trait name.
+pub struct Schema {
+    /// Declared schema name.
     pub name: String,
-    /// The trait this one extends.
-    pub base: Option<TraitId>,
-    /// Constructs whose kinds may have this trait.
+    /// The schema this one extends.
+    pub base: Option<SchemaId>,
+    /// Constructs whose kinds may have this schema.
     pub on: Vec<Construct>,
-    /// Effective property schema, including entries of extended traits.
+    /// Effective property schema, including entries of extended schemas.
     pub props: Vec<FieldSchema>,
-    /// Effective node content schema, including entries of extended traits.
+    /// Effective node content schema, including entries of extended schemas.
     pub fields: Vec<FieldSchema>,
-    /// Context keys a kind with this trait supplies to what it leads to.
+    /// Context keys a kind with this schema supplies to what it leads to.
     pub provides: Vec<FieldSchema>,
-    /// Context keys a kind with this trait reads itself.
+    /// Context keys a kind with this schema reads itself.
     pub requires: Vec<FieldSchema>,
     /// Definition location.
     pub range: SrcRange,
@@ -408,14 +414,11 @@ pub mod traits {
         }
     }
 
-    /// A connector with several inputs or several outputs.
-    ///
-    /// A split answers which of its outputs get activity, and a join answers when it
-    /// has seen enough of its inputs to go on.
-    pub trait Junction: Connector {
+    /// A connector that routes activity to its outgoing branches.
+    pub trait Split: Connector {
         /// Describes which branches of one split are taken.
         fn route(&self, site: &Site<'_>) -> Routing {
-            match site.above(|kind| &kind.junction) {
+            match site.above(|kind| &kind.split) {
                 Some((base, site)) => base.route(&site),
                 None => walking::route(site),
             }
@@ -423,15 +426,18 @@ pub mod traits {
 
         /// Describes how many times one split takes its branches, when that is more than once.
         fn instances(&self, site: &Site<'_>) -> Option<Instancing> {
-            match site.above(|kind| &kind.junction) {
+            match site.above(|kind| &kind.split) {
                 Some((base, site)) => base.instances(&site),
                 None => None,
             }
         }
+    }
 
+    /// A connector that determines when incoming arrivals enable its target.
+    pub trait Join: Connector {
         /// Describes when one join has seen enough of its inputs to go on.
         fn enabled(&self, site: &Site<'_>) -> Enabled {
-            match site.above(|kind| &kind.junction) {
+            match site.above(|kind| &kind.join) {
                 Some((base, site)) => base.enabled(&site),
                 None => walking::enabled(site),
             }
@@ -527,9 +533,10 @@ pub(crate) struct KindParts {
     pub(crate) control: Option<Arc<dyn Control>>,
     pub(crate) data: Option<Arc<dyn Data>>,
     pub(crate) call: Option<Arc<dyn Call>>,
-    pub(crate) junction: Option<Arc<dyn traits::Junction>>,
+    pub(crate) split: Option<Arc<dyn traits::Split>>,
+    pub(crate) join: Option<Arc<dyn traits::Join>>,
     pub(crate) selection: Option<Arc<dyn Selection>>,
-    // the junction methods a builder answered with closures, which share one trait object
+    // the join methods a builder answered with closures, which share one trait object
     pub(crate) routes: Routes,
     // whether the entry declared last is a property, and where it is
     last: Option<(EntryList, usize)>,
@@ -541,7 +548,7 @@ pub(crate) struct KindParts {
 
 type Answer<T> = Option<Arc<dyn Fn(&crate::walking::Site<'_>) -> T + Send + Sync>>;
 
-// junction methods written as closures, a method without one is answered by the kind above
+// join methods written as closures, a method without one is answered by the kind above
 #[derive(Clone, Default)]
 pub(crate) struct Routes {
     pub(crate) route: Answer<crate::walking::Routing>,
@@ -557,9 +564,9 @@ impl std::fmt::Debug for Routes {
 
 impl Element for Routes {}
 impl Connector for Routes {}
-impl traits::Junction for Routes {
+impl traits::Split for Routes {
     fn route(&self, site: &crate::walking::Site<'_>) -> crate::walking::Routing {
-        match (&self.route, site.above(|kind| &kind.junction)) {
+        match (&self.route, site.above(|kind| &kind.split)) {
             (Some(route), _) => route(site),
             (None, Some((base, site))) => base.route(&site),
             (None, None) => crate::walking::route(site),
@@ -567,15 +574,17 @@ impl traits::Junction for Routes {
     }
 
     fn instances(&self, site: &crate::walking::Site<'_>) -> Option<crate::walking::Instancing> {
-        match (&self.instances, site.above(|kind| &kind.junction)) {
+        match (&self.instances, site.above(|kind| &kind.split)) {
             (Some(instances), _) => instances(site),
             (None, Some((base, site))) => base.instances(&site),
             (None, None) => None,
         }
     }
+}
 
+impl traits::Join for Routes {
     fn enabled(&self, site: &crate::walking::Site<'_>) -> crate::walking::Enabled {
-        match (&self.enabled, site.above(|kind| &kind.junction)) {
+        match (&self.enabled, site.above(|kind| &kind.join)) {
             (Some(enabled), _) => enabled(site),
             (None, Some((base, site))) => base.enabled(&site),
             (None, None) => crate::walking::enabled(site),
@@ -588,7 +597,7 @@ impl KindParts {
     pub(crate) fn root(construct: Construct) -> Self {
         Self {
             description: Description {
-                name: construct.name().to_owned(),
+                name: construct.root_name().to_owned(),
                 construct,
                 summary: String::new(),
                 properties: Vec::new(),
@@ -606,7 +615,8 @@ impl KindParts {
             control: None,
             data: None,
             call: None,
-            junction: None,
+            split: None,
+            join: None,
             selection: None,
             routes: Routes::default(),
             last: None,
@@ -627,7 +637,7 @@ impl KindParts {
         parts.description.summary = String::new();
         // a kind's own check is added to its base's, never inherited as its own
         parts.element = None;
-        // closures a base was built with are already in its junction answer
+        // closures a base was built with are already in its join answer
         parts.routes = Routes::default();
         parts.base = Some(base.clone());
         parts.last = None;
@@ -793,7 +803,7 @@ impl KindDef {
 
     /// Whether this definition is admitted by a provider's declared base names.
     pub fn supported_by(&self, names: &[&str]) -> bool {
-        let construct = self.description().construct.name();
+        let construct = self.description().construct.root_name();
         let mut next = Some(self);
         while let Some(kind) = next {
             if names.contains(&kind.name()) && (kind.name() != construct || kind == self) {
@@ -841,9 +851,14 @@ impl KindDef {
         self.0.call.as_deref()
     }
 
-    /// This kind as a junction, when it has several inputs or several outputs.
-    pub fn junction(&self) -> Option<&dyn traits::Junction> {
-        self.0.junction.as_deref()
+    /// The routing behavior of a split kind.
+    pub fn split(&self) -> Option<&dyn traits::Split> {
+        self.0.split.as_deref()
+    }
+
+    /// The arrival rule of a join kind.
+    pub fn join(&self) -> Option<&dyn traits::Join> {
+        self.0.join.as_deref()
     }
 
     /// This kind as a selection, when it picks elements that exist elsewhere.
@@ -918,10 +933,10 @@ macro_rules! built {
         }
     };
 }
-built!(VertexKind, Node, "A built vertex kind.");
+built!(VertexKind, Vertex, "A built vertex kind.");
 built!(EdgeKind, Edge, "A built edge kind.");
-built!(SplitKind, Fork, "A built split kind.");
-built!(JoinKind, Junction, "A built join kind.");
+built!(SplitKind, Split, "A built split kind.");
+built!(JoinKind, Join, "A built join kind.");
 
 /// The identity and category of a graph element.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -930,10 +945,10 @@ pub enum ElementId {
     Node(NodeId),
     /// An edge definition.
     Edge(EdgeId),
-    /// A fork definition.
-    Fork(ForkId),
-    /// A junction definition.
-    Junction(JunctionId),
+    /// A split definition.
+    Split(SplitId),
+    /// A join definition.
+    Join(JoinId),
 }
 
 impl ElementId {
@@ -951,7 +966,7 @@ impl ElementId {
     ///
     /// When the end is not a node, which nothing in the language can author yet.
     pub fn node_end(self) -> NodeId {
-        self.node().expect("every end of a connection is a node")
+        self.node().expect("a vertex endpoint is required here")
     }
 }
 
@@ -964,6 +979,8 @@ impl From<NodeId> for ElementId {
 /// An authored node with no domain-specific schema.
 #[derive(Debug, Clone)]
 pub struct Node {
+    /// The vertices and edges selected in this vertex's wrapper.
+    pub members: Members,
     /// The element's resolved definition.
     pub def: KindDef,
     /// Optional authored name.
@@ -978,9 +995,22 @@ pub struct Node {
     pub range: SrcRange,
 }
 
+/// The fields connected by one wire of the data flow graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wire {
+    /// The field whose value travels along this edge.
+    pub give: BindingId,
+    /// The receiving field.
+    pub take: BindingId,
+    /// The control edges whose arrivals select this giver for a take by name.
+    pub arrivals: Vec<EdgeId>,
+}
+
 /// A connection between two existing endpoints.
 #[derive(Debug, Clone)]
 pub struct Edge {
+    /// The port pair connected by this data edge.
+    pub wire: Option<Wire>,
     /// The element's resolved definition.
     pub def: KindDef,
     /// Optional authored name.
@@ -997,17 +1027,17 @@ pub struct Edge {
     pub props: Vec<BindingId>,
     /// Explicit cycle marker, without an inferred retry policy.
     pub cycle: bool,
-    /// Owning fork when declared in a fork entry.
-    pub fork: Option<ForkId>,
+    /// Owning split when declared in a split entry.
+    pub split: Option<SplitId>,
     /// Source location of the edge header.
     pub range: SrcRange,
 }
 
 /// A typed graph split from one endpoint.
 #[derive(Debug, Clone)]
-pub struct Fork {
+pub struct Split {
     /// Identity in the compiled model.
-    pub id: ForkId,
+    pub id: SplitId,
     /// The element's resolved definition.
     pub def: KindDef,
     /// Optional authored name.
@@ -1028,9 +1058,11 @@ pub struct Fork {
 
 /// Explicit convergence of the listed incoming edges.
 #[derive(Debug, Clone)]
-pub struct Junction {
+pub struct Join {
+    /// The authored connector name.
+    pub name: Option<String>,
     /// Identity in the compiled model.
-    pub id: JunctionId,
+    pub id: JoinId,
     /// The element's resolved definition.
     pub def: KindDef,
     /// Authored kind defining how incoming data is combined.
@@ -1041,8 +1073,8 @@ pub struct Junction {
     pub props: Vec<BindingId>,
     /// Destination endpoint.
     pub target: ElementId,
-    /// Owning fork for an attached junction.
-    pub fork: Option<ForkId>,
+    /// Owning split for an attached join.
+    pub split: Option<SplitId>,
     /// Source location.
     pub range: SrcRange,
 }
@@ -1063,15 +1095,15 @@ pub struct GraphPath {
 pub enum PathOrigin {
     /// A root node.
     Node(NodeId),
-    /// A selector attached to one fork.
+    /// A selector attached to one split.
     Selector {
-        /// The enclosing fork.
-        fork: ForkId,
+        /// The enclosing split.
+        split: SplitId,
         /// The selected target node.
         target: NodeId,
     },
-    /// A junction destination.
-    Junction(JunctionId),
+    /// A join destination.
+    Join(JoinId),
 }
 
 /// One step through the authored graph.
@@ -1079,8 +1111,8 @@ pub enum PathOrigin {
 pub enum PathStep {
     /// One or more edges with common endpoints.
     Edges(Vec<EdgeId>),
-    /// A fork and its attached continuations.
-    Fork(ForkId),
+    /// A split and its attached continuations.
+    Split(SplitId),
     /// Sibling chains sharing the node reached so far as their origin.
     Arms(Vec<Vec<PathStep>>),
 }
@@ -1259,6 +1291,13 @@ pub enum Value {
 /// cause failures such as an invalid index or numeric overflow.
 #[derive(Debug, Clone)]
 pub enum Func {
+    /// The integers in an inclusive interval, in ascending order.
+    Sequence {
+        /// The first integer.
+        start: Box<Value>,
+        /// The last integer.
+        end: Box<Value>,
+    },
     /// A call to a function a provider contributes.
     ///
     /// The language checks the arguments against the provider's descriptor and
@@ -1538,6 +1577,10 @@ impl Value {
                     array: first,
                     count: second,
                 }
+                | Func::Sequence {
+                    start: first,
+                    end: second,
+                }
                 | Func::Contains {
                     target: first,
                     needle: second,
@@ -1683,7 +1726,7 @@ pub struct ProviderSchema<'a> {
     pub id: &'a str,
     /// The provider's name in diagnostics.
     pub name: &'a str,
-    /// The provider's kinds, traits and context keys, written in the language.
+    /// The provider's kinds, schemas and context keys, written in the language.
     ///
     /// Compilation supplies these in order, so a source range with source index
     /// `n + 1` lies in `definitions[n]`.
@@ -1692,10 +1735,10 @@ pub struct ProviderSchema<'a> {
     pub nodes: &'a [&'a str],
     /// Supported edge kinds.
     pub edges: &'a [&'a str],
-    /// Supported fork kinds.
-    pub forks: &'a [&'a str],
-    /// Supported junction kinds.
-    pub junctions: &'a [&'a str],
+    /// Supported split kinds.
+    pub splits: &'a [&'a str],
+    /// Supported join kinds.
+    pub joins: &'a [&'a str],
     /// Context keys the provider supplies.
     pub context: &'a [&'a str],
     /// Functions the provider contributes to expressions.
@@ -1844,13 +1887,8 @@ impl Model {
             let (construct, kind, range, supported) = match *element {
                 ElementId::Node(id) => ("node", &model.nodes[id.0].kind, model.nodes[id.0].range, provider.nodes),
                 ElementId::Edge(id) => ("edge", &model.edges[id.0].kind, model.edges[id.0].range, provider.edges),
-                ElementId::Fork(id) => ("fork", &model.forks[id.0].kind, model.forks[id.0].range, provider.forks),
-                ElementId::Junction(id) => (
-                    "junction",
-                    &model.junctions[id.0].kind,
-                    model.junctions[id.0].range,
-                    provider.junctions,
-                ),
+                ElementId::Split(id) => ("split", &model.splits[id.0].kind, model.splits[id.0].range, provider.splits),
+                ElementId::Join(id) => ("join", &model.joins[id.0].kind, model.joins[id.0].range, provider.joins),
             };
             if !model.kind_of(*element).supported_by(supported) {
                 diags.push(Diag {

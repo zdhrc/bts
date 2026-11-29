@@ -183,17 +183,17 @@ pub mod syntax {
     use crate::{Diag, DiagPhase, Diags, ast};
 
     pub use crate::ast::GraphDocument as Ast;
-    pub use crate::ast::{Attr, BinOp, Expr, ExprKind, ObjectItem, TemplatePart, UnaryOp};
+    pub use crate::ast::{Attr, BinOp, Expr, ExprKind, ObjectItem, Port, PortDirection, PortSource, TemplatePart, UnaryOp};
     pub use crate::ast::{
-        Definition, GraphDocument, GraphEdgeStep, GraphFork, GraphHeader, GraphJunction, GraphNode, GraphNodeDecl, GraphOrigin,
-        GraphPath, GraphReferenceKind, GraphStep,
+        Definition, GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphJoinInput, GraphNode, GraphNodeDecl,
+        GraphOrigin, GraphPath, GraphReferenceKind, GraphSplit, GraphStep,
     };
-    pub use crate::ast::{GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep};
+    pub use crate::ast::{GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep, PatternPosition};
 
     /// Parses a source graph without checking its meaning.
     ///
-    /// Nodes, connections, forks and junctions retain their authored structure.
-    /// Indentation attaches selectors and junctions to forks. Names, kinds and
+    /// Nodes, connections, splits and joins retain their authored structure.
+    /// Indentation attaches selectors and joins to splits. Names, kinds and
     /// target membership and pattern matches are resolved later.
     pub fn parse(source: &str) -> Result<Ast, crate::Diags> {
         let tokens = crate::lexing::lex(source)?;

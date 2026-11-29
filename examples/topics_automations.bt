@@ -86,7 +86,7 @@
 
 ("subscription-support_agent":agent {name: "subscription-support"}) {input: catalog.conversations[range(0, 4)], output: ("subscription-support").output};
 
-("subscription-support_agent")-|:next|->("subscription-support");
+("subscription-support_agent")-|:control|->("subscription-support");
 ("subscription-support":task) {
     input: ("subscription-support_agent").input,
     output: ("subscription-support").local.turns[len (("subscription-support").local.turns) - 1],
@@ -95,7 +95,7 @@
     local: {turns: ("subscription-support_agent").input}
 };
 
-("subscription-support") =|:repeat {count: len (("subscription-support").local.turns) / 2}|=>[-|:calls|->(turn)];
+("subscription-support") =|:each {items: 0..len (("subscription-support").local.turns) / 2 - 1}|=>[-|:calls|->(turn)];
 (turn:task) {
     input: ("subscription-support").local.turns[context.index * 2],
     output: ("subscription-support").local.turns[context.index * 2 + 1]

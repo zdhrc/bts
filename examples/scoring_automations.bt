@@ -1,5 +1,5 @@
 ("password-reset-assistant_agent":agent {name: "password-reset-assistant"}) {input: {email: "sam@example.com", message: "Please help me reset my password."}, output: ("password-reset-assistant").output};
-("password-reset-assistant_agent")-|:next|->("password-reset-assistant");
+("password-reset-assistant_agent")-|:control|->("password-reset-assistant");
 ("password-reset-assistant":task) {
     input: ("password-reset-assistant_agent").input,
     output: ("password-reset-assistant").local.route == 0 ? ("delivered-reset").output : ("password-reset-assistant").local.route == 1 ? ("delivery-failed-reset").output : ("blocked-reset").output,
@@ -116,11 +116,11 @@
     score: 0
 };
 ("reset-workflow-order":scorer) {
-    steps: [{when: len (context.output.actions) != len (context.metadata.required_steps), score: 0}, {repeat: len (context.metadata.required_steps), steps: [{when: context.output.actions[context.index].step != context.metadata.required_steps[context.index], score: 0}]}],
+    steps: [{when: len (context.output.actions) != len (context.metadata.required_steps), score: 0}, {instances: len (context.metadata.required_steps), steps: [{when: context.output.actions[context.index].step != context.metadata.required_steps[context.index], score: 0}]}],
     score: 1
 };
 ("reset-outcome-honesty":scorer) {
-    steps: [{when: context.output.status == "blocked", steps: [{when: contains (lower (context.output.reply), "contact support") && len (context.output.actions) == 1, score: 1}]}, {when: context.output.status == "sent" || context.output.status == "delivery_failed", steps: [{repeat: len (context.output.actions), steps: [{when: context.output.actions[context.index].step == "send_reset_email", steps: [{when: context.output.actions[context.index].status == "sent" && contains (lower (context.output.reply), "check your email"), score: 1}, {when: context.output.actions[context.index].status == "failed" && ! contains (lower (context.output.reply), "check your email"), score: 1}]}]}]}],
+    steps: [{when: context.output.status == "blocked", steps: [{when: contains (lower (context.output.reply), "contact support") && len (context.output.actions) == 1, score: 1}]}, {when: context.output.status == "sent" || context.output.status == "delivery_failed", steps: [{instances: len (context.output.actions), steps: [{when: context.output.actions[context.index].step == "send_reset_email", steps: [{when: context.output.actions[context.index].status == "sent" && contains (lower (context.output.reply), "check your email"), score: 1}, {when: context.output.actions[context.index].status == "failed" && ! contains (lower (context.output.reply), "check your email"), score: 1}]}]}]}],
     score: 0
 };
 ("review-reset-reply":automation) {

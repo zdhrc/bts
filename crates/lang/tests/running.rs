@@ -47,7 +47,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     definitions: &[Source {
         name: "test.bt",
         text: r#"
-+(calls:edge {direction: "directed"})-|:extends|->(next);
++(calls:edge {direction: "directed"})-|:extends|->(control);
 +(task:node {open: true}) {
     input: {type: "any", role: "input"},
     output: {type: "any", role: "output"},
@@ -58,8 +58,8 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     }],
     nodes: &[],
     edges: &[],
-    forks: &[],
-    junctions: &[],
+    splits: &[],
+    joins: &[],
     context: &[],
     functions: FUNCTIONS,
     kinds: &[calls],
@@ -184,9 +184,9 @@ fn pairs(found: &[(String, Datum)]) -> Vec<(&str, Datum)> {
 fn a_step_yields_its_fields_and_reads_the_steps_around_it() {
     let (model, outcome) = ran(r#"
 (root:task) {input: {n: 2}};
-(root)-|:next|->(entry:task) {input: root.input.n, output: last.output};
+(root)-|:control|->(entry:task) {input: root.input.n, output: last.output};
 (entry)-|:calls|->(first:task) {output: entry.input + 1, n: 3, note: "${self.n} of ${len([1, 2, ...[3]])}"};
-(first)-|:next|->(last:task) {output: first.output * 10};
+(first)-|:control|->(last:task) {output: first.output * 10};
 "#);
     assert_eq!(outcome.failures, []);
     // a field reads the root, the step it sits inside, itself, and a step that comes later
@@ -211,8 +211,8 @@ fn a_data_edge_feeds_the_field_that_takes_it() {
             r#"
 +(fed:node) {{given: {{type: "number"}}, output: {{type: "any", role: "output"}}}};
 (root:task);
-(root)-|:next|->(a:task) {{output: {value}}};
-(a)-|:next, :feeds {{value: source.output, into: target.given}}|->(b:fed) {{given: <-, output: self.given + 1}};
+(root)-|:control|->(a:task) {{output: -{{{value}}}->}};
+(a)-|:control|->(b:fed) {{given: <-{{output}}-, output: self.given + 1}};
 "#
         )
     };
@@ -231,21 +231,21 @@ fn a_choice_takes_the_branches_its_routing_describes() {
         format!(
             r#"
 (root:task);
-(root)-|:next|->(a:task) {{output: {n}}};
+(root)-|:control|->(a:task) {{output: {n}}};
 (a) =|:{kind}|=>[
-    -|:next {{when: a.output > 0}}|->(b:task),
-    -|:next {{when: a.output > 1}}|->(c:task) {{output: 1}},
+    -|:control {{when: a.output > 0}}|->(b:task),
+    -|:control {{when: a.output > 1}}|->(c:task) {{output: 1}},
 ];
-(a)-|:next {{when: a.output == 0}}|->(d:task);
+(a)-|:control {{when: a.output == 0}}|->(d:task);
 "#
         )
     };
     let taken = |kind: &str, n: i64| names(&ran(&source(kind, n)).0, &ran(&source(kind, n)).1).join(" ");
-    assert_eq!(taken("conditional", 2), "a b c");
-    assert_eq!(taken("conditional", 1), "a b");
-    assert_eq!(taken("conditional", 0), "a d");
+    assert_eq!(taken("inclusive", 2), "a b c");
+    assert_eq!(taken("inclusive", 1), "a b");
+    assert_eq!(taken("inclusive", 0), "a d");
     // a branch not taken reads as null
-    let (model, outcome) = ran(&source("conditional", 1).replace("(b:task)", "(b:task) {output: c.output == null}"));
+    let (model, outcome) = ran(&source("inclusive", 1).replace("(b:task)", "(b:task) {output: c.output == null}"));
     assert_eq!(yields(&model, &outcome, "output")[1], ("b".to_owned(), Datum::Bool(true)));
 }
 
@@ -253,12 +253,12 @@ fn a_choice_takes_the_branches_its_routing_describes() {
 fn a_weighted_split_takes_the_branch_its_environment_draws() {
     let source = r#"
 (root:task) {on: false};
-(root)-|:next|->(a:task) {output: 5};
-(a) =|:weighted|=>[
-    -|:next {weight: 1, when: root.on}|->(b:task),
-    -|:next {weight: 0}|->(c:task),
-    -|:next {weight: 2}|->(d:task),
-    -|:next {weight: a.output}|->(e:task),
+(root)-|:control|->(a:task) {output: 5};
+(a) =|:exclusive|=>[
+    -|:control {weight: 1, when: root.on}|->(b:task),
+    -|:control {weight: 0}|->(c:task),
+    -|:control {weight: 2}|->(d:task),
+    -|:control {weight: a.output}|->(e:task),
 ];
 "#;
     // the guard and the zero weight leave the last two to draw between
@@ -293,8 +293,8 @@ fn a_weighted_split_takes_the_branch_its_environment_draws() {
 fn the_same_run_gives_the_same_result_and_a_draw_is_fixed_by_its_position() {
     let source = r#"
 (root:task);
-(root)-|:next|->(a:task);
-(a) =|:repeat {count: 3}|=>[
+(root)-|:control|->(a:task);
+(a) =|:each {items: 0..2}|=>[
     -|:calls|->(b:task) {output: [choice("x", "y", "z"), range(1, 9), choice("p", "q")], again: self.output},
 ];
 "#;
@@ -326,11 +326,11 @@ fn instances_go_their_rounds_and_each_round_knows_where_it_is() {
         pairs(&outputs(
             r#"
 (root:task) {items: ["x", "y"]};
-(root)-|:next|->(a:task);
+(root)-|:control|->(a:task);
 (a) =|:each {items: root.items}|=>[
     -|:calls|->(b:task) {output: "${context.item} ${context.index}"},
 ];
-(b)-|:next|->(c:task) {output: b.output};
+(b)-|:control|->(c:task) {output: b.output};
 "#
         )),
         [
@@ -346,25 +346,25 @@ fn instances_go_their_rounds_and_each_round_knows_where_it_is() {
         format!(
             r#"
 (root:task);
-(root)-|:next|->(a:task) {{n: {count}}};
-(a) =|:repeat {{count: a.n}}|=>[-|:calls|->(b:task) {{output: context.count - context.index}}];
+(root)-|:control|->(a:task) {{n: {count}}};
+(a) =|:each {{items: 0..a.n - 1}}|=>[-|:calls|->(b:task) {{output: context.count - context.index}}];
 "#
         )
     };
     assert_eq!(names(&ran(&counted("0")).0, &ran(&counted("0")).1), ["a"]);
     assert_eq!(pairs(&outputs(&counted("2")))[1..], [("b", int(2)), ("b", int(1))]);
     // a count known only when it is drawn
-    assert_eq!(failed(&counted("range(0, 0) - 1")), [FailureKind::NegativeCount]);
-    assert_eq!(failed(&counted("range(0.0, 0.0) + 1.5")), [FailureKind::NonIntegerCount]);
+    assert!(failed(&counted("range(0, 0) - 1")).is_empty());
+    assert_eq!(failed(&counted("range(0.0, 0.0) + 1.5")), [FailureKind::Shape]);
 }
 
 #[test]
 fn a_step_outside_instances_cannot_read_one_of_them() {
     let (model, outcome) = ran(r#"
 (root:task);
-(root)-|:next|->(a:task);
-(a) =|:repeat {count: 2}|=>[-|:calls|->(b:task) {output: context.index}];
-(a)-|:next|->(c:task) {output: b.output};
+(root)-|:control|->(a:task);
+(a) =|:each {items: 0..1}|=>[-|:calls|->(b:task) {output: context.index}];
+(a)-|:control|->(c:task) {output: b.output};
 "#);
     assert_eq!(names(&model, &outcome), ["a", "b", "b", "c"]);
     assert_eq!(outcome.failures.len(), 1);
@@ -374,17 +374,17 @@ fn a_step_outside_instances_cannot_read_one_of_them() {
 const LOOP: &str = r#"
 +(fed:node) {input: {type: "any", role: "input"}, output: {type: "any", role: "output"}};
 (root:task) {input: {attempt: 0}};
-(root)-|:next|->(entry:task);
-(entry)-|:calls, :feeds {value: root.input, into: target.input}|->(lookup:fed) {
+(root)-|:control|->(entry:task) {input: -{root.input}->};
+(entry)-|:calls|->(lookup:fed) {
     input: <-,
     output: {attempt: self.input.attempt, earlier: len(context.history.lookup)},
 };
-(lookup)-|:next|->(check:task) {output: {retry: lookup.output.attempt < 2, next: {attempt: lookup.output.attempt + 1}}};
+(lookup)-|:control|->(check:task) {input: -{self.output.next}->, output: {retry: lookup.output.attempt < 2, next: {attempt: lookup.output.attempt + 1}}};
 (check) =|:exclusive|=>[
-    ~|:next {when: source.output.retry, max_traversals: 3}, :feeds {when: source.output.retry, value: source.output.next, into: target.input}|~>(lookup),
-    -|:next {when: !source.output.retry}|->(finish:task) {output: lookup.output.attempt},
+    ~|:control {when: source.output.retry, max_traversals: 3}, :data {when: source.output.retry}|~>(lookup),
+    -|:control {when: !source.output.retry}|->(finish:task) {output: lookup.output.attempt},
 ];
-(entry)-|:next|->(after:task) {output: lookup.output.attempt, seen: check.output.retry};
+(entry)-|:control|->(after:task) {output: lookup.output.attempt, seen: check.output.retry};
 "#;
 
 #[test]
@@ -433,8 +433,8 @@ fn history_is_the_earlier_rounds_of_the_loop_or_instances_a_step_shares() {
     let found = outputs(
         r#"
 (root:task);
-(root)-|:next|->(a:task);
-(a) =|:repeat {count: 3}|=>[
+(root)-|:control|->(a:task);
+(a) =|:each {items: 0..2}|=>[
     -|:calls|->(turn:task) {input: context.index * 2, output: context.history.turn},
 ];
 "#,
@@ -450,17 +450,37 @@ fn history_is_the_earlier_rounds_of_the_loop_or_instances_a_step_shares() {
 
 const JOIN: &str = r#"
 (root:task) {on: true};
-(root)-|:next|->(a:task);
-(a) =|:conditional|=>[
+(root)-|:control|->(a:task);
+(a) =|:inclusive|=>[
     -|x:calls {when: root.on}|->(b:task) {output: 1},
     -|y:calls|->(c:task) {output: 2},
 ]
-    >|:accumulate {observe: "result"} |y|, |x||>>(d:task) {output: context.arrivals};
-(d)-|:next|->(e:task) {output: len(context.arrivals)};
+    [|y|, |x|]=|:synchronize {observe: "result"}|=>(d:task) {output: context.arrivals};
+(d)-|:control|->(e:task) {output: len(context.arrivals)};
 "#;
 
 fn arrival(edge: &str, value: Datum) -> Datum {
     Datum::Object(vec![("edge".to_owned(), text(edge)), ("value".to_owned(), value)])
+}
+
+#[test]
+fn guarded_inline_arcs_and_named_edge_references_observe_the_same_arrival() {
+    let source = r#"
+        (root:task) {on: true};
+        (root)-|:control|->(a:task);
+        [(a)-|ticket:control {when: root.on}|->]=|gate:multimerge|=>(b:task) {output: context.arrivals};
+        [|gate|.|ticket|]=|:multimerge|=>(c:task) {output: context.arrivals};
+    "#;
+    let (model, outcome) = ran(source);
+    assert_eq!(model.edges[1].target, model.names["gate"]);
+    assert_eq!(model.joins[0].inputs, model.joins[1].inputs);
+    let record = Datum::Array(vec![arrival("ticket", Datum::Null)]);
+    assert_eq!(
+        pairs(&yields(&model, &outcome, "output")),
+        [("a", Datum::Null), ("b", record.clone()), ("c", record)]
+    );
+    let (model, outcome) = ran(&source.replace("on: true", "on: false"));
+    assert_eq!(names(&model, &outcome), ["a"]);
 }
 
 #[test]
@@ -483,7 +503,9 @@ fn a_gate_goes_on_when_its_rule_says_and_hands_its_target_the_arrivals() {
         [FailureKind::MissingArrival]
     );
     // the first arrival is enough for a join that takes the first
-    let first = JOIN.replace(":accumulate", ":first").replace("on: true", "on: false");
+    let first = JOIN
+        .replace(":synchronize", ":discriminator")
+        .replace("on: true", "on: false");
     let (model, outcome) = ran(&first);
     assert_eq!(outcome.failures, []);
     assert_eq!(
@@ -491,19 +513,19 @@ fn a_gate_goes_on_when_its_rule_says_and_hands_its_target_the_arrivals() {
         [("d", Datum::Array(vec![arrival("y", int(2))])), ("e", int(1))]
     );
     // a join that needs two of its inputs, with one
-    let quorum = JOIN.replace(":accumulate {", ":quorum {count: 2, ");
+    let quorum = JOIN.replace(":synchronize {", ":quorum {count: 2, ");
     assert_eq!(names(&ran(&quorum).0, &ran(&quorum).1), ["a", "b", "c", "d", "e"]);
     assert_eq!(failed(&quorum.replace("on: true", "on: false")), [FailureKind::QuorumUnmet]);
 }
 
 const ROUNDS: &str = r#"
 (root:task);
-(root)-|:next|->(a:task);
-(a) =|:repeat {count: 3}|=>[
+(root)-|:control|->(a:task);
+(a) =|:each {items: 0..2}|=>[
     -|x:calls|->(b:task) {output: context.index + 1},
     -|y:calls|->(c:task) {output: context.index + 10},
 ]
-    >|:JOIN |x|, |y||>>(d:task) {output: context.arrivals, sum: SUM};
+    [|x|, |y|]=|:JOIN|=>(d:task) {output: context.arrivals, sum: SUM};
 "#;
 
 fn rounds(join: &str, sum: &str) -> (Model, Outcome) {
@@ -513,7 +535,7 @@ fn rounds(join: &str, sum: &str) -> (Model, Outcome) {
 #[test]
 fn a_join_after_instances_gathers_the_arrivals_of_every_round() {
     // each arrival goes on by itself, in the order they happened
-    let (model, outcome) = rounds(r#"merge {observe: "result"}"#, "null");
+    let (model, outcome) = rounds(r#"multimerge {observe: "result"}"#, "null");
     assert_eq!(outcome.failures, []);
     let merged: Vec<_> = (yields(&model, &outcome, "output").into_iter())
         .filter(|(name, _)| name == "d")
@@ -525,7 +547,7 @@ fn a_join_after_instances_gathers_the_arrivals_of_every_round() {
     assert_eq!(merged[5], Datum::Array(vec![arrival("y", int(12))]));
 
     // one of each input, as often as there is one of each
-    let (model, outcome) = rounds(r#"accumulate {observe: "result"}"#, "null");
+    let (model, outcome) = rounds(r#"synchronize {observe: "result"}"#, "null");
     let paired: Vec<_> = (yields(&model, &outcome, "output").into_iter())
         .filter(|(name, _)| name == "d")
         .collect();
@@ -559,7 +581,7 @@ fn a_join_after_instances_gathers_the_arrivals_of_every_round() {
 
     // a fold over nothing hands its target the value it starts from
     let (model, outcome) = ran(&ROUNDS
-        .replace("count: 3", "count: 0")
+        .replace("items: 0..2", "items: 0..-1")
         .replace("JOIN", fold)
         .replace("SUM", "context.accumulator"));
     assert_eq!(pairs(&yields(&model, &outcome, "sum")), [("a", Datum::Null), ("d", int(0))]);
@@ -570,9 +592,9 @@ fn a_context_key_comes_from_a_definition_the_environment_or_nothing() {
     let (model, outcome) = ran_with(
         r#"
 (root:labelled);
-(root)-|:next|->(a:task) {output: [context.label, context.run, double(4), context.twice]};
-(a)-|:next|->(b:task) {output: context.missing};
-(a)-|:next|->(c:task) {output: double("one")};
+(root)-|:control|->(a:task) {output: [context.label, context.run, double(4), context.twice]};
+(a)-|:control|->(b:task) {output: context.missing};
+(a)-|:control|->(c:task) {output: double("one")};
 "#,
         &Fixed(first),
         7,
@@ -594,7 +616,7 @@ fn a_context_key_comes_from_a_definition_the_environment_or_nothing() {
 fn expressions_follow_the_rules_of_the_language() {
     let value = |expression: &str| {
         let (model, outcome) = ran(&format!(
-            "(root:task) {{input: {{list: [1, 2, 3], word: \"Hello\", none: null}}}};\n(root)-|:next|->(a:task) {{output: {expression}}};"
+            "(root:task) {{input: {{list: [1, 2, 3], word: \"Hello\", none: null}}}};\n(root)-|:control|->(a:task) {{output: {expression}}};"
         ));
         match outcome.failures.first() {
             Some(failure) => Err(failure.kind),
@@ -688,11 +710,11 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
     let found = how(
         r#"
 (root:task) {input: 1};
-(root)-|:next|->(a:task) {input: 2, output: self.input + root.input};
+(root)-|:control|->(a:task) {input: 2, output: self.input + root.input};
 (a)-|:calls|->(b:task) {output: a.input};
-(a)-|:next {when: a.input > 1}|->(c:task) {output: 3};
-(c)-|:next|->(d:task) {output: a.input};
-(a)-|:next|->(e:task) {output: c.output};
+(a)-|:control {when: a.input > 1}|->(c:task) {output: 3};
+(c)-|:control|->(d:task) {output: a.input};
+(a)-|:control|->(e:task) {output: c.output};
 "#,
         "a",
         "input",
@@ -705,9 +727,9 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
     let found = how(
         r#"
 (root:task);
-(root)-|:next|->(a:task) {input: 2};
-(a)-|:next {when: a.input > 1}|->(c:task) {output: 3};
-(a)-|:next|->(e:task) {output: c.output};
+(root)-|:control|->(a:task) {input: 2};
+(a)-|:control {when: a.input > 1}|->(c:task) {output: 3};
+(a)-|:control|->(e:task) {output: c.output};
 "#,
         "c",
         "output",
@@ -718,10 +740,10 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
     let found = how(
         r#"
 (root:task);
-(root)-|:next|->(a:task) {input: 2};
+(root)-|:control|->(a:task) {input: 2};
 (a) =|:exclusive|=>[
-    -|:next {when: a.input > 1}|->(c:task) {output: 3},
-    -|:next {when: a.input <= 1}|->(d:task) {output: c.output},
+    -|:control {when: a.input > 1}|->(c:task) {output: 3},
+    -|:control {when: a.input <= 1}|->(d:task) {output: c.output},
 ];
 "#,
         "c",
@@ -733,12 +755,12 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
     let found = how(
         r#"
 (root:task);
-(root)-|:next|->(a:task);
-(a) =|:repeat {count: 3}|=>[
-    -|:next|->(turn:task) {output: context.index},
+(root)-|:control|->(a:task);
+(a) =|:each {items: 0..2}|=>[
+    -|:control|->(turn:task) {output: context.index},
 ];
-(turn)-|:next|->(same:task) {output: turn.output};
-(a)-|:next|->(after:task) {output: turn.output};
+(turn)-|:control|->(same:task) {output: turn.output};
+(a)-|:control|->(after:task) {output: turn.output};
 "#,
         "turn",
         "output",
@@ -766,17 +788,17 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
         .collect();
     assert_eq!(carried.len(), 1);
     assert_eq!(carried[0].reader, lookup.address);
-    assert_eq!(model.bindings[carried[0].binding.0].path, ["value"]);
+    assert_eq!(model.bindings[carried[0].binding.0].path, ["input"]);
 
     // the same run fails where the pass said it would
     let ambiguous = failed(
         r#"
 (root:task);
-(root)-|:next|->(a:task);
-(a) =|:repeat {count: 3}|=>[
-    -|:next|->(turn:task) {output: context.index},
+(root)-|:control|->(a:task);
+(a) =|:each {items: 0..2}|=>[
+    -|:control|->(turn:task) {output: context.index},
 ];
-(a)-|:next|->(after:task) {output: turn.output};
+(a)-|:control|->(after:task) {output: turn.output};
 "#,
     );
     assert_eq!(ambiguous, [FailureKind::Ambiguous]);
@@ -785,6 +807,7 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
 // an environment with a value of its own, and one field it supplies in place of what is written
 struct Supplying {
     instead: bts_lang::BindingId,
+    collection: bool,
 }
 
 impl Environment for Supplying {
@@ -801,7 +824,13 @@ impl Environment for Supplying {
     }
 
     fn instead(&self, run: usize, binding: bts_lang::BindingId) -> Option<Answer> {
-        (binding == self.instead).then(|| Answer::Is(Datum::Int(100 + run as i64)))
+        (binding == self.instead).then(|| {
+            Answer::Is(if self.collection {
+                Datum::Array((0..100).map(Datum::Int).collect())
+            } else {
+                Datum::Int(100 + run as i64)
+            })
+        })
     }
 
     fn open(&self, value: &Foreign) -> Result<Datum, String> {
@@ -815,9 +844,9 @@ fn the_environment_supplies_a_field_in_place_of_what_is_written_and_opens_its_ow
     let model = compile(
         r#"
 (root:task);
-(root)-|:next|->(a:task) {input: 1, output: self.input + 1};
-(a)-|:next|->(b:task) {input: double(7), output: self.input[1], all: [0, ...self.input], part: self.input[0:1]};
-(b)-|:next|->(c:task) {input: b.input, output: self.input + 1};
+(root)-|:control|->(a:task) {input: 1, output: self.input + 1};
+(a)-|:control|->(b:task) {input: double(7), output: self.input[1], all: [0, ...self.input], part: self.input[0:1]};
+(b)-|:control|->(c:task) {input: b.input, output: self.input + 1};
 "#,
     );
     let plan = unfold(&model, model.names["root"]).unwrap();
@@ -825,7 +854,15 @@ fn the_environment_supplies_a_field_in_place_of_what_is_written_and_opens_its_ow
     let instead = (model.nodes[a.0].fields.iter().copied())
         .find(|id| model.bindings[id.0].path == ["input"])
         .unwrap();
-    let outcome = run(&model, &plan, &Supplying { instead }, 3);
+    let outcome = run(
+        &model,
+        &plan,
+        &Supplying {
+            instead,
+            collection: false,
+        },
+        3,
+    );
     // the supplied value stands for the written one wherever it is read
     assert_eq!(pairs(&yields(&model, &outcome, "input"))[0], ("a", int(103)));
     assert_eq!(pairs(&yields(&model, &outcome, "output"))[0], ("a", int(104)));
@@ -853,8 +890,8 @@ fn the_environment_supplies_a_field_in_place_of_what_is_written_and_opens_its_ow
 fn unrolling_preserves_occurrences_with_written_and_replaced_counts() {
     let model = compile(
         r#"
-(root:task)-|:next|->(a:task);
-(a) =|:repeat {count: 2}|=>[-|:calls|->(b:task) {output: context.index, prior: context.history.b}];
+(root:task)-|:control|->(a:task);
+(a) =|:each {items: 0..1}|=>[-|:calls|->(b:task) {output: context.index, prior: context.history.b}];
 "#,
     );
     let plan = unfold(&model, model.names["root"]).unwrap();
@@ -865,7 +902,8 @@ fn unrolling_preserves_occurrences_with_written_and_replaced_counts() {
     assert!(original.failures.is_empty());
     assert_eq!(run(&model, &expanded, &Fixed(first), 0), original);
     let env = Supplying {
-        instead: model.forks[0].props[0],
+        instead: model.splits[0].props[0],
+        collection: true,
     };
     let changed = run(&model, &plan, &env, 0);
     assert_eq!(

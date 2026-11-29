@@ -1,14 +1,14 @@
 # the hotel's reservations stand beside the agent as entities of a world, each defined once
 # the lookup tool finds a reservation by its number, so every step that reads a booking reads the same one
 (overnight_stay:entity)
-    -|:next|->(:given {value: {id: "HTL-4821", booking: {status: "confirmed", overnight_check_in: true}}});
+    -|:control|->(:given {value: {id: "HTL-4821", booking: {status: "confirmed", overnight_check_in: true}}});
 (evening_stay:entity)
-    -|:next|->(:given {value: {id: "HTL-7390", booking: {status: "confirmed", overnight_check_in: false}}});
+    -|:control|->(:given {value: {id: "HTL-7390", booking: {status: "confirmed", overnight_check_in: false}}});
 (cancelled_stay:entity)
-    -|:next|->(:given {value: {id: "HTL-9102", booking: {status: "cancelled", overnight_check_in: true}}});
+    -|:control|->(:given {value: {id: "HTL-9102", booking: {status: "cancelled", overnight_check_in: true}}});
 
 ("customer-support-agent":agent) {input: [{name: "Maya", reservation_id: "HTL-4821", arrival_hour: 25, message: "My flight is delayed. Can I still check in when I arrive?"}, {name: "Riley", reservation_id: "HTL-7390", arrival_hour: 26, message: "Will the front desk still be open?"}, {name: "Avery", reservation_id: "HTL-9102", arrival_hour: 25, message: "Can you check that my booking is active?"}], output: ("late-arrival").output};
-("customer-support-agent")-|:next|->("late-arrival");
+("customer-support-agent")-|:control|->("late-arrival");
 ("late-arrival":task) {
     metadata: {batch_id: ("late-arrival").local.case_batch_id, correlation_id: ("late-arrival").local.case_batch_id, reply_count: len (self.output)},
     metrics: {requests: len (self.input)},
@@ -20,8 +20,8 @@
     local: {case_batch_id: hex (8)}
 };
 ("late-arrival")
-    =|:repeat {count: 3}|=>[-|requests:calls|->("handle-late-arrival")]
-        >|:reduce {observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]} |requests||>>(replies:task) {output: context.accumulator};
+    =|:each {items: 0..2}|=>[-|requests:calls|->("handle-late-arrival")]
+        [|requests|]=|:reduce {observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(replies:task) {output: context.accumulator};
 ("handle-late-arrival":task) {
     input: ("late-arrival").input[: context.count][context.index],
     output: ("draft-reply").output,
@@ -31,12 +31,12 @@
         handoff: range(0, 1),
     }
 };
-("lookup-reservation") =|:conditional|=>[-|:next {when: ("handle-late-arrival").local.retried}|->("retry-reservation")];
+("lookup-reservation") =|:inclusive|=>[-|:control {when: ("handle-late-arrival").local.retried}|->("retry-reservation")];
 ("retry-reservation":tool) {
     input: ("lookup-reservation").input,
     output: ("lookup-reservation").output
 };
-("lookup-reservation")-|:next|->("check-arrival-policy");
+("lookup-reservation")-|:control|->("check-arrival-policy");
 ("check-arrival-policy":function) {
     duration: 0.02,
     input: {arrival_hour: ("handle-late-arrival").input.arrival_hour, reservation: ("handle-late-arrival").local.retried ? ("retry-reservation").output : ("lookup-reservation").output},
@@ -56,7 +56,7 @@
     duration: 0.05,
     output: self.input.reservation_id == overnight_stay.attributes.id ? {found: true, booking: overnight_stay.attributes.booking} : self.input.reservation_id == evening_stay.attributes.id ? {found: true, booking: evening_stay.attributes.booking} : self.input.reservation_id == cancelled_stay.attributes.id ? {found: true, booking: cancelled_stay.attributes.booking} : {found: false, booking: null}
 };
-("check-arrival-policy") =|:exclusive|=>[-|:next {when: ("handle-late-arrival").local.handoff == 0}|->("front-desk-message"), -|:next {when: ("handle-late-arrival").local.handoff == 1}|->("callback-request")];
+("check-arrival-policy") =|:exclusive|=>[-|:control {when: ("handle-late-arrival").local.handoff == 0}|->("front-desk-message"), -|:control {when: ("handle-late-arrival").local.handoff == 1}|->("callback-request")];
 ("front-desk-message":task) {
     input: ("check-arrival-policy").output,
     output: {channel: "front-desk-message", status: self.input.needs_staff ? "queued" : "not-required"}
@@ -65,7 +65,7 @@
     input: ("check-arrival-policy").output,
     output: {channel: "callback", status: self.input.needs_staff ? "queued" : "not-required"}
 };
-("check-arrival-policy")-|:next|->("draft-reply");
+("check-arrival-policy")-|:control|->("draft-reply");
 ("draft-reply":llm) {
     duration: range (0.4, 0.9),
     metadata: {language: "en", style: choice ("concise", "reassuring")},

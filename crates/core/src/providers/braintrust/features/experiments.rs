@@ -661,10 +661,10 @@ mod tests {
 
     const SOURCE: &str = r#"(old_root:task {name: "old"}) {input: old.input, output: "wrong"};
 (old:agent) {input: "fallback", output: old_root.output};
-(old)-|:next|->(old_root);
+(old)-|:control|->(old_root);
 (new_root:task {name: "new"}) {input: new.input, output: new_root.input};
 (new:agent) {input: "fallback", output: new_root.output};
-(new)-|:next|->(new_root);
+(new)-|:control|->(new_root);
 (dataset_cases_local:case {name: "local"}) {input: "local value"};
 (dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_local)]};
 ("quality":scorer) {score: context.input == context.output ? 1 : 0};
@@ -843,7 +843,7 @@ mod tests {
         // the task samples and reads its place in the run, so a row drawn or placed differently would show
         let source = r#"(root:task {name: "answer"}) {input: answer.input, output: {code: hex(8), place: context.trace_index, said: root.input}};
 (answer:agent) {input: "fallback", output: root.output};
-(answer)-|:next|->(root);
+(answer)-|:control|->(root);
 (first:case {name: "first"}) {input: hex(6)};
 (second:case {name: "second"}) {input: hex(6)};
 (third:case {name: "third"}) {input: hex(6)};

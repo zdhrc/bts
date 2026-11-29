@@ -33,7 +33,7 @@ fn dedup(diags: Diags) -> Diags {
         .collect()
 }
 
-// resolution states shared by kinds, edges, forks and junctions
+// resolution states shared by kinds, edges, splits and joins
 const PENDING: u8 = 0;
 const RESOLVING: u8 = 1;
 const RESOLVED: u8 = 2;
@@ -42,6 +42,7 @@ const FAILED: u8 = 3;
 
 #[derive(Clone)]
 enum Anchor {
+    Join(JoinId),
     Node(NodeId),
     Reference(ast::Expr, Option<ElementId>),
 }
@@ -62,12 +63,17 @@ struct RawEdge {
     target: Anchor,
 }
 #[derive(Clone)]
-struct RawFork {
+struct RawSplit {
     source: Anchor,
 }
 #[derive(Clone)]
-struct RawJunction {
-    inputs: Vec<ast::Expr>,
+enum RawInput {
+    Reference(ast::Expr),
+    Arc(EdgeId),
+}
+#[derive(Clone)]
+struct RawJoin {
+    inputs: Vec<RawInput>,
     target: Anchor,
 }
 #[derive(Clone)]
@@ -79,8 +85,8 @@ struct RawPath {
 #[derive(Clone)]
 enum RawOrigin {
     Node(Anchor),
-    Selector(ForkId, Anchor),
-    Junction(JunctionId),
+    Selector(SplitId, Anchor),
+    Join(JoinId),
 }
 // the first path segment of the binding that holds a supplied context value, which no author can write
 const CONTEXT_VALUE: &str = "@context";
@@ -104,13 +110,14 @@ struct Modeler {
     model: Model,
     declarations: HashMap<String, SrcRange>,
     fields: HashMap<(ElementId, bool), Vec<ast::Attr>>,
+    memberships: Vec<(NodeId, Vec<ast::Expr>)>,
     raw_edges: Vec<RawEdge>,
-    raw_forks: Vec<RawFork>,
-    raw_junctions: Vec<RawJunction>,
+    raw_splits: Vec<RawSplit>,
+    raw_joins: Vec<RawJoin>,
     continuations: Vec<Vec<RawPath>>,
     edge_state: Vec<u8>,
-    fork_state: Vec<u8>,
-    junction_state: Vec<u8>,
+    split_state: Vec<u8>,
+    join_state: Vec<u8>,
     slots: HashMap<Slot, BindingId>,
     visiting: HashSet<Slot>,
     defaults: HashMap<Slot, Value>,
@@ -141,13 +148,14 @@ impl Modeler {
             model: Model::default(),
             declarations: HashMap::new(),
             fields: HashMap::new(),
+            memberships: Vec::new(),
             raw_edges: Vec::new(),
-            raw_forks: Vec::new(),
-            raw_junctions: Vec::new(),
+            raw_splits: Vec::new(),
+            raw_joins: Vec::new(),
             continuations: Vec::new(),
             edge_state: Vec::new(),
-            fork_state: Vec::new(),
-            junction_state: Vec::new(),
+            split_state: Vec::new(),
+            join_state: Vec::new(),
             slots: HashMap::new(),
             visiting: HashSet::new(),
             defaults: HashMap::new(),
@@ -203,7 +211,7 @@ impl Modeler {
             }
             let range = SrcRange::new(0, 0);
             if self.model.kind_names.contains_key(name) || builtin_construct(name).is_some() || reserved_name(name) {
-                self.errors.extend(error(range, "duplicate kind or trait name"));
+                self.errors.extend(error(range, "duplicate kind or schema name"));
                 continue;
             }
             let Some(base) = def.base() else {
@@ -233,7 +241,7 @@ impl Modeler {
                 open: schema.open,
                 provides,
                 requires: schema.requires.clone(),
-                traits: Vec::new(),
+                schemas: Vec::new(),
                 def: def.clone(),
                 range,
             });
@@ -245,14 +253,22 @@ impl Modeler {
                 .insert(kind.name.clone(), (self.model.kind_names[&kind.name], kind.clone()));
         }
         for definition in definitions {
+            if let Some(member) = definition.head.members.first() {
+                self.errors
+                    .extend(error(member.range, "a definition cannot select subgraph members"));
+                continue;
+            }
             let header = &definition.head.header;
-            let defined = match construct_named(&header.kind) {
+            let defined = match [Construct::Vertex, Construct::Edge, Construct::Split, Construct::Join]
+                .into_iter()
+                .find(|c| c.root_name() == header.kind)
+            {
                 Some(construct) => Defined::Kind(construct),
-                None if header.kind == "trait" => Defined::Trait,
+                None if header.kind == "schema" => Defined::Schema,
                 None => {
                     self.errors.extend(error(
                         header.range,
-                        "a definition head names its construct: node, edge, fork, junction or trait",
+                        "a definition head names its construct: node, edge, split, join or schema",
                     ));
                     continue;
                 }
@@ -277,10 +293,10 @@ impl Modeler {
                     );
                 }
             }
-            if builtin_construct(name).is_some() || reserved_name(name) || name == "trait" {
+            if builtin_construct(name).is_some() || reserved_name(name) || name == "schema" || name == "vertex" {
                 self.errors.extend(error(range, "definition name is reserved"));
             } else if resolver.names.contains_key(name) || resolver.registered.contains_key(name) {
-                self.errors.extend(error(range, "duplicate kind or trait name"));
+                self.errors.extend(error(range, "duplicate kind or schema name"));
             } else {
                 resolver.add(name, defined, &definition.head, relationships, definition.range, broken);
             }
@@ -303,7 +319,7 @@ impl Modeler {
         for index in 0..resolver.entries.len() {
             let resolved = match resolver.entries[index].defined {
                 Defined::Kind(construct) => resolver.resolve_kind(index, construct).map(drop),
-                Defined::Trait => resolver.resolve_trait(index).map(drop),
+                Defined::Schema => resolver.resolve_schema(index).map(drop),
             };
             if let Err(diags) = resolved {
                 self.errors.extend(diags);
@@ -334,7 +350,7 @@ impl Modeler {
                     // a placeholder is only reachable with errors recorded, so the model holding it is never returned
                     self.model.kinds.push(kind.unwrap_or_else(|| Kind {
                         name,
-                        base: construct.name().to_owned(),
+                        base: construct.root_name().to_owned(),
                         base_kind: None,
                         construct,
 
@@ -344,18 +360,18 @@ impl Modeler {
                         open: false,
                         provides: Vec::new(),
                         requires: Vec::new(),
-                        traits: Vec::new(),
+                        schemas: Vec::new(),
                         def: kinds::root(construct),
                         range: entry.range,
                     }));
                 }
-                Defined::Trait => {
-                    let id = TraitId(self.model.traits.len());
-                    let resolved = resolver.traits[index].take();
+                Defined::Schema => {
+                    let id = SchemaId(self.model.schemas.len());
+                    let resolved = resolver.schemas[index].take();
                     if resolved.is_some() {
-                        self.model.trait_names.insert(name.clone(), id);
+                        self.model.schema_names.insert(name.clone(), id);
                     }
-                    self.model.traits.push(resolved.unwrap_or_else(|| Trait {
+                    self.model.schemas.push(resolved.unwrap_or_else(|| Schema {
                         name,
                         base: None,
                         on: Vec::new(),
@@ -372,10 +388,10 @@ impl Modeler {
 
     fn element_kind(&self, owner: ElementId) -> (&str, Construct) {
         match owner {
-            ElementId::Node(id) => (&self.model.nodes[id.0].kind, Construct::Node),
+            ElementId::Node(id) => (&self.model.nodes[id.0].kind, Construct::Vertex),
             ElementId::Edge(id) => (&self.model.edges[id.0].kind, Construct::Edge),
-            ElementId::Fork(id) => (&self.model.forks[id.0].kind, Construct::Fork),
-            ElementId::Junction(id) => (&self.model.junctions[id.0].kind, Construct::Junction),
+            ElementId::Split(id) => (&self.model.splits[id.0].kind, Construct::Split),
+            ElementId::Join(id) => (&self.model.joins[id.0].kind, Construct::Join),
         }
     }
 
@@ -447,13 +463,30 @@ impl Modeler {
     fn kind(&mut self, owner: ElementId, at: SrcRange) {
         let (name, construct) = self.element_kind(owner);
         let declared = self.model.kind_names.get(name).map(|id| self.model.kinds[id.0].construct);
-        let message = if self.model.trait_names.contains_key(name) {
-            format!("`{name}` is a trait, not a kind")
+        let message = if self.model.schema_names.contains_key(name) {
+            format!("`{name}` is a schema, not a kind")
         } else if let Some(category) = declared.or_else(|| builtin_construct(name)) {
             if category == construct {
                 return;
             }
             "kind does not belong to this graph construct".to_owned()
+        } else if let Some(replacement) = match (construct, name) {
+            (Construct::Split, "weighted") => Some("use an exclusive split with branch weights"),
+            (Construct::Split, "repeat") => Some("use each over an integer interval"),
+            (Construct::Vertex, "vertex") => Some("vertex is abstract, use a concrete kind such as node"),
+            (Construct::Vertex, "network") => Some("use subgraph and list its members inside the parentheses"),
+            (Construct::Vertex, "relation") => Some("use hyperedge"),
+            (Construct::Edge, "next") => Some("use control"),
+            (Construct::Edge, "feeds") => Some("use data"),
+            (Construct::Split, "fork") => Some("use split"),
+            (Construct::Split, "conditional") => Some("use inclusive"),
+            (Construct::Join, "junction") => Some("use join"),
+            (Construct::Join, "accumulate") => Some("use synchronize"),
+            (Construct::Join, "merge") => Some("use multimerge"),
+            (Construct::Join, "first") => Some("use discriminator"),
+            _ => None,
+        } {
+            format!("unknown {} kind `{name}`, {replacement}", construct.name())
         } else if self.defined.contains(name) {
             // the definition already reported its own failure
             self.unchecked.insert(owner);
@@ -463,7 +496,7 @@ impl Modeler {
             let known = (built_in.iter())
                 .filter(|kind| kind.description().construct == construct && kind.base().is_some())
                 .map(|kind| kind.name())
-                .chain([construct.name()])
+                .chain([construct.root_name()])
                 .chain(
                     self.model
                         .kinds
@@ -482,6 +515,30 @@ impl Modeler {
         let (name, construct) = self.element_kind(owner);
         let name = name.to_owned();
         let schema = self.kind_schema(owner).cloned();
+        if property && self.model.kind_of(owner).data().is_some() {
+            fields.retain(|field| {
+                if matches!(field.key.as_str(), "value" | "into") {
+                    self.errors.extend(error(
+                        key_range(field),
+                        "declare the giving and receiving ports on vertex fields",
+                    ));
+                    return false;
+                }
+                true
+            });
+        }
+        if property && self.model.kind_of(owner).selection().is_some() {
+            fields.retain(|field| {
+                if matches!(field.key.as_str(), "nodes" | "edges") {
+                    self.errors.extend(error(
+                        key_range(field),
+                        "write subgraph members inside the parentheses after the properties",
+                    ));
+                    return false;
+                }
+                true
+            });
+        }
         // the root node kind takes any property, every other built-in has a fixed set
         if property && schema.is_none() && name != "node" && builtin_construct(&name) == Some(construct) {
             let known = kinds::named(construct, &name)
@@ -580,8 +637,8 @@ impl Modeler {
         match owner {
             ElementId::Node(id) => self.model.nodes[id.0].range,
             ElementId::Edge(id) => self.model.edges[id.0].range,
-            ElementId::Fork(id) => self.model.forks[id.0].range,
-            ElementId::Junction(id) => self.model.junctions[id.0].range,
+            ElementId::Split(id) => self.model.splits[id.0].range,
+            ElementId::Join(id) => self.model.joins[id.0].range,
         }
     }
 
@@ -592,9 +649,10 @@ impl Modeler {
                 let id = NodeId(self.model.nodes.len());
                 let element = ElementId::Node(id);
                 self.model.nodes.push(Node {
+                    members: Members::default(),
                     name: node.header.name.clone(),
 
-                    def: self.model.definition(Construct::Node, &node.header.kind),
+                    def: self.model.definition(Construct::Vertex, &node.header.kind),
                     kind: node.header.kind.clone(),
                     props: Vec::new(),
                     fields: Vec::new(),
@@ -606,6 +664,9 @@ impl Modeler {
                     node.header.name_range.unwrap_or(node.header.range),
                 );
                 self.kind(element, node.header.kind_range);
+                if !node.members.is_empty() {
+                    self.memberships.push((id, node.members.clone()));
+                }
                 self.fields(element, true, node.header.props.as_deref().unwrap_or(&[]));
                 self.fields(element, false, node.body.as_deref().unwrap_or(&[]));
                 Anchor::Node(id)
@@ -613,14 +674,27 @@ impl Modeler {
         }
     }
 
-    fn edge(&mut self, step: &ast::GraphEdgeStep, source: Anchor, fork: Option<ForkId>) -> Vec<EdgeId> {
-        let target = self.node(&step.target, fork.map(ElementId::Fork));
-        step.edges
+    fn edge(&mut self, step: &ast::GraphEdgeStep, source: Anchor, split: Option<SplitId>) -> Vec<EdgeId> {
+        let target = self.node(&step.target, split.map(ElementId::Split));
+        self.connect(&step.edges, source, target, step.cycle, step.direction, split)
+    }
+
+    fn connect(
+        &mut self,
+        headers: &[ast::GraphHeader],
+        source: Anchor,
+        target: Anchor,
+        cycle: bool,
+        direction: Direction,
+        split: Option<SplitId>,
+    ) -> Vec<EdgeId> {
+        headers
             .iter()
             .map(|header| {
                 let id = EdgeId(self.model.edges.len());
                 let element = ElementId::Edge(id);
                 self.model.edges.push(Edge {
+                    wire: None,
                     name: header.name.clone(),
 
                     def: self.model.definition(Construct::Edge, &header.kind),
@@ -628,9 +702,9 @@ impl Modeler {
                     source: NodeId(usize::MAX).into(),
                     target: NodeId(usize::MAX).into(),
                     props: Vec::new(),
-                    cycle: step.cycle,
-                    direction: step.direction,
-                    fork,
+                    cycle,
+                    direction,
+                    split,
                     range: header.range,
                 });
                 self.raw_edges.push(RawEdge {
@@ -646,43 +720,56 @@ impl Modeler {
             .collect()
     }
 
-    fn junction(&mut self, junction: &ast::GraphJunction, fork: Option<ForkId>) -> JunctionId {
-        let id = JunctionId(self.model.junctions.len());
-        let target = self.node(&junction.target, fork.map(ElementId::Fork));
-        self.model.junctions.push(Junction {
+    fn join(&mut self, join: &ast::GraphJoin, split: Option<SplitId>) -> JoinId {
+        let id = JoinId(self.model.joins.len());
+        let target = self.node(&join.target, split.map(ElementId::Split));
+        self.model.joins.push(Join {
+            name: join.name.clone(),
             id,
-            def: self.model.definition(Construct::Junction, &junction.kind),
-            kind: junction.kind.clone(),
+            def: self.model.definition(Construct::Join, &join.kind),
+            kind: join.kind.clone(),
             inputs: Vec::new(),
             props: Vec::new(),
             target: NodeId(usize::MAX).into(),
-            fork,
-            range: junction.range,
+            split,
+            range: join.range,
         });
-        self.kind(ElementId::Junction(id), junction.kind_range);
-        self.fields(ElementId::Junction(id), true, junction.props.as_deref().unwrap_or(&[]));
-        self.raw_junctions.push(RawJunction {
-            inputs: junction.inputs.clone(),
-            target,
-        });
-        self.junction_state.push(0);
+        self.name(&join.name, ElementId::Join(id), join.name_range.unwrap_or(join.range));
+        self.kind(ElementId::Join(id), join.kind_range);
+        self.fields(ElementId::Join(id), true, join.props.as_deref().unwrap_or(&[]));
+        let mut inputs = Vec::new();
+        for input in &join.inputs {
+            match input {
+                ast::GraphJoinInput::Reference(expr) => inputs.push(RawInput::Reference(expr.clone())),
+                ast::GraphJoinInput::Arc { source, edges } => {
+                    let source = self.node(source, split.map(ElementId::Split));
+                    inputs.extend(
+                        self.connect(edges, source, Anchor::Join(id), false, Direction::Directed, None)
+                            .into_iter()
+                            .map(RawInput::Arc),
+                    );
+                }
+            }
+        }
+        self.raw_joins.push(RawJoin { inputs, target });
+        self.join_state.push(0);
         id
     }
 
-    fn path(&mut self, path: &ast::GraphPath, parent: Option<ForkId>) -> RawPath {
+    fn path(&mut self, path: &ast::GraphPath, parent: Option<SplitId>) -> RawPath {
         let (origin, current) = match &path.start {
             ast::GraphOrigin::Node(node) => {
-                let anchor = self.node(node, parent.map(ElementId::Fork));
+                let anchor = self.node(node, parent.map(ElementId::Split));
                 (RawOrigin::Node(anchor.clone()), anchor)
             }
             ast::GraphOrigin::Selector(expr) => {
-                let fork = parent.expect("parser attaches selectors to forks");
-                let anchor = Anchor::Reference(expr.clone(), Some(ElementId::Fork(fork)));
-                (RawOrigin::Selector(fork, anchor.clone()), anchor)
+                let split = parent.expect("parser attaches selectors to splits");
+                let anchor = Anchor::Reference(expr.clone(), Some(ElementId::Split(split)));
+                (RawOrigin::Selector(split, anchor.clone()), anchor)
             }
-            ast::GraphOrigin::Junction(junction) => {
-                let id = self.junction(junction, parent);
-                (RawOrigin::Junction(id), self.raw_junctions[id.0].target.clone())
+            ast::GraphOrigin::Join(join) => {
+                let id = self.join(join, parent);
+                (RawOrigin::Join(id), self.raw_joins[id.0].target.clone())
             }
         };
         RawPath {
@@ -701,40 +788,40 @@ impl Modeler {
                     current = self.raw_edges[edges[0].0].target.clone();
                     steps.push(PathStep::Edges(edges));
                 }
-                ast::GraphStep::Fork(fork) => {
-                    let id = ForkId(self.model.forks.len());
-                    let element = ElementId::Fork(id);
-                    self.model.forks.push(Fork {
-                        name: fork.header.name.clone(),
+                ast::GraphStep::Split(split) => {
+                    let id = SplitId(self.model.splits.len());
+                    let element = ElementId::Split(id);
+                    self.model.splits.push(Split {
+                        name: split.header.name.clone(),
 
                         id,
-                        def: self.model.definition(Construct::Fork, &fork.header.kind),
-                        kind: fork.header.kind.clone(),
+                        def: self.model.definition(Construct::Split, &split.header.kind),
+                        kind: split.header.kind.clone(),
                         source: NodeId(usize::MAX).into(),
                         props: Vec::new(),
                         branches: Vec::new(),
                         continuations: Vec::new(),
-                        range: fork.range,
+                        range: split.range,
                     });
-                    self.raw_forks.push(RawFork { source: current.clone() });
-                    self.fork_state.push(0);
+                    self.raw_splits.push(RawSplit { source: current.clone() });
+                    self.split_state.push(0);
                     self.continuations.push(Vec::new());
                     self.name(
-                        &fork.header.name,
+                        &split.header.name,
                         element,
-                        fork.header.name_range.unwrap_or(fork.header.range),
+                        split.header.name_range.unwrap_or(split.header.range),
                     );
-                    self.kind(element, fork.header.kind_range);
-                    self.fields(element, true, fork.header.props.as_deref().unwrap_or(&[]));
-                    let branches = fork
+                    self.kind(element, split.header.kind_range);
+                    self.fields(element, true, split.header.props.as_deref().unwrap_or(&[]));
+                    let branches = split
                         .entries
                         .iter()
                         .map(|entry| self.edge(entry, current.clone(), Some(id)))
                         .collect();
-                    self.model.forks[id.0].branches = branches;
-                    let paths = fork.continuations.iter().map(|path| self.path(path, Some(id))).collect();
+                    self.model.splits[id.0].branches = branches;
+                    let paths = split.continuations.iter().map(|path| self.path(path, Some(id))).collect();
                     self.continuations[id.0] = paths;
-                    steps.push(PathStep::Fork(id));
+                    steps.push(PathStep::Split(id));
                 }
                 // every arm starts from the node reached before the fan-out
                 ast::GraphStep::Arms(arms) => {
@@ -749,6 +836,7 @@ impl Modeler {
     fn endpoint(&mut self, anchor: &Anchor) -> Result<NodeId> {
         match anchor {
             Anchor::Node(node) => Ok(*node),
+            Anchor::Join(id) => Err(error(self.model.joins[id.0].range, "this endpoint requires a node")),
             Anchor::Reference(expr, owner) => {
                 let cursor = self.cursor(expr, *owner)?;
                 match self.element(cursor, expr.range)? {
@@ -763,8 +851,8 @@ impl Modeler {
     fn unresolved<T>(&mut self, element: ElementId, diags: Diags) -> Result<T> {
         match element {
             ElementId::Edge(id) => self.edge_state[id.0] = FAILED,
-            ElementId::Fork(id) => self.fork_state[id.0] = FAILED,
-            ElementId::Junction(id) => self.junction_state[id.0] = FAILED,
+            ElementId::Split(id) => self.split_state[id.0] = FAILED,
+            ElementId::Join(id) => self.join_state[id.0] = FAILED,
             ElementId::Node(_) => {}
         }
         self.errors.extend(diags);
@@ -781,11 +869,14 @@ impl Modeler {
         self.edge_state[id.0] = RESOLVING;
         let raw = self.raw_edges[id.0].clone();
         let source = self.endpoint(&raw.source);
-        let target = self.endpoint(&raw.target);
+        let target = match &raw.target {
+            Anchor::Join(join) => Ok(ElementId::Join(*join)),
+            anchor => self.endpoint(anchor).map(ElementId::Node),
+        };
         match both(source, target) {
             Ok((source, target)) => {
                 self.model.edges[id.0].source = source.into();
-                self.model.edges[id.0].target = target.into();
+                self.model.edges[id.0].target = target;
                 self.edge_state[id.0] = RESOLVED;
                 Ok(())
             }
@@ -793,66 +884,73 @@ impl Modeler {
         }
     }
 
-    fn resolve_fork(&mut self, id: ForkId) -> Result<()> {
-        match self.fork_state[id.0] {
+    fn resolve_split(&mut self, id: SplitId) -> Result<()> {
+        match self.split_state[id.0] {
             RESOLVED => return Ok(()),
             FAILED => return Err(Vec::new()),
-            RESOLVING => return Err(error(self.model.forks[id.0].range, "circular static fork dependency")),
+            RESOLVING => return Err(error(self.model.splits[id.0].range, "circular static split dependency")),
             _ => {}
         }
-        self.fork_state[id.0] = RESOLVING;
-        let raw = self.raw_forks[id.0].clone();
+        self.split_state[id.0] = RESOLVING;
+        let raw = self.raw_splits[id.0].clone();
         let mut diags = Vec::new();
         let mut failed = false;
         match self.endpoint(&raw.source) {
-            Ok(source) => self.model.forks[id.0].source = source.into(),
+            Ok(source) => self.model.splits[id.0].source = source.into(),
             Err(more) => {
                 failed = true;
                 diags.extend(more);
             }
         }
-        for edge in self.model.forks[id.0].branches.clone().into_iter().flatten() {
+        for edge in self.model.splits[id.0].branches.clone().into_iter().flatten() {
             if let Err(more) = self.resolve_edge(edge) {
                 failed = true;
                 diags.extend(more);
             }
         }
         if failed {
-            return self.unresolved(ElementId::Fork(id), diags);
+            return self.unresolved(ElementId::Split(id), diags);
         }
-        self.fork_state[id.0] = RESOLVED;
+        self.split_state[id.0] = RESOLVED;
         Ok(())
     }
 
-    fn junction_input(&mut self, id: JunctionId, expr: &ast::Expr) -> Result<EdgeId> {
-        let cursor = self.cursor(expr, Some(ElementId::Junction(id)))?;
-        let ElementId::Edge(edge) = self.element(cursor, expr.range)? else {
-            return Err(error(expr.range, "junction inputs must reference edges"));
-        };
-        self.resolve_edge(edge)?;
-        if let Some(fork) = self.model.junctions[id.0].fork
-            && self.model.edges[edge.0].fork != Some(fork)
-        {
-            return Err(error(expr.range, "junction input does not belong to the attached fork"));
+    fn join_inputs(&mut self, id: JoinId, expr: &ast::Expr) -> Result<Vec<EdgeId>> {
+        let mut inputs = Vec::new();
+        for element in self.matched_elements(expr, Some(ElementId::Join(id)))? {
+            let ElementId::Edge(edge) = element else {
+                return Err(error(expr.range, "join inputs must reference edges"));
+            };
+            self.resolve_edge(edge)?;
+            if let Some(split) = self.model.joins[id.0].split
+                && self.model.edges[edge.0].split != Some(split)
+            {
+                return Err(error(expr.range, "join input does not belong to the attached split"));
+            }
+            inputs.push(edge);
         }
-        Ok(edge)
+        Ok(inputs)
     }
 
-    fn resolve_junction(&mut self, id: JunctionId) -> Result<()> {
-        match self.junction_state[id.0] {
+    fn resolve_join(&mut self, id: JoinId) -> Result<()> {
+        match self.join_state[id.0] {
             RESOLVED => return Ok(()),
             FAILED => return Err(Vec::new()),
-            RESOLVING => return Err(error(self.model.junctions[id.0].range, "circular static junction dependency")),
+            RESOLVING => return Err(error(self.model.joins[id.0].range, "circular static join dependency")),
             _ => {}
         }
-        self.junction_state[id.0] = RESOLVING;
-        let raw = self.raw_junctions[id.0].clone();
+        self.join_state[id.0] = RESOLVING;
+        let raw = self.raw_joins[id.0].clone();
         let mut diags = Vec::new();
         let mut failed = false;
         let mut inputs = Vec::new();
         for expr in &raw.inputs {
-            match self.junction_input(id, expr) {
-                Ok(edge) => inputs.push(edge),
+            let resolved = match expr {
+                RawInput::Reference(expr) => self.join_inputs(id, expr),
+                RawInput::Arc(edge) => self.resolve_edge(*edge).map(|()| vec![*edge]),
+            };
+            match resolved {
+                Ok(edges) => inputs.extend(edges),
                 Err(more) => {
                     failed = true;
                     diags.extend(more);
@@ -860,41 +958,51 @@ impl Modeler {
             }
         }
         match self.endpoint(&raw.target) {
-            Ok(target) => self.model.junctions[id.0].target = target.into(),
+            Ok(target) => self.model.joins[id.0].target = target.into(),
             Err(more) => {
                 failed = true;
                 diags.extend(more);
             }
         }
-        if failed {
-            return self.unresolved(ElementId::Junction(id), diags);
+        for edge in &inputs {
+            let edge = &self.model.edges[edge.0];
+            if edge.target == ElementId::Join(id)
+                && edge.def.data().is_some()
+                && !self.model.joins[id.0].def.accepts(Flow::Data)
+            {
+                failed = true;
+                diags.extend(error(edge.range, "this join cannot receive a data edge directly"));
+            }
         }
-        self.model.junctions[id.0].inputs = inputs;
-        self.junction_state[id.0] = RESOLVED;
+        if failed {
+            return self.unresolved(ElementId::Join(id), diags);
+        }
+        self.model.joins[id.0].inputs = inputs;
+        self.join_state[id.0] = RESOLVED;
         Ok(())
     }
 
     fn lower_origin(&mut self, origin: RawOrigin, range: SrcRange) -> Result<PathOrigin> {
         match origin {
             RawOrigin::Node(anchor) => Ok(PathOrigin::Node(self.endpoint(&anchor)?)),
-            RawOrigin::Selector(fork, anchor) => {
-                // the selector is resolved even under a failed fork so its own mistake is reported
+            RawOrigin::Selector(split, anchor) => {
+                // the selector is resolved even under a failed split so its own mistake is reported
                 let target = self.endpoint(&anchor);
-                let resolved = self.resolve_fork(fork);
+                let resolved = self.resolve_split(split);
                 let (target, ()) = both(target, resolved)?;
-                if !self.model.forks[fork.0]
+                if !self.model.splits[split.0]
                     .branches
                     .iter()
                     .flatten()
                     .any(|edge| self.model.edges[edge.0].target == ElementId::Node(target))
                 {
-                    return Err(error(range, "selector target does not belong to the attached fork"));
+                    return Err(error(range, "selector target does not belong to the attached split"));
                 }
-                Ok(PathOrigin::Selector { fork, target })
+                Ok(PathOrigin::Selector { split, target })
             }
-            RawOrigin::Junction(id) => {
-                self.resolve_junction(id)?;
-                Ok(PathOrigin::Junction(id))
+            RawOrigin::Join(id) => {
+                self.resolve_join(id)?;
+                Ok(PathOrigin::Join(id))
             }
         }
     }
@@ -912,18 +1020,18 @@ impl Modeler {
                         }
                     }
                 }
-                PathStep::Fork(fork) => {
-                    if let Err(diags) = self.resolve_fork(*fork) {
+                PathStep::Split(split) => {
+                    if let Err(diags) = self.resolve_split(*split) {
                         self.errors.extend(diags);
                         resolved = false;
                     }
-                    let continuations: Vec<_> = self.continuations[fork.0]
+                    let continuations: Vec<_> = self.continuations[split.0]
                         .clone()
                         .into_iter()
                         .map(|path| self.lower_path(path))
                         .collect();
                     if continuations.iter().all(Option::is_some) {
-                        self.model.forks[fork.0].continuations = continuations.into_iter().flatten().collect();
+                        self.model.splits[split.0].continuations = continuations.into_iter().flatten().collect();
                     } else {
                         resolved = false;
                     }
@@ -984,6 +1092,12 @@ impl Modeler {
                 })?;
             (field.value.clone(), 1)
         };
+        if rest < slot.path.len()
+            && let ast::ExprKind::Port(port) = &expr.kind
+            && let ast::PortDirection::Give(value) = &port.direction
+        {
+            expr = value.clone();
+        }
         for key in slot.path.iter().skip(rest) {
             let ast::ExprKind::Object(items) = &expr.kind else {
                 return Err(error(range, format!("field path cannot select `{key}`")));
@@ -1066,34 +1180,19 @@ impl Modeler {
         if let Some(value) = self.defaults.get(slot) {
             return Ok(value.clone());
         }
-        if matches!(expr.kind, ast::ExprKind::Upstream) {
+        if let ast::ExprKind::Port(port) = expr.kind {
             if slot.property || !matches!(slot.owner, ElementId::Node(_)) || slot.path.len() != 1 {
-                return Err(error(expr.range, "upstream markers belong on direct node content fields"));
+                return Err(error(expr.range, "ports belong on direct vertex body fields"));
             }
-            return Ok(Value::Input {
-                binding: self.slots[slot],
-                ty: self.field_type(slot),
-            });
-        }
-        if slot.property && slot.path == ["into"] && self.model.kind_of(slot.owner).data().is_some() {
-            let ElementId::Edge(edge) = slot.owner else {
-                return Err(error(expr.range, "destination requires an edge"));
-            };
-            self.resolve_edge(edge)?;
-            let Cursor::Slot(destination) = self.cursor(&expr, Some(slot.owner))? else {
-                return Err(error(expr.range, "into must reference a target input field"));
-            };
-            if destination.owner != self.model.edges[edge.0].target || destination.property || destination.path.len() != 1 {
-                return Err(error(
-                    expr.range,
-                    "into must reference a direct content field on the edge target",
-                ));
+            match port.direction {
+                ast::PortDirection::Give(value) => expr = value,
+                ast::PortDirection::Take(_) | ast::PortDirection::Relay(_) => {
+                    return Ok(Value::Input {
+                        binding: self.slots[slot],
+                        ty: self.field_type(slot),
+                    });
+                }
             }
-            let id = self.binding(destination, expr.range)?;
-            if !matches!(self.model.bindings[id.0].value, Value::Input { .. }) {
-                return Err(error(expr.range, "destination field must declare an upstream input with <-"));
-            }
-            return Ok(Value::FieldRef(id));
         }
         if let ast::ExprKind::Object(items) = &mut expr.kind
             && items.iter().all(|item| matches!(item, ast::ObjectItem::Attr(_)))
@@ -1219,15 +1318,15 @@ impl Modeler {
                 "scope" => Ok(Cursor::Context(ElementId::Edge(edge), Vec::new())),
                 _ => Err(error(range, format!("unknown edge accessor `{name}`"))),
             },
-            Cursor::Element(ElementId::Fork(fork)) => match name {
+            Cursor::Element(ElementId::Split(split)) => match name {
                 "source" => {
-                    let source = self.raw_forks[fork.0].source.clone();
+                    let source = self.raw_splits[split.0].source.clone();
                     Ok(Cursor::Element(ElementId::Node(self.endpoint(&source)?)))
                 }
                 "paths" => {
-                    self.resolve_fork(fork)?;
+                    self.resolve_split(split)?;
                     let mut paths = Vec::new();
-                    for edges in self.model.forks[fork.0].branches.clone() {
+                    for edges in self.model.splits[split.0].branches.clone() {
                         let elem = edges
                             .into_iter()
                             .map(|edge| ArrayElem::Item(self.graph_value(ElementId::Edge(edge), range).value))
@@ -1239,7 +1338,7 @@ impl Modeler {
                         bindings: Vec::new(),
                     }))
                 }
-                _ => Err(error(range, format!("unknown fork accessor `{name}`"))),
+                _ => Err(error(range, format!("unknown split accessor `{name}`"))),
             },
             Cursor::Slot(slot) => {
                 let mut child = slot.clone();
@@ -1261,7 +1360,7 @@ impl Modeler {
                     Ok(Cursor::Value(expr::index(value, Value::Str(name.to_owned()), range)?))
                 }
             }
-            Cursor::Element(ElementId::Junction(_)) => Err(error(range, "junctions have no value accessors")),
+            Cursor::Element(ElementId::Join(_)) => Err(error(range, "joins have no value accessors")),
         }
     }
 
@@ -1280,9 +1379,9 @@ impl Modeler {
                         Cursor::Context(owner, Vec::new())
                     }
                     "source" | "target" | "left" | "right" => {
-                        let element = owner.ok_or_else(|| error(expr.range, "endpoint access requires an edge or fork"))?;
-                        if !matches!(element, ElementId::Edge(_) | ElementId::Fork(_)) {
-                            return Err(error(expr.range, "endpoint access requires an edge or fork"));
+                        let element = owner.ok_or_else(|| error(expr.range, "endpoint access requires an edge or split"))?;
+                        if !matches!(element, ElementId::Edge(_) | ElementId::Split(_)) {
+                            return Err(error(expr.range, "endpoint access requires an edge or split"));
                         }
                         self.member(Cursor::Element(element), name, expr.range)?
                     }
@@ -1310,7 +1409,9 @@ impl Modeler {
                 let element = self.element(cursor, expr.range)?;
                 let valid = match kind {
                     ast::GraphReferenceKind::Node => matches!(element, ElementId::Node(_)),
-                    ast::GraphReferenceKind::Edge => matches!(element, ElementId::Edge(_) | ElementId::Fork(_)),
+                    ast::GraphReferenceKind::Edge => {
+                        matches!(element, ElementId::Edge(_) | ElementId::Split(_) | ElementId::Join(_))
+                    }
                 };
                 if !valid {
                     return Err(error(expr.range, "reference boundary does not match the graph element kind"));
@@ -1319,14 +1420,22 @@ impl Modeler {
             }
             ast::ExprKind::GraphMember { target, name } => {
                 let cursor = self.cursor(target, owner)?;
-                let ElementId::Fork(fork) = self.element(cursor, expr.range)? else {
-                    return Err(error(expr.range, "qualified edge lookup requires a fork"));
-                };
+                let owner = self.element(cursor, expr.range)?;
                 let Some(ElementId::Edge(edge)) = self.model.names.get(name).copied() else {
                     return Err(error(expr.range, format!("unresolved edge `{name}`")));
                 };
-                if self.model.edges[edge.0].fork != Some(fork) {
-                    return Err(error(expr.range, "qualified edge is not a member of that fork"));
+                match owner {
+                    ElementId::Split(split) if self.model.edges[edge.0].split != Some(split) => {
+                        return Err(error(expr.range, "qualified edge is not a member of that split"));
+                    }
+                    ElementId::Join(join) => {
+                        self.resolve_join(join)?;
+                        if !self.model.joins[join.0].inputs.contains(&edge) {
+                            return Err(error(expr.range, "qualified edge is not an input of that join"));
+                        }
+                    }
+                    ElementId::Split(_) => {}
+                    _ => return Err(error(expr.range, "qualified edge lookup requires a split or join")),
                 }
                 Ok(Cursor::Element(ElementId::Edge(edge)))
             }
@@ -1334,7 +1443,19 @@ impl Modeler {
                 expr.range,
                 "a computed field reads self and context, a graph pattern is not available to a kind",
             )),
-            ast::ExprKind::PatternRef(pattern) => Ok(Cursor::Element(self.pattern(pattern, owner)?)),
+            ast::ExprKind::PatternRef(pattern) => {
+                let found = self.pattern_elements(pattern, owner)?;
+                match found.as_slice() {
+                    [one] => Ok(Cursor::Element(*one)),
+                    _ => Err(error(
+                        pattern.range,
+                        format!(
+                            "pattern reference selects {} distinct graph elements, expected one",
+                            found.len()
+                        ),
+                    )),
+                }
+            }
             ast::ExprKind::Index { target, index } => {
                 let cursor = self.cursor(target, owner)?;
                 let index = expr::lower((**index).clone(), &self.functions.clone(), &mut |expr| {
@@ -1382,6 +1503,16 @@ impl Modeler {
     }
 
     fn resolve_value(&mut self, expr: ast::Expr, owner: Option<ElementId>) -> Result<ReferenceValue> {
+        if let ast::ExprKind::Spread(operand) = &expr.kind
+            && let ast::ExprKind::PatternRef(pattern) = &operand.kind
+        {
+            let elements = self.pattern_elements(pattern, owner)?;
+            let elem = elements
+                .into_iter()
+                .map(|element| ArrayElem::Item(self.graph_value(element, expr.range).value))
+                .collect();
+            return Ok(self.reference_value(Value::Array(Array { elem })));
+        }
         let cursor = self.cursor(&expr, owner)?;
         self.finish(cursor, expr.range)
     }
@@ -1427,29 +1558,90 @@ impl Modeler {
         Ok(true)
     }
 
-    fn matches_node(&mut self, node: NodeId, pattern: &ast::GraphPatternNode, owner: Option<ElementId>) -> Result<bool> {
+    fn match_node<'p>(
+        &mut self,
+        node: NodeId,
+        pattern: &'p ast::GraphPatternNode,
+        owner: Option<ElementId>,
+        names: &mut BTreeMap<&'p str, ElementId>,
+    ) -> Result<bool> {
+        let element = ElementId::Node(node);
         match pattern {
             ast::GraphPatternNode::Reference(expr) => {
+                if let ast::ExprKind::GraphRef { target, .. } = &expr.kind
+                    && let ast::ExprKind::Ref { path } = &target.kind
+                    && let [name] = path.as_slice()
+                    && let Some(bound) = names.get(name.as_str())
+                {
+                    return Ok(*bound == element);
+                }
                 let cursor = self.cursor(expr, owner)?;
-                Ok(self.element(cursor, expr.range)? == ElementId::Node(node))
+                Ok(self.element(cursor, expr.range)? == element)
             }
-            ast::GraphPatternNode::Constraint(constraint) => self.matches_constraint(ElementId::Node(node), constraint, owner),
+            ast::GraphPatternNode::Constraint(constraint) => {
+                Ok(self.matches_constraint(element, constraint, owner)?
+                    && bind_match(names, constraint.name.as_deref(), element))
+            }
         }
     }
 
-    fn pattern(&mut self, pattern: &ast::GraphPattern, owner: Option<ElementId>) -> Result<ElementId> {
+    fn matched_elements(&mut self, expr: &ast::Expr, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
+        if let ast::ExprKind::PatternRef(pattern) = &expr.kind {
+            return self.pattern_elements(pattern, owner);
+        }
+        let cursor = self.cursor(expr, owner)?;
+        self.element(cursor, expr.range).map(|element| vec![element])
+    }
+
+    fn pattern_elements(&mut self, pattern: &ast::GraphPattern, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
+        use ast::PatternPosition::{Edge, Vertex};
+        if self.computing.is_some() {
+            return Err(error(
+                pattern.range,
+                "a computed field reads self and context, a graph pattern is not available to a kind",
+            ));
+        }
+        let mut positions = Vec::new();
+        if let Some(position) = pattern.access {
+            positions.push(position);
+        } else {
+            positions.push(Vertex(0));
+            for (step, connection) in pattern.steps.iter().enumerate() {
+                positions.extend((0..connection.edges.len()).map(|header| Edge(step, header)));
+                positions.push(Vertex(step + 1));
+            }
+        }
+        let mut found = BTreeSet::new();
+        for position in positions {
+            found.extend(self.pattern_position(pattern, owner, position)?);
+        }
+        let mut found: Vec<_> = found.into_iter().collect();
+        found.sort_by_key(|element| {
+            let range = self.element_range(*element);
+            (range.source, range.start)
+        });
+        Ok(found)
+    }
+
+    fn pattern_position(
+        &mut self,
+        pattern: &ast::GraphPattern,
+        owner: Option<ElementId>,
+        position: ast::PatternPosition,
+    ) -> Result<BTreeSet<ElementId>> {
+        use ast::PatternPosition::{Edge, Vertex};
         let mut paths = Vec::new();
         for i in 0..self.model.nodes.len() {
             let node = NodeId(i);
-            if self.matches_node(node, &pattern.start, owner)? {
-                let selected = matches!(&pattern.start,ast::GraphPatternNode::Constraint(c) if c.selected)
-                    .then_some(ElementId::Node(node));
-                paths.push((node, selected));
+            let mut names = BTreeMap::new();
+            if self.match_node(node, &pattern.start, owner, &mut names)? {
+                let selected = (position == Vertex(0)).then_some(ElementId::Node(node));
+                paths.push((node, selected, names));
             }
         }
-        for step in &pattern.steps {
+        for (step_index, step) in pattern.steps.iter().enumerate() {
             let mut next = BTreeSet::new();
-            for (source, selected) in paths {
+            for (source, selected, names) in paths {
                 let mut targets: BTreeSet<NodeId> = BTreeSet::new();
                 for i in 0..self.model.edges.len() {
                     let edge = &self.model.edges[i];
@@ -1463,7 +1655,7 @@ impl Modeler {
                     let left = self.endpoint(&anchor)?;
                     if left == source {
                         self.resolve_edge(EdgeId(i))?;
-                        targets.insert(self.model.edges[i].target.node_end());
+                        targets.extend(self.model.edges[i].target.node());
                     } else if step.direction == Direction::Undirected {
                         self.resolve_edge(EdgeId(i))?;
                         if self.model.edges[i].target == ElementId::Node(source) {
@@ -1472,15 +1664,25 @@ impl Modeler {
                     }
                 }
                 for target in targets {
-                    if !self.matches_node(target, &step.target, owner)? {
+                    let mut names = names.clone();
+                    if !self.match_node(target, &step.target, owner, &mut names)? {
                         continue;
                     }
-                    let selected = if matches!(&step.target,ast::GraphPatternNode::Constraint(c) if c.selected) {
+                    let selected = if position == Vertex(step_index + 1) {
                         Some(ElementId::Node(target))
                     } else {
                         selected
                     };
                     let mut candidates = Vec::new();
+                    let mut edge_names = HashSet::new();
+                    if step
+                        .edges
+                        .iter()
+                        .filter_map(|edge| edge.name.as_deref())
+                        .any(|name| !edge_names.insert(name))
+                    {
+                        continue;
+                    }
                     for constraint in &step.edges {
                         let mut matched = Vec::new();
                         for i in 0..self.model.edges.len() {
@@ -1490,6 +1692,10 @@ impl Modeler {
                                 || (edge.direction == Direction::Undirected && edge.source == right && edge.target == left))
                                 && edge.direction == step.direction
                                 && edge.cycle == step.cycle
+                                && constraint.name.as_deref().is_none_or(|name| match names.get(name) {
+                                    Some(element) => *element == ElementId::Edge(EdgeId(i)),
+                                    None => !names.values().any(|element| *element == ElementId::Edge(EdgeId(i))),
+                                })
                                 && self.matches_constraint(ElementId::Edge(EdgeId(i)), constraint, owner)?
                             {
                                 matched.push(EdgeId(i));
@@ -1497,38 +1703,377 @@ impl Modeler {
                         }
                         candidates.push(matched);
                     }
-                    if let Some(index) = step.edges.iter().position(|constraint| constraint.selected) {
-                        for edge in &candidates[index] {
-                            if distinct_edge_assignment(&candidates, Some((index, *edge))) {
-                                next.insert((target, Some(ElementId::Edge(*edge))));
+                    let mut assignments = vec![(names, candidates)];
+                    for (index, constraint) in step.edges.iter().enumerate() {
+                        // Only later steps need the identities of these names.
+                        if step_index + 1 == pattern.steps.len() {
+                            break;
+                        }
+                        let Some(name) = constraint.name.as_deref() else { continue };
+                        let mut extended = Vec::new();
+                        for (names, choices) in assignments {
+                            for &edge in &choices[index] {
+                                let mut names = names.clone();
+                                if bind_match(&mut names, Some(name), ElementId::Edge(edge)) {
+                                    let mut choices = choices.clone();
+                                    choices[index] = vec![edge];
+                                    if distinct_edge_assignment(&choices, None) {
+                                        extended.push((names, choices));
+                                    }
+                                }
                             }
                         }
-                    } else if distinct_edge_assignment(&candidates, None) {
-                        next.insert((target, selected));
+                        assignments = extended;
+                    }
+                    for (names, candidates) in assignments {
+                        if let Edge(connection, index) = position
+                            && connection == step_index
+                        {
+                            for edge in &candidates[index] {
+                                if distinct_edge_assignment(&candidates, Some((index, *edge))) {
+                                    next.insert((target, Some(ElementId::Edge(*edge)), names.clone()));
+                                }
+                            }
+                        } else if distinct_edge_assignment(&candidates, None) {
+                            next.insert((target, selected, names));
+                        }
                     }
                 }
             }
             paths = next.into_iter().collect();
         }
-        let selected: BTreeSet<_> = paths.into_iter().filter_map(|(_, selected)| selected).collect();
-        if selected.len() != 1 {
-            return Err(error(
-                pattern.range,
-                format!(
-                    "pattern reference selects {} distinct graph elements, expected one",
-                    selected.len()
-                ),
-            ));
+        Ok(paths.into_iter().filter_map(|(_, selected, _)| selected).collect())
+    }
+
+    fn lower_memberships(&mut self) {
+        for (id, references) in std::mem::take(&mut self.memberships) {
+            let owner = ElementId::Node(id);
+            if self.model.nodes[id.0].def.selection().is_none() {
+                if !self.unchecked.contains(&owner) {
+                    self.errors
+                        .extend(error(references[0].range, "only a subgraph can select members"));
+                }
+                continue;
+            }
+            let mut members = Members::default();
+            let mut seen = HashSet::new();
+            for reference in references {
+                let range = reference.range;
+                match self.matched_elements(&reference, Some(owner)) {
+                    Ok(found) => {
+                        for member in found {
+                            if !seen.insert(member) {
+                                self.errors.extend(error(range, "duplicate subgraph member"));
+                                continue;
+                            }
+                            match member {
+                                ElementId::Node(member) => members.nodes.push(member),
+                                ElementId::Edge(member) => members.edges.push(member),
+                                _ => self.errors.extend(error(range, "a subgraph selects vertices and edges")),
+                            }
+                        }
+                    }
+                    Err(errors) => self.errors.extend(errors),
+                }
+            }
+            self.model.nodes[id.0].members = members;
         }
-        Ok(*selected.iter().next().expect("one distinct element"))
+    }
+
+    fn lower_ports(&mut self) {
+        use ast::PortDirection::{Give, Relay, Take};
+        struct PortPair {
+            source: NodeId,
+            target: NodeId,
+            cycle: bool,
+            arrivals: Vec<EdgeId>,
+            give: String,
+            take: String,
+            header: Option<ast::GraphHeader>,
+            range: SrcRange,
+        }
+        let mut ports = BTreeMap::new();
+        for index in 0..self.model.nodes.len() {
+            let node = NodeId(index);
+            for attr in self.fields.get(&(ElementId::Node(node), false)).into_iter().flatten() {
+                if let ast::ExprKind::Port(port) = &attr.value.kind {
+                    ports.insert((node, attr.key.clone()), ((**port).clone(), attr.value.range));
+                }
+            }
+        }
+        let mut wires = Vec::new();
+        for ((target, take), (port, range)) in &ports {
+            let (Take(inputs) | Relay(inputs)) = &port.direction else {
+                continue;
+            };
+            let mut routes = HashSet::new();
+            if !self.model.nodes[target.0].def.accepts(Flow::Data) {
+                self.errors.extend(error(*range, "this vertex kind does not accept data"));
+                continue;
+            }
+            for source in inputs {
+                let sources = match self.port_sources(*target, source, *range) {
+                    Ok(sources) => sources,
+                    Err(errors) => {
+                        self.errors.extend(errors);
+                        continue;
+                    }
+                };
+                for ((giver, cycle), mut arrivals) in sources {
+                    if inputs.len() > 1 && arrivals.is_empty() {
+                        self.errors
+                            .extend(error(*range, "each alternative input needs a control arrival from its giver"));
+                        continue;
+                    }
+                    if source.vertex.is_some() && inputs.len() == 1 && !cycle {
+                        arrivals.clear();
+                    }
+                    let Some((from, _)) = ports
+                        .get(&(giver, source.field.clone()))
+                        .filter(|(port, _)| matches!(port.direction, Give(_) | Relay(_)))
+                    else {
+                        self.errors.extend(error(
+                            *range,
+                            format!("the upstream vertex must give the field `{}`", source.field),
+                        ));
+                        continue;
+                    };
+                    if !routes.insert((giver, cycle)) {
+                        self.errors
+                            .extend(error(*range, "an arrival selects more than one input on this port"));
+                        continue;
+                    }
+                    let header = if let Some(name) = &source.wire {
+                        let Some(ElementId::Edge(edge)) = self.model.names.get(name) else {
+                            self.errors.extend(error(*range, format!("unknown wire `{name}`")));
+                            continue;
+                        };
+                        Some(ast::GraphHeader {
+                            name: Some(name.clone()),
+                            name_range: Some(*range),
+                            kind: self.model.edges[edge.0].kind.clone(),
+                            kind_range: *range,
+                            range: *range,
+                            props: None,
+                        })
+                    } else {
+                        from.header.clone()
+                    };
+                    wires.push(PortPair {
+                        source: giver,
+                        target: *target,
+                        cycle,
+                        arrivals,
+                        give: source.field.clone(),
+                        take: take.clone(),
+                        header,
+                        range: *range,
+                    });
+                }
+            }
+            if inputs.len() > 1 {
+                let predecessor = ast::PortSource {
+                    vertex: None,
+                    field: take.clone(),
+                    wire: None,
+                };
+                match self.port_sources(*target, &predecessor, *range) {
+                    Ok(sources) if sources.keys().any(|key| !routes.contains(key)) => self
+                        .errors
+                        .extend(error(*range, "each possible control arrival must supply this port")),
+                    Err(errors) => self.errors.extend(errors),
+                    _ => {}
+                }
+            }
+        }
+        let mut pairs = BTreeMap::new();
+        for pair in &wires {
+            *pairs.entry((pair.source, pair.target, pair.cycle)).or_insert(0usize) += 1;
+        }
+        // Named takes claim their edge first, so inference is independent of field order.
+        wires.sort_by_key(|wire| wire.header.as_ref().and_then(|header| header.name.as_ref()).is_none());
+        let written = self.model.edges.len();
+        let mut claimed = HashSet::new();
+        let mut bindings = Vec::new();
+        for PortPair {
+            source,
+            target,
+            cycle,
+            arrivals,
+            give,
+            take,
+            header,
+            range,
+        } in wires
+        {
+            let configured = header.is_some();
+            let header = header.unwrap_or_else(|| ast::GraphHeader {
+                name: None,
+                name_range: None,
+                kind: "data".to_owned(),
+                kind_range: range,
+                props: None,
+                range,
+            });
+            let matching = |edge: &Edge| {
+                edge.source == ElementId::Node(source)
+                    && edge.target == ElementId::Node(target)
+                    && edge.def.data().is_some()
+                    && edge.cycle == cycle
+            };
+            let candidates: Vec<_> = self.model.edges[..written]
+                .iter()
+                .enumerate()
+                .filter(|(index, edge)| matching(edge) && !claimed.contains(&EdgeId(*index)))
+                .map(|(index, _)| EdgeId(index))
+                .collect();
+            let named = header.name.as_ref().and_then(|name| self.model.names.get(name)).copied();
+            let existing = if let Some(element) = named {
+                match element {
+                    ElementId::Edge(id) if candidates.contains(&id) => Some(id),
+                    _ => {
+                        self.errors
+                            .extend(error(range, "this wire name already belongs to a different connection"));
+                        continue;
+                    }
+                }
+            } else if header.name.is_some() {
+                None
+            } else {
+                match candidates.as_slice() {
+                    [] => None,
+                    [edge] if pairs[&(source, target, cycle)] == 1 => Some(*edge),
+                    _ => {
+                        self.errors.extend(error(
+                            range,
+                            "name the written data edge on the take to identify its port pair",
+                        ));
+                        continue;
+                    }
+                }
+            };
+            let id = match existing {
+                Some(id) => {
+                    if configured && self.model.edges[id.0].kind != header.kind {
+                        self.errors
+                            .extend(error(range, "the wire header must agree with the written edge kind"));
+                        continue;
+                    }
+                    if let Some(props) = header.props {
+                        let owner = ElementId::Edge(id);
+                        let mut fields = self.fields.get(&(owner, true)).cloned().unwrap_or_default();
+                        fields.extend(props);
+                        self.fields(owner, true, &fields);
+                    }
+                    id
+                }
+                None => {
+                    let id = self.connect(
+                        std::slice::from_ref(&header),
+                        Anchor::Node(source),
+                        Anchor::Node(target),
+                        cycle,
+                        Direction::Directed,
+                        None,
+                    )[0];
+                    if let Err(errors) = self.resolve_edge(id) {
+                        self.errors.extend(errors);
+                        continue;
+                    }
+                    if self.model.edges[id.0].def.data().is_none() {
+                        self.errors.extend(error(range, "a wire requires a data edge kind"));
+                        continue;
+                    }
+                    id
+                }
+            };
+            claimed.insert(id);
+            bindings.push((id, source, give, target, take, arrivals, range));
+        }
+        for (id, source, give, target, take, arrivals, range) in bindings {
+            let slot = |node, field| Slot {
+                owner: ElementId::Node(node),
+                property: false,
+                path: vec![field],
+            };
+            let pair = both(
+                self.binding(slot(source, give), range),
+                self.binding(slot(target, take), range),
+            );
+            match pair {
+                Ok((give, take)) => {
+                    let value = self.reference_value(Value::BindingRef(give, range));
+                    if let Err(errors) = expr::schema_type(value, self.model.bindings[take.0].ty, range) {
+                        self.errors.extend(errors);
+                    }
+                    self.model.edges[id.0].wire = Some(Wire { give, take, arrivals });
+                }
+                Err(errors) => self.errors.extend(errors),
+            }
+        }
+    }
+
+    fn port_sources(
+        &mut self,
+        target: NodeId,
+        source: &ast::PortSource,
+        range: SrcRange,
+    ) -> Result<BTreeMap<(NodeId, bool), Vec<EdgeId>>> {
+        let explicit = if let Some(vertex) = &source.vertex {
+            let cursor = self.cursor(vertex, Some(ElementId::Node(target)))?;
+            Some(
+                self.element(cursor, vertex.range)?
+                    .node()
+                    .ok_or_else(|| error(vertex.range, "a giving field belongs to a vertex"))?,
+            )
+        } else {
+            None
+        };
+        let mut sources = BTreeMap::<_, Vec<_>>::new();
+        for (index, edge) in self.model.edges.iter().enumerate() {
+            if edge.target == ElementId::Node(target) && edge.def.control().is_some() && self.edge_state[index] == RESOLVED {
+                let giver = edge.source.node_end();
+                if explicit.is_none_or(|node| node == giver) {
+                    sources.entry((giver, edge.cycle)).or_default().push(EdgeId(index));
+                }
+            }
+        }
+        for join in self.model.joins.iter().filter(|join| join.target == ElementId::Node(target)) {
+            if explicit.is_none()
+                && !matches!(
+                    join.enabling(&self.model).rule,
+                    crate::walking::Enabling::Each | crate::walking::Enabling::First
+                )
+            {
+                return Err(error(
+                    range,
+                    "a combining join has several arrivals, take a field by explicit vertex reference",
+                ));
+            }
+            for input in &join.inputs {
+                let edge = &self.model.edges[input.0];
+                let giver = edge.source.node_end();
+                if explicit.is_none_or(|node| node == giver) {
+                    sources.entry((giver, edge.cycle)).or_default().push(*input);
+                }
+            }
+        }
+        if sources.is_empty() {
+            if let Some(giver) = explicit {
+                sources.insert((giver, false), Vec::new());
+            } else {
+                return Err(error(range, "a take by name needs a giving vertex one control hop upstream"));
+            }
+        }
+        Ok(sources)
     }
 
     fn lower_fields(&mut self) {
         let owners: Vec<_> = (0..self.model.nodes.len())
             .map(|i| ElementId::Node(NodeId(i)))
             .chain((0..self.model.edges.len()).map(|i| ElementId::Edge(EdgeId(i))))
-            .chain((0..self.model.forks.len()).map(|i| ElementId::Fork(ForkId(i))))
-            .chain((0..self.model.junctions.len()).map(|i| ElementId::Junction(JunctionId(i))))
+            .chain((0..self.model.splits.len()).map(|i| ElementId::Split(SplitId(i))))
+            .chain((0..self.model.joins.len()).map(|i| ElementId::Join(JoinId(i))))
             .collect();
         for owner in owners {
             for property in [true, false] {
@@ -1558,8 +2103,8 @@ impl Modeler {
                         }
                     }
                     ElementId::Edge(id) if property => self.model.edges[id.0].props = ids,
-                    ElementId::Fork(id) if property => self.model.forks[id.0].props = ids,
-                    ElementId::Junction(id) if property => self.model.junctions[id.0].props = ids,
+                    ElementId::Split(id) if property => self.model.splits[id.0].props = ids,
+                    ElementId::Join(id) if property => self.model.joins[id.0].props = ids,
                     _ => {}
                 }
             }
@@ -1650,12 +2195,12 @@ impl Modeler {
         // what an edge sees at its source
         let seen = |reach: &[Keys], edge: &Edge| {
             let mut keys = leaving(reach, edge.source.node_end());
-            if let Some(fork) = edge.fork {
-                provide(&mut keys, ElementId::Fork(fork));
+            if let Some(split) = edge.split {
+                provide(&mut keys, ElementId::Split(split));
             }
             keys
         };
-        // what an edge hands on, which is also what a junction receives from it
+        // what an edge hands on, which is also what a join receives from it
         let carried = |reach: &[Keys], index: usize| {
             let mut keys = seen(reach, &model.edges[index]);
             provide(&mut keys, ElementId::Edge(EdgeId(index)));
@@ -1670,29 +2215,31 @@ impl Modeler {
                 } else {
                     Keys::new()
                 };
-                // a fork's keys reach each branch destination
-                if let Some(fork) = edge.fork {
-                    if edge.source == model.forks[fork.0].source {
-                        provide(&mut keys, ElementId::Fork(fork));
+                // a split's keys reach each branch destination
+                if let Some(split) = edge.split {
+                    if edge.source == model.splits[split.0].source {
+                        provide(&mut keys, ElementId::Split(split));
                     } else {
                         let mut branch = Keys::new();
-                        provide(&mut branch, ElementId::Fork(fork));
+                        provide(&mut branch, ElementId::Split(split));
                         arriving.push((edge.source.node_end(), branch));
                     }
                 }
                 // an edge kind's keys reach its target
                 provide(&mut keys, ElementId::Edge(EdgeId(index)));
-                arriving.push((edge.target.node_end(), keys));
+                if let Some(target) = edge.target.node() {
+                    arriving.push((target, keys));
+                }
             }
-            for (index, junction) in model.junctions.iter().enumerate() {
+            for (index, join) in model.joins.iter().enumerate() {
                 let mut keys = Keys::new();
-                for input in &junction.inputs {
+                for input in &join.inputs {
                     for (key, suppliers) in carried(&reach, input.0) {
                         keys.entry(key).or_default().extend(suppliers);
                     }
                 }
-                provide(&mut keys, ElementId::Junction(JunctionId(index)));
-                arriving.push((junction.target.node_end(), keys));
+                provide(&mut keys, ElementId::Join(JoinId(index)));
+                arriving.push((join.target.node_end(), keys));
             }
             let mut changed = false;
             for (node, keys) in arriving {
@@ -1734,9 +2281,11 @@ impl Modeler {
                     }
                 }
                 ElementId::Edge(edge) => available.extend(seen(&reach, &model.edges[edge.0]).into_keys()),
-                ElementId::Fork(fork) => available.extend(leaving(&reach, model.forks[fork.0].source.node_end()).into_keys()),
-                ElementId::Junction(junction) => {
-                    for input in &model.junctions[junction.0].inputs {
+                ElementId::Split(split) => {
+                    available.extend(leaving(&reach, model.splits[split.0].source.node_end()).into_keys())
+                }
+                ElementId::Join(join) => {
+                    for input in &model.joins[join.0].inputs {
                         available.extend(carried(&reach, input.0).into_keys());
                     }
                 }
@@ -2093,7 +2642,7 @@ pub(crate) fn suggestion<'a>(name: &str, known: impl Iterator<Item = &'a str>) -
 }
 
 fn construct_named(name: &str) -> Option<Construct> {
-    [Construct::Node, Construct::Edge, Construct::Fork, Construct::Junction]
+    [Construct::Vertex, Construct::Edge, Construct::Split, Construct::Join]
         .into_iter()
         .find(|construct| construct.name() == name)
 }
@@ -2102,7 +2651,7 @@ fn construct_named(name: &str) -> Option<Construct> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Defined {
     Kind(Construct),
-    Trait,
+    Schema,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2150,7 +2699,7 @@ struct Definitions<'a> {
     ids: Vec<usize>,
     states: Vec<u8>,
     kinds: Vec<Option<Kind>>,
-    traits: Vec<Option<Trait>>,
+    schemas: Vec<Option<Schema>>,
     // the trait entry that supplied a property, field or context key of a kind
     registered_origins: HashMap<String, HashMap<(Entry, String), usize>>,
     origins: Vec<HashMap<(Entry, String), usize>>,
@@ -2174,7 +2723,7 @@ impl<'a> Definitions<'a> {
         let id = self
             .entries
             .iter()
-            .filter(|entry| (entry.defined == Defined::Trait) == (defined == Defined::Trait))
+            .filter(|entry| (entry.defined == Defined::Schema) == (defined == Defined::Schema))
             .count();
         self.names.insert(name, self.entries.len());
         self.entries.push(DefinitionEntry {
@@ -2184,7 +2733,7 @@ impl<'a> Definitions<'a> {
             relationships,
             range,
         });
-        self.ids.push(if defined == Defined::Trait {
+        self.ids.push(if defined == Defined::Schema {
             id
         } else {
             id + self.registered.len()
@@ -2192,7 +2741,7 @@ impl<'a> Definitions<'a> {
         // malformed relationships were reported where they were read
         self.states.push(if broken { FAILED } else { PENDING });
         self.kinds.push(None);
-        self.traits.push(None);
+        self.schemas.push(None);
         self.origins.push(HashMap::new());
     }
 
@@ -2207,18 +2756,18 @@ impl<'a> Definitions<'a> {
         }
     }
 
-    fn resolve_trait(&mut self, index: usize) -> Result<Trait> {
-        if let Some(resolved) = &self.traits[index] {
+    fn resolve_schema(&mut self, index: usize) -> Result<Schema> {
+        if let Some(resolved) = &self.schemas[index] {
             return Ok(resolved.clone());
         }
-        self.enter(index, "circular trait extension")?;
-        let resolved = self.resolve_trait_definition(index);
+        self.enter(index, "circular schema extension")?;
+        let resolved = self.resolve_schema_definition(index);
         self.states[index] = if resolved.is_ok() { RESOLVED } else { FAILED };
-        self.traits[index] = resolved.as_ref().ok().cloned();
+        self.schemas[index] = resolved.as_ref().ok().cloned();
         resolved
     }
 
-    fn resolve_trait_definition(&mut self, index: usize) -> Result<Trait> {
+    fn resolve_schema_definition(&mut self, index: usize) -> Result<Schema> {
         let entry = &self.entries[index];
         let (name, head, range) = (entry.name, entry.head, entry.range);
         let relationships = entry.relationships.clone();
@@ -2231,7 +2780,7 @@ impl<'a> Definitions<'a> {
             match relationship.relation {
                 Relation::Has => errors.extend(error(
                     relationship.range,
-                    "a trait cannot have traits, it may extend one trait",
+                    "a schema cannot have schemas, it may extend one schema",
                 )),
                 Relation::Provides | Relation::Requires => {}
                 Relation::On => match construct_named(target) {
@@ -2242,22 +2791,22 @@ impl<'a> Definitions<'a> {
                     }
                     None => errors.extend(error(
                         relationship.range,
-                        "`on` targets a construct: node, edge, fork or junction",
+                        "`on` targets a construct: vertex, edge, split or join",
                     )),
                 },
                 Relation::Extends if extended => {
-                    errors.extend(error(relationship.range, "a trait extends at most one trait"));
+                    errors.extend(error(relationship.range, "a schema extends at most one schema"));
                 }
                 Relation::Extends => {
                     extended = true;
                     match self.names.get(target) {
-                        Some(&found) if self.entries[found].defined == Defined::Trait => base = Some(found),
+                        Some(&found) if self.entries[found].defined == Defined::Schema => base = Some(found),
                         None if builtin_construct(target).is_none() && !self.registered.contains_key(target) => {
-                            errors.extend(error(relationship.range, format!("unknown trait `{target}`")));
+                            errors.extend(error(relationship.range, format!("unknown schema `{target}`")));
                         }
                         _ => errors.extend(error(
                             relationship.range,
-                            format!("a trait can only extend a trait, `{target}` is a kind"),
+                            format!("a schema can only extend a schema, `{target}` is a kind"),
                         )),
                     }
                 }
@@ -2268,23 +2817,23 @@ impl<'a> Definitions<'a> {
         }
         let mut resolved = match base {
             Some(base) => {
-                let mut resolved = self.resolve_trait(base)?;
+                let mut resolved = self.resolve_schema(base)?;
                 for (construct, at) in &on {
                     if !resolved.on.contains(construct) {
                         errors.extend(error(
                             *at,
                             format!(
-                                "trait `{}` is not on {}, an extension can only narrow where it applies",
+                                "schema `{}` is not on {}, an extension can only narrow where it applies",
                                 resolved.name,
                                 construct.name()
                             ),
                         ));
                     }
                 }
-                resolved.base = Some(TraitId(self.ids[base]));
+                resolved.base = Some(SchemaId(self.ids[base]));
                 resolved
             }
-            None => Trait {
+            None => Schema {
                 name: String::new(),
                 base: None,
                 on: Vec::new(),
@@ -2301,7 +2850,7 @@ impl<'a> Definitions<'a> {
             resolved.on = on.into_iter().map(|(construct, _)| construct).collect();
         }
         if resolved.on.is_empty() {
-            errors.extend(error(range, "a trait needs at least one `on` relationship"));
+            errors.extend(error(range, "a schema needs at least one `on` relationship"));
         }
         let props = head.header.props.as_deref().unwrap_or(&[]);
         if let Err(diags) = schema_attrs(props, &mut resolved.props, false, &mut self.over) {
@@ -2321,10 +2870,10 @@ impl<'a> Definitions<'a> {
                 errors.extend(diags);
             }
         }
-        if !resolved.fields.is_empty() && resolved.on.iter().any(|construct| *construct != Construct::Node) {
+        if !resolved.fields.is_empty() && resolved.on.iter().any(|construct| *construct != Construct::Vertex) {
             errors.extend(error(
                 range,
-                "only nodes have content fields, a trait with fields applies to node alone",
+                "only nodes have content fields, a schema with fields applies to vertex alone",
             ));
         }
         if resolved.fields.iter().any(|field| field.name == "props") {
@@ -2355,17 +2904,17 @@ impl<'a> Definitions<'a> {
         let mut failed = false;
         for (target, at) in has {
             let found = match self.names.get(target).copied() {
-                Some(found) if self.entries[found].defined == Defined::Trait => found,
+                Some(found) if self.entries[found].defined == Defined::Schema => found,
                 None if builtin_construct(target).is_none() && !self.registered.contains_key(target) => {
-                    errors.extend(error(at, format!("unknown trait `{target}`")));
+                    errors.extend(error(at, format!("unknown schema `{target}`")));
                     continue;
                 }
                 _ => {
-                    errors.extend(error(at, format!("`{target}` is a kind, not a trait")));
+                    errors.extend(error(at, format!("`{target}` is a kind, not a schema")));
                     continue;
                 }
             };
-            let attached = match self.resolve_trait(found) {
+            let attached = match self.resolve_schema(found) {
                 Ok(attached) => attached,
                 Err(diags) => {
                     errors.extend(diags);
@@ -2374,10 +2923,10 @@ impl<'a> Definitions<'a> {
                 }
             };
             if !attached.on.contains(&kind.construct) {
-                errors.extend(error(at, format!("trait `{target}` is not on {}", kind.construct.name())));
+                errors.extend(error(at, format!("schema `{target}` is not on {}", kind.construct.name())));
                 continue;
             }
-            if kind.traits.contains(&TraitId(self.ids[found])) {
+            if kind.schemas.contains(&SchemaId(self.ids[found])) {
                 continue;
             }
             // the trait and every trait it extends
@@ -2385,12 +2934,12 @@ impl<'a> Definitions<'a> {
             let mut next = attached.base;
             while let Some(base) = next {
                 let Some(position) = (0..self.entries.len())
-                    .find(|&entry| self.entries[entry].defined == Defined::Trait && self.ids[entry] == base.0)
+                    .find(|&entry| self.entries[entry].defined == Defined::Schema && self.ids[entry] == base.0)
                 else {
                     break;
                 };
                 lineage.push(position);
-                next = self.traits[position].as_ref().and_then(|extended| extended.base);
+                next = self.schemas[position].as_ref().and_then(|extended| extended.base);
             }
             for (entry, supplied) in [
                 (Entry::Property, &attached.props),
@@ -2423,14 +2972,14 @@ impl<'a> Definitions<'a> {
                         Some(origin) => errors.extend(error(
                             at,
                             format!(
-                                "{what} `{}` is declared by both trait `{}` and trait `{target}`",
+                                "{what} `{}` is declared by both schema `{}` and schema `{target}`",
                                 field.name, self.entries[origin].name
                             ),
                         )),
                         None => errors.extend(error(
                             at,
                             format!(
-                                "trait `{target}` declares {what} `{}`, which `{}` already has from its base",
+                                "schema `{target}` declares {what} `{}`, which `{}` already has from its base",
                                 field.name, kind.name
                             ),
                         )),
@@ -2438,9 +2987,9 @@ impl<'a> Definitions<'a> {
                 }
             }
             for member in lineage {
-                let id = TraitId(self.ids[member]);
-                if !kind.traits.contains(&id) {
-                    kind.traits.push(id);
+                let id = SchemaId(self.ids[member]);
+                if !kind.schemas.contains(&id) {
+                    kind.schemas.push(id);
                 }
             }
         }
@@ -2460,7 +3009,7 @@ impl<'a> Definitions<'a> {
         let mut context = Vec::new();
         for relationship in &relationships {
             match relationship.relation {
-                Relation::On => errors.extend(error(relationship.range, "`on` belongs to a trait definition")),
+                Relation::On => errors.extend(error(relationship.range, "`on` belongs to a schema definition")),
                 Relation::Has => has.push(relationship),
                 Relation::Provides | Relation::Requires => context.push(relationship),
                 Relation::Extends if base.is_some() => {
@@ -2498,14 +3047,14 @@ impl<'a> Definitions<'a> {
                 open: true,
                 provides: placed(&description.provides),
                 requires: placed(&description.requires),
-                traits: Vec::new(),
+                schemas: Vec::new(),
                 def: def.clone(),
                 range: at,
             }
         };
         let mut origins = HashMap::new();
         let mut kind = match base {
-            None => root(construct.name(), range),
+            None => root(construct.root_name(), range),
             Some(relationship) => {
                 let target = relationship.target.as_str();
                 match self.names.get(target).copied() {
@@ -2513,7 +3062,7 @@ impl<'a> Definitions<'a> {
                         let Defined::Kind(base_construct) = self.entries[found].defined else {
                             return Err(error(
                                 relationship.range,
-                                format!("a kind cannot extend a trait, attach `{target}` with has"),
+                                format!("a kind cannot extend a schema, attach `{target}` with has"),
                             ));
                         };
                         if base_construct != construct {
@@ -2553,7 +3102,7 @@ impl<'a> Definitions<'a> {
         let mut props = head.header.props.as_deref().unwrap_or(&[]).to_vec();
         // a declared kind is closed unless it says otherwise, and a closed base stays closed
         let base_open = std::mem::replace(&mut kind.open, false);
-        if construct == Construct::Node {
+        if construct == Construct::Vertex {
             // open is a reserved header key on node kinds, not a property descriptor
             let mut seen = false;
             props.retain(|field| {
@@ -2592,7 +3141,7 @@ impl<'a> Definitions<'a> {
             errors.extend(diags);
         }
         let body = head.body.as_deref().unwrap_or(&[]);
-        if construct != Construct::Node && !body.is_empty() {
+        if construct != Construct::Vertex && !body.is_empty() {
             errors.extend(error(body[0].range, "only node kinds have content fields"));
         } else if let Err(diags) = schema_attrs(body, &mut kind.fields, true, &mut self.over) {
             errors.extend(diags);
@@ -2660,7 +3209,7 @@ fn define(kind: &Kind, base: KindDef) -> KindDef {
     // resolution already refused a base of another construct
     let crossed = "a kind extends a kind of its own construct";
     match kind.construct {
-        Construct::Node => {
+        Construct::Vertex => {
             let mut builder = schema!(vertex(&kind.name).extends(VertexKind::try_from(base).expect(crossed)));
             for field in &kind.fields {
                 builder = builder.field_schema(field.clone());
@@ -2677,10 +3226,10 @@ fn define(kind: &Kind, base: KindDef) -> KindDef {
             };
             builder.build().into()
         }
-        Construct::Fork => schema!(split(&kind.name).extends(SplitKind::try_from(base).expect(crossed)))
+        Construct::Split => schema!(split(&kind.name).extends(SplitKind::try_from(base).expect(crossed)))
             .build()
             .into(),
-        Construct::Junction => schema!(join(&kind.name).extends(JoinKind::try_from(base).expect(crossed)))
+        Construct::Join => schema!(join(&kind.name).extends(JoinKind::try_from(base).expect(crossed)))
             .build()
             .into(),
     }
@@ -2694,8 +3243,8 @@ impl Model {
         match element {
             ElementId::Node(id) => self.nodes[id.0].def.clone(),
             ElementId::Edge(id) => self.edges[id.0].def.clone(),
-            ElementId::Fork(id) => self.forks[id.0].def.clone(),
-            ElementId::Junction(id) => self.junctions[id.0].def.clone(),
+            ElementId::Split(id) => self.splits[id.0].def.clone(),
+            ElementId::Join(id) => self.joins[id.0].def.clone(),
         }
     }
 
@@ -2710,7 +3259,7 @@ impl Model {
 fn step_range(step: &ast::GraphStep) -> SrcRange {
     match step {
         ast::GraphStep::Edge(edge) => edge.range,
-        ast::GraphStep::Fork(fork) => fork.range,
+        ast::GraphStep::Split(split) => split.range,
         ast::GraphStep::Arms(arms) => step_range(&arms[0][0]),
     }
 }
@@ -2819,6 +3368,19 @@ fn kind_direction(field: &ast::Attr, kind: &mut Kind) -> Result<()> {
     }
     kind.direction = Some(direction);
     Ok(())
+}
+
+// A name keeps its identity along a path. Distinct names bind distinct elements.
+fn bind_match<'p>(names: &mut BTreeMap<&'p str, ElementId>, name: Option<&'p str>, element: ElementId) -> bool {
+    let Some(name) = name else { return true };
+    if let Some(bound) = names.get(name) {
+        return *bound == element;
+    }
+    if names.values().any(|bound| *bound == element) {
+        return false;
+    }
+    names.insert(name, element);
+    true
 }
 
 // find one distinct edge per constraint without enumerating their permutations
@@ -3066,16 +3628,18 @@ pub(super) fn model(
         resolved.extend(modeler.lower_path(path));
     }
     modeler.model.paths = resolved;
+    modeler.lower_ports();
     modeler.lower_fields();
-    let states = [&modeler.edge_state, &modeler.fork_state, &modeler.junction_state];
+    modeler.lower_memberships();
+    let states = [&modeler.edge_state, &modeler.split_state, &modeler.join_state];
     let unresolved: HashSet<_> = (states[0].iter().enumerate())
         .filter_map(|(i, state)| (*state != RESOLVED).then_some(ElementId::Edge(EdgeId(i))))
         .chain(
-            (states[1].iter().enumerate()).filter_map(|(i, state)| (*state != RESOLVED).then_some(ElementId::Fork(ForkId(i)))),
+            (states[1].iter().enumerate())
+                .filter_map(|(i, state)| (*state != RESOLVED).then_some(ElementId::Split(SplitId(i)))),
         )
         .chain(
-            (states[2].iter().enumerate())
-                .filter_map(|(i, state)| (*state != RESOLVED).then_some(ElementId::Junction(JunctionId(i)))),
+            (states[2].iter().enumerate()).filter_map(|(i, state)| (*state != RESOLVED).then_some(ElementId::Join(JoinId(i)))),
         )
         .collect();
     debug_assert!(unresolved.is_empty() || !modeler.errors.is_empty());
@@ -3151,8 +3715,8 @@ fn element_range(model: &Model, owner: ElementId) -> SrcRange {
     match owner {
         ElementId::Node(id) => model.nodes[id.0].range,
         ElementId::Edge(id) => model.edges[id.0].range,
-        ElementId::Fork(id) => model.forks[id.0].range,
-        ElementId::Junction(id) => model.junctions[id.0].range,
+        ElementId::Split(id) => model.splits[id.0].range,
+        ElementId::Join(id) => model.joins[id.0].range,
     }
 }
 
@@ -3390,8 +3954,8 @@ fn properties(model: &Model, owner: ElementId) -> &[BindingId] {
     match owner {
         ElementId::Node(id) => &model.nodes[id.0].props,
         ElementId::Edge(id) => &model.edges[id.0].props,
-        ElementId::Fork(id) => &model.forks[id.0].props,
-        ElementId::Junction(id) => &model.junctions[id.0].props,
+        ElementId::Split(id) => &model.splits[id.0].props,
+        ElementId::Join(id) => &model.joins[id.0].props,
     }
 }
 
@@ -3401,8 +3965,8 @@ fn check_kinds(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved: &H
     let elements: Vec<_> = (0..model.nodes.len())
         .map(|i| ElementId::Node(NodeId(i)))
         .chain((0..model.edges.len()).map(|i| ElementId::Edge(EdgeId(i))))
-        .chain((0..model.forks.len()).map(|i| ElementId::Fork(ForkId(i))))
-        .chain((0..model.junctions.len()).map(|i| ElementId::Junction(JunctionId(i))))
+        .chain((0..model.splits.len()).map(|i| ElementId::Split(SplitId(i))))
+        .chain((0..model.joins.len()).map(|i| ElementId::Join(JoinId(i))))
         .collect();
     let mut scope = Scope::new(model, unchecked.clone(), unresolved.clone());
     let mut errors = Vec::new();
@@ -3424,7 +3988,7 @@ fn check_kinds(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved: &H
         }
     }
     scope.unchecked.extend(failed);
-    let mut networks = Vec::new();
+    let mut subgraphs = Vec::new();
     for owner in &elements {
         if scope.unchecked.contains(owner) {
             continue;
@@ -3436,14 +4000,14 @@ fn check_kinds(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved: &H
             // the record of a selection that the providers still read
             Ok(()) => {
                 if let (Some(_), ElementId::Node(node)) = (kind.selection(), *owner)
-                    && let Ok(Some(network)) = kinds::network(&cx, node)
+                    && let Ok(Some(subgraph)) = kinds::subgraph(&cx, node)
                 {
-                    networks.push(network);
+                    subgraphs.push(subgraph);
                 }
             }
         }
     }
-    model.networks = networks;
+    model.subgraphs = subgraphs;
     if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
@@ -3455,8 +4019,8 @@ fn check_kinds(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved: &H
 pub mod kinds {
     use crate::ext::{JoinBuilder, edge, join, split, vertex};
     use crate::model::{
-        Acyclic, ArrayElem, Connectivity, Construct, Direction, EdgeId, EdgeKind, ElementId, FieldType, Flow, JoinKind,
-        KindDef, KindParts, Members, Network, NodeId, Number, SplitKind, ValidationStage, Value, VertexKind, traits,
+        Acyclic, Connectivity, Construct, Direction, EdgeId, EdgeKind, ElementId, FieldType, Flow, JoinKind, KindDef,
+        KindParts, Members, NodeId, Number, SplitKind, ValidationStage, Value, VertexKind, traits,
     };
     use crate::walking::{self, Enabled, Enabling, Instancing, Routing, Site, Weight};
     use crate::{Check, Diags};
@@ -3495,7 +4059,7 @@ pub mod kinds {
         /// The root vertex kind: a vertex with no meaning of its own.
         Node: Element, Endpoint => VertexKind,
         {
-            let mut parts = KindParts::root(Construct::Node);
+            let mut parts = KindParts::root(Construct::Vertex);
             parts.endpoint = Some(Arc::new(Node));
             VertexKind::new(parts)
         }
@@ -3519,26 +4083,26 @@ pub mod kinds {
 
     built_in!(
         /// The root split kind: a split with no meaning of its own.
-        Split: Element, Endpoint, Connector, Junction => SplitKind,
+        Split: Element, Endpoint, Connector, Split => SplitKind,
         {
-            let mut parts = KindParts::root(Construct::Fork);
+            let mut parts = KindParts::root(Construct::Split);
             parts.rejects(Flow::Data);
             parts.endpoint = Some(Arc::new(Split));
             parts.connector = Some(Arc::new(Split));
-            parts.junction = Some(Arc::new(Split));
+            parts.split = Some(Arc::new(Split));
             SplitKind::new(parts)
         }
     );
 
     built_in!(
         /// The root join kind: a join with no meaning of its own.
-        Join: Element, Endpoint, Connector, Junction => JoinKind,
+        Join: Element, Endpoint, Connector, Join => JoinKind,
         {
-            let mut parts = KindParts::root(Construct::Junction);
+            let mut parts = KindParts::root(Construct::Join);
             parts.rejects(Flow::Data);
             parts.endpoint = Some(Arc::new(Join));
             parts.connector = Some(Arc::new(Join));
-            parts.junction = Some(Arc::new(Join));
+            parts.join = Some(Arc::new(Join));
             JoinKind::new(parts)
         }
     );
@@ -3546,13 +4110,9 @@ pub mod kinds {
     built_in!(
         /// A vertex that selects vertices and edges and constrains their structure.
         Subgraph: Endpoint => VertexKind,
-        vertex("network")
+        vertex("subgraph")
             .extends(Node)
             .summary("An explicit selection of nodes and edges with structural constraints. Definition checks run during compilation. Materialized checks are mandatory consumer obligations within each materialization group.")
-            .property("nodes", FieldType::Array)
-            .required()
-            .property("edges", FieldType::Array)
-            .required()
             .property("validate", FieldType::String)
             .property("acyclic", FieldType::String)
             .property("connected", FieldType::String)
@@ -3570,7 +4130,7 @@ pub mod kinds {
     built_in!(
         /// A vertex that stands for one relationship among several participants.
         Hyperedge: Endpoint => VertexKind,
-        vertex("relation")
+        vertex("hyperedge")
             .extends(Node)
             .describes(crate::Participants)
             .summary("One multi-party relationship represented by incidence edges. Member incidences form an undirected relationship. Input and output incidences form a directed relationship with at least one of each. Membership does not imply execution.")
@@ -3588,36 +4148,10 @@ pub mod kinds {
         edge("incidence")
             .extends(Edge)
             .describes(crate::Membership::Incidence)
-            .summary("Undirected membership between one relation node and one participant. The role property is member, input or output. Input and output roles describe the direction of the relationship, not execution along the incidence edge.")
+            .summary("Undirected membership between one hyperedge and one participant. The role property is member, input or output. Input and output roles describe the direction of the relationship, not execution along the incidence edge.")
             .property("role", FieldType::String)
             .undirected()
             .element(Incidence)
-        .build()
-    );
-
-    built_in!(
-        /// A split that takes one branch by weight.
-        Weighted: Endpoint, Connector => SplitKind,
-        split("weighted")
-            .extends(Split)
-            .summary("Select one eligible branch using explicit nonnegative relative weights and seeded randomness. All edges in a branch must agree on weight and all their guards must pass. No positive eligible weight means no selection. Each activation samples again.")
-            .element(Weighted)
-            .junction(Weighted)
-        .build()
-    );
-
-    built_in!(
-        /// A split that takes its branches a number of times.
-        Repeat: Endpoint, Connector => SplitKind,
-        split("repeat")
-            .extends(Split)
-            .summary("Instantiate every listed branch count times with distinct destination occurrences. Count is a nonnegative integer evaluated once when the fork activates. Zero creates no occurrences. With nested forks the innermost one supplies index and count. context.history.<node_name> exposes payload records from completed earlier occurrences in the same repetition group. Consumers supply the payload fields and preserve group identity when evaluating history. The group closes after every contributing occurrence settles.")
-            .property("count", FieldType::Number)
-            .required()
-            .provides("index", FieldType::Number)
-            .provides("count", FieldType::Number)
-            .element(Repeat)
-            .junction(Repeat)
         .build()
     );
 
@@ -3631,9 +4165,10 @@ pub mod kinds {
             .required()
             .property("concurrency", FieldType::Number)
             .provides("item", FieldType::Any)
+            .provides("count", FieldType::Number)
             .provides("index", FieldType::Number)
             .element(Each)
-            .junction(Each)
+            .split(Each)
         .build()
     );
 
@@ -3656,17 +4191,17 @@ pub mod kinds {
                 .requires("arrival", FieldType::Object)
         )
         .element(Reduce)
-        .junction(Reduce)
+        .join(Reduce)
         .build()
     );
 
     built_in!(
         /// A join that waits for one arrival from every input.
-        Synchronize: Endpoint, Connector, Junction => JoinKind,
+        Synchronize: Endpoint, Connector, Join => JoinKind,
         settling(
-            join("accumulate")
+            join("synchronize")
                 .extends(Join)
-                .summary("Queue arrivals separately for each listed input within a correlation group. Repeatedly consume one arrival from each queue and create a fresh target occurrence. context.arrivals contains edge and value records in declared input order. Missing inputs or unmatched leftovers fail at group closure. Arrivals are consumed once per junction, independently of overlapping junctions.")
+                .summary("Queue arrivals separately for each listed input within a correlation group. Repeatedly consume one arrival from each queue and create a fresh target occurrence. context.arrivals contains edge and value records in declared input order. Missing inputs or unmatched leftovers fail at group closure. Arrivals are consumed once per join, independently of overlapping joins.")
                 .property("correlate", FieldType::Any)
                 .provides("arrivals", FieldType::Array)
         )
@@ -3678,13 +4213,13 @@ pub mod kinds {
         /// A join that passes each arrival on by itself.
         Multimerge: Endpoint, Connector => JoinKind,
         settling(
-            join("merge")
+            join("multimerge")
                 .extends(Join)
                 .summary("Forward each incoming arrival independently to a fresh target occurrence with its input identity and data preserved. context.arrivals contains that single arrival. Do not wait for other inputs or combine their scopes.")
                 .provides("arrivals", FieldType::Array)
         )
         .element(Multimerge)
-        .junction(Multimerge)
+        .join(Multimerge)
         .build()
     );
 
@@ -3692,14 +4227,14 @@ pub mod kinds {
         /// A join that passes the earliest arrival on and ignores the rest.
         Discriminator: Endpoint, Connector => JoinKind,
         settling(
-            join("first")
+            join("discriminator")
                 .extends(Join)
                 .summary("Emit the earliest arrival within a correlation group to the target, preserving its input identity and data. Emit at most once per group and ignore later arrivals. No arrivals means no emission. context.arrivals contains the winning arrival. This does not implicitly cancel upstream work.")
                 .property("correlate", FieldType::Any)
                 .provides("arrivals", FieldType::Array)
         )
         .element(Discriminator)
-        .junction(Discriminator)
+        .join(Discriminator)
         .build()
     );
 
@@ -3716,7 +4251,7 @@ pub mod kinds {
                 .provides("arrivals", FieldType::Array)
         )
         .element(Quorum)
-        .junction(Quorum)
+        .join(Quorum)
         .build()
     );
 
@@ -3732,7 +4267,7 @@ pub mod kinds {
     built_in!(
         /// An edge of the control flow graph.
         Control: Element, Endpoint, Connector, Control => EdgeKind,
-        edge("next")
+        edge("control")
             .extends(Edge)
             .summary("Directed progression from source to target. An eligible traversal advances behavior to the target. It does not imply copying source fields into the target.")
             .directed()
@@ -3763,15 +4298,12 @@ pub mod kinds {
 
     built_in!(
         /// An edge of the data flow graph.
-        Data: Endpoint, Connector, Data => EdgeKind,
-        edge("feeds")
+        Data: Element, Endpoint, Connector, Data => EdgeKind,
+        edge("data")
             .extends(Edge)
-            .summary("Directed data transfer from source to target. The value property specifies the payload when supplied. With into, the destination is a field reference to a direct content field on this edge's target that declares <-. A destination requires value, whose known type must match the destination schema. Data transfer does not itself imply progression or automatic copying of all source fields.")
-            .property("value", FieldType::Any)
-            .property("into", FieldType::Any)
+            .summary("A directed wire connects one giving field to one receiving field. The receiving port can name and configure its wire. A written data edge with the same endpoints can supply its identity. A wire carries the value at the giving field.")
             .directed()
             .data(Data)
-            .element(Data)
         .build()
     );
 
@@ -3782,14 +4314,14 @@ pub mod kinds {
             .extends(Split)
             .summary("All branches participate. Edge guards are prohibited.")
             .element(Parallel)
-            .junction(Parallel)
+            .split(Parallel)
         .build()
     );
 
     built_in!(
         /// A split that takes every branch whose condition holds.
-        Inclusive: Element, Endpoint, Connector, Junction => SplitKind,
-        split("conditional")
+        Inclusive: Element, Endpoint, Connector, Split => SplitKind,
+        split("inclusive")
             .extends(Split)
             .summary("Matching branches participate. Conditions are boolean, overlap is permitted, and no default is required.")
             .build()
@@ -3800,9 +4332,9 @@ pub mod kinds {
         Exclusive: Endpoint, Connector => SplitKind,
         split("exclusive")
             .extends(Split)
-            .summary("At most one branch participates. Branch predicates must be provably disjoint, without requiring exhaustive coverage.")
+            .summary("At most one branch participates. Without weights, branch predicates must be provably disjoint. If any edge has a weight, every branch needs an explicit nonnegative weight on every edge. Bundled weights must agree. Select among eligible branches by relative weight on each activation.")
             .element(Exclusive)
-            .junction(Exclusive)
+            .split(Exclusive)
         .build()
     );
 
@@ -3817,29 +4349,35 @@ pub mod kinds {
         .build()
     );
 
-    impl traits::Junction for Parallel {
+    impl traits::Split for Parallel {
         fn route(&self, _: &Site<'_>) -> Routing {
             Routing::All
         }
     }
 
-    impl traits::Junction for Exclusive {
-        fn route(&self, site: &Site<'_>) -> Routing {
-            Routing::Where {
-                conditions: walking::conditions(site),
-                disjoint: true,
-            }
-        }
+    fn has_weights(site: &Site<'_>) -> bool {
+        let ElementId::Split(id) = site.element() else { return false };
+        site.model().splits[id.0]
+            .branches
+            .iter()
+            .flatten()
+            .any(|edge| site.at(ElementId::Edge(*edge)).property("weight").is_some())
     }
 
-    impl traits::Junction for Weighted {
+    impl traits::Split for Exclusive {
         fn route(&self, site: &Site<'_>) -> Routing {
-            let ElementId::Fork(id) = site.element() else {
-                return Routing::OneOf(Vec::new());
+            if !has_weights(site) {
+                return Routing::Where {
+                    conditions: walking::conditions(site),
+                    disjoint: true,
+                };
+            }
+            let ElementId::Split(id) = site.element() else {
+                unreachable!()
             };
             let property = |edge: &EdgeId, name: &str| site.at(ElementId::Edge(*edge)).property(name);
             Routing::OneOf(
-                (site.model().forks[id.0].branches.iter())
+                (site.model().splits[id.0].branches.iter())
                     .map(|branch| Weight {
                         weights: branch.iter().filter_map(|edge| property(edge, "weight")).collect(),
                         when: branch.iter().filter_map(|edge| property(edge, "when")).collect(),
@@ -3849,17 +4387,7 @@ pub mod kinds {
         }
     }
 
-    impl traits::Junction for Repeat {
-        fn route(&self, _: &Site<'_>) -> Routing {
-            Routing::All
-        }
-
-        fn instances(&self, site: &Site<'_>) -> Option<Instancing> {
-            site.property("count").map(Instancing::Cardinality)
-        }
-    }
-
-    impl traits::Junction for Each {
+    impl traits::Split for Each {
         fn route(&self, _: &Site<'_>) -> Routing {
             Routing::All
         }
@@ -3869,19 +4397,19 @@ pub mod kinds {
         }
     }
 
-    impl traits::Junction for Multimerge {
+    impl traits::Join for Multimerge {
         fn enabled(&self, site: &Site<'_>) -> Enabled {
             walking::enabled_by(site, Enabling::Each)
         }
     }
 
-    impl traits::Junction for Discriminator {
+    impl traits::Join for Discriminator {
         fn enabled(&self, site: &Site<'_>) -> Enabled {
             walking::enabled_by(site, Enabling::First)
         }
     }
 
-    impl traits::Junction for Quorum {
+    impl traits::Join for Quorum {
         fn enabled(&self, site: &Site<'_>) -> Enabled {
             // the check of the kind requires a count
             match site.property("count") {
@@ -3891,7 +4419,7 @@ pub mod kinds {
         }
     }
 
-    impl traits::Junction for Reduce {
+    impl traits::Join for Reduce {
         fn enabled(&self, site: &Site<'_>) -> Enabled {
             // the check of the kind requires both
             let (Some(initial), Some(combine)) = (site.property("initial"), site.property("combine")) else {
@@ -3936,25 +4464,6 @@ pub mod kinds {
         }
     }
 
-    impl traits::Element for Data {
-        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
-            let Some(destination) = cx.binding("into") else {
-                return Ok(());
-            };
-            let Value::FieldRef(target) = destination.value else {
-                return cx.error_at(destination.range, "feeds destination must be a field reference");
-            };
-            let Some(payload) = cx.binding("value") else {
-                return cx.error_at(destination.range, "feeds with a destination requires a value property");
-            };
-            // a destination is an input field, which is how it lowered to a field reference
-            let Value::Input { ty, .. } = cx.model().bindings[target.0].value else {
-                unreachable!()
-            };
-            cx.fits(payload, ty)
-        }
-    }
-
     // the hyperedge an incidence attaches to, its participant, and the role it gives
     fn incidence<'a>(cx: &Check<'a>) -> Result<(NodeId, NodeId, &'a str), Diags> {
         let ElementId::Edge(id) = cx.element() else {
@@ -3962,15 +4471,18 @@ pub mod kinds {
         };
         let edge = &cx.model().edges[id.0];
         let attaches = |end: ElementId| cx.model().kind_of(end).derives(Hyperedge);
+        let Some(target) = edge.target.node() else {
+            return cx.error("incidence requires vertex endpoints");
+        };
         let (left, right) = (attaches(edge.source), attaches(edge.target));
         if left == right {
-            return cx.error("incidence requires exactly one relation endpoint");
+            return cx.error("incidence requires exactly one hyperedge endpoint");
         }
         let role = cx.choice("role", "member", &["member", "input", "output"])?;
         Ok(if left {
-            (edge.source.node_end(), edge.target.node_end(), role)
+            (edge.source.node_end(), target, role)
         } else {
-            (edge.target.node_end(), edge.source.node_end(), role)
+            (target, edge.source.node_end(), role)
         })
     }
 
@@ -4015,14 +4527,14 @@ pub mod kinds {
             let unique = cx.boolean("unique", true).and_then(|unique| {
                 let mut seen = HashSet::new();
                 if unique && entries.iter().any(|entry| !seen.insert(entry)) {
-                    return cx.error("duplicate relation participant in the same role");
+                    return cx.error("duplicate hyperedge participant in the same role");
                 }
                 Ok(())
             });
             let bounded = [("participants", entries.len()), ("inputs", inputs), ("outputs", outputs)].map(|(name, count)| {
                 cx.bounds(name).and_then(|bounds| {
                     if !bounds.allows(count) {
-                        return cx.error(format!("relation violates {name} bounds"));
+                        return cx.error(format!("hyperedge violates {name} bounds"));
                     }
                     Ok(())
                 })
@@ -4034,7 +4546,7 @@ pub mod kinds {
     impl traits::Element for Subgraph {
         fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
             let ElementId::Node(id) = cx.element() else { return Ok(()) };
-            network(cx, id).map(drop)
+            subgraph(cx, id).map(drop)
         }
     }
 
@@ -4058,7 +4570,7 @@ pub mod kinds {
     // the branches of the split under check, each a list of edges
     fn branches<'a>(cx: &Check<'a>) -> &'a [Vec<EdgeId>] {
         match cx.element() {
-            ElementId::Fork(id) => &cx.model().forks[id.0].branches,
+            ElementId::Split(id) => &cx.model().splits[id.0].branches,
             _ => &[],
         }
     }
@@ -4081,7 +4593,7 @@ pub mod kinds {
                     .iter()
                     .flatten()
                     .map(|edge| match cx.at(ElementId::Edge(*edge)).binding("when") {
-                        Some(when) => cx.error_at(when.range, "parallel fork branches cannot have guards"),
+                        Some(when) => cx.error_at(when.range, "parallel split branches cannot have guards"),
                         None => Ok(()),
                     }),
             )
@@ -4090,6 +4602,9 @@ pub mod kinds {
 
     impl traits::Element for Exclusive {
         fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            if has_weights(&Site::new(cx.model(), cx.element())) {
+                return check_weights(cx);
+            }
             let branches = branches(cx);
             let guard = |edge: EdgeId| {
                 (cx.at(ElementId::Edge(edge)).binding("when"))
@@ -4108,7 +4623,7 @@ pub mod kinds {
                             if !cx.disjoint(&guard(*left), &guard(*right)) {
                                 checks.push(cx.error_at(
                                     cx.model().edges[right.0].range,
-                                    "exclusive fork guards overlap or cannot be proven disjoint",
+                                    "exclusive split guards overlap or cannot be proven disjoint",
                                 ));
                             }
                         }
@@ -4116,19 +4631,6 @@ pub mod kinds {
                 }
             }
             every(checks)
-        }
-    }
-
-    impl traits::Element for Repeat {
-        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
-            let count = cx.required("count").and_then(|count| {
-                cx.typed(count, FieldType::Number)?;
-                if cx.constant(count) {
-                    cx.count(count, "count")?;
-                }
-                Ok(())
-            });
-            every([count, unguarded(cx)])
         }
     }
 
@@ -4143,59 +4645,57 @@ pub mod kinds {
         }
     }
 
-    impl traits::Element for Weighted {
-        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
-            let mut checks = Vec::new();
-            if cx.property("count").is_some() {
-                checks.push(cx.error("weighted selects exactly one branch and does not accept count"));
-            }
-            for branch in branches(cx) {
-                let mut branch_weight = None;
-                for edge in branch {
-                    let edge = cx.at(ElementId::Edge(*edge));
-                    if !cx.passed(edge.element()) {
+    fn check_weights(cx: &Check<'_>) -> Result<(), Diags> {
+        let mut checks = Vec::new();
+        if cx.property("count").is_some() {
+            checks.push(cx.error("a weighted exclusive split selects one branch and does not accept count"));
+        }
+        for branch in branches(cx) {
+            let mut branch_weight = None;
+            for edge in branch {
+                let edge = cx.at(ElementId::Edge(*edge));
+                if !cx.passed(edge.element()) {
+                    continue;
+                }
+                let weight = match edge.property("weight") {
+                    None => {
+                        checks.push(edge.error("weighted branches require an explicit weight"));
                         continue;
                     }
-                    let weight = match edge.property("weight") {
-                        None => {
-                            checks.push(edge.error("weighted branches require an explicit weight"));
-                            continue;
-                        }
-                        Some(Value::Num(Number::Int(value))) => Some(*value as f64),
-                        Some(Value::Num(Number::Float(value))) => Some(*value),
-                        Some(value) if !cx.constant(value) => None,
-                        _ => {
-                            checks.push(edge.error("weighted branch weight must be a nonnegative number"));
-                            continue;
-                        }
-                    };
-                    if let Some(weight) = weight {
-                        if !weight.is_finite() || weight < 0.0 {
-                            checks.push(edge.error("weighted branch weight must be finite and nonnegative"));
-                            continue;
-                        }
-                        if branch_weight.is_some_and(|previous| previous != weight) {
-                            checks.push(edge.error("all edges in a weighted branch must have the same weight"));
-                            continue;
-                        }
-                        branch_weight = Some(weight);
+                    Some(Value::Num(Number::Int(value))) => Some(*value as f64),
+                    Some(Value::Num(Number::Float(value))) => Some(*value),
+                    Some(value) if !cx.constant(value) => None,
+                    _ => {
+                        checks.push(edge.error("weighted branch weight must be a nonnegative number"));
+                        continue;
                     }
+                };
+                if let Some(weight) = weight {
+                    if !weight.is_finite() || weight < 0.0 {
+                        checks.push(edge.error("weighted branch weight must be finite and nonnegative"));
+                        continue;
+                    }
+                    if branch_weight.is_some_and(|previous| previous != weight) {
+                        checks.push(edge.error("all edges in a weighted branch must have the same weight"));
+                        continue;
+                    }
+                    branch_weight = Some(weight);
                 }
             }
-            every(checks)
         }
+        every(checks)
     }
 
     // what every join but the root holds to: distinct inputs, and how it observes and settles
     fn settles(cx: &Check<'_>) -> Result<(), Diags> {
         let distinct = match cx.element() {
-            ElementId::Junction(id) if cx.resolved(cx.element()) => {
-                let inputs = &cx.model().junctions[id.0].inputs;
+            ElementId::Join(id) if cx.resolved(cx.element()) => {
+                let inputs = &cx.model().joins[id.0].inputs;
                 let distinct: HashSet<_> = inputs.iter().collect();
                 if distinct.len() == inputs.len() {
                     Ok(())
                 } else {
-                    cx.error("built-in junction inputs must reference distinct edges")
+                    cx.error("built-in join inputs must reference distinct edges")
                 }
             }
             _ => Ok(()),
@@ -4229,7 +4729,7 @@ pub mod kinds {
     impl traits::Element for Quorum {
         fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
             let inputs = match cx.element() {
-                ElementId::Junction(id) => cx.model().junctions[id.0].inputs.len(),
+                ElementId::Join(id) => cx.model().joins[id.0].inputs.len(),
                 _ => 0,
             };
             let count = match cx.binding("count") {
@@ -4246,7 +4746,7 @@ pub mod kinds {
                         "quorum count must be a constant integer from one through the number of inputs",
                     ),
                 },
-                None => cx.error("quorum junction requires a count property"),
+                None => cx.error("quorum join requires a count property"),
             };
             every([settles(cx), count])
         }
@@ -4263,48 +4763,16 @@ pub mod kinds {
         }
     }
 
-    fn references(cx: &Check<'_>, name: &str, node: bool) -> Result<Vec<ElementId>, Diags> {
-        let Value::Array(array) = cx.required(name)? else {
-            return cx.error(format!("{name} must be an array of references"));
-        };
-        let mut selected = Vec::new();
-        let mut seen = HashSet::new();
-        for item in &array.elem {
-            let ArrayElem::Item(value) = item else {
-                return cx.error("network membership must resolve statically");
-            };
-            let Value::GraphRef { ref_id, .. } = cx.follow(value) else {
-                return cx.error("network membership requires graph references");
-            };
-            let id = cx.model().refs[ref_id.0].target;
-            if !matches!((node, id), (true, ElementId::Node(_)) | (false, ElementId::Edge(_))) {
-                return cx.error(format!("wrong reference category in {name}"));
-            }
-            if !seen.insert(id) {
-                return cx.error(format!("duplicate reference in {name}"));
-            }
-            selected.push(id);
-        }
-        Ok(selected)
-    }
-
     fn members(cx: &Check<'_>) -> Result<Members, Diags> {
-        let nodes = references(cx, "nodes", true)?;
-        let edges = references(cx, "edges", false)?;
-        Ok(Members {
-            nodes: nodes.into_iter().filter_map(ElementId::node).collect(),
-            edges: (edges.into_iter())
-                .filter_map(|id| match id {
-                    ElementId::Edge(id) => Some(id),
-                    _ => None,
-                })
-                .collect(),
-        })
+        let ElementId::Node(id) = cx.element() else {
+            return cx.error("only a vertex can select subgraph members");
+        };
+        Ok(cx.model().nodes[id.0].members.clone())
     }
 
     // the record of one selection with its constraints, checked unless they are left to materialization.
     // `None` when a selected edge has no resolved ends to check against
-    pub(super) fn network(cx: &Check<'_>, node: NodeId) -> Result<Option<Network>, Diags> {
+    pub(super) fn subgraph(cx: &Check<'_>, node: NodeId) -> Result<Option<crate::Subgraph>, Diags> {
         let Members { nodes, edges } = members(cx)?;
         if edges.iter().any(|id| !cx.resolved(ElementId::Edge(*id))) {
             return Ok(None);
@@ -4312,11 +4780,13 @@ pub mod kinds {
         let members: HashSet<_> = nodes.iter().copied().collect();
         for id in &edges {
             let edge = &cx.model().edges[id.0];
-            if !members.contains(&edge.source.node_end()) || !members.contains(&edge.target.node_end()) {
-                return cx.error("selected edge endpoints must be explicitly included in network nodes");
+            if !edge.source.node().is_some_and(|node| members.contains(&node))
+                || !edge.target.node().is_some_and(|node| members.contains(&node))
+            {
+                return cx.error("both endpoints of a selected edge must be subgraph members");
             }
         }
-        let network = Network {
+        let subgraph = crate::Subgraph {
             node,
             nodes,
             edges,
@@ -4344,14 +4814,14 @@ pub mod kinds {
             outgoing: cx.bounds("outgoing")?,
             degree: cx.bounds("degree")?,
         };
-        if network.validate != ValidationStage::Materialized {
-            structure(cx, &network)?;
+        if subgraph.validate != ValidationStage::Materialized {
+            structure(cx, &subgraph)?;
         }
-        Ok(Some(network))
+        Ok(Some(subgraph))
     }
 
-    fn structure(cx: &Check<'_>, network: &Network) -> Result<(), Diags> {
-        let positions: HashMap<_, _> = network.nodes.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    fn structure(cx: &Check<'_>, subgraph: &crate::Subgraph) -> Result<(), Diags> {
+        let positions: HashMap<_, _> = subgraph.nodes.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let n = positions.len();
         let mut outgoing = vec![0; n];
         let mut incoming = vec![0; n];
@@ -4368,12 +4838,12 @@ pub mod kinds {
             }
             i
         }
-        for id in &network.edges {
+        for id in &subgraph.edges {
             let edge = &cx.model().edges[id.0];
             let a = positions[&edge.source.node_end()];
             let b = positions[&edge.target.node_end()];
-            if !network.self_loops && a == b {
-                return cx.error("network prohibits self-connections");
+            if !subgraph.self_loops && a == b {
+                return cx.error("subgraph prohibits self-connections");
             }
             let pair = if edge.direction == Direction::Undirected && a > b {
                 (b, a)
@@ -4382,8 +4852,8 @@ pub mod kinds {
             };
             let count = pairs.entry((edge.direction, pair)).or_insert(0);
             *count += 1;
-            if network.max_parallel.is_some_and(|max| *count > max) {
-                return cx.error("network exceeds max_parallel");
+            if subgraph.max_parallel.is_some_and(|max| *count > max) {
+                return cx.error("subgraph exceeds max_parallel");
             }
             forward[a].push(b);
             reverse[b].push(a);
@@ -4393,7 +4863,7 @@ pub mod kinds {
                 outgoing[a] += 1;
                 incoming[b] += 1;
             } else {
-                if network.acyclic == Acyclic::Directed {
+                if subgraph.acyclic == Acyclic::Directed {
                     return cx.error("directed acyclicity requires directed selected edges");
                 }
                 degree[a] += 1;
@@ -4401,25 +4871,25 @@ pub mod kinds {
                 forward[b].push(a);
                 reverse[a].push(b);
             }
-            if network.acyclic == Acyclic::Underlying {
+            if subgraph.acyclic == Acyclic::Underlying {
                 let a = root(&mut parents, a);
                 let b = root(&mut parents, b);
                 if a == b {
-                    return cx.error("network contains an underlying cycle");
+                    return cx.error("subgraph contains an underlying cycle");
                 }
                 parents[a] = b;
             }
         }
         for (name, values, bounds) in [
-            ("incoming", &incoming, network.incoming),
-            ("outgoing", &outgoing, network.outgoing),
-            ("degree", &degree, network.degree),
+            ("incoming", &incoming, subgraph.incoming),
+            ("outgoing", &outgoing, subgraph.outgoing),
+            ("degree", &degree, subgraph.degree),
         ] {
             if values.iter().any(|value| !bounds.allows(*value)) {
-                return cx.error(format!("network violates {name} bounds"));
+                return cx.error(format!("subgraph violates {name} bounds"));
             }
         }
-        if network.acyclic == Acyclic::Directed {
+        if subgraph.acyclic == Acyclic::Directed {
             let mut remaining = incoming;
             let mut pending: Vec<_> = remaining
                 .iter()
@@ -4437,7 +4907,7 @@ pub mod kinds {
                 }
             }
             if visited != n {
-                return cx.error("network contains a directed cycle");
+                return cx.error("subgraph contains a directed cycle");
             }
         }
         fn connected(adj: &[Vec<usize>]) -> bool {
@@ -4454,13 +4924,13 @@ pub mod kinds {
             }
             seen.into_iter().all(|seen| seen)
         }
-        let valid = match network.connected {
+        let valid = match subgraph.connected {
             Connectivity::None => true,
             Connectivity::Weak => connected(&weak),
             Connectivity::Strong => connected(&forward) && connected(&reverse),
         };
         if !valid {
-            return cx.error("network does not satisfy connected policy");
+            return cx.error("subgraph does not satisfy connected policy");
         }
         Ok(())
     }
@@ -4474,8 +4944,6 @@ pub mod kinds {
             Subgraph.into(),
             Hyperedge.into(),
             Incidence.into(),
-            Weighted.into(),
-            Repeat.into(),
             Each.into(),
             Reduce.into(),
             Synchronize.into(),
@@ -4521,10 +4989,10 @@ pub mod kinds {
     /// The root kind of a construct.
     pub fn root(construct: Construct) -> KindDef {
         match construct {
-            Construct::Node => Node.into(),
+            Construct::Vertex => Node.into(),
             Construct::Edge => Edge.into(),
-            Construct::Fork => Split.into(),
-            Construct::Junction => Join.into(),
+            Construct::Split => Split.into(),
+            Construct::Join => Join.into(),
         }
     }
 }
@@ -4559,12 +5027,9 @@ mod tests {
             let name = kind.name();
             let construct = kind.description().construct;
             assert!(kind.endpoint().is_some(), "{name}");
-            assert_eq!(kind.connector().is_some(), construct != Construct::Node, "{name}");
-            assert_eq!(
-                kind.junction().is_some(),
-                matches!(construct, Construct::Fork | Construct::Junction),
-                "{name}"
-            );
+            assert_eq!(kind.connector().is_some(), construct != Construct::Vertex, "{name}");
+            assert_eq!(kind.split().is_some(), construct == Construct::Split, "{name}");
+            assert_eq!(kind.join().is_some(), construct == Construct::Join, "{name}");
             assert_eq!(kind.control().is_some(), kind.derives(kinds::Control), "{name}");
             assert_eq!(kind.data().is_some(), kind.derives(kinds::Data), "{name}");
             assert!(kind.call().is_none(), "{name}");
@@ -4576,7 +5041,7 @@ mod tests {
         for kind in kinds::all() {
             let name = kind.name();
             // a value lands in a field, so only a vertex that is not a selection takes data
-            let takes_data = kind.description().construct == Construct::Node && !kind.derives(kinds::Subgraph);
+            let takes_data = kind.description().construct == Construct::Vertex && !kind.derives(kinds::Subgraph);
             assert_eq!(kind.accepts(Flow::Data), takes_data, "{name}");
             assert!(kind.accepts(Flow::Control) && kind.accepts(Flow::Call), "{name}");
         }
@@ -4586,7 +5051,7 @@ mod tests {
     fn an_authored_kind_is_made_from_its_base() {
         let source = "+(task:node {priority: {type: \"number\"}}) {title: {type: \"string\"}};\n\
                       +(urgent:node)-|:extends|->(task);\n\
-                      +(hands:edge {direction: \"directed\"})-|:extends|->(next);\n\
+                      +(hands:edge {direction: \"directed\"})-|:extends|->(control);\n\
                       (a:urgent {priority: 1}) {title: \"x\"}-|:hands|->(b:vars);";
         let model = crate::semantics::compile(source).unwrap();
         let urgent = model.kind_of(ElementId::Node(NodeId(0)));

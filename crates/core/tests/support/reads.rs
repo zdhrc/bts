@@ -156,8 +156,8 @@ pub fn agree(name: &str, model: &Model) -> usize {
                 }
                 let owner = match model.bindings[read.binding.0].owner {
                     ElementId::Edge(edge) => model.edges[edge.0].source,
-                    ElementId::Fork(fork) => model.forks[fork.0].source,
-                    ElementId::Junction(_) => continue,
+                    ElementId::Split(split) => model.splits[split.0].source,
+                    ElementId::Join(_) => continue,
                     owner => owner,
                 };
                 for reader in readers.get(&read.reader).into_iter().flatten().copied() {

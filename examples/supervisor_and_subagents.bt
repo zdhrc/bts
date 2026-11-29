@@ -1,6 +1,6 @@
 # delegated tasks have their own span trees and reconcile before synthesis
 (supervisor:agent) {input: "Compare checkout latency to the last two releases.", output: synthesis.output.content};
-(supervisor)-|:next|->(request:task {name: "research-supervisor"}) {
+(supervisor)-|:control|->(request:task {name: "research-supervisor"}) {
     input: supervisor.input,
     output: synthesis.output.content,
     local: {profiled: chance(0.4)},
@@ -13,11 +13,11 @@
     metadata: {model: "gpt-4o", provider: "openai"},
 }
     =|:parallel|=>[
-        -|metrics_result:next|->(metrics_agent:task) {
+        -|metrics_result:control|->(metrics_agent:task) {
             input: "Pull p50 and p95 checkout latency for v40 through v42.",
             output: metrics_reply.output,
         },
-        -|diff_result:next|->(diff_agent:task) {
+        -|diff_result:control|->(diff_agent:task) {
             input: "Diff v41..v42 for checkout-path changes.",
             output: diff_reply.output,
         },
@@ -32,15 +32,15 @@
             output: "A synchronous fraud check was added to the checkout path in v42.",
             metadata: {model: "gpt-4o", provider: "openai"},
         }
-        >|:accumulate {observe: "result"} |metrics_result|, |diff_result||>>(synthesis:llm {name: "Chat Completion"}) {
+        [|metrics_result|, |diff_result|]=|:synchronize {observe: "result"}|=>(synthesis:llm {name: "Chat Completion"}) {
             input: context.arrivals,
             output: {role: "assistant", content: "p95 latency increased from 418ms to 493ms in v42. Profile the new synchronous fraud check to confirm its contribution."},
             metadata: {model: "gpt-4o", provider: "openai"},
         };
-# an optional specialist follows the synthesis without becoming a required junct input
+# an optional specialist follows the synthesis without becoming a required join input
 (synthesis)
-    =|:conditional|=>[
-        -|:next {when: request.local.profiled}|->(profiler:task {name: "profiler_agent"}) {
+    =|:inclusive|=>[
+        -|:control {when: request.local.profiled}|->(profiler:task {name: "profiler_agent"}) {
             input: "Profile the fraud check under load.",
             output: profile_reply.output,
         },

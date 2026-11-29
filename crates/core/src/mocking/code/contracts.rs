@@ -170,7 +170,7 @@ pub enum ScorerStep {
     /// A conditional scorer branch.
     When(When),
     /// A repeated sequence.
-    Repeat {
+    Instances {
         /// The number of iterations to evaluate.
         count: Value,
         /// Ordered steps to follow or evaluate.

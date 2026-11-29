@@ -161,6 +161,7 @@ static SCORER: LazyLock<VertexKind> = LazyLock::new(|| {
     span("scorer")
         .describes(Output::Score)
         .describes(Resource::Scorer)
+        .summary("A scorer evaluates its steps in order. A step with when may supply a score or nested steps. A group written as {instances: n, steps: [...]} evaluates its steps n times with context.index and context.count.")
         .property("lang", T::String)
         .property("file", T::String)
         .field("score", T::Number)

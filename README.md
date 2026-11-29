@@ -2,7 +2,7 @@
 
 A framework for turning graph definitions into behavior models.
 
-Define a graph in a `.bt` shape file using `nodes`, `edges`, `forks`, and `juncts`. Kinds and properties give those elements meaning, while fields and expressions describe their data. Together, they can model relationships, data flow, alternative paths, repeated steps, and how results come together.
+Define a graph in a `.bt` shape file using `nodes`, `edges`, `splits`, and `joins`. Kinds and properties give those elements meaning, while fields and expressions describe their data. Together, they can model relationships, data flow, alternative paths, repeated steps, and how results come together.
 
 The language compiles these definitions into a resolved graph. Consumers interpret that graph as a behavior model using the kinds and capabilities they support. A model can describe a single expected path or many possible behaviors, with different consumers producing different results from the same definition.
 
@@ -67,7 +67,7 @@ This graph models a support agent that looks up an article and uses it in a resp
     output: reply.output,
 };
 
-(support)-|:next|->(request:task) {
+(support)-|:control|->(request:task) {
     input: support.input,
     output: reply.output,
     tags: ["billing"],
@@ -75,13 +75,10 @@ This graph models a support agent that looks up an article and uses it in a resp
 
 (request)-|:calls|->(search:tool) {
     input: {query: request.input.question},
-    output: {article: "Download invoices from Billing > Invoices."},
+    output: -{{question: request.input.question, article: "Download invoices from Billing > Invoices."}}->,
 }
-    -|:next, :feeds {
-        value: {question: request.input.question, article: source.output.article},
-        into: target.input,
-    }|->(reply:llm) {
-        input: <-,
+    -|:control|->(reply:llm) {
+        input: <-{output}-,
         output: self.input.article,
         duration: range(0.4, 0.8),
     };
@@ -93,21 +90,23 @@ This graph models a support agent that looks up an article and uses it in a resp
 
 | Relationship | Purpose in this shape |
 | --- | --- |
-| `next` | Enters the first step, or advances to a step on the same level |
-| `calls` | Advances like `next` and goes down a level, so the target is a child span of its source |
-| `feeds` | Supplies a value to a field marked `<-` |
+| `control` | Enters the first step, or advances to a step on the same level |
+| `calls` | Advances like `control` and goes down a level, so the target is a child span of its source |
+| `data` | Connects the giving field `search.output` to the receiving field `reply.input` |
 
-The Braintrust provider interprets the `agent` `node` and every step its entry leads to as a behavior model. During trace generation, the agent does not emit a span itself. Its entry task becomes the trace root. Here `search` is a child of `request` because a `calls` edge reaches it, and `reply` follows `search` along `next`, so it is a child of `request` too.
+A receiving port can also identify a written wire. For example, `input: <-{inputs: [{from: (search).output, wire: |handoff|}]}->` receives the value through `handoff` and makes it available to the next step as `input`.
+
+The Braintrust provider interprets the `agent` `node` and every step its entry leads to as a behavior model. During trace generation, the agent does not emit a span itself. Its entry task becomes the trace root. Here `search` is a child of `request` because a `calls` edge reaches it, and `reply` follows `search` along `control`, so it is a child of `request` too.
 
 `tool`, `llm`, and `task` are Braintrust kinds built on the language's `node` primitive. In mock generation they describe data and spans, not real tool or model calls. The `reply` reads the lookup's actual article, keeping the response consistent with the evidence in the trace.
 
 ### Branch and reconcile
 
-`Forks` make possible paths visible in the graph. This standalone shape models alternative routes. When evaluated, it chooses one route and collects its result:
+`Splits` make possible paths visible in the graph. This standalone shape models alternative routes. When evaluated, it chooses one route and collects its result:
 
 ```bts
 (intake:agent) {input: "Find my patient record", output: finish.output};
-(intake)-|:next|->(intake_request:task) {
+(intake)-|:control|->(intake_request:task) {
     input: intake.input,
     output: finish.output,
 };
@@ -118,21 +117,21 @@ The Braintrust provider interprets the `agent` `node` and every step its entry l
 
 (lookup)
     =|:exclusive|=>[
-        -|known:next {when: source.output.found}|->(schedule:task) {
+        -|known:control {when: source.output.found}|->(schedule:task) {
             output: "Route to scheduling",
         },
-        -|unknown:next {when: !source.output.found}|->(register:task) {
+        -|unknown:control {when: !source.output.found}|->(register:task) {
             output: "Route to registration",
         },
     ]
-        >|:first {observe: "result"} |known|, |unknown||>>(finish:task) {
+        [|known|, |unknown|]=|:discriminator {observe: "result"}|=>(finish:task) {
             output: context.arrivals[0].value,
         };
 ```
 
-`exclusive` chooses a qualifying branch. `first` observes a selected branch's result and supplies it to `finish`. `Node` names identify definitions, while named `edges` such as `[known]` identify the `junct`'s inputs. Indentation attaches continuations to the correct `fork`.
+`exclusive` chooses a qualifying branch. `discriminator` observes a selected branch's result and supplies it to `finish`. `Node` names identify definitions, while named `edges` such as `[known]` identify the `join`'s inputs. Indentation attaches continuations to the correct `split`.
 
-Other kinds express other behaviors: `parallel` splits work across branches, `weighted` samples alternatives, `repeat` creates a count of occurrences, and `each` distributes array items. `Juncts` such as `accumulate` and `reduce` combine results. Explicit cycle `edges` use `~|:next|~>` and can carry guards and traversal limits.
+A `parallel` split activates every branch. An `exclusive` split with branch weights samples one alternative. An `each` split creates one instance per item, and `0..2` supplies three items. Joins such as `synchronize` and `reduce` combine results. Explicit cycle `edges` use `~|:control|~>` and can carry guards and traversal limits.
 
 See [parallel workers](examples/fanout_parallel_workers.bt), [tool loops](examples/agent_tool_loop.bt), [multi-turn conversations](examples/multi_turn_conversation.bt), and [supervisor delegation](examples/supervisor_and_subagents.bt). The generated skill documents the available kinds, their properties, and runtime constraints.
 
@@ -157,7 +156,7 @@ The expression reads `self` and `context` only, so the kind works in any shape. 
 
 The provider's `llm` kind uses this to count tokens. Every `llm` step gets `prompt_tokens`, `completion_tokens` and `tokens` in its `metrics` without writing them, and `metrics: {time_to_first_token: 0.2}` adds to those counts. See [computed fields](examples/computed_fields.bt).
 
-The world provider builds the setting an agent works in. A `walk` stands beside the agent, and the steps under it say how one instance is put together. A `sentence` is a walk whose parts add up to one clause, with a fork wherever there is more than one way to say it. A `list` has one item for each step, such as the policies an agent works under. The agent reads them by name, a walk emits no spans, and the same seed builds the same world in generated data and in a generated agent. See [flight change](examples/flight_change.bt).
+The world provider builds the setting an agent works in. A `walk` stands beside the agent, and the steps under it say how one instance is put together. A `sentence` is a walk whose parts add up to one clause, with a split wherever there is more than one way to say it. A `list` has one item for each step, such as the policies an agent works under. The agent reads them by name, a walk emits no spans, and the same seed builds the same world in generated data and in a generated agent. See [flight change](examples/flight_change.bt).
 
 A world holds more than sentences. A `fact` is one value and an `entity` has attributes, so a tool result and the reply that quotes it come from the same place, and a `relation` joins entities that belong together. A walk can be a step of another walk, a `persona` says its sentences its own way, and a world reads the agent's input, so the world a caller meets depends on who is calling. A `series` is several traces in a row that share an identifier, such as the turns of one conversation, of a fixed or a varying number of turns. See [windowed session](examples/windowed_session.bt) and [customer support](examples/customer_support_agent.bt). A generated agent that reads a world takes `seed` and `trace`, and with those of a data run it is that trace.
 
@@ -288,7 +287,7 @@ await init();
 
 const source = `
 (support:agent) {input: "Help with billing", output: request.output};
-(support)-|:next|->(request:task) {
+(support)-|:control|->(request:task) {
     input: support.input,
     output: choice("resolved", "escalated"),
 };

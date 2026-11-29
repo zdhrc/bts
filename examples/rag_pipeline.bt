@@ -1,7 +1,7 @@
 # retrieval, ranking and an answer share the same document evidence
 # a retrieval step states how many documents it considered, whatever span kind it is
-+(retrieval:trait) {considered: {type: "number", required: true}}
-    -|:on|->(node);
++(retrieval:schema) {considered: {type: "number", required: true}}
+    -|:on|->(vertex);
 +(doc_search:node)
     -|:extends|->(tool)
     -|:has|->(retrieval);
@@ -10,7 +10,7 @@
     -|:has|->(retrieval);
 
 (docs_qa:agent) {input: "How do I rotate API keys?", output: answer.output.content};
-(docs_qa)-|:next|->(request:task) {
+(docs_qa)-|:control|->(request:task) {
     input: docs_qa.input,
     output: answer.output.content,
     metadata: {request_id: uuid()},
@@ -22,13 +22,13 @@
     input: {query: request.input, top_k: self.considered},
     output: {doc_ids: ["doc_112", "doc_089", "doc_331"], scores: [0.91, 0.63, 0.44]},
 }
-    -|:next|->(rerank:doc_rerank) {
+    -|:control|->(rerank:doc_rerank) {
         duration: 0.12,
         considered: len(search.output.doc_ids),
         input: {candidates: self.considered},
         output: {kept: search.output.doc_ids[:2]},
     }
-        -|:next|->(answer:llm {name: "Chat Completion"}) {
+        -|:control|->(answer:llm {name: "Chat Completion"}) {
             local: {gen_time: lognormal(2.4, 0.4)},
             duration: self.local.gen_time,
             input: {

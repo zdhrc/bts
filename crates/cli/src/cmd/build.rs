@@ -376,13 +376,13 @@ mod tests {
         fs::write(
             &path,
             r#"(agent_standalone:agent {name: "standalone"}) {input: null, output: standalone.output};
-(agent_standalone)-|:next|->(standalone);
+(agent_standalone)-|:control|->(standalone);
 (standalone:task) {
     output: "hello",
     input: agent_standalone.input
 };
 (agent_unrelated:agent {name: "unrelated"}) {input: null, output: unrelated.output};
-(agent_unrelated)-|:next|->(unrelated);
+(agent_unrelated)-|:control|->(unrelated);
 (unrelated:task) {
     output: "other",
     input: agent_unrelated.input

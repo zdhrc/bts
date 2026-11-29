@@ -16,7 +16,7 @@
     ),
     output: request.output,
 };
-(billing)-|:next|->(request:task {name: "billing-support"}) {
+(billing)-|:control|->(request:task {name: "billing-support"}) {
     input: billing.input,
     local: {turns: billing.input},
     output: self.local.turns[len(self.local.turns) - 1],
@@ -24,7 +24,7 @@
     tags: ["support", "billing"],
 };
 (request)
-    =|:repeat {count: len(request.local.turns) / 2}|=>[
+    =|:each {items: 0..len(request.local.turns) / 2 - 1}|=>[
         -|:calls|->(turn:task) {
             input: request.local.turns[context.index * 2],
             output: request.local.turns[context.index * 2 + 1],

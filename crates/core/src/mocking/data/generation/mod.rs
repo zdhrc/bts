@@ -101,7 +101,7 @@ pub fn generate_filtered(
     // a trace is known by the name of the span its agent enters
     if !model.walked.agents.iter().any(|agent| {
         let name = crate::providers::braintrust::mocking::emitted(&model.walked.graph, agent.entry);
-        filter.matches("trace", name.as_deref())
+        filter.matches("entry", name.as_deref())
     }) {
         return Err(Error::NoMatchingTraces);
     }
@@ -208,7 +208,7 @@ mod snapshot_tests {
         let model = compile(
             r#"(sample_root:task {name: "sample"}) {input: sample.input, output: self.input.first + self.input.second};
 (sample:agent) {input: {first: range (1 , 1000000000), second: range (1 , 1000000000)}, output: sample_root.output};
-(sample)-|:next|->(sample_root);
+(sample)-|:control|->(sample_root);
 (dataset_cases_inline:case {name: "inline"}) {input: (sample_root).input, expected: (sample_root).output, metadata: {first: (sample_root).input.first}, tags: ["sample-${(sample_root).input.second}"]};
 (dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_inline)]};"#,
         )
@@ -230,10 +230,10 @@ mod snapshot_tests {
 (answer:task {name: "answer"}) {input: support_root.input.request};
 (reply:tool {name: "reply"}) {input: {query: answer.input}, output: {answer: "answer", request: self.input.query}};
 (support:agent) {input: {request: "question"}, output: support_root.output};
-(support)-|:next|->(support_root)-|:calls|->(answer)-|:calls|->(reply);
+(support)-|:control|->(support_root)-|:calls|->(answer)-|:calls|->(reply);
 (deferred_root:task {name: "deferred"}) {input: deferred.input, output: 1 / range (0 , 0)};
 (deferred:agent) {input: "question", output: deferred_root.output};
-(deferred)-|:next|->(deferred_root);
+(deferred)-|:control|->(deferred_root);
 (dataset_cases_trace:case {name: "trace"}) {source: (support_root)};
 (dataset_cases_span:case {name: "span"}) {source: (reply)};
 (dataset_cases_trace_override:case {name: "trace-override"}) {source: (support_root), expected: "reviewed trace"};
@@ -267,10 +267,10 @@ mod snapshot_tests {
         let model = compile(
             r#"(first_root:task {name: "first"}) {input: first.input, output: self.input.number * 2};
 (first:agent) {input: {label: "first", number: range (1 , 1000000)}, output: first_root.output};
-(first)-|:next|->(first_root);
+(first)-|:control|->(first_root);
 (second_root:task {name: "second"}) {input: second.input, output: self.input.number * 2};
 (second:agent) {input: {label: "second", number: range (1 , 1000000)}, output: second_root.output};
-(second)-|:next|->(second_root);
+(second)-|:control|->(second_root);
 (dataset_cases_group:case {name: "group"}) {traces: [(second_root) , (first_root) , (second_root)]};
 (dataset_cases_override:case {name: "override"}) {traces: [(second_root) , (first_root)], expected: "reviewed group"};
 (dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_group), (dataset_cases_override)]};"#,
@@ -300,10 +300,10 @@ mod snapshot_tests {
             r#"(empty_root:task {name: "empty"}) {input: empty.input};
 (empty_1:task {name: "empty"}) {};
 (empty:agent) {input: null, output: null};
-(empty)-|:next|->(empty_root)-|:calls|->(empty_1);
+(empty)-|:control|->(empty_root)-|:calls|->(empty_1);
 (answer_root:task {name: "answer"}) {output: "answer", input: answer.input};
 (answer:agent) {input: null, output: answer_root.output};
-(answer)-|:next|->(answer_root);
+(answer)-|:control|->(answer_root);
 (dataset_cases_trace:case {name: "trace"}) {source: (empty_root)};
 (dataset_cases_span:case {name: "span"}) {source: (empty_1)};
 (dataset_cases_answer:case {name: "answer"}) {source: (answer_root)};
@@ -325,7 +325,7 @@ mod snapshot_tests {
         let model = compile(
             r#"(document_root:task {name: "document"}) {input: document.input};
 (document:agent) {input: attachment ("report.txt" , "text/plain"), output: null};
-(document)-|:next|->(document_root);
+(document)-|:control|->(document_root);
 (dataset_cases_inline:case {name: "inline"}) {input: {files: [attachment ("report.txt" , "text/plain")]}};
 (dataset_cases_trace:case {name: "trace"}) {source: (document_root)};
 (dataset_cases_projected:case {name: "projected"}) {input: (document_root).input.filename};
@@ -360,7 +360,7 @@ mod experiment_tests {
 (support_root:support_task {name: "support"}) {input: support.input, source: (support_root)};
 (lookup:task {name: "lookup"}) {output: "answer"};
 (support:agent) {input: "question", output: null};
-(support)-|:next|->(support_root)-|:calls|->(lookup);
+(support)-|:control|->(support_root)-|:calls|->(lookup);
 (dataset_cases_whole:case {name: "whole"}) {source: support_root.source};
 (dataset_cases_span:case {name: "span"}) {source: (lookup)};
 (dataset_cases_fields:case {name: "fields"}) {input: support_root.source.input, expected: lookup.output};
@@ -380,14 +380,14 @@ mod experiment_tests {
         let model = crate::providers::braintrust::mocking::compile(
             r#"
 (workflow:agent) {input: "outer", output: null};
-(workflow)-|:next|->(root:task) {input: workflow.input};
-(root)=|:repeat {count: range(-2, -1)}|=>[-|:calls|->(unused:tool) {output: "unused"}];
+(workflow)-|:control|->(root:task) {input: workflow.input};
+(root)=|:each {items: 0..1 / range(0, 0)}|=>[-|:calls|->(unused:tool) {output: "unused"}];
 (root)-|:calls|->(selected:task {name: "answer"}) {
  input: "fallback", output: self.input == "use" ? details.output : "no dependency"
-}-|:calls|->(first:llm) {output: second.output}-|:next|->(second:llm) {output: "reply"};
+}-|:calls|->(first:llm) {output: second.output}-|:control|->(second:llm) {output: "reply"};
 (context_agent:agent) {input: null, output: null};
-(context_agent)-|:next|->(details:task) {input: context_agent.input, output: "support context"};
-(details)=|:repeat {count: range(-2, -1)}|=>[-|:calls|->(context_unused:tool) {output: "unused"}];
+(context_agent)-|:control|->(details:task) {input: context_agent.input, output: "support context"};
+(details)=|:each {items: 0..1 / range(0, 0)}|=>[-|:calls|->(context_unused:tool) {output: "unused"}];
 
 (one:case) {input: "question"};
 (cases:dataset) {cases: [(one)]};
@@ -420,9 +420,9 @@ mod experiment_tests {
     fn selected_trace_skips_unrelated_errors_but_reports_used_dependency_errors() {
         let source = r#"
 (good:agent) {input: "fallback", output: selected.output};
-(good)-|:next|->(selected:task) {input: good.input, output: "ok"};
+(good)-|:control|->(selected:task) {input: good.input, output: "ok"};
 (bad:agent) {input: null, output: bad_root.output};
-(bad)-|:next|->(bad_root:task) {input: bad.input, output: 1 / range(0, 0)};
+(bad)-|:control|->(bad_root:task) {input: bad.input, output: 1 / range(0, 0)};
 
 (one:case) {input: "question"};
 (cases:dataset) {cases: [(one)]};
@@ -462,9 +462,9 @@ mod experiment_tests {
     fn a_task_longer_than_a_second_is_an_experiment_result_that_ends_now() {
         let source = r#"
 (slow:agent) {input: "fallback", output: answer.output};
-(slow)-|:next|->(answer:task) {input: slow.input, output: "ok", duration: 0.2}
+(slow)-|:control|->(answer:task) {input: slow.input, output: "ok", duration: 0.2}
     -|:calls|->(first:tool {name: "first"}) {output: 1, duration: 1.5}
-        -|:next|->(second:tool {name: "second"}) {output: 2, duration: 1.5};
+        -|:control|->(second:tool {name: "second"}) {output: 2, duration: 1.5};
 
 (one:case) {input: "question"};
 (cases:dataset) {cases: [(one)]};
@@ -500,7 +500,7 @@ mod experiment_tests {
 (reply:llm {name: "reply"}) {input: answer.input, output: answer.output};
 (quality:scorer {name: "quality"}) {score: 0};
 (workflow:agent) {input: "outer fallback", output: null};
-(workflow)-|:next|->(workflow_root)-|:calls|->(context_node)-|:next|->(answer)-|:calls|->(reply)-|:next|->(quality);
+(workflow)-|:control|->(workflow_root)-|:calls|->(context_node)-|:control|->(answer)-|:calls|->(reply)-|:control|->(quality);
 (dataset_cases_one:case {name: "one"}) {input: "dataset input"};
 (dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};
 (quality_function:scorer {name: "quality"}) {score: 1};
@@ -530,8 +530,8 @@ mod experiment_tests {
         let model = crate::providers::braintrust::mocking::compile(
             r#"
 (t:agent) {input: "fallback", output: selected.output};
-(t)-|:next|->(selected:task) {input: t.input, output: self.input};
-(selected)=|:repeat {count: 2}|=>[-|:calls|->(lookup:tool) {input: selected.input, output: context.index}];
+(t)-|:control|->(selected:task) {input: t.input, output: self.input};
+(selected)=|:each {items: 0..1}|=>[-|:calls|->(lookup:tool) {input: selected.input, output: context.index}];
 
 (one:case) {input: "question"};
 (cases:dataset) {cases: [(one)]};

@@ -115,7 +115,7 @@ fn preserves_native_seeded_samples() {
             },
         };
         (sampler:agent) {input: null, output: sampling.output};
-        (sampler)-|:next|->(sampling);
+        (sampler)-|:control|->(sampling);
     "#;
     // captured from the generator, and fixed by the seed, the trace and the place of each draw in the plan
     let expected = [
@@ -229,7 +229,7 @@ fn language_composition_is_seeded_and_preserves_structure() {
     },
 };
 (author:agent) {input: null, output: language.output};
-(author)-|:next|->(language);
+(author)-|:control|->(language);
 "#;
     let generate = || {
         data::generate(
@@ -290,7 +290,7 @@ fn language_composition_rejects_invalid_values() {
         "sample([1], 1.0)",
     ] {
         let source = format!(
-            "(t:task) {{input: a.input, output: {expression}}}; (a:agent) {{input: null, output: t.output}}; (a)-|:next|->(t);"
+            "(t:task) {{input: a.input, output: {expression}}}; (a:agent) {{input: null, output: t.output}}; (a)-|:control|->(t);"
         );
         let model = compile(&source).unwrap();
         assert!(

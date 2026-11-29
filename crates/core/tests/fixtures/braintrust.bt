@@ -1,4 +1,5 @@
 # provider definitions are supplied by the host
++(intake_request:node) {patient_id: {type: "string"}}-|:extends|->(span);
 +(patient_lookup:node {resource: {type: "string", default: "patients"}}) {
     patient_id: {type: "string", required: true},
 }
@@ -11,7 +12,8 @@
 };
 
 # both consumers start here and resolve the same authored field dependencies
-(intake)-|:next|->(request:span {name: "intake"}) {
+(intake)-|:control|->(request:intake_request {name: "intake"}) {
+    patient_id: -{self.output.patient_id}->,
     input: intake.input,
     output: {patient_id: self.input.patient_id},
     tags: ["intake"],
@@ -19,14 +21,14 @@
 };
 
 # calls goes down a level, and the steps that follow along next stay on it
-(request)-|:calls, :feeds {value: source.output.patient_id, into: target.patient_id}|->(lookup:patient_lookup) {
+(request)-|:calls|->(lookup:patient_lookup) {
     patient_id: <-,
     input: {patient_id: self.patient_id},
     output: {found: true},
     duration: 0.2,
 };
 
-(lookup)-|:next|->(route:task) {output: "appointments"}
+(lookup)-|:control|->(route:task) {output: "appointments"}
     -|:calls|->(reply:llm {name: "Chat Completion"}) {
         input: [{role: "user", content: "Book an appointment"}],
         output: {role: "assistant", content: "I can help with that"},
@@ -34,9 +36,9 @@
         metrics: {prompt_tokens: 12, completion_tokens: 8, tokens: 20},
     };
 
-# a next edge from the nested task returns to its level
-(route)-|:next|->(format_reply:function) {output: reply.output}
-    -|:next|->(grade:scorer {file: "intake_checks"}) {
+# a control edge from the nested task returns to its level
+(route)-|:control|->(format_reply:function) {output: reply.output}
+    -|:control|->(grade:scorer {file: "intake_checks"}) {
         score: context.output.patient_id == context.input.patient_id ? 1 : 0,
         reason: "Preserved the patient identifier",
     };

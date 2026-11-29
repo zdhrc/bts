@@ -527,6 +527,10 @@ def _lazy(evaluate):
     return read
 
 
+def _sequence(start, end):
+    return list(range(_integer(start), _integer(end) + 1))
+
+
 def _count(value):
     value = _integer(value)
     if value < 0: raise ValueError("count/index must be nonnegative")
@@ -652,6 +656,11 @@ function _lazy<T>(evaluate: () => T): () => T {
     };
 }
 
+
+function _sequence(start: unknown, end: unknown): number[] {
+    const first = _integer(start);
+    return Array.from({length: _integer(end) - first + 1}, (_, index) => first + index);
+}
 
 function _count(value: unknown): number {
     const result = _integer(value);
@@ -892,7 +901,7 @@ def _duration(value):
     return value
 
 
-def _fork_pick(branches, random_source):
+def _split_pick(branches, random_source):
     weights = []
     for branch in branches:
         values = [_num(value) for value in branch]
@@ -923,7 +932,7 @@ def _emissions(kind, inputs, order, rounds, keys, count):
     def spread(value, shared):
         value = _value(value)
         if rounds is None or shared: return [value] * total
-        if not isinstance(value, list) or len(value) != total: raise ValueError("junction arrivals do not match their rounds")
+        if not isinstance(value, list) or len(value) != total: raise ValueError("join arrivals do not match their rounds")
         return value
     rows = []
     for item in inputs:
@@ -944,12 +953,12 @@ def _emissions(kind, inputs, order, rounds, keys, count):
             if not arrived[turn]: continue
             arrival = {"edge": edge, "value": values[turn]}
             found = group(None if keys is None else keys[turn])
-            if kind == "merge":
+            if kind == "multimerge":
                 emissions.append([arrival])
-            elif kind == "first":
+            elif kind == "discriminator":
                 if found["emitted"]: continue
                 emissions.append([arrival])
-            elif kind == "accumulate":
+            elif kind == "synchronize":
                 found["queues"][position].append(arrival)
                 if not all(found["queues"]): continue
                 emissions.append([queue.pop(0) for queue in found["queues"]])
@@ -963,8 +972,8 @@ def _emissions(kind, inputs, order, rounds, keys, count):
                 continue
             found["emitted"] = True
     for found in groups:
-        if kind == "accumulate" and (not found["emitted"] or any(found["queues"])):
-            raise ValueError("accumulate group closed with a missing listed input")
+        if kind == "synchronize" and (not found["emitted"] or any(found["queues"])):
+            raise ValueError("synchronize group closed with a missing listed input")
         if kind == "quorum" and not found["emitted"]:
             raise ValueError("quorum group closed without enough distinct inputs")
         if kind == "reduce": emissions.append([item for _, item in found["seen"]])
@@ -986,7 +995,7 @@ def _firings(rule, arrivals, inputs, count, keyed, in_order):
         found = group(item["key"] if keyed else None)
         if rule == "each":
             firings.append([arrival])
-        elif rule == "first":
+        elif rule == "discriminator":
             if found["emitted"]: continue
             firings.append([arrival])
         elif rule == "every":
@@ -1004,7 +1013,7 @@ def _firings(rule, arrivals, inputs, count, keyed, in_order):
         found["emitted"] = True
     for found in groups:
         if rule == "every" and (not found["emitted"] or any(found["queues"])):
-            raise ValueError("accumulate group closed with a missing listed input")
+            raise ValueError("synchronize group closed with a missing listed input")
         if rule == "count" and not found["emitted"]:
             raise ValueError("quorum group closed without enough distinct inputs")
         if rule == "fold":
@@ -1014,7 +1023,7 @@ def _firings(rule, arrivals, inputs, count, keyed, in_order):
 
 
 def _require_arrivals(ready):
-    if ready is not True: raise ValueError("accumulate group closed with a missing listed input")
+    if ready is not True: raise ValueError("synchronize group closed with a missing listed input")
     return 1
 
 
@@ -1194,7 +1203,7 @@ function _duration(value: unknown): number {
     if (number <= 0) throw new RangeError("duration must be positive");
     return number;
 }
-function _fork_pick(branches: unknown[][], randomSource: () => number): number {
+function _split_pick(branches: unknown[][], randomSource: () => number): number {
     const weights = branches.map(branch => {
         const values = branch.map(_num)
         if (values.some(value => !Number.isFinite(value) || value < 0 || value !== values[0])) {
@@ -1229,7 +1238,7 @@ function _emissions(kind: string, inputs: {edge: unknown, arrived: unknown, valu
     const spread = (source: unknown, shared: boolean): unknown[] => {
         const value = _value(source)
         if (rounds === null || shared) return Array.from({length: total}, () => value)
-        if (!Array.isArray(value) || value.length !== total) throw new Error("junction arrivals do not match their rounds")
+        if (!Array.isArray(value) || value.length !== total) throw new Error("join arrivals do not match their rounds")
         return value
     }
     const rows = inputs.map(item => ({
@@ -1267,12 +1276,12 @@ function _emissions(kind: string, inputs: {edge: unknown, arrived: unknown, valu
             if (!row.arrived[turn]) continue
             const arrival = {edge: row.edge, value: row.values[turn]}
             const found = group(groupKeys === null ? null : groupKeys[turn])
-            if (kind === "merge") {
+            if (kind === "multimerge") {
                 emissions.push([arrival])
-            } else if (kind === "first") {
+            } else if (kind === "discriminator") {
                 if (found.emitted) continue
                 emissions.push([arrival])
-            } else if (kind === "accumulate") {
+            } else if (kind === "synchronize") {
                 found.queues[position].push(arrival)
                 if (found.queues.some(queue => queue.length === 0)) continue
                 emissions.push(found.queues.map(queue => queue.shift()!))
@@ -1289,8 +1298,8 @@ function _emissions(kind: string, inputs: {edge: unknown, arrived: unknown, valu
         }
     }
     for (const found of groups) {
-        if (kind === "accumulate" && (!found.emitted || found.queues.some(queue => queue.length > 0))) {
-            throw new Error("accumulate group closed with a missing listed input")
+        if (kind === "synchronize" && (!found.emitted || found.queues.some(queue => queue.length > 0))) {
+            throw new Error("synchronize group closed with a missing listed input")
         }
         if (kind === "quorum" && !found.emitted) throw new Error("quorum group closed without enough distinct inputs")
         if (kind === "reduce") emissions.push(found.seen.map(([, item]) => item))
@@ -1328,7 +1337,7 @@ function _firings(rule: string, arrivals: unknown, inputs: number, count: unknow
         const found = group(keyed ? item.key : null)
         if (rule === "each") {
             firings.push([arrival])
-        } else if (rule === "first") {
+        } else if (rule === "discriminator") {
             if (found.emitted) continue
             firings.push([arrival])
         } else if (rule === "every") {
@@ -1348,7 +1357,7 @@ function _firings(rule: string, arrivals: unknown, inputs: number, count: unknow
     }
     for (const found of groups) {
         if (rule === "every" && (!found.emitted || found.queues.some(queue => queue.length > 0))) {
-            throw new Error("accumulate group closed with a missing listed input")
+            throw new Error("synchronize group closed with a missing listed input")
         }
         if (rule === "count" && !found.emitted) throw new Error("quorum group closed without enough distinct inputs")
         if (rule === "fold") {
@@ -1360,7 +1369,7 @@ function _firings(rule: string, arrivals: unknown, inputs: number, count: unknow
 }
 
 function _require_arrivals(ready: unknown): number {
-    if (ready !== true) throw new Error("accumulate group closed with a missing listed input")
+    if (ready !== true) throw new Error("synchronize group closed with a missing listed input")
     return 1
 }
 
@@ -1745,6 +1754,10 @@ function _uuid(randomSource: () => number): string {
 }
 
 pub(in crate::mocking::code) const PY_LANGUAGE: &str = r#"
+def _language_sequence(start, end):
+    if type(start) is not int or type(end) is not int: raise TypeError("an interval endpoint must be an integer")
+    return list(range(start, end + 1))
+
 def _language_float(value): return float(value)
 
 def _language_float_text(value):
@@ -1846,6 +1859,10 @@ class _LanguageFloat {
     readonly value: number;
     constructor(value: number) { this.value = value; }
     valueOf(): number { return this.value; }
+}
+function _language_sequence(start: any, end: any): number[] {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) throw new TypeError("an interval endpoint must be an integer");
+    return Array.from({length: end - start + 1}, (_, index) => start + index);
 }
 function _language_float(value: number): any { return new _LanguageFloat(value); }
 function _language_float_text(value: number): string {
@@ -2088,6 +2105,7 @@ pub(in crate::mocking::code) fn agent(
             ("_array", "as_list"),
             ("_uuid", "new_uuid"),
             ("_range", "sample_range"),
+            ("_sequence", "integer_interval"),
             ("_fold", "fold_items"),
             ("_agent_result", "agent_result"),
             ("_slice", "slice_items"),
@@ -2121,6 +2139,7 @@ pub(in crate::mocking::code) fn agent(
             ("_array", "asList"),
             ("_uuid", "newUuid"),
             ("_range", "sampleRange"),
+            ("_sequence", "integerInterval"),
             ("_fold", "foldItems"),
             ("_agent_result", "agentResult"),
             ("_slice", "sliceItems"),

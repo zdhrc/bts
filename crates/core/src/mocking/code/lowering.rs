@@ -6191,7 +6191,7 @@ pub(crate) mod scoring {
                             else_body: vec![],
                         });
                     }
-                    ScorerStep::Repeat { count, steps } => {
+                    ScorerStep::Instances { count, steps } => {
                         let value = self.lower(count)?;
                         let id = self.next_loop;
                         self.next_loop += 1;
@@ -6203,8 +6203,8 @@ pub(crate) mod scoring {
                         } else {
                             id.to_string()
                         };
-                        let count = format!("{}{suffix}", if python { "repeat_count" } else { "repeatCount" });
-                        let index = format!("{}{suffix}", if python { "repeat_index" } else { "repeatIndex" });
+                        let count = format!("{}{suffix}", if python { "instance_count" } else { "instanceCount" });
+                        let index = format!("{}{suffix}", if python { "instance_index" } else { "instanceIndex" });
                         body.push(Statement::Variable(Variable::constant(&count, value)));
                         let invalid = if python {
                             Expr::call("isinstance", vec![count.clone().into(), "bool".into()]).binary(
@@ -6219,7 +6219,7 @@ pub(crate) mod scoring {
                             condition: invalid,
                             then_body: vec![Statement::Raise(Expr::New {
                                 class: if python { "ValueError" } else { "Error" }.into(),
-                                args: vec![Expr::string("repeat count must be a non-negative integer")],
+                                args: vec![Expr::string("instance count must be a non-negative integer")],
                             })],
                             else_body: vec![],
                         });
@@ -6284,7 +6284,7 @@ pub(crate) mod scoring {
                     };
                     if let Some(key) = loop_key(&path[..1]) {
                         let pair = self.loops.last().ok_or(Error::Unsupported {
-                            what: "repeat context outside repeat",
+                            what: "instance context outside an instance group",
                         })?;
                         return Ok(Expr::from(if key == 0 { pair.0.clone() } else { pair.1.clone() }));
                     }
@@ -6798,6 +6798,13 @@ pub(crate) mod scoring {
                     Expr::call(
                         "_language_sample",
                         vec![self.lower(array)?, self.language_value(count)?, random],
+                    )
+                }
+                Func::Sequence { start, end } => {
+                    self.need(Helper::Language);
+                    Expr::call(
+                        "_language_sequence",
+                        vec![self.language_value(start)?, self.language_value(end)?],
                     )
                 }
                 Func::Contains { target, needle } => {

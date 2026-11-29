@@ -60,8 +60,8 @@ static POLICY: LazyLock<VertexKind> = LazyLock::new(|| ext::vertex("policy").ext
 
 pub(super) const SPEAKER: bts_lang::semantics::Source = bts_lang::semantics::Source {
     name: "world.bt",
-    text: r#"+(speaker:trait {style: {type: "string", default: "conversational"}})
-    -|:on|->(node)
+    text: r#"+(speaker:schema {style: {type: "string", default: "conversational"}})
+    -|:on|->(vertex)
     -|:provides {speaker: {type: "object", value: {wording: {style: self.props.style}}}}|->(context);"#,
 };
 

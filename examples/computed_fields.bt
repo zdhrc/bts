@@ -4,21 +4,21 @@
     -|:extends|->(tool);
 
 (help_desk:agent) {input: "  How do I ROTATE my API keys?  ", output: answer.output.content};
-(help_desk)-|:next|->(request:task {name: "help-desk"}) {
+(help_desk)-|:control|->(request:task {name: "help-desk"}) {
     input: help_desk.input,
     output: answer.output.content,
     tags: ["help-desk"],
 };
 # an llm step counts its own tokens, which is a computed field of the provider's llm kind
 (request)-|:calls|->(clean:clean_query {name: "clean_query"}) {input: request.input}
-    -|:next|->(route:llm {name: "Chat Completion"}) {
+    -|:control|->(route:llm {name: "Chat Completion"}) {
         input: {system: "Name the help article that answers the question.", question: clean.output},
         output: {role: "assistant", content: "api-keys/rotation"},
         metadata: {model: "gpt-4o-mini", provider: "openai"},
     }
         # an object written over a computed object is merged with it, key by key
         # a cache hit bills no prompt, and the time to the first token is this step's own metric
-        -|:next|->(answer:llm {name: "Chat Completion"}) {
+        -|:control|->(answer:llm {name: "Chat Completion"}) {
             input: {
                 system: "Answer from the article. Keep it to two sentences.",
                 question: clean.output,

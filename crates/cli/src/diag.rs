@@ -85,7 +85,7 @@ mod tests {
         let report = SourceDiags::new("shape.bt", source, errors).to_string();
         assert!(report.contains("shape.bt:"));
         assert!(!report.contains("braintrust.bt:"));
-        assert!(report.contains("duplicate kind or trait name"));
+        assert!(report.contains("duplicate kind or schema name"));
         assert!(report.contains("+(span:node"));
     }
 

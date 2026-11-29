@@ -185,7 +185,7 @@ mod tests {
         assert!(parse_selector("trace.one").unwrap_err().starts_with("--select expects"));
         assert!(parse_selector("dataset[").unwrap_err().starts_with("--select:1:"));
         assert!(parse_filter("trace.output == 1").unwrap_err().starts_with("--filter:1:1:"));
-        assert!(parse_filter("block.kind ==").unwrap_err().starts_with("--filter:1:"));
+        assert!(parse_filter("part.kind ==").unwrap_err().starts_with("--filter:1:"));
     }
 
     #[test]

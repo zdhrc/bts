@@ -27,9 +27,9 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     // a span and the kinds derived from it emit spans, node and vars carry values without one
     nodes: &["span", "node", "vars"],
     // calls derives from next
-    edges: &["next", "feeds"],
-    forks: &["parallel", "conditional", "exclusive", "weighted", "each", "repeat"],
-    junctions: &["accumulate", "merge", "first", "quorum", "reduce"],
+    edges: &["control", "data"],
+    splits: &["parallel", "inclusive", "exclusive", "each"],
+    joins: &["synchronize", "multimerge", "discriminator", "quorum", "reduce"],
     context: &[
         "trace_index",
         "history",
@@ -51,7 +51,7 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
 
 /// The elements the mocking consumers walk.
 ///
-/// They are the steps of each agent with their edges, forks and junctions, and
+/// They are the steps of each agent with their edges, splits and joins, and
 /// every scorer. Other elements of the model are left to other consumers.
 pub fn elements(model: &graph::Model) -> Vec<graph::ElementId> {
     let mut elements = BTreeSet::new();
@@ -75,14 +75,14 @@ pub fn elements(model: &graph::Model) -> Vec<graph::ElementId> {
                 .map(|(edge, _)| graph::ElementId::Edge(graph::EdgeId(edge))),
         );
         elements.extend(
-            (model.forks.iter().enumerate())
-                .filter(|(_, fork)| walked(&fork.source.node_end()))
-                .map(|(fork, _)| graph::ElementId::Fork(graph::ForkId(fork))),
+            (model.splits.iter().enumerate())
+                .filter(|(_, split)| walked(&split.source.node_end()))
+                .map(|(split, _)| graph::ElementId::Split(graph::SplitId(split))),
         );
         elements.extend(
-            (model.junctions.iter().enumerate())
-                .filter(|(_, junction)| members.contains(&junction.target.node_end()))
-                .map(|(junction, _)| graph::ElementId::Junction(graph::JunctionId(junction))),
+            (model.joins.iter().enumerate())
+                .filter(|(_, join)| members.contains(&join.target.node_end()))
+                .map(|(join, _)| graph::ElementId::Join(graph::JoinId(join))),
         );
     }
     elements.into_iter().collect()
@@ -96,9 +96,9 @@ pub fn unsupported(model: &graph::Model) -> graph::Diags {
 /// Lowers provider behavior graphs into shared mocking execution plans.
 ///
 /// Membership is every step the entry leads to, and a calls edge makes its target a child span.
-/// An agent lowers to one nested plan. A fork that iterates becomes a repeat of its rounds,
-/// a loop-back becomes a repeat that runs again while its guard holds, and a junction target
-/// runs once for each emission of its junction.
+/// An agent lowers to one nested plan. A split that iterates becomes a repeat of its rounds,
+/// a loop-back becomes a repeat that runs again while its guard holds, and a join target
+/// runs once for each emission of its join.
 /// Both consumers enforce traversal limits, and a loop-back without one stops at 10000 traversals.
 /// One trace has one entry span, so loop-back targets must be its descendants.
 /// Authored error payloads are trace data, not failed runtime operations.
@@ -691,16 +691,19 @@ fn scorer_steps(graph: &graph::Model, value: Option<&graph::Value>) -> Result<Ve
             };
             let mut fields: HashMap<_, _> = (object.elem.iter()).map(|field| (field.key.as_str(), &field.value)).collect();
             let steps = scorer_steps(graph, fields.remove("steps"))?;
-            if let Some(count) = fields.remove("repeat") {
+            if fields.contains_key("repeat") {
+                return Err("use instances for a counted scorer step".into());
+            }
+            if let Some(count) = fields.remove("instances") {
                 if !fields.is_empty() {
-                    return Err("repeat steps accept only repeat and steps".into());
+                    return Err("counted scorer steps accept only instances and steps".into());
                 }
-                Ok(execution::ScorerStep::Repeat {
+                Ok(execution::ScorerStep::Instances {
                     count: count.clone(),
                     steps,
                 })
             } else {
-                let cond = fields.remove("when").ok_or("scorer step needs when or repeat")?.clone();
+                let cond = fields.remove("when").ok_or("scorer step needs when or instances")?.clone();
                 let score = fields.remove("score").cloned();
                 if !fields.is_empty() {
                     return Err("conditional steps accept only when, score and steps".into());
@@ -777,8 +780,8 @@ impl Called<'_> {
                     None => Err("scorer context needs a field".into()),
                     Some("parent") => Err("`context.parent` is supplied to the provider and cannot be read by a field".into()),
                     Some("history") => Err("history requires a repetition group".into()),
-                    Some("arrivals") => Err("context.arrivals requires a junction target".into()),
-                    Some("accumulator") => Err("context.accumulator requires a reduce junction target".into()),
+                    Some("arrivals") => Err("context.arrivals requires a join target".into()),
+                    Some("accumulator") => Err("context.accumulator requires a reduce join target".into()),
                     Some("input" | "output" | "expected" | "metadata" | "index" | "count" | "item" | "trace_index")
                         if self.scorer =>
                     {
@@ -787,7 +790,7 @@ impl Called<'_> {
                     Some(key) => Err(format!("unsupported mocking context field {key:?}").into()),
                 };
             }
-            G::Input { .. } => return Err("upstream field has no feeds edge".into()),
+            G::Input { .. } => return Err("upstream field has no data edge".into()),
             G::GraphRef { .. } | G::FieldRef(_) => {
                 return Err("graph identities and context values are not supported by agent mocking yet".into());
             }
@@ -845,7 +848,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         if edge.def.call().is_some() {
             return Err(located(
                 edge.range,
-                "an agent emits no span, enter its first step with a `next` edge",
+                "an agent emits no span, enter its first step with a `control` edge",
             ));
         }
     }
@@ -853,9 +856,9 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         .edges
         .iter()
         .filter(|edge| edge.source.node_end() == agent && edge.def.control().is_some())
-        .map(|edge| edge.target.node_end())
+        .filter_map(|edge| edge.target.node())
         .collect();
-    // members are the nodes the entry leads to along next edges and through junctions
+    // members are the nodes the entry leads to along control edges and through joins
     let mut members = HashSet::new();
     let mut pending = entries.clone();
     while let Some(node) = pending.pop() {
@@ -865,17 +868,12 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         pending.extend(
             (graph.edges.iter())
                 .filter(|edge| edge.source.node_end() == node && edge.def.control().is_some())
-                .map(|edge| edge.target.node_end()),
+                .filter_map(|edge| edge.target.node()),
         );
         pending.extend(
-            (graph.junctions.iter())
-                .filter(|junction| {
-                    junction
-                        .inputs
-                        .iter()
-                        .any(|input| graph.edges[input.0].source.node_end() == node)
-                })
-                .map(|junction| junction.target.node_end()),
+            (graph.joins.iter())
+                .filter(|join| join.inputs.iter().any(|input| graph.edges[input.0].source.node_end() == node))
+                .map(|join| join.target.node_end()),
         );
     }
     // a member's parent is the source of the calls edge that supplies its parent key
@@ -902,8 +900,8 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
                 parents.insert(node, *parent);
             }
             [first, second, ..] => {
-                if let Some(junction) = graph.junctions.iter().find(|junction| junction.target.node_end() == node) {
-                    let inputs: Option<Vec<_>> = (junction.inputs.iter())
+                if let Some(join) = graph.joins.iter().find(|join| join.target.node_end() == node) {
+                    let inputs: Option<Vec<_>> = (join.inputs.iter())
                         .map(|input| graph.edges[input.0].name.as_ref().map(|name| format!("`{name}`")))
                         .collect();
                     let inputs = match inputs {
@@ -913,8 +911,8 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
                         _ => String::new(),
                     };
                     return Err(located(
-                        junction.range,
-                        format!("junction inputs{inputs} give {} different parent spans", named(node)),
+                        join.range,
+                        format!("join inputs{inputs} give {} different parent spans", named(node)),
                     ));
                 }
                 return Err(located(
@@ -932,9 +930,11 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     // without a calls edge out of the entry, its first step would be a second root
     if let [entry] = entries.as_slice() {
         let missing = |node: &graph::NodeId| node != entry && !parents.contains_key(node);
-        if let Some(edge) = (graph.edges.iter())
-            .find(|edge| edge.source.node_end() == *entry && edge.def.control().is_some() && missing(&edge.target.node_end()))
-        {
+        if let Some(edge) = (graph.edges.iter()).find(|edge| {
+            edge.source.node_end() == *entry
+                && edge.def.control().is_some()
+                && edge.target.node().is_some_and(|node| missing(&node))
+        }) {
             return Err(located(
                 edge.range,
                 format!(
@@ -960,11 +960,11 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
 // steps that run more than once inside their parent span
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Group {
-    // the rounds of an each or repeat fork
+    // the rounds of an each split
     Round(usize),
     // the rounds of a loop-back, named by the step it returns to
     Loop(graph::NodeId),
-    // the emissions of a junction, named by its index
+    // the emissions of a join, named by its index
     Emit(usize),
 }
 
@@ -1061,8 +1061,8 @@ impl Layout {
                                 (graph.edges[edge.0].props.iter().copied()).filter(|id| graph.bindings[id.0].path == ["when"]);
                             within.guards.extend(conditions);
                         }
-                        if let (Routing::OneOf(_), graph::ElementId::Fork(fork)) = (&choice.routing, choice.by) {
-                            within.picks.push((fork.0, index));
+                        if let (Routing::OneOf(_), graph::ElementId::Split(split)) = (&choice.routing, choice.by) {
+                            within.picks.push((split.0, index));
                         }
                         self.parts(graph, plan, &branch.parts, &within);
                     }
@@ -1076,17 +1076,17 @@ impl Layout {
                 }
                 Part::Instances(part) => {
                     let mut within = at.clone();
-                    if let graph::ElementId::Fork(fork) = part.by {
-                        within.groups.push(Group::Round(fork.0));
+                    if let graph::ElementId::Split(split) = part.by {
+                        within.groups.push(Group::Round(split.0));
                     }
                     self.parts(graph, plan, &part.parts, &within);
                 }
                 Part::Join(gate) => {
                     let mut within = at.clone();
                     if gate.repeats(plan) {
-                        within.groups.push(Group::Emit(gate.junction.0));
+                        within.groups.push(Group::Emit(gate.join.0));
                     } else {
-                        within.gates.push(gate.junction.0);
+                        within.gates.push(gate.join.0);
                     }
                     self.parts(graph, plan, &gate.parts, &within);
                 }
@@ -1157,7 +1157,7 @@ enum EmissionKind {
 }
 
 // how a join combines what arrives, the capability check admits no other join
-fn emission_kind(graph: &graph::Model, join: &graph::Junction) -> EmissionKind {
+fn emission_kind(graph: &graph::Model, join: &graph::Join) -> EmissionKind {
     use graph::walking::Enabling;
     match join.enabling(graph).rule {
         Enabling::Each => EmissionKind::Merge,
@@ -1179,30 +1179,30 @@ impl<'a> AgentCheck<'a> {
         if members.is_empty() {
             return Err("agent needs one next entry edge".into());
         }
-        let iterates = |fork: &graph::Fork| fork.instances(graph).is_some();
-        for fork in &graph.forks {
-            if fork.source.node_end() != agent && !members.contains(&fork.source.node_end()) {
+        let iterates = |split: &graph::Split| split.instances(graph).is_some();
+        for split in &graph.splits {
+            if split.source.node_end() != agent && !members.contains(&split.source.node_end()) {
                 continue;
             }
-            if fork.source.node_end() == agent && matches!(fork.routing(graph), graph::walking::Routing::OneOf(_)) {
+            if split.source.node_end() == agent && matches!(split.routing(graph), graph::walking::Routing::OneOf(_)) {
                 return Err(located(
-                    fork.range,
+                    split.range,
                     "agent entry must be unconditional, not a weighted selection",
                 ));
             }
-            if !iterates(fork) && !fork.props.is_empty() {
+            if !iterates(split) && !split.props.is_empty() {
                 return Err(located(
-                    fork.range,
+                    split.range,
                     format!(
-                        "fork kind {:?} or its configuration is not supported by mocking yet",
-                        fork.kind
+                        "split kind {:?} or its configuration is not supported by mocking yet",
+                        split.kind
                     ),
                 ));
             }
         }
         let weighted = |edge: &graph::Edge| {
-            edge.fork
-                .is_some_and(|fork| matches!(graph.forks[fork.0].routing(graph), graph::walking::Routing::OneOf(_)))
+            edge.split
+                .is_some_and(|split| matches!(graph.splits[split.0].routing(graph), graph::walking::Routing::OneOf(_)))
         };
         let mut next: HashMap<graph::NodeId, Vec<(graph::NodeId, Vec<graph::BindingId>)>> = HashMap::new();
         let mut inputs = HashMap::new();
@@ -1214,6 +1214,12 @@ impl<'a> AgentCheck<'a> {
             }
             if edge.direction != graph::Direction::Directed {
                 return Err(located(edge.range, "mocking requires directed paths"));
+            }
+            if let graph::ElementId::Join(id) = edge.target {
+                if !members.contains(&graph.joins[id.0].target.node_end()) {
+                    return Err(located(edge.range, "join input must belong to the same agent"));
+                }
+                continue;
             }
             if !members.contains(&edge.target.node_end()) {
                 return Err(located(edge.range, "agent edges must target a member of the same agent"));
@@ -1228,18 +1234,15 @@ impl<'a> AgentCheck<'a> {
                         _ => {
                             return Err(located(
                                 graph.bindings[id.0].range,
-                                "configured next edges are not supported by mocking yet",
+                                "configured control edges are not supported by mocking yet",
                             ));
                         }
                     }
                 }
                 if edge.cycle {
                     // a loop-back is not walked, it repeats the steps its target leads to
-                    if edge.fork.is_some_and(|fork| iterates(&graph.forks[fork.0])) {
-                        return Err(located(
-                            edge.range,
-                            "a loop-back cannot be a branch of an each or repeat fork",
-                        ));
+                    if edge.split.is_some_and(|split| iterates(&graph.splits[split.0])) {
+                        return Err(located(edge.range, "a loop-back cannot be a branch of an each split"));
                     }
                     let back = LoopBack {
                         edge: graph::EdgeId(index),
@@ -1257,104 +1260,98 @@ impl<'a> AgentCheck<'a> {
                 if targets.iter().any(|(target, _)| *target == edge.target.node_end()) {
                     return Err(located(
                         edge.range,
-                        "multiple next edges to one target require occurrence policies",
+                        "multiple control edges to one target require occurrence policies",
                     ));
                 }
                 targets.push((edge.target.node_end(), guards));
             } else if edge.def.data().is_some() {
-                let mut value = None;
-                let mut into = None;
                 for id in &edge.props {
                     let binding = &graph.bindings[id.0];
                     match binding.path.first().map(String::as_str) {
-                        Some("value") => value = Some(*id),
-                        Some("into") => {
-                            if let graph::Value::FieldRef(id) = binding.value {
-                                into = Some(id);
-                            }
-                        }
                         // a loop-back carries its value whenever it is traversed
                         Some("when") if edge.cycle => {}
                         Some("weight" | "when") if weighted(edge) => {}
                         _ => {
                             return Err(located(
                                 binding.range,
-                                "configured feeds edges are not supported by mocking yet",
+                                "configured data edges are not supported by mocking yet",
                             ));
                         }
                     }
                 }
-                let value = value.ok_or("feeds needs a value").at(edge.range)?;
-                let Some(into) = into else { continue };
-                if graph.bindings[into.0].owner != edge.target {
-                    return Err(located(edge.range, "feeds destination must belong to its target"));
-                }
-                if !matches!(graph.bindings[into.0].value, graph::Value::Input { .. }) {
-                    return Err(located(
-                        edge.range,
-                        "feeds destination must declare an upstream value with <-",
-                    ));
-                }
-                let supplied = if edge.cycle { &mut carried } else { &mut inputs };
-                if supplied.insert(into, value).is_some() {
-                    return Err(located(
-                        edge.range,
-                        "multiple feeds to one field require an accumulation policy",
-                    ));
+                if let Some(wire) = &edge.wire {
+                    let supplied = if edge.cycle { &mut carried } else { &mut inputs };
+                    supplied.insert(wire.take, wire.give);
                 }
             } else {
-                unreachable!("the capability check admits next and feeds edges only");
+                unreachable!("the capability check admits next and data edges only");
             }
         }
         let mut joined = HashSet::new();
-        for junction in &graph.junctions {
-            if !members.contains(&junction.target.node_end()) {
+        for join in &graph.joins {
+            if !members.contains(&join.target.node_end()) {
                 continue;
             }
-            if !joined.insert(junction.target.node_end()) {
+            if !joined.insert(join.target.node_end()) {
                 return Err(located(
-                    junction.range,
-                    "multiple junction groups to one target require occurrence policies",
+                    join.range,
+                    "multiple join groups to one target require occurrence policies",
                 ));
             }
-            // a junction without a fork joins the edges of one step
-            let source = match junction.fork {
-                Some(fork) => graph.forks[fork.0].source.node_end(),
+            if join
+                .inputs
+                .iter()
+                .any(|input| !members.contains(&graph.edges[input.0].source.node_end()))
+            {
+                return Err(located(join.range, "join group must belong to the same agent"));
+            }
+            let source = match join.split {
+                Some(split) => graph.splits[split.0].source.node_end(),
                 None => {
-                    let mut sources = junction.inputs.iter().map(|input| graph.edges[input.0].source.node_end());
-                    let first = sources.next().ok_or("a junction needs an input").at(junction.range)?;
-                    if sources.any(|source| source != first) {
+                    let mut sources = join.inputs.iter().map(|input| graph.edges[input.0].source.node_end());
+                    let first = sources.next().ok_or("a join needs an input").at(join.range)?;
+                    if sources.all(|source| source == first) {
+                        first
+                    } else if join
+                        .inputs
+                        .iter()
+                        .any(|input| matches!(graph.edges[input.0].target, graph::ElementId::Join(_)))
+                    {
+                        *parents
+                            .get(&join.target.node_end())
+                            .ok_or("the join target needs a parent span")
+                            .at(join.range)?
+                    } else {
                         return Err(located(
-                            junction.range,
-                            "a junction without a fork must join edges that leave one step",
+                            join.range,
+                            "a join without a split must join edges that leave one step",
                         ));
                     }
-                    first
                 }
             };
             if !members.contains(&source) {
-                return Err(located(junction.range, "junction group must belong to the same agent"));
+                return Err(located(join.range, "join group must belong to the same agent"));
             }
-            for id in &junction.props {
+            for id in &join.props {
                 let binding = &graph.bindings[id.0];
                 let text =
                     |allowed: &[&str]| matches!(&binding.value, graph::Value::Str(value) if allowed.contains(&value.as_str()));
                 let supported = match binding.path[0].as_str() {
                     "observe" => text(&["arrival", "result"]),
                     "correlate" => true,
-                    "count" => emission_kind(graph, junction) == EmissionKind::Quorum,
-                    "initial" | "combine" => emission_kind(graph, junction) == EmissionKind::Reduce,
-                    "order" => emission_kind(graph, junction) == EmissionKind::Reduce && text(&["source", "arrival"]),
+                    "count" => emission_kind(graph, join) == EmissionKind::Quorum,
+                    "initial" | "combine" => emission_kind(graph, join) == EmissionKind::Reduce,
+                    "order" => emission_kind(graph, join) == EmissionKind::Reduce && text(&["source", "arrival"]),
                     _ => false,
                 };
                 if !supported {
                     return Err(located(
                         binding.range,
-                        format!("junction property `{}` is not supported by mocking yet", binding.path[0]),
+                        format!("join property `{}` is not supported by mocking yet", binding.path[0]),
                     ));
                 }
             }
-            next.entry(source).or_default().push((junction.target.node_end(), vec![]));
+            next.entry(source).or_default().push((join.target.node_end(), vec![]));
         }
         let entries = next.get(&agent).ok_or("agent needs one next entry edge")?;
         if entries.len() != 1 || !entries[0].1.is_empty() {
@@ -1376,7 +1373,7 @@ impl<'a> AgentCheck<'a> {
             if guards.insert(node, inherited.clone()).is_some() {
                 return Err(located(
                     graph.nodes[node.0].range,
-                    "repeated arrivals require a junction or an occurrence policy",
+                    "repeated arrivals require a join or an occurrence policy",
                 ));
             }
             let start = order.len();
@@ -1391,13 +1388,17 @@ impl<'a> AgentCheck<'a> {
         }
         walk(graph, root, vec![], &next, &mut order, &mut guards, &mut ranges)?;
         for edge in &graph.edges {
-            if members.contains(&edge.source.node_end()) && edge.def.data().is_some() && !edge.cycle {
+            if edge.target.node().is_some()
+                && members.contains(&edge.source.node_end())
+                && edge.def.data().is_some()
+                && !edge.cycle
+            {
                 let source = order.iter().position(|node| *node == edge.source.node_end());
                 let target = order.iter().position(|node| *node == edge.target.node_end());
                 if source >= target {
                     return Err(located(
                         edge.range,
-                        "feeds must follow progression order for straight-line mocking",
+                        "data edges must follow progression order for straight-line mocking",
                     ));
                 }
             }
@@ -1460,13 +1461,13 @@ impl<'a> AgentCheck<'a> {
             if !loops.contains_key(&target) {
                 return Err(located(
                     graph.bindings[value.0].range,
-                    "a feeds loop-back needs a next loop-back to the same step",
+                    "a data loop-back needs a control loop-back to the same step",
                 ));
             }
             if !inputs.contains_key(into) {
                 return Err(located(
                     graph.bindings[into.0].range,
-                    "the first round of a loop needs a feeds edge for this field",
+                    "the first round of a loop needs a data edge for this field",
                 ));
             }
         }
@@ -1578,7 +1579,7 @@ impl<'a> AgentCheck<'a> {
                 }
             }
         }
-        self.check_fork_values(self.root)?;
+        self.check_split_values(self.root)?;
         let guard_ids: std::collections::BTreeSet<_> = self
             .guards
             .values()
@@ -1586,13 +1587,13 @@ impl<'a> AgentCheck<'a> {
             .copied()
             .chain(
                 self.graph
-                    .forks
+                    .splits
                     .iter()
-                    .filter(|fork| {
-                        self.order.contains(&fork.source.node_end())
-                            && matches!(fork.routing(self.graph), graph::walking::Routing::OneOf(_))
+                    .filter(|split| {
+                        self.order.contains(&split.source.node_end())
+                            && matches!(split.routing(self.graph), graph::walking::Routing::OneOf(_))
                     })
-                    .flat_map(|fork| fork.branches.iter().flatten())
+                    .flat_map(|split| split.branches.iter().flatten())
                     .flat_map(|edge| self.graph.edges[edge.0].props.iter().copied())
                     .filter(|id| self.graph.bindings[id.0].path == ["when"]),
             )
@@ -1648,47 +1649,43 @@ impl<'a> AgentCheck<'a> {
         span_name(self.graph, node)
     }
 
-    fn iterates(&self, fork: &graph::Fork) -> bool {
-        fork.instances(self.graph).is_some()
+    fn iterates(&self, split: &graph::Split) -> bool {
+        split.instances(self.graph).is_some()
     }
 
-    // the each or repeat fork whose round a step runs in, inside its parent
-    fn round(&self, node: graph::NodeId) -> Option<(usize, &graph::Fork)> {
+    // the each split whose round a step runs in, inside its parent
+    fn round(&self, node: graph::NodeId) -> Option<(usize, &graph::Split)> {
         self.level_groups(node).into_iter().find_map(|group| match group {
-            Group::Round(index) => Some((index, &self.graph.forks[index])),
+            Group::Round(index) => Some((index, &self.graph.splits[index])),
             _ => None,
         })
     }
 
-    fn junction_index(&self, node: graph::NodeId) -> Option<usize> {
-        self.graph
-            .junctions
-            .iter()
-            .position(|junction| junction.target.node_end() == node)
+    fn join_index(&self, node: graph::NodeId) -> Option<usize> {
+        self.graph.joins.iter().position(|join| join.target.node_end() == node)
     }
 
-    fn junction_kind(&self, junction: &graph::Junction) -> EmissionKind {
-        emission_kind(self.graph, junction)
+    fn join_kind(&self, join: &graph::Join) -> EmissionKind {
+        emission_kind(self.graph, join)
     }
 
-    fn junction_prop(&self, junction: &graph::Junction, name: &str) -> Option<graph::BindingId> {
-        (junction.props.iter().copied()).find(|id| self.graph.bindings[id.0].path == [name])
+    fn join_prop(&self, join: &graph::Join, name: &str) -> Option<graph::BindingId> {
+        (join.props.iter().copied()).find(|id| self.graph.bindings[id.0].path == [name])
     }
 
-    // the rounds a junction gathers arrivals from, when its fork iterates
-    fn junction_round(&self, junction: &graph::Junction) -> Option<Group> {
-        let fork = junction.fork?;
-        self.iterates(&self.graph.forks[fork.0]).then_some(Group::Round(fork.0))
+    // the rounds a join gathers arrivals from, when its split iterates
+    fn join_round(&self, join: &graph::Join) -> Option<Group> {
+        let split = join.split?;
+        self.iterates(&self.graph.splits[split.0]).then_some(Group::Round(split.0))
     }
 
-    // whether a junction can fire more than once, so its target runs once for each emission
+    // whether a join can fire more than once, so its target runs once for each emission
     fn emits(&self, index: usize) -> bool {
         use self::EmissionKind as Kind;
-        let junction = &self.graph.junctions[index];
-        let kind = self.junction_kind(junction);
+        let join = &self.graph.joins[index];
+        let kind = self.join_kind(join);
         kind == Kind::Merge
-            || (self.junction_round(junction).is_some()
-                && (kind != Kind::Reduce || self.junction_prop(junction, "correlate").is_some()))
+            || (self.join_round(join).is_some() && (kind != Kind::Reduce || self.join_prop(join, "correlate").is_some()))
     }
 
     // the groups a step runs in on its own level, widest first, as the plan nests them
@@ -1731,56 +1728,57 @@ impl<'a> AgentCheck<'a> {
         let node = match self.graph.bindings[first.0].owner {
             graph::ElementId::Node(node) => node,
             graph::ElementId::Edge(edge) => self.graph.edges[edge.0].source.node_end(),
-            graph::ElementId::Fork(fork) => self.graph.forks[fork.0].source.node_end(),
-            graph::ElementId::Junction(junction) => self.graph.junctions[junction.0].target.node_end(),
+            graph::ElementId::Split(split) => self.graph.splits[split.0].source.node_end(),
+            graph::ElementId::Join(join) => self.graph.joins[join.0].target.node_end(),
         };
         self.all_groups(node)
     }
 
-    fn each_ancestor(&self, mut node: graph::NodeId) -> Option<(usize, &graph::Fork)> {
+    fn each_ancestor(&self, mut node: graph::NodeId) -> Option<(usize, &graph::Split)> {
         loop {
-            if let Some(fork) = self.round(node) {
-                return Some(fork);
+            if let Some(split) = self.round(node) {
+                return Some(split);
             }
             node = *self.parents.get(&node)?;
         }
     }
 
-    // the number of rounds of an each or repeat fork, read where the fork starts
+    // the number of rounds of an each split, read where the split starts
     fn round_count(&self, index: usize) -> Result<(), Error> {
-        let fork = &self.graph.forks[index];
-        let repeated = matches!(fork.instances(self.graph), Some(graph::walking::Instancing::Cardinality(_)));
+        let split = &self.graph.splits[index];
+        let repeated = matches!(split.instances(self.graph), Some(graph::walking::Instancing::Cardinality(_)));
         let property = if repeated { "count" } else { "items" };
-        fork.props
+        split
+            .props
             .iter()
             .find(|id| self.graph.bindings[id.0].path == [property])
-            .ok_or("iteration fork needs its input")
-            .at(fork.range)?;
+            .ok_or("iteration split needs its input")
+            .at(split.range)?;
         Ok(())
     }
 
-    fn round_value(&self, fork: usize, key: &str, innermost: bool) -> Result<(), Error> {
+    fn round_value(&self, split: usize, key: &str, innermost: bool) -> Result<(), Error> {
         match key {
-            "count" if !innermost => self.round_count(fork),
+            "count" if !innermost => self.round_count(split),
             "item"
-                if !self.graph.forks[fork]
+                if !self.graph.splits[split]
                     .props
                     .iter()
                     .any(|id| self.graph.bindings[id.0].path == ["items"]) =>
             {
-                Err("item requires an each fork".into())
+                Err("item requires an each split".into())
             }
             _ => Ok(()),
         }
     }
 
-    fn check_fork_values(&mut self, node: graph::NodeId) -> Result<(), Error> {
+    fn check_split_values(&mut self, node: graph::NodeId) -> Result<(), Error> {
         let ids: Vec<_> = self
             .graph
-            .forks
+            .splits
             .iter()
-            .filter(|fork| fork.source.node_end() == node)
-            .flat_map(|fork| fork.props.iter().copied())
+            .filter(|split| split.source.node_end() == node)
+            .flat_map(|split| split.props.iter().copied())
             .filter(|id| matches!(self.graph.bindings[id.0].path[0].as_str(), "count" | "items"))
             .collect();
         self.check_weights(Scope::Span(node))?;
@@ -1817,17 +1815,17 @@ impl<'a> AgentCheck<'a> {
         let graph::ElementId::Edge(edge) = self.graph.bindings[id.0].owner else {
             return false;
         };
-        self.graph.edges[edge.0].fork.is_some_and(|fork| {
+        self.graph.edges[edge.0].split.is_some_and(|split| {
             matches!(
-                self.graph.forks[fork.0].routing(self.graph),
+                self.graph.splits[split.0].routing(self.graph),
                 graph::walking::Routing::OneOf(_)
             )
         })
     }
 
-    // the innermost scope that holds a weighted fork and every step it may select
-    fn weighted_owner(&self, fork: &graph::Fork) -> Scope {
-        let targets: Vec<_> = (fork.branches.iter().flatten())
+    // the innermost scope that holds a weighted split and every step it may select
+    fn weighted_owner(&self, split: &graph::Split) -> Scope {
+        let targets: Vec<_> = (split.branches.iter().flatten())
             .map(|id| self.graph.edges[id.0].target.node_end())
             .collect();
         let under = |scope: Scope, node: graph::NodeId| match scope {
@@ -1845,7 +1843,7 @@ impl<'a> AgentCheck<'a> {
                 }
             }
         };
-        let mut node = fork.source.node_end();
+        let mut node = split.source.node_end();
         loop {
             let mut scopes = vec![Scope::Span(node)];
             scopes.extend(self.level_groups(node).into_iter().rev().map(Scope::Group));
@@ -1860,14 +1858,14 @@ impl<'a> AgentCheck<'a> {
     }
 
     fn check_weights(&mut self, owner: Scope) -> Result<(), Error> {
-        for fork in &self.graph.forks {
-            if !self.order.contains(&fork.source.node_end())
-                || !matches!(fork.routing(self.graph), graph::walking::Routing::OneOf(_))
-                || self.weighted_owner(fork) != owner
+        for split in &self.graph.splits {
+            if !self.order.contains(&split.source.node_end())
+                || !matches!(split.routing(self.graph), graph::walking::Routing::OneOf(_))
+                || self.weighted_owner(split) != owner
             {
                 continue;
             }
-            for id in fork
+            for id in split
                 .branches
                 .iter()
                 .flatten()
@@ -1877,7 +1875,7 @@ impl<'a> AgentCheck<'a> {
                     self.binding_value(*id)?;
                 }
             }
-            for branch in &fork.branches {
+            for branch in &split.branches {
                 let mut weighted = false;
                 for edge in branch {
                     if let Some(id) = self.graph.edges[edge.0]
@@ -1890,7 +1888,7 @@ impl<'a> AgentCheck<'a> {
                     }
                 }
                 if !weighted {
-                    return Err(located(fork.range, "weighted branch needs weight"));
+                    return Err(located(split.range, "weighted branch needs weight"));
                 }
             }
         }
@@ -1901,55 +1899,34 @@ impl<'a> AgentCheck<'a> {
     fn check_round_values(&mut self, group: Group) -> Result<(), Error> {
         for id in 0..self.graph.bindings.len() {
             let binding = &self.graph.bindings[id];
-            let reader = match binding.owner {
-                graph::ElementId::Node(node)
-                    if self.within(node, group)
+            let evaluated = match binding.owner {
+                graph::ElementId::Node(node) => {
+                    self.within(node, group)
                         && !binding.property
                         && !matches!(resolved(self.graph, &binding.value), graph::Value::GraphRef { .. })
-                        && (self.graph.nodes[node.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0])) =>
-                {
-                    None
+                        && (self.graph.nodes[node.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
                 }
                 graph::ElementId::Edge(edge) => {
-                    let edge = &self.graph.edges[edge.0];
-                    let carried = edge.cycle && edge.def.data().is_some();
-                    match binding.path[0].as_str() {
-                        "when" if !self.weighted_guard(graph::BindingId(id)) && self.within(edge.source.node_end(), group) => {
-                            None
-                        }
-                        // a value fed along a loop-back is kept by the round that sends it
-                        "value"
-                            if carried
-                                && group == Group::Loop(edge.target.node_end())
-                                && self.order.contains(&edge.source.node_end()) =>
-                        {
-                            Some(self.all_groups(edge.target.node_end()))
-                        }
-                        "value" if !carried && self.within(edge.source.node_end(), group) => None,
-                        _ => continue,
-                    }
+                    binding.path == ["when"]
+                        && !self.weighted_guard(graph::BindingId(id))
+                        && self.within(self.graph.edges[edge.0].source.node_end(), group)
                 }
-                _ => continue,
+                _ => false,
             };
-            if let Some(reader) = reader {
-                self.readers.push(reader);
-                let value = self.binding_value(graph::BindingId(id));
-                self.readers.pop();
-                value?;
-            } else {
+            if evaluated {
                 self.binding_value(graph::BindingId(id))?;
             }
         }
         self.check_weights(Scope::Group(group))?;
-        if let Group::Round(fork) = group {
+        if let Group::Round(split) = group {
             // a correlation key is read in the round whose arrivals it groups
-            for index in 0..self.graph.junctions.len() {
-                let junction = &self.graph.junctions[index];
-                if !self.order.contains(&junction.target.node_end()) || junction.fork.map(|fork| fork.0) != Some(fork) {
+            for index in 0..self.graph.joins.len() {
+                let join = &self.graph.joins[index];
+                if !self.order.contains(&join.target.node_end()) || join.split.map(|split| split.0) != Some(split) {
                     continue;
                 }
-                if let Some(id) = self.junction_prop(junction, "correlate") {
-                    let member = self.graph.forks[fork].branches.iter().flatten().next();
+                if let Some(id) = self.join_prop(join, "correlate") {
+                    let member = self.graph.splits[split].branches.iter().flatten().next();
                     let member = member.map(|edge| self.graph.edges[edge.0].target.node_end());
                     self.readers
                         .push(member.map(|member| self.all_groups(member)).unwrap_or_default());
@@ -1963,9 +1940,9 @@ impl<'a> AgentCheck<'a> {
         Ok(())
     }
 
-    // the scope that holds the repeat a junction's emissions run in
+    // the scope that holds the repeat a join's emissions run in
     fn emission_scope(&self, index: usize) -> Scope {
-        let target = self.graph.junctions[index].target.node_end();
+        let target = self.graph.joins[index].target.node_end();
         let groups = self.level_groups(target);
         match groups.iter().position(|group| *group == Group::Emit(index)) {
             Some(position) if position > 0 => Scope::Group(groups[position - 1]),
@@ -1974,8 +1951,8 @@ impl<'a> AgentCheck<'a> {
     }
 
     fn check_joins(&mut self, scope: Scope) -> Result<(), Error> {
-        for index in 0..self.graph.junctions.len() {
-            let target = self.graph.junctions[index].target.node_end();
+        for index in 0..self.graph.joins.len() {
+            let target = self.graph.joins[index].target.node_end();
             if !self.order.contains(&target) || !self.emits(index) || self.emission_scope(index) != scope {
                 continue;
             }
@@ -2017,16 +1994,14 @@ impl<'a> AgentCheck<'a> {
                         return Err(located(
                             range,
                             format!(
-                                "{named} runs once for each round of its fork, read it from a step in the round or through a junction"
+                                "{named} runs once for each round of its split, read it from a step in the round or through a join"
                             ),
                         ));
                     }
                     Group::Emit(_) => {
                         return Err(located(
                             range,
-                            format!(
-                                "{named} runs once for each arrival at its junction, read it from a step that runs with it"
-                            ),
+                            format!("{named} runs once for each arrival at its join, read it from a step that runs with it"),
                         ));
                     }
                 }
@@ -2052,94 +2027,92 @@ impl<'a> AgentCheck<'a> {
         Ok(Written::Computed)
     }
 
-    fn observed(&mut self, junction: &graph::Junction, id: graph::EdgeId) -> Result<(), Error> {
+    fn observed(&mut self, join: &graph::Join, id: graph::EdgeId) -> Result<(), Error> {
         let edge = &self.graph.edges[id.0];
-        if (junction.props.iter())
+        if (join.props.iter())
             .any(|id| matches!(&self.graph.bindings[id.0].value, graph::Value::Str(value) if value == "result"))
         {
-            if let Some(id) = self.binding(edge.target.node_end(), "output") {
+            if let Some(id) = edge.target.node().and_then(|node| self.binding(node, "output")) {
                 self.reference(id)?;
             }
-        } else if edge.props.iter().any(|id| self.graph.bindings[id.0].path == ["value"]) {
+        } else if edge.wire.is_some() {
             self.scoped(edge.source.node_end())?;
         }
         Ok(())
     }
 
-    fn arrival_order(&self, junction: &graph::Junction) -> Vec<usize> {
-        let branches: Vec<_> = match junction.fork {
-            Some(fork) => self.graph.forks[fork.0].branches.iter().flatten().copied().collect(),
+    fn arrival_order(&self, join: &graph::Join) -> Vec<usize> {
+        let branches: Vec<_> = match join.split {
+            Some(split) => self.graph.splits[split.0].branches.iter().flatten().copied().collect(),
             None => (0..self.graph.edges.len()).map(graph::EdgeId).collect(),
         };
-        let mut order: Vec<usize> = (0..junction.inputs.len()).collect();
-        order.sort_by_key(|position| branches.iter().position(|edge| *edge == junction.inputs[*position]));
+        let mut order: Vec<usize> = (0..join.inputs.len()).collect();
+        order.sort_by_key(|position| branches.iter().position(|edge| *edge == join.inputs[*position]));
         order
     }
 
-    // every emission of a junction, each one the arrivals that fire together
+    // every emission of a join, each one the arrivals that fire together
     fn emissions(&mut self, index: usize) -> Result<(), Error> {
-        let junction = &self.graph.junctions[index];
-        let round = self.junction_round(junction);
+        let join = &self.graph.joins[index];
+        let round = self.join_round(join);
         if let Some(group) = round {
             self.across.push(group);
         }
-        for id in &junction.inputs {
-            let target = self.graph.edges[id.0].target.node_end();
+        for id in &join.inputs {
+            let edge = &self.graph.edges[id.0];
+            let target = edge.target.node().unwrap_or(edge.source.node_end());
             if round.is_some() && self.gated(target) {
                 self.route(target, End::Guard)?;
             }
-            self.observed(junction, *id)?;
+            self.observed(join, *id)?;
         }
-        if let Some(Group::Round(fork)) = round {
-            if self.junction_prop(junction, "correlate").is_some() {
-                let edge = self.graph.forks[fork]
+        if let Some(Group::Round(split)) = round {
+            if self.join_prop(join, "correlate").is_some() {
+                let edge = self.graph.splits[split]
                     .branches
                     .iter()
                     .flatten()
                     .next()
-                    .ok_or("a correlated junction needs a fork branch")
-                    .at(junction.range)?;
-                self.route(self.graph.edges[edge.0].target.node_end(), End::Iteration(Group::Round(fork)))?;
+                    .ok_or("a correlated join needs a split branch")
+                    .at(join.range)?;
+                self.route(
+                    self.graph.edges[edge.0].target.node_end(),
+                    End::Iteration(Group::Round(split)),
+                )?;
             }
             self.across.pop();
-            self.round_count(fork)?;
+            self.round_count(split)?;
         }
-        if let Some(count) = self.junction_prop(junction, "count") {
+        if let Some(count) = self.join_prop(join, "count") {
             self.binding_value(count)?;
         }
         Ok(())
     }
 
     fn arrivals(&mut self, node: graph::NodeId) -> Result<Written, Error> {
-        let index = self
-            .junction_index(node)
-            .ok_or("context.arrivals requires a junction target")?;
-        let junction = &self.graph.junctions[index];
+        let index = self.join_index(node).ok_or("context.arrivals requires a join target")?;
+        let join = &self.graph.joins[index];
         if self.emits(index) {
             return Ok(Written::Computed);
         }
-        let kind = self.junction_kind(junction);
-        if kind == EmissionKind::Quorum || (kind == EmissionKind::Reduce && self.junction_round(junction).is_some()) {
+        let kind = self.join_kind(join);
+        if kind == EmissionKind::Quorum || (kind == EmissionKind::Reduce && self.join_round(join).is_some()) {
             self.emissions(index)?;
             return Ok(Written::Computed);
         }
         let mut result = Written::Array(None);
         let positions = if kind == EmissionKind::Accumulate {
-            (0..junction.inputs.len()).collect()
+            (0..join.inputs.len()).collect()
         } else {
-            self.arrival_order(junction)
+            self.arrival_order(join)
         };
         for position in positions {
-            let id = junction.inputs[position];
-            self.observed(junction, id)?;
+            let id = join.inputs[position];
+            self.observed(join, id)?;
         }
-        for id in self
-            .arrival_order(junction)
-            .iter()
-            .map(|&position| junction.inputs[position])
-            .rev()
-        {
-            let guarded = self.gated(self.graph.edges[id.0].target.node_end());
+        for id in self.arrival_order(join).iter().map(|&position| join.inputs[position]).rev() {
+            let edge = &self.graph.edges[id.0];
+            let guarded = self.gated(edge.target.node().unwrap_or(edge.source.node_end()));
             if kind == EmissionKind::First {
                 result = if guarded { Written::Computed } else { Written::Array(None) };
             }
@@ -2166,12 +2139,12 @@ impl<'a> AgentCheck<'a> {
         let (guards, picks) = self.own_gates(node);
         let guarded = !guards.is_empty() || !picks.is_empty();
         // the count of emissions decides how often a target runs
-        if self.junction_index(node).is_some_and(|index| self.emits(index)) {
+        if self.join_index(node).is_some_and(|index| self.emits(index)) {
             return false;
         }
         // a step waits for the joins it comes after, and a reduce always goes on
-        let waits = (self.waits_for(node).iter())
-            .any(|index| self.junction_kind(&self.graph.junctions[*index]) != EmissionKind::Reduce);
+        let waits =
+            (self.waits_for(node).iter()).any(|index| self.join_kind(&self.graph.joins[*index]) != EmissionKind::Reduce);
         guarded || waits
     }
 
@@ -2181,23 +2154,26 @@ impl<'a> AgentCheck<'a> {
         self.layout.gates.get(&node).cloned().unwrap_or_default()
     }
 
-    // the folded value a reduce junction hands its target
+    // the folded value a reduce join hands its target
     fn accumulator(&mut self, node: graph::NodeId) -> Result<(), Error> {
         let index = self
-            .junction_index(node)
-            .filter(|index| emission_kind(self.graph, &self.graph.junctions[*index]) == EmissionKind::Reduce)
-            .ok_or("context.accumulator requires a reduce junction target")?;
-        let junction = self.graph.junctions[index].clone();
-        let initial = self.junction_prop(&junction, "initial").ok_or("reduce needs initial")?;
-        let combine = self.junction_prop(&junction, "combine").ok_or("reduce needs combine")?;
-        let result = (junction.props.iter())
+            .join_index(node)
+            .filter(|index| emission_kind(self.graph, &self.graph.joins[*index]) == EmissionKind::Reduce)
+            .ok_or("context.accumulator requires a reduce join target")?;
+        let join = self.graph.joins[index].clone();
+        let initial = self.join_prop(&join, "initial").ok_or("reduce needs initial")?;
+        let combine = self.join_prop(&join, "combine").ok_or("reduce needs combine")?;
+        let result = (join.props.iter())
             .any(|id| matches!(&self.graph.bindings[id.0].value, graph::Value::Str(value) if value == "result"));
-        let output = match junction.inputs.as_slice() {
-            [input] if result => self.binding(self.graph.edges[input.0].target.node_end(), "output"),
+        let output = match join.inputs.as_slice() {
+            [input] if result => self.graph.edges[input.0]
+                .target
+                .node()
+                .and_then(|node| self.binding(node, "output")),
             _ => None,
         };
-        // one step observed across the rounds of its fork folds its results directly
-        let round = self.junction_round(&junction).filter(|_| !self.emits(index));
+        // one step observed across the rounds of its split folds its results directly
+        let round = self.join_round(&join).filter(|_| !self.emits(index));
         if let (Some(group), Some(output)) = (round, output) {
             self.across.push(group);
             self.reference(output)?;
@@ -2276,9 +2252,9 @@ impl<'a> AgentCheck<'a> {
             let range = self.graph.nodes[node.0].range;
             let rounds = self.level_groups(node);
             if let Some(Group::Round(index)) = rounds.first()
-                && self.graph.forks[*index].source.node_end() != parent
+                && self.graph.splits[*index].source.node_end() != parent
             {
-                return Err(located(range, "each branch spans must be children of the fork source"));
+                return Err(located(range, "each branch spans must be children of the split source"));
             }
             let output = self.graph.nodes[node.0].def.detail::<Output>();
             if output == Some(&Output::Score) {
@@ -2291,18 +2267,18 @@ impl<'a> AgentCheck<'a> {
                 }
                 self.name(node)?;
                 self.binding_value(score)?;
-                self.check_fork_values(node)?;
+                self.check_split_values(node)?;
             } else {
                 if matches!(output, Some(Output::Span(_))) {
                     self.name(node)?;
                     self.fields(node)?;
                 }
-                self.check_fork_values(node)?;
+                self.check_split_values(node)?;
                 self.check_children(node)?;
             }
             if self.gated(node) {
                 for index in self.waits_for(node) {
-                    if self.junction_kind(&self.graph.junctions[index]) == EmissionKind::Quorum {
+                    if self.join_kind(&self.graph.joins[index]) == EmissionKind::Quorum {
                         self.emissions(index)?;
                     }
                 }
@@ -2408,7 +2384,7 @@ impl<'a> AgentCheck<'a> {
         }
         let graph::ElementId::Node(mut node) = binding.owner else {
             match binding.owner {
-                graph::ElementId::Fork(_) if matches!(binding.path[0].as_str(), "items" | "count") => {}
+                graph::ElementId::Split(_) if matches!(binding.path[0].as_str(), "items" | "count") => {}
                 graph::ElementId::Edge(edge) if matches!(binding.path.as_slice(),[key] if key == "when" || key == "value") => {
                     return self.scoped(self.graph.edges[edge.0].source.node_end());
                 }
@@ -2483,7 +2459,7 @@ impl<'a> AgentCheck<'a> {
             }
             G::Input { binding, .. } => {
                 if !self.inputs.contains_key(binding) {
-                    return Err("upstream field has no feeds edge".into());
+                    return Err("upstream field has no data edge".into());
                 }
                 if self.carried.contains_key(binding) {
                     let graph::ElementId::Node(target) = self.graph.bindings[binding.0].owner else {
@@ -2624,13 +2600,13 @@ impl<'a> AgentCheck<'a> {
                 Written::Computed
             }
             G::Context {
-                owner: graph::ElementId::Junction(id),
+                owner: graph::ElementId::Join(id),
                 path,
             } if path.first().is_some_and(|key| key == "accumulator" || key == "arrival") => {
                 if self.bare_arrival && path == &["arrival"] {
                     Written::Object
                 } else if self.bare_arrival && path == &["arrival", "edge"] {
-                    let edge = self.graph.junctions[id.0].inputs[0];
+                    let edge = self.graph.joins[id.0].inputs[0];
                     if self.graph.edges[edge.0].name.is_some() {
                         Written::Text
                     } else {
@@ -2641,18 +2617,18 @@ impl<'a> AgentCheck<'a> {
                 }
             }
             G::Context {
-                owner: graph::ElementId::Junction(junction),
+                owner: graph::ElementId::Join(join),
                 path,
             } if path
                 .first()
                 .is_some_and(|key| key == "item" || key == "index" || key == "count") =>
             {
-                // a junction reads the round of its own fork
-                let junction = &self.graph.junctions[junction.0];
-                let Some(Group::Round(fork)) = self.junction_round(junction) else {
-                    return Err("item, index and count require a junction on an each or repeat fork".into());
+                // a join reads the round of its own split
+                let join = &self.graph.joins[join.0];
+                let Some(Group::Round(split)) = self.join_round(join) else {
+                    return Err("item, index and count require a join on an each split".into());
                 };
-                self.round_value(fork, &path[0], false)?;
+                self.round_value(split, &path[0], false)?;
                 Written::Computed
             }
             G::Context {
@@ -2662,9 +2638,9 @@ impl<'a> AgentCheck<'a> {
                 .first()
                 .is_some_and(|key| key == "item" || key == "index" || key == "count") =>
             {
-                let (fork, _) = self.each_ancestor(*node).ok_or("item and index require an each occurrence")?;
-                let innermost = self.enclosing(*node).is_some_and(|(group, _)| group == Group::Round(fork));
-                self.round_value(fork, &path[0], innermost)?;
+                let (split, _) = self.each_ancestor(*node).ok_or("item and index require an each occurrence")?;
+                let innermost = self.enclosing(*node).is_some_and(|(group, _)| group == Group::Round(split));
+                self.round_value(split, &path[0], innermost)?;
                 Written::Computed
             }
             G::Context { owner, path } => {

@@ -10,7 +10,7 @@ pub struct GraphDocument {
     pub paths: Vec<GraphPath>,
 }
 
-/// A `+` statement defining one kind or trait.
+/// A `+` statement defining one kind or schema.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Definition {
     /// The defined name, its construct, property descriptors and field descriptors.
@@ -24,7 +24,7 @@ pub struct Definition {
 /// A path with its structural attachment preserved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphPath {
-    /// The node, selector or junction introducing this path.
+    /// The node, selector or join introducing this path.
     pub start: GraphOrigin,
     /// Connections in source order.
     pub steps: Vec<GraphStep>,
@@ -37,10 +37,10 @@ pub struct GraphPath {
 pub enum GraphOrigin {
     /// A root node declaration or reference.
     Node(GraphNode),
-    /// A reference selecting a target of the enclosing fork.
+    /// A reference selecting a target of the enclosing split.
     Selector(Expr),
-    /// A junction combining explicitly listed incoming edges.
-    Junction(GraphJunction),
+    /// A join combining explicitly listed incoming edges.
+    Join(GraphJoin),
 }
 
 /// A connection or split from the current node.
@@ -48,39 +48,43 @@ pub enum GraphOrigin {
 pub enum GraphStep {
     /// An ordinary or cycle connection.
     Edge(GraphEdgeStep),
-    /// A typed fork with structurally attached continuations.
-    Fork(GraphFork),
+    /// A typed split with structurally attached continuations.
+    Split(GraphSplit),
     /// Aligned continuation lines, each a chain starting from the current node.
     Arms(Vec<Vec<GraphStep>>),
 }
 
-/// A typed fork and the paths attached to it by layout.
+/// A typed split and the paths attached to it by layout.
 #[derive(Debug, Clone, PartialEq)]
-pub struct GraphFork {
+pub struct GraphSplit {
     /// The authored name, kind and properties.
     pub header: GraphHeader,
     /// Each entry contains exactly one connection step.
     pub entries: Vec<GraphEdgeStep>,
-    /// Sibling selectors and junctions, never implicit connections to each other.
+    /// Sibling selectors and joins, never implicit connections to each other.
     pub continuations: Vec<GraphPath>,
-    /// The complete fork range, including attached paths.
+    /// The complete split range, including attached paths.
     pub range: SrcRange,
 }
 
 /// A convergence point with exact edge references and an explicit destination.
 #[derive(Debug, Clone, PartialEq)]
-pub struct GraphJunction {
-    /// Required junction kind.
+pub struct GraphJoin {
+    /// The optional name in the connector header.
+    pub name: Option<String>,
+    /// The source range of the authored name.
+    pub name_range: Option<SrcRange>,
+    /// Required join kind.
     pub kind: String,
     /// The source range of the kind name.
     pub kind_range: SrcRange,
-    /// Qualified or unqualified references to input edges.
-    pub inputs: Vec<Expr>,
+    /// The incoming edges in authored order.
+    pub inputs: Vec<GraphJoinInput>,
     /// Configuration properties separate from the destination node.
     pub props: Option<Vec<Attr>>,
     /// The destination declaration or reference.
     pub target: GraphNode,
-    /// The junction range, including its destination.
+    /// The join range, including its destination.
     pub range: SrcRange,
 }
 
@@ -93,9 +97,25 @@ pub enum GraphNode {
     Reference(Expr),
 }
 
+/// An input to a join, either an existing edge or a new arc ending at the join.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GraphJoinInput {
+    /// A reference to one existing input.
+    Reference(Expr),
+    /// A source and the edges connecting it to the join.
+    Arc {
+        /// The vertex where the input originates.
+        source: GraphNode,
+        /// The edge headers in source order.
+        edges: Vec<GraphHeader>,
+    },
+}
+
 /// A typed node and its optional content body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphNodeDecl {
+    /// References selected inside the vertex wrapper.
+    pub members: Vec<Expr>,
     /// The authored name, kind and properties.
     pub header: GraphHeader,
     /// Content fields, distinct from properties.
@@ -141,19 +161,30 @@ pub struct GraphEdgeStep {
 pub enum GraphReferenceKind {
     /// Parentheses select a node.
     Node,
-    /// Brackets select an edge or fork.
+    /// Brackets select an edge or split.
     Edge,
 }
 
 /// A path pattern that selects one existing node or edge.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphPattern {
+    /// The selected position when the pattern has vertex or edge access.
+    pub access: Option<PatternPosition>,
     /// The initial node reference or constraint.
     pub start: GraphPatternNode,
     /// Connections that constrain the matching path.
     pub steps: Vec<GraphPatternStep>,
     /// The complete pattern range, including its enclosing punctuation.
     pub range: SrcRange,
+}
+
+/// A position in a fixed path. Vertex zero starts the path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternPosition {
+    /// The vertex at this position.
+    Vertex(usize),
+    /// A header on a connection, by step and header index.
+    Edge(usize, usize),
 }
 
 /// An existing node reference or a node constrained by kind and properties.
@@ -168,8 +199,8 @@ pub enum GraphPatternNode {
 /// A kind and optional properties that constrain an existing graph element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphPatternConstraint {
-    /// Whether the authored marker selects this element as the result.
-    pub selected: bool,
+    /// The optional name bound to this matched element.
+    pub name: Option<String>,
     /// The required node or edge kind.
     pub kind: String,
     /// Authored property constraints, without evaluating them.
@@ -213,11 +244,42 @@ pub struct Expr {
     pub range: SrcRange,
 }
 
+/// A field port and its optional data edge header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Port {
+    /// The wire kind, name and properties when a header is written.
+    pub header: Option<GraphHeader>,
+    /// The direction and contents of the port.
+    pub direction: PortDirection,
+}
+
+/// The value a field sends or the source it receives from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PortDirection {
+    /// Send the result of an expression.
+    Give(Expr),
+    /// Receive from the specified source.
+    Take(Vec<PortSource>),
+    /// Receive a value and offer it to later vertices.
+    Relay(Vec<PortSource>),
+}
+
+/// The giver and field named by a take or relay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PortSource {
+    /// The written wire to reuse for this input.
+    pub wire: Option<String>,
+    /// An explicit giver, or the preceding vertex on the control path.
+    pub vertex: Option<Expr>,
+    /// The field on that vertex.
+    pub field: String,
+}
+
 /// The structure of an expression before names and types are checked.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
-    /// A required incoming field value, legal only on instance fields.
-    Upstream,
+    /// A port declared on a vertex body field.
+    Port(Box<Port>),
     /// A path-pattern reference selecting an existing graph element.
     PatternRef(Box<GraphPattern>),
     /// An explicit graph reference whose identity is resolved later.
@@ -348,6 +410,8 @@ impl fmt::Display for UnaryOp {
 /// An operator applied to two expressions.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum BinOp {
+    /// Inclusive integer interval.
+    Interval,
     /// Addition.
     Add,
     /// Subtraction.
@@ -379,6 +443,7 @@ pub enum BinOp {
 impl fmt::Display for BinOp {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::Interval => "..",
             Self::Add => "+",
             Self::Sub => "-",
             Self::Mul => "*",

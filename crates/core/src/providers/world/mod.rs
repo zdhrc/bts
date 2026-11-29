@@ -32,12 +32,12 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     definitions: &[kinds::SPEAKER],
     // a step of a walk is any node that gives something, so only the walk is listed beside the series
     // a relation says which walks belong together
-    // a network gathers walks under one name
-    nodes: &["walk", "series", "relation", "network"],
-    edges: &["next", "incidence"],
-    // a walk takes one branch at a fork, or every branch of a repeat fork once for each round
-    forks: &["weighted", "exclusive", "repeat"],
-    junctions: &[],
+    // a subgraph gathers walks under one name
+    nodes: &["walk", "series", "hyperedge", "subgraph"],
+    edges: &["control", "incidence"],
+    // a walk takes one branch at a split, or every branch of a repeat split once for each round
+    splits: &["exclusive", "each"],
+    joins: &[],
     // a walk reads its steps, and may be drawn for something computed from the trace index
     // a series reads its place in the run and its identifier
     // a walk reads its draws and what it is related to
@@ -71,7 +71,7 @@ impl super::Contributor for Bundle {
         walk::elements(model)
     }
 
-    /// A walk, its edges and its forks are checked against the schema. A step is checked by what it gives.
+    /// A walk, its edges and its splits are checked against the schema. A step is checked by what it gives.
     /// A verb written as a word is looked up wherever it is written.
     /// A walk drawn for more than a trace holds no function that samples.
     /// A series states lengths it can run for.

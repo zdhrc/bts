@@ -74,9 +74,9 @@ enum Held {
     // what a binding holds: a value a step keeps for itself, a value an edge carries, a condition
     Value(BindingId),
     // the branch a weighted split takes
-    Pick(graph::ForkId),
+    Pick(graph::SplitId),
     // every time a join goes on, each with the arrivals it goes on with
-    Firings(graph::JunctionId),
+    Firings(graph::JoinId),
 }
 
 // where a value is printed
@@ -99,7 +99,7 @@ struct At {
 // The arrivals of a join whose inputs sit in rounds, kept in a list in the order they happen. Each
 // input adds to it where it arrives, and the join works out its firings from it.
 struct Log {
-    junction: graph::JunctionId,
+    join: graph::JoinId,
     name: String,
     // a fold with one input and no key goes on once with every arrival, so the list holds the bare values
     bare: bool,
@@ -187,7 +187,7 @@ pub(super) fn body(
     let mut rounds = Vec::new();
     for part in instances(&plan.root.parts) {
         let split = match part.by {
-            ElementId::Fork(fork) => graph.forks[fork.0].name.clone(),
+            ElementId::Split(split) => graph.splits[split.0].name.clone(),
             _ => None,
         };
         let first = (frames.iter().skip(1))
@@ -214,7 +214,7 @@ pub(super) fn body(
                 .find(|frame| frame.address.within(&join.address))
                 .map_or_else(|| "join".to_owned(), |frame| frame.function.clone());
             logs.push(Log {
-                junction: join.junction,
+                join: join.join,
                 name: allocate(&target, "arrivals", lang, &mut used),
                 bare: matches!(join.enabled.rule, Enabling::Fold { .. })
                     && join.enabled.correlate.is_none()
@@ -231,33 +231,24 @@ pub(super) fn body(
             .map_or_else(|| "loop".to_owned(), |frame| frame.function.clone());
         cycles.push((part.address.clone(), allocate(&header, "round", lang, &mut used)));
         // what a back edge feeds a field of the header is carried round the loop
-        for (index, edge) in graph.edges.iter().enumerate() {
+        for edge in &graph.edges {
             if !edge.cycle || edge.target != part.header || !edge.def.data().is_some() {
                 continue;
             }
-            let prop = |name: &str| (edge.props.iter().copied()).find(|id| graph.bindings[id.0].path == [name]);
-            let (Some(target), Some(value)) = (prop("into"), prop("value")) else {
-                continue;
-            };
-            let Value::FieldRef(into) = graph.bindings[target.0].value else {
-                continue;
-            };
+            let Some(wire) = &edge.wire else { continue };
+            let (into, value) = (wire.take, wire.give);
             if let Some(known) = carried.iter_mut().find(|known| known.into == into) {
-                known.back.push((graph::EdgeId(index), value));
+                known.back.extend(wire.arrivals.iter().map(|edge| (*edge, value)));
                 continue;
             }
             // the first round takes what an edge that is not a back edge feeds the field
             let entry = (graph.edges.iter())
                 .filter(|other| !other.cycle && other.def.data().is_some())
-                .find_map(|other| {
-                    let prop = |name: &str| (other.props.iter().copied()).find(|id| graph.bindings[id.0].path == [name]);
-                    let target = prop("into")?;
-                    matches!(graph.bindings[target.0].value, Value::FieldRef(field) if field == into)
-                        .then(|| prop("value"))
-                        .flatten()
-                });
+                .filter_map(|edge| edge.wire.as_ref())
+                .find(|wire| wire.take == into)
+                .map(|wire| wire.give);
             let Some(entry) = entry else {
-                return Err("the first round of a loop needs a feeds edge for this field".into());
+                return Err("the first round of a loop needs a data edge for this field".into());
             };
             let field = graph.bindings[into.0].path.join("_");
             carried.push(Carried {
@@ -265,7 +256,7 @@ pub(super) fn body(
                 into,
                 name: allocate(&format!("{header}_{field}"), "", lang, &mut used),
                 entry,
-                back: vec![(graph::EdgeId(index), value)],
+                back: wire.arrivals.iter().map(|edge| (*edge, value)).collect(),
             });
         }
     }
@@ -330,7 +321,7 @@ pub(super) fn body(
     }
     // each value is named for the graph element it belongs to
     let readable = |id: Held| {
-        let logged = matches!(id, Held::Firings(junction) if emitter.logs.iter().any(|log| log.junction == junction));
+        let logged = matches!(id, Held::Firings(join) if emitter.logs.iter().any(|log| log.join == join));
         label(walked, id, logged).unwrap_or_else(|| held_name(id))
     };
     let plain = |id: Held| allocate(&readable(id), "", lang, &mut HashSet::new());
@@ -541,8 +532,8 @@ const CONTEXT_VALUE: &str = "@context";
 fn held_name(held: Held) -> String {
     match held {
         Held::Value(id) => format!("value_{}", id.0),
-        Held::Pick(fork) => format!("route_{}", fork.0),
-        Held::Firings(junction) => format!("arrivals_{}", junction.0),
+        Held::Pick(split) => format!("route_{}", split.0),
+        Held::Firings(join) => format!("arrivals_{}", join.0),
     }
 }
 
@@ -556,13 +547,13 @@ fn label(walked: &Walked, held: Held, logged: bool) -> Option<String> {
     };
     let id = match held {
         Held::Value(id) => id,
-        Held::Pick(fork) => {
-            let fork = graph.forks.get(fork.0)?;
-            let stem = fork.name.clone().unwrap_or_else(|| node(fork.source.node_end()));
+        Held::Pick(split) => {
+            let split = graph.splits.get(split.0)?;
+            let stem = split.name.clone().unwrap_or_else(|| node(split.source.node_end()));
             return Some(format!("{stem}_route"));
         }
-        Held::Firings(junction) => {
-            let target = node(graph.junctions.get(junction.0)?.target.node_end());
+        Held::Firings(join) => {
+            let target = node(graph.joins.get(join.0)?.target.node_end());
             return Some(format!("{target}_{}", if logged { "firings" } else { "arrivals" }));
         }
     };
@@ -583,37 +574,22 @@ fn label(walked: &Walked, held: Held, logged: bool) -> Option<String> {
                 own.join("_")
             })
         }
-        // what an edge carries is known by the field it feeds
-        ElementId::Edge(edge) if binding.path == ["value"] => {
-            let edge = &graph.edges[edge.0];
-            let into = (edge.props.iter()).find_map(|id| match graph.bindings[id.0].value {
-                Value::FieldRef(field) if graph.bindings[id.0].path == ["into"] => Some(graph.bindings[field.0].path.join("_")),
-                _ => None,
-            });
-            Some(match (into, &edge.name) {
-                // what a back edge sends is the value for the round after this one
-                (Some(into), _) if edge.cycle => format!("next_{}_{into}", node(edge.target.node_end())),
-                (Some(into), _) => format!("{}_{into}", node(edge.target.node_end())),
-                (None, Some(name)) => format!("{name}_value"),
-                (None, None) => format!("{}_value", node(edge.target.node_end())),
-            })
-        }
         // a condition is known by its edge, or by the step it lets run
         ElementId::Edge(edge) => {
             let edge = &graph.edges[edge.0];
             Some(
                 edge.name
                     .clone()
-                    .unwrap_or_else(|| format!("runs_{}", node(edge.target.node_end()))),
+                    .unwrap_or_else(|| format!("runs_{}", node(edge.target.node().unwrap_or(edge.source.node_end())))),
             )
         }
         // how many rounds a split starts is known by the split, or by the step it leaves
-        ElementId::Fork(fork) => {
-            let fork = &graph.forks[fork.0];
-            let stem = fork.name.clone().unwrap_or_else(|| node(fork.source.node_end()));
+        ElementId::Split(split) => {
+            let split = &graph.splits[split.0];
+            let stem = split.name.clone().unwrap_or_else(|| node(split.source.node_end()));
             Some(format!("{stem}_{}", binding.path[0]))
         }
-        ElementId::Junction(_) => None,
+        ElementId::Join(_) => None,
     }
 }
 
@@ -644,7 +620,7 @@ fn reached_from(graph: &graph::Model, node: graph::NodeId) -> Option<graph::Node
             return None;
         }
         at = (graph.edges.iter())
-            .find(|edge| edge.target.node_end() == at && edge.def.control().is_some())?
+            .find(|edge| edge.target.node() == Some(at) && edge.def.control().is_some())?
             .source
             .node_end();
     }
@@ -796,12 +772,6 @@ impl Emitter<'_> {
                 declared.push(id);
             }
         }
-        for edge in &graph.edges {
-            if !(edge.source.node()).is_some_and(|source| steps.contains(&source)) {
-                continue;
-            }
-            declared.extend((edge.props.iter().copied()).filter(|id| graph.bindings[id.0].path == ["value"]));
-        }
         // a field read from beside the agent may read others, so keep going until none is new
         let mut read = BTreeSet::new();
         for id in &declared {
@@ -876,8 +846,8 @@ impl Emitter<'_> {
             ElementId::Node(_) if binding.property => Read::Written,
             ElementId::Node(_) if self.own(id) => Read::Held,
             ElementId::Node(node) => Read::Field(node),
-            ElementId::Edge(_) if binding.path == ["value"] || binding.path == ["when"] => Read::Held,
-            ElementId::Fork(_) if matches!(binding.path[0].as_str(), "items" | "count") => Read::Held,
+            ElementId::Edge(_) if binding.path == ["when"] => Read::Held,
+            ElementId::Split(_) if matches!(binding.path[0].as_str(), "items" | "count") => Read::Held,
             _ => Read::Computed,
         }
     }
@@ -918,7 +888,9 @@ impl Emitter<'_> {
             }
             Value::Input { binding, .. } => {
                 if !self.carried.iter().any(|carried| carried.into == *binding) {
-                    found.extend(self.fed(*binding));
+                    for wire in self.feeds(*binding) {
+                        read(self, wire.give, building, found);
+                    }
                 }
             }
             Value::Context {
@@ -1077,8 +1049,8 @@ impl Emitter<'_> {
             match held {
                 Held::Value(id) => values.extend(read(*id).into_iter().map(|read| (read, *held))),
                 Held::Firings(_) => {}
-                Held::Pick(fork) => {
-                    let split = (self.weighted(self.frames[0].parts, *fork)).ok_or("a weighted split is not in the plan")?;
+                Held::Pick(split) => {
+                    let split = (self.weighted(self.frames[0].parts, *split)).ok_or("a weighted split is not in the plan")?;
                     if let Routing::OneOf(weights) = &split.routing {
                         for weight in weights {
                             values.extend(weight.when.iter().map(|id| (self.stands_for(Held::Value(*id)), *held)));
@@ -1101,8 +1073,8 @@ impl Emitter<'_> {
                     match &split.routing {
                         Routing::Where { conditions, .. } => read.extend(conditions.get(index).into_iter().flatten()),
                         Routing::OneOf(_) => {
-                            if let ElementId::Fork(fork) = split.by {
-                                parts.push((Held::Pick(fork), part.address.clone()));
+                            if let ElementId::Split(split) = split.by {
+                                parts.push((Held::Pick(split), part.address.clone()));
                             }
                         }
                         _ => {}
@@ -1128,7 +1100,12 @@ impl Emitter<'_> {
             // a join that keeps its arrivals reads what each input carries and its key where the input arrives
             if self.log(join).is_some() {
                 for input in &join.inputs {
-                    let mut there: Vec<BindingId> = self.property(ElementId::Edge(input.edge), "value").into_iter().collect();
+                    let mut there: Vec<BindingId> = self.graph.edges[input.edge.0]
+                        .wire
+                        .as_ref()
+                        .map(|wire| wire.give)
+                        .into_iter()
+                        .collect();
                     if let Some(key) = join.enabled.correlate {
                         self.reads(&self.graph.bindings[key.0].value, &mut vec![key], &mut BTreeSet::new());
                         let mut keyed = BTreeSet::new();
@@ -1143,14 +1120,14 @@ impl Emitter<'_> {
                     match &split.routing {
                         Routing::Where { conditions, .. } => read.extend(conditions.get(index).into_iter().flatten()),
                         Routing::OneOf(_) => {
-                            if let ElementId::Fork(fork) = split.by {
-                                parts.push((Held::Pick(fork), join.address.clone()));
+                            if let ElementId::Split(split) = split.by {
+                                parts.push((Held::Pick(split), join.address.clone()));
                             }
                         }
                         _ => {}
                     }
                 }
-                read.extend(self.property(ElementId::Edge(input.edge), "value"));
+                read.extend(self.graph.edges[input.edge.0].wire.as_ref().map(|wire| wire.give));
             }
             parts.extend(
                 read.into_iter()
@@ -1266,7 +1243,10 @@ impl Emitter<'_> {
             Value::Input {
                 binding,
                 ty: graph::FieldType::Any,
-            } if !self.carried.iter().any(|carried| carried.into == *binding) => self.fed(*binding),
+            } if !self.carried.iter().any(|carried| carried.into == *binding) => match self.feeds(*binding).as_slice() {
+                [wire] => read(self, wire.give, building),
+                _ => None,
+            },
             Value::Context {
                 owner: ElementId::Node(node),
                 path,
@@ -1288,18 +1268,60 @@ impl Emitter<'_> {
     }
 
     // the value an edge of the data flow graph feeds a field
-    fn fed(&self, into: BindingId) -> Option<BindingId> {
+    fn feeds(&self, into: BindingId) -> Vec<&graph::Wire> {
         let steps = self.steps();
-        (self.graph.edges.iter())
-            .filter(|edge| !edge.cycle && edge.def.data().is_some())
-            .filter(|edge| (edge.source.node()).is_some_and(|source| source == self.agent || steps.contains(&source)))
-            .find_map(|edge| {
-                let prop = |name: &str| (edge.props.iter().copied()).find(|id| self.graph.bindings[id.0].path == [name]);
-                let target = prop("into")?;
-                matches!(self.graph.bindings[target.0].value, Value::FieldRef(field) if field == into)
-                    .then(|| prop("value"))
-                    .flatten()
+        self.graph
+            .edges
+            .iter()
+            .filter(|edge| {
+                !edge.cycle
+                    && edge
+                        .source
+                        .node()
+                        .is_some_and(|source| source == self.agent || steps.contains(&source))
             })
+            .filter_map(|edge| edge.wire.as_ref())
+            .filter(|wire| wire.take == into)
+            .collect()
+    }
+
+    fn received(&self, into: BindingId, at: &At, building: &mut Building) -> Result<Expr, String> {
+        let wires = self.feeds(into);
+        if let [wire] = wires.as_slice() {
+            return self.read(wire.give, at, building);
+        }
+        let target = self.graph.bindings[into.0].owner;
+        let steps = self.plan.steps();
+        if let Some(via) = steps
+            .iter()
+            .find(|step| step.element == target && step.address == at.reader)
+            .and_then(|step| step.via)
+        {
+            let wire = wires
+                .iter()
+                .find(|wire| wire.arrivals.contains(&via))
+                .ok_or("no wire supplies this arrival")?;
+            return self.read(wire.give, at, building);
+        }
+        let join = target
+            .node()
+            .and_then(|node| self.leads_to(node))
+            .ok_or("multiple port inputs require an arriving control edge")?;
+        let arrivals = self.arrivals(join, at)?;
+        let first = Expr::call("_index", vec![arrivals, Expr::number(0)]);
+        let edge = Expr::call("_index", vec![first, Expr::string("edge")]);
+        let mut result = Expr::Null;
+        for input in join.inputs.iter().rev() {
+            let Some(wire) = wires.iter().find(|wire| wire.arrivals.contains(&input.edge)) else {
+                continue;
+            };
+            result = Expr::Conditional {
+                condition: Box::new(Expr::call("_equal", vec![edge.clone(), self.arrival_name(input)])),
+                yes: Box::new(self.read(wire.give, at, building)?),
+                no: Box::new(result),
+            };
+        }
+        Ok(result)
     }
 
     // the part of the plan that computes a value: the step it belongs to, or the step its edge leaves
@@ -1311,7 +1333,7 @@ impl Emitter<'_> {
     fn site_of(&self, element: ElementId) -> Address {
         let element = match element {
             ElementId::Edge(edge) => self.graph.edges[edge.0].source,
-            ElementId::Fork(fork) => self.graph.forks[fork.0].source,
+            ElementId::Split(split) => self.graph.splits[split.0].source,
             owner => owner,
         };
         (self.plan.steps().into_iter())
@@ -1564,10 +1586,7 @@ impl Emitter<'_> {
                 // a field fed round a loop reads the one name that holds what the round was given
                 let value = match self.carried.iter().find(|carried| carried.into == *binding) {
                     Some(carried) => Expr::Name(carried.name.clone()),
-                    None => {
-                        let fed = self.fed(*binding).ok_or("upstream field has no feeds edge")?;
-                        self.held(fed, at)?
-                    }
+                    None => self.received(*binding, at, building)?,
                 };
                 if *ty == graph::FieldType::Any {
                     value
@@ -1617,7 +1636,7 @@ impl Emitter<'_> {
                     (_, Instancing::Collection(id)) => {
                         Expr::call("_index", vec![self.held(*id, at)?, Expr::Name(round.to_owned())])
                     }
-                    _ => return Err("item requires an each fork".into()),
+                    _ => return Err("item requires an each split".into()),
                 };
                 index(value, &path[1..])
             }
@@ -1625,7 +1644,7 @@ impl Emitter<'_> {
                 owner: ElementId::Node(node),
                 path,
             } if matches!(path.first().map(String::as_str), Some("arrivals" | "accumulator")) => {
-                let join = self.leads_to(*node).ok_or("context.arrivals requires a junction target")?;
+                let join = self.leads_to(*node).ok_or("context.arrivals requires a join target")?;
                 let value = if path[0] == "arrivals" {
                     self.arrivals(join, at)?
                 } else {
@@ -1635,7 +1654,7 @@ impl Emitter<'_> {
             }
             // a fold over bare values reads the value where a record would hold it
             Value::Context {
-                owner: ElementId::Junction(_),
+                owner: ElementId::Join(_),
                 path,
             } if path.first().is_some_and(|key| key == "arrival") && at.bare.is_some() => {
                 let edge = at.bare.clone().expect("checked above");
@@ -1648,25 +1667,24 @@ impl Emitter<'_> {
             }
             // a fold reads the value so far and the arrival it is combining
             Value::Context {
-                owner: ElementId::Junction(_),
+                owner: ElementId::Join(_),
                 path,
             } if matches!(path.first().map(String::as_str), Some("accumulator" | "arrival")) => {
                 index(Expr::Name(path[0].clone()), &path[1..])
             }
             // a join reads the round its input arrives in
             Value::Context {
-                owner: ElementId::Junction(_),
+                owner: ElementId::Join(_),
                 path,
             } if matches!(path.first().map(String::as_str), Some("item" | "index" | "count")) => {
-                let (part, round) =
-                    (self.round(&at.reader)).ok_or("item, index and count require a junction on an each or repeat fork")?;
+                let (part, round) = (self.round(&at.reader)).ok_or("item, index and count require a join on an each split")?;
                 let value = match (path[0].as_str(), &part.how) {
                     ("index", _) => Expr::Name(round.to_owned()),
                     ("count", _) => self.count(part, at)?,
                     (_, Instancing::Collection(id)) => {
                         Expr::call("_index", vec![self.held(*id, at)?, Expr::Name(round.to_owned())])
                     }
-                    _ => return Err("item requires an each fork".into()),
+                    _ => return Err("item requires an each split".into()),
                 };
                 index(value, &path[1..])
             }
@@ -1784,6 +1802,7 @@ impl Emitter<'_> {
                 args.push(random());
                 Expr::call("_sample_items", args)
             }
+            Func::Sequence { start, end } => Expr::call("_sequence", all(&[start, end])?),
             Func::Contains { target, needle } => Expr::call("_contains", all(&[target, needle])?),
             Func::StartsWith { text, prefix } => Expr::call("_starts_with", all(&[text, prefix])?),
             Func::EndsWith { text, suffix } => Expr::call("_ends_with", all(&[text, suffix])?),
@@ -2175,9 +2194,9 @@ impl Emitter<'_> {
                 own.reader = self.site(id);
                 self.binding(id, &own, &mut Vec::new())?
             }
-            Held::Pick(fork) => self.pick(fork, at)?,
-            Held::Firings(junction) => {
-                let join = self.joined(junction).ok_or("a join is not in the plan")?;
+            Held::Pick(split) => self.pick(split, at)?,
+            Held::Firings(join) => {
+                let join = self.joined(join).ok_or("a join is not in the plan")?;
                 self.firings(join, at)?
             }
         };
@@ -2315,31 +2334,21 @@ impl Emitter<'_> {
                 all
             }
             Routing::OneOf(_) => {
-                let ElementId::Fork(fork) = split.by else {
+                let ElementId::Split(split) = split.by else {
                     return Err("a weighted routing is drawn by a split of its own".into());
                 };
                 Some(Expr::call(
                     "_equal",
-                    vec![self.held(Held::Pick(fork), at)?, Expr::number(index)],
+                    vec![self.held(Held::Pick(split), at)?, Expr::number(index)],
                 ))
             }
             _ => return Err("this routing of a split is not printed yet".into()),
         })
     }
 
-    fn property(&self, element: ElementId, name: &str) -> Option<BindingId> {
-        let props = match element {
-            ElementId::Node(id) => &self.graph.nodes[id.0].props,
-            ElementId::Edge(id) => &self.graph.edges[id.0].props,
-            ElementId::Fork(id) => &self.graph.forks[id.0].props,
-            ElementId::Junction(id) => &self.graph.junctions[id.0].props,
-        };
-        (props.iter().copied()).find(|id| self.graph.bindings[id.0].path == [name])
-    }
-
     // the list a join keeps its arrivals in, when its inputs sit in rounds
     fn log(&self, join: &Join) -> Option<&Log> {
-        self.logs.iter().find(|log| log.junction == join.junction)
+        self.logs.iter().find(|log| log.join == join.join)
     }
 
     // the frame a part of the plan runs in
@@ -2468,8 +2477,8 @@ impl Emitter<'_> {
                         },
                         None => Expr::Null,
                     },
-                    _ => match self.property(ElementId::Edge(input.edge), "value") {
-                        Some(value) => self.held(value, &own)?,
+                    _ => match self.graph.edges[input.edge.0].wire.as_ref().map(|wire| wire.give) {
+                        Some(value) => self.read(value, &own, &mut Vec::new())?,
                         None => Expr::Null,
                     },
                 };
@@ -2496,15 +2505,14 @@ impl Emitter<'_> {
         Ok(added)
     }
 
-    // the join of the plan a junction unfolds into
-    fn joined(&self, junction: graph::JunctionId) -> Option<&Join> {
-        (joins(&self.plan.root.parts).into_iter()).find(|join| join.junction == junction)
+    // the join of the plan a join unfolds into
+    fn joined(&self, id: graph::JoinId) -> Option<&Join> {
+        (joins(&self.plan.root.parts).into_iter()).find(|join| join.join == id)
     }
 
     // the join that leads to a step
     fn leads_to(&self, node: graph::NodeId) -> Option<&Join> {
-        (joins(&self.plan.root.parts).into_iter())
-            .find(|join| self.graph.junctions[join.junction.0].target == ElementId::Node(node))
+        (joins(&self.plan.root.parts).into_iter()).find(|join| self.graph.joins[join.join.0].target == ElementId::Node(node))
     }
 
     // The branches an input of a join comes through that the join itself is not in, outermost
@@ -2557,21 +2565,16 @@ impl Emitter<'_> {
                     .map(|output| self.read(output, &own, &mut Vec::new()))
                     .transpose()
             }
-            _ => (self.property(ElementId::Edge(input.edge), "value"))
-                .map(|value| self.held(value, &own))
+            _ => (self.graph.edges[input.edge.0].wire.as_ref().map(|wire| wire.give))
+                .map(|value| self.read(value, &own, &mut Vec::new()))
                 .transpose(),
         }
     }
 
     // the inputs of a join in the order their branches run
     fn arrival_order(&self, join: &Join) -> Vec<usize> {
-        let junction = &self.graph.junctions[join.junction.0];
-        let branches: Vec<graph::EdgeId> = match junction.fork {
-            Some(fork) => self.graph.forks[fork.0].branches.iter().flatten().copied().collect(),
-            None => (0..self.graph.edges.len()).map(graph::EdgeId).collect(),
-        };
-        let mut order: Vec<usize> = (0..join.inputs.len()).collect();
-        order.sort_by_key(|position| branches.iter().position(|edge| *edge == join.inputs[*position].edge));
+        let mut order: Vec<_> = (0..join.inputs.len()).collect();
+        order.sort_by_key(|&position| join.inputs[position].place.indexes());
         order
     }
 
@@ -2583,7 +2586,7 @@ impl Emitter<'_> {
         if let Some(log) = self.log(join) {
             let (rule, count, in_order) = match join.enabled.rule {
                 Enabling::Each => ("each", Expr::Null, false),
-                Enabling::First => ("first", Expr::Null, false),
+                Enabling::First => ("discriminator", Expr::Null, false),
                 Enabling::Count(count) => ("count", self.binding(count, &own, &mut Vec::new())?, false),
                 Enabling::Fold { arrival, .. } => ("fold", Expr::Null, arrival),
                 _ => ("every", Expr::Null, false),
@@ -2601,11 +2604,11 @@ impl Emitter<'_> {
             ));
         }
         let kind = match join.enabled.rule {
-            Enabling::Each => "merge",
-            Enabling::First => "first",
+            Enabling::Each => "multimerge",
+            Enabling::First => "discriminator",
             Enabling::Count(_) => "quorum",
             Enabling::Fold { .. } => "reduce",
-            _ => "accumulate",
+            _ => "synchronize",
         };
         let mut inputs = Vec::new();
         for input in &join.inputs {
@@ -2653,14 +2656,14 @@ impl Emitter<'_> {
         if let Some((_, index)) = self.firings.iter().find(|(address, _)| *address == join.address) {
             return Ok(Expr::call(
                 "_index",
-                vec![self.held(Held::Firings(join.junction), at)?, Expr::Name(index.clone())],
+                vec![self.held(Held::Firings(join.join), at)?, Expr::Name(index.clone())],
             ));
         }
         // one that goes on once and works its firings out hands on the one there is
         if matches!(join.enabled.rule, Enabling::Count(_)) || self.log(join).is_some() {
             return Ok(Expr::call(
                 "_index",
-                vec![self.held(Held::Firings(join.junction), at)?, Expr::number(0)],
+                vec![self.held(Held::Firings(join.join), at)?, Expr::number(0)],
             ));
         }
         // one firing: every input as listed, or those that arrived in the order they arrive
@@ -2715,7 +2718,7 @@ impl Emitter<'_> {
     // the value a fold hands the step its join leads to: every arrival combined into one, from the value it starts with
     fn folded(&self, join: &Join, at: &At) -> Result<Expr, String> {
         let Enabling::Fold { initial, combine, .. } = join.enabled.rule else {
-            return Err("context.accumulator requires a reduce junction target".into());
+            return Err("context.accumulator requires a reduce join target".into());
         };
         let mut own = at.clone();
         own.reader = join.address.clone();
@@ -2756,7 +2759,7 @@ impl Emitter<'_> {
             if !at.direct {
                 return Err(ROUNDS_UNORDERED.into());
             }
-            let count = Expr::call("_len", vec![self.held(Held::Firings(join.junction), at)?]);
+            let count = Expr::call("_len", vec![self.held(Held::Firings(join.join), at)?]);
             reads.extend(count.references());
             reads.remove(&Dependency::Variable(index.clone()));
             vec![Statement::ForRange {
@@ -2810,7 +2813,7 @@ impl Emitter<'_> {
                 }
                 // enough distinct inputs, or the run has failed
                 Enabling::Count(_) => {
-                    let met = Expr::call("_len", vec![self.held(Held::Firings(join.junction), at)?]);
+                    let met = Expr::call("_len", vec![self.held(Held::Firings(join.join), at)?]);
                     reads.extend(met.references());
                     let met = Expr::call("_num", vec![met]).binary(BinOp::Gt, Expr::call("_num", vec![Expr::number(0)]));
                     vec![run_if(met, body)]
@@ -2879,7 +2882,7 @@ impl Emitter<'_> {
         fn gather(
             plan: &Plan,
             frames: &[Address],
-            logged: &[graph::JunctionId],
+            logged: &[graph::JoinId],
             parts: &[Part],
             found: &mut Vec<(Held, Address)>,
         ) -> Result<(), String> {
@@ -2897,11 +2900,9 @@ impl Emitter<'_> {
                     }
                     // a join that counts its inputs or goes on several times works out its firings where it is
                     Part::Join(join) => {
-                        if join.repeats(plan)
-                            || matches!(join.enabled.rule, Enabling::Count(_))
-                            || logged.contains(&join.junction)
+                        if join.repeats(plan) || matches!(join.enabled.rule, Enabling::Count(_)) || logged.contains(&join.join)
                         {
-                            found.push((Held::Firings(join.junction), join.address.clone()));
+                            found.push((Held::Firings(join.join), join.address.clone()));
                         }
                         gather(plan, frames, logged, &join.parts, found)?;
                         continue;
@@ -2930,11 +2931,11 @@ impl Emitter<'_> {
                         found.extend(conditions.iter().flatten().map(|id| at(Held::Value(*id))));
                     }
                     Routing::OneOf(weights) => {
-                        let ElementId::Fork(fork) = split.by else {
+                        let ElementId::Split(split) = split.by else {
                             return Err("a weighted routing is drawn by a split of its own".into());
                         };
                         found.extend(weights.iter().flat_map(|weight| &weight.when).map(|id| at(Held::Value(*id))));
-                        found.push(at(Held::Pick(fork)));
+                        found.push(at(Held::Pick(split)));
                     }
                     _ => return Err("this routing of a split is not printed yet".into()),
                 }
@@ -2947,7 +2948,7 @@ impl Emitter<'_> {
         let mut found = Vec::new();
         let frames: Vec<Address> = self.frames.iter().map(|frame| frame.address.clone()).collect();
         // a join that keeps its arrivals works its firings out from them, unless it keeps the bare values
-        let logged: Vec<graph::JunctionId> = (self.logs.iter()).filter(|log| !log.bare).map(|log| log.junction).collect();
+        let logged: Vec<graph::JoinId> = (self.logs.iter()).filter(|log| !log.bare).map(|log| log.join).collect();
         gather(self.plan, &frames, &logged, self.frames[frame].parts, &mut found)?;
         let mut once: Vec<(Held, Address)> = Vec::new();
         for (held, split) in found {
@@ -2960,9 +2961,9 @@ impl Emitter<'_> {
 
     // The branch a weighted split takes: each branch by the weights its edges state, which count
     // for nothing where its conditions do not hold.
-    fn pick(&self, fork: graph::ForkId, at: &At) -> Result<Expr, String> {
+    fn pick(&self, split: graph::SplitId, at: &At) -> Result<Expr, String> {
         let split = self
-            .weighted(self.frames[0].parts, fork)
+            .weighted(self.frames[0].parts, split)
             .ok_or("a weighted split is not in the plan")?;
         let Routing::OneOf(weights) = &split.routing else {
             return Err("a pick is drawn for a weighted routing".into());
@@ -2990,20 +2991,20 @@ impl Emitter<'_> {
             branches.push(Expr::Array(stated));
         }
         Ok(Expr::call(
-            "_fork_pick",
+            "_split_pick",
             vec![Expr::Array(branches), Expr::from(random_name(self.lang))],
         ))
     }
 
-    // the split a weighted fork unfolds into
-    fn weighted<'p>(&self, parts: &'p [Part], fork: graph::ForkId) -> Option<&'p Split> {
+    // the split a weighted split unfolds into
+    fn weighted<'p>(&self, parts: &'p [Part], id: graph::SplitId) -> Option<&'p Split> {
         parts.iter().find_map(|part| match part {
-            Part::Step(step) => self.weighted(&step.inside.as_ref()?.parts, fork),
-            Part::Split(split) if split.by == ElementId::Fork(fork) => Some(split),
-            Part::Split(split) => (split.branches.iter()).find_map(|branch| self.weighted(&branch.parts, fork)),
-            Part::Instances(part) => self.weighted(&part.parts, fork),
-            Part::Loop(part) => self.weighted(&part.parts, fork),
-            Part::Join(join) => self.weighted(&join.parts, fork),
+            Part::Step(step) => self.weighted(&step.inside.as_ref()?.parts, id),
+            Part::Split(split) if split.by == ElementId::Split(id) => Some(split),
+            Part::Split(split) => (split.branches.iter()).find_map(|branch| self.weighted(&branch.parts, id)),
+            Part::Instances(part) => self.weighted(&part.parts, id),
+            Part::Loop(part) => self.weighted(&part.parts, id),
+            Part::Join(join) => self.weighted(&join.parts, id),
             _ => None,
         })
     }
@@ -3138,7 +3139,7 @@ impl Emitter<'_> {
         // what a back edge carries is what the next round is given
         for carried in &carried {
             for (edge, value) in &carried.back {
-                let sent = self.held(*value, &own)?;
+                let sent = self.read(*value, &own, &mut Vec::new())?;
                 reads.extend(sent.references());
                 let give = Statement::Variable(Variable::Assign {
                     name: Expr::Name(carried.name.clone()),

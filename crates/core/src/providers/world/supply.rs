@@ -1,18 +1,18 @@
 //! Walking a world graph.
 //!
 //! A node whose kind derives from `walk` is built by the steps it leads to. The walk
-//! visits what leaves each node in the order written, depth first, along `next`
-//! edges. A `weighted` fork takes one branch by a draw and an `exclusive` fork takes
+//! visits what leaves each node in the order written, depth first, along `control`
+//! edges. A `weighted` split takes one branch by a draw and an `exclusive` split takes
 //! the branch whose guard holds. Each visited step gives one value, its `gives`
 //! field, and the walk reads them in order as `context.steps`.
 //!
 //! Nothing interprets a graph when a trace is generated. [`supply`] turns each walk
 //! into a value in the language's own model: an array where a step is what it gives
-//! and a fork is a call that picks one branch. The provider that lowers the model
+//! and a split is a call that picks one branch. The provider that lowers the model
 //! lowers that value like any other.
 //!
 //! A draw is addressed, not sequenced. It is a function of the seed, the trace index
-//! and the fork, so it is the same wherever and however often the walk is read, and
+//! and the split, so it is the same wherever and however often the walk is read, and
 //! the same in data generation and in a generated agent given the seed.
 //!
 //! A walk may say what it is drawn for with its `per` property. That value then
@@ -27,8 +27,8 @@ use crate::mocking::{EvaluateError, Evaluation, Known};
 use crate::providers::{Supplied, Supply};
 use bts_lang::walking::{self, Part, Routing, Split};
 use bts_lang::{
-    Array, ArrayElem, BindingId, Diag, DiagPhase, Diags, Direction, EdgeId, ElementId, FieldType, ForkId, Func, Model, NodeId,
-    Object, SrcRange, Value as Graph,
+    Array, ArrayElem, BindingId, Diag, DiagPhase, Diags, Direction, EdgeId, ElementId, FieldType, Func, Model, NodeId, Object,
+    SplitId, SrcRange, Value as Graph,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,11 +44,11 @@ pub const PER: &str = "per";
 pub const DRAWS_KEY: &str = "draws";
 /// The internal function that gives a walk its draws.
 pub const DRAWS: &str = "world.draws";
-/// The context key a network reads what its walks give through.
+/// The context key a subgraph reads what its walks give through.
 pub const MEMBERS: &str = "members";
 /// The context key a walk reads what it is related to through.
 pub const RELATED: &str = "related";
-/// The internal function a weighted fork lowers to. No author can write the name.
+/// The internal function a weighted split lowers to. No author can write the name.
 pub const PICK: &str = "world.pick";
 /// The kind of several traces in a row that belong together.
 pub const SERIES: &str = "series";
@@ -96,16 +96,17 @@ fn inner(model: &Model, walk: NodeId) -> Vec<NodeId> {
     let mut pending = vec![walk];
     while let Some(node) = pending.pop() {
         for edge in &model.edges {
+            let Some(target) = edge.target.node() else { continue };
             if edge.source.node_end() != node
                 || !edge.def.control().is_some() && edge.def.call().is_none()
-                || !seen.insert(edge.target.node_end())
+                || !seen.insert(target)
             {
                 continue;
             }
-            if model.nodes[edge.target.node_end().0].def.detail::<Build>() == Some(&Build::Steps) {
-                found.push(edge.target.node_end());
+            if model.nodes[target.0].def.detail::<Build>() == Some(&Build::Steps) {
+                found.push(target);
             } else {
-                pending.push(edge.target.node_end());
+                pending.push(target);
             }
         }
     }
@@ -115,7 +116,7 @@ fn inner(model: &Model, walk: NodeId) -> Vec<NodeId> {
 /// What each walk is drawn for, or nothing for a walk drawn for each trace.
 ///
 /// A walk that states `per` is drawn for that. A walk that is a step of another and
-/// does not say is drawn for what that walk is drawn for, so a fork nested in a walk
+/// does not say is drawn for what that walk is drawn for, so a split nested in a walk
 /// drawn for a conversation is the same on every turn of it. A walk that is a step of
 /// several walks takes `per` from them only when one walk states it for them all.
 fn drawn_per(model: &Model) -> Result<BTreeMap<NodeId, Option<Graph>>, Diag> {
@@ -188,9 +189,9 @@ pub fn checked(model: &Model) -> Vec<ElementId> {
         .collect()
 }
 
-/// The elements the world provider walks: every walk, and the steps, edges and forks it leads to.
+/// The elements the world provider walks: every walk, and the steps, edges and splits it leads to.
 ///
-/// A junction that joins any of them is included, so it is reported as unsupported.
+/// A join that joins any of them is included, so it is reported as unsupported.
 pub fn elements(model: &Model) -> Vec<ElementId> {
     let mut nodes = BTreeSet::new();
     let mut pending: Vec<NodeId> = roots(model).chain(each_series(model)).collect();
@@ -204,30 +205,30 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
             if edge.source.node_end() == node {
                 elements.insert(ElementId::Edge(EdgeId(index)));
                 if edge.def.control().is_some() && edge.def.call().is_none() {
-                    pending.push(edge.target.node_end());
+                    pending.extend(edge.target.node());
                 }
             }
         }
-        for (index, fork) in model.forks.iter().enumerate() {
-            if fork.source.node_end() == node {
-                elements.insert(ElementId::Fork(ForkId(index)));
+        for (index, split) in model.splits.iter().enumerate() {
+            if split.source.node_end() == node {
+                elements.insert(ElementId::Split(SplitId(index)));
             }
         }
     }
-    for network in &model.networks {
-        if (network.nodes.iter()).any(|member| model.nodes[member.0].def.detail::<Build>() == Some(&Build::Steps)) {
-            elements.insert(ElementId::Node(network.node));
+    for subgraph in &model.subgraphs {
+        if (subgraph.nodes.iter()).any(|member| model.nodes[member.0].def.detail::<Build>() == Some(&Build::Steps)) {
+            elements.insert(ElementId::Node(subgraph.node));
         }
     }
     for (relation, joined) in relations(model) {
         elements.insert(ElementId::Node(relation));
         elements.extend(joined.into_iter().map(|(edge, _)| ElementId::Edge(edge)));
     }
-    for (index, junction) in model.junctions.iter().enumerate() {
-        let joins = nodes.contains(&junction.target.node_end())
-            || (junction.inputs.iter()).any(|input| nodes.contains(&model.edges[input.0].source.node_end()));
+    for (index, join) in model.joins.iter().enumerate() {
+        let joins = nodes.contains(&join.target.node_end())
+            || (join.inputs.iter()).any(|input| nodes.contains(&model.edges[input.0].source.node_end()));
         if joins {
-            elements.insert(ElementId::Junction(bts_lang::JunctionId(index)));
+            elements.insert(ElementId::Join(bts_lang::JoinId(index)));
         }
     }
     elements.into_iter().collect()
@@ -267,7 +268,7 @@ pub fn verbs(model: &Model) -> Diags {
 
 /// Reports each function that samples, written in a walk drawn `per` something that outlasts a trace.
 ///
-/// Such a walk is the same for every trace that gives the same `per`, by its forks
+/// Such a walk is the same for every trace that gives the same `per`, by its splits
 /// and its draws. A function that samples is drawn again for every trace, and a
 /// generated agent draws its own, so the walk would not be the same after all.
 pub fn samples(model: &Model) -> Diags {
@@ -291,16 +292,17 @@ pub fn samples(model: &Model) -> Diags {
                     && owners.insert(ElementId::Edge(EdgeId(index)))
                 {
                     let target = edge.target;
-                    if model.nodes[edge.target.node_end().0].def.detail::<Build>() != Some(&Build::Steps)
+                    if let Some(node) = target.node()
+                        && model.nodes[node.0].def.detail::<Build>() != Some(&Build::Steps)
                         && owners.insert(target)
                     {
-                        pending.push(edge.target.node_end());
+                        pending.extend(edge.target.node());
                     }
                 }
             }
-            for (index, fork) in model.forks.iter().enumerate() {
-                if fork.source.node_end() == node {
-                    owners.insert(ElementId::Fork(ForkId(index)));
+            for (index, split) in model.splits.iter().enumerate() {
+                if split.source.node_end() == node {
+                    owners.insert(ElementId::Split(SplitId(index)));
                 }
             }
         }
@@ -318,7 +320,7 @@ pub fn samples(model: &Model) -> Diags {
                 diags.push(fail(
                     range,
                     format!(
-                        "`{function}` samples again on every trace, and this walk is drawn `{PER}` something that outlasts one. Draw the value with a fork of `given` steps, or compute it from `context.draws` in a kind of your own"
+                        "`{function}` samples again on every trace, and this walk is drawn `{PER}` something that outlasts one. Draw the value with a split of `given` steps, or compute it from `context.draws` in a kind of your own"
                     ),
                 ));
             }
@@ -438,6 +440,10 @@ fn sampled(value: &Graph, found: &mut Vec<(&'static str, SrcRange)>) {
                     array: first,
                     count: second,
                 }
+                | Func::Sequence {
+                    start: first,
+                    end: second,
+                }
                 | Func::Contains {
                     target: first,
                     needle: second,
@@ -468,9 +474,9 @@ struct Walker<'a> {
     name: String,
     // what the walk is drawn for, when it says
     per: Option<Graph>,
-    // each fork's place in the walk, so a fork reached along two paths draws once
-    forks: Vec<ForkId>,
-    // the round of each repeat fork being walked, outermost first
+    // each split's place in the walk, so a split reached along two paths draws once
+    splits: Vec<SplitId>,
+    // the round of each repeat split being walked, outermost first
     rounds: Vec<usize>,
     // the walks that are steps of this one
     inner: Vec<NodeId>,
@@ -522,29 +528,29 @@ impl Walker<'_> {
                         if !self.rounds.is_empty() {
                             return Err(fail(
                                 self.model.nodes[target.0].range,
-                                "a walk inside a repeat is built once, so every round would give the same. Repeat an `either` with a fork under it",
+                                "a walk inside an each split is built once for all rounds. Put an `either` with a split under it in the each branch",
                             ));
                         }
                         self.inner.push(target);
                     }
                 }
                 Part::Instances(group) => {
-                    let ElementId::Fork(id) = group.by else { unreachable!() };
-                    let fork = &self.model.forks[id.0];
-                    for id in &fork.props {
+                    let ElementId::Split(id) = group.by else { unreachable!() };
+                    let split = &self.model.splits[id.0];
+                    for id in &split.props {
                         let binding = &self.model.bindings[id.0];
-                        if binding.path != ["count"] {
-                            return Err(fail(binding.range, "a repeat fork in a walk takes a count and nothing else"));
+                        if binding.path != ["items"] {
+                            return Err(fail(binding.range, "an each split in a walk takes only items"));
                         }
                     }
-                    let count = fork
+                    let count = split
                         .props
                         .first()
-                        .ok_or_else(|| fail(fork.range, "a repeat fork needs a count"))?;
+                        .ok_or_else(|| fail(split.range, "an each split needs items"))?;
                     let rounds = group.expanded.as_ref().ok_or_else(|| {
                         fail(
                             self.model.bindings[count.0].range,
-                            "a repeat fork in a walk is written with a whole count from 0 to 64",
+                            "an each split in a walk needs a fixed collection with at most 64 items",
                         )
                     })?;
                     for round in rounds {
@@ -558,32 +564,32 @@ impl Walker<'_> {
                         steps.extend(self.parts(&branch.parts)?);
                     }
                 }
-                Part::Split(split) => steps.push(ArrayElem::Spread(self.fork(split)?)),
+                Part::Split(split) => steps.push(ArrayElem::Spread(self.split(split)?)),
                 _ => unreachable!("world flow is checked before reading the plan"),
             }
         }
         Ok(steps)
     }
 
-    // the rounds a fork sits in, so each round draws for itself
+    // the rounds a split sits in, so each round draws for itself
     fn round(&self) -> String {
         self.rounds.iter().map(|round| format!("#{round}")).collect()
     }
 
-    fn fork(&mut self, split: &Split) -> Result<Graph, Diag> {
-        let ElementId::Fork(id) = split.by else { unreachable!() };
-        let fork = &self.model.forks[id.0];
-        if let Some(prop) = fork.props.first() {
+    fn split(&mut self, split: &Split) -> Result<Graph, Diag> {
+        let ElementId::Split(id) = split.by else { unreachable!() };
+        let definition = &self.model.splits[id.0];
+        if let Some(prop) = definition.props.first() {
             return Err(fail(
                 self.model.bindings[prop.0].range,
-                "a fork in a walk takes no properties",
+                "a split in a walk takes no properties",
             ));
         }
-        let place = match self.forks.iter().position(|known| *known == id) {
+        let place = match self.splits.iter().position(|known| *known == id) {
             Some(place) => place,
             None => {
-                self.forks.push(id);
-                self.forks.len() - 1
+                self.splits.push(id);
+                self.splits.len() - 1
             }
         };
         let mut branches = Vec::new();
@@ -592,7 +598,7 @@ impl Walker<'_> {
             let first = *branch
                 .edges
                 .first()
-                .ok_or_else(|| fail(fork.range, "a branch needs a step"))?;
+                .ok_or_else(|| fail(definition.range, "a branch needs a step"))?;
             branches.push((first, Graph::Array(Array { elem: steps })));
         }
         let value = |binding: BindingId| self.model.bindings[binding.0].value.clone();
@@ -603,7 +609,7 @@ impl Walker<'_> {
                     if let Some(guard) = route.when.first() {
                         return Err(fail(
                             self.model.bindings[guard.0].range,
-                            "a weighted fork in a walk chooses by weight alone, guards are not supported yet",
+                            "a weighted split in a walk chooses by weight alone, guards are not supported yet",
                         ));
                     }
                     let weight = route
@@ -627,7 +633,7 @@ impl Walker<'_> {
                         returns: FieldType::Array,
                         shape: None,
                     },
-                    range: fork.range,
+                    range: definition.range,
                 })
             }
             Routing::Where {
@@ -649,7 +655,7 @@ impl Walker<'_> {
                         .ok_or_else(|| {
                             fail(
                                 self.model.edges[edge.0].range,
-                                "a branch of an exclusive fork in a walk needs a `when` guard",
+                                "a branch of an exclusive split in a walk needs a `when` guard",
                             )
                         })?;
                     taken = Graph::Cond {
@@ -661,14 +667,17 @@ impl Walker<'_> {
                 Ok(taken)
             }
             _ => Err(fail(
-                fork.range,
-                format!("a walk takes one branch at a fork, so `{}` is not supported in it", fork.kind),
+                definition.range,
+                format!(
+                    "a walk takes one branch at a split, so `{}` is not supported in it",
+                    definition.kind
+                ),
             )),
         }
     }
 }
 
-// the relation nodes that join walks, each with the walks it joins
+// the hyperedges that join walks, each with the walks it joins
 // the role an incidence edge gives its participant: member, input or output
 fn role(model: &Model, edge: EdgeId) -> &str {
     (model.edges[edge.0].props.iter())
@@ -763,11 +772,11 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         elements: elements(model),
         ..Supplied::default()
     };
-    if let Some(junction) = (supplied.elements.iter()).find_map(|element| match element {
-        ElementId::Junction(id) => Some(&model.junctions[id.0]),
+    if let Some(join) = (supplied.elements.iter()).find_map(|element| match element {
+        ElementId::Join(id) => Some(&model.joins[id.0]),
         _ => None,
     }) {
-        return Err(fail(junction.range, "a walk takes one path, so nothing in it is joined"));
+        return Err(fail(join.range, "a walk takes one path, so nothing in it is joined"));
     }
     for element in &supplied.elements {
         let ElementId::Edge(id) = element else { continue };
@@ -784,7 +793,10 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             continue;
         }
         if !Build::accepts_step(edge) {
-            return Err(fail(edge.range, format!("a walk follows `next` edges, not `{}`", edge.kind)));
+            return Err(fail(
+                edge.range,
+                format!("a walk follows `control` edges, not `{}`", edge.kind),
+            ));
         }
         if edge.direction != Direction::Directed {
             return Err(fail(edge.range, "a walk follows directed edges"));
@@ -792,12 +804,12 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         if edge.cycle {
             return Err(fail(edge.range, "a walk cannot return to a step it has visited yet"));
         }
-        if edge.fork.is_none()
+        if edge.split.is_none()
             && let Some(id) = edge.props.first()
         {
             return Err(fail(
                 model.bindings[id.0].range,
-                "a step outside a fork is always taken, so its edge takes no properties",
+                "a step outside a split is always taken, so its edge takes no properties",
             ));
         }
     }
@@ -807,8 +819,8 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         if let Some(edge) = model.edges.iter().find(|edge| edge.source.node_end() == series) {
             return Err(fail(edge.range, "a series has no steps, so nothing leaves it"));
         }
-        if let Some(fork) = model.forks.iter().find(|fork| fork.source.node_end() == series) {
-            return Err(fail(fork.range, "a series has no steps, so nothing leaves it"));
+        if let Some(split) = model.splits.iter().find(|split| split.source.node_end() == series) {
+            return Err(fail(split.range, "a series has no steps, so nothing leaves it"));
         }
         let number = (model.bindings.iter())
             .position(|binding| binding.owner == ElementId::Node(series) && !binding.property && binding.path == ["number"])
@@ -867,7 +879,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             model,
             name: name.clone(),
             per,
-            forks: Vec::new(),
+            splits: Vec::new(),
             rounds: Vec::new(),
             inner: Vec::new(),
         };
@@ -894,7 +906,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             key: RELATED.to_owned(),
             value: related(model, root)?,
         });
-        // the numbers a walk's kind may sample by, addressed like a fork's draws
+        // the numbers a walk's kind may sample by, addressed like a split's draws
         let mut address = vec![Graph::Str(name.clone())];
         address.extend(walker.per.clone());
         supplied.context.push(Supply {
@@ -947,10 +959,10 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             }
         }
     }
-    // a network gathers walks under one name, and reads what each of them gives
-    for network in &model.networks {
+    // a subgraph gathers walks under one name, and reads what each of them gives
+    for subgraph in &model.subgraphs {
         let mut elem = Vec::new();
-        for member in &network.nodes {
+        for member in &subgraph.nodes {
             let node = &model.nodes[member.0];
             let gives = (model.bindings.iter())
                 .position(|binding| binding.owner == ElementId::Node(*member) && !binding.property && binding.path == [GIVES])
@@ -958,16 +970,16 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             let (Some(gives), Some(name)) = (gives, &node.name) else {
                 return Err(fail(
                     node.range,
-                    "a network in a world gathers named walks, and this is not one",
+                    "a subgraph in a world gathers named walks, and this is not one",
                 ));
             };
             elem.push(bts_lang::ObjectField {
                 key: name.clone(),
-                value: Graph::BindingRef(BindingId(gives), model.nodes[network.node.0].range),
+                value: Graph::BindingRef(BindingId(gives), model.nodes[subgraph.node.0].range),
             });
         }
         supplied.context.push(Supply {
-            node: network.node,
+            node: subgraph.node,
             key: MEMBERS.to_owned(),
             value: Graph::Object(Object { elem }),
         });
@@ -996,7 +1008,7 @@ pub fn hash(address: &str) -> u32 {
     value
 }
 
-/// The address of a fork's draw: the seed, what the walk is drawn for, and the fork.
+/// The address of a split's draw: the seed, what the walk is drawn for, and the split.
 ///
 /// A walk that does not say is drawn for the trace, by its index.
 pub fn address(seed: u64, per: &str, label: &str) -> String {
@@ -1047,7 +1059,7 @@ fn invalid(what: &'static str) -> EvaluateError {
     EvaluateError::Invalid(what.into())
 }
 
-/// Evaluates the pick a weighted fork lowers to: the steps of the branch its draw takes.
+/// Evaluates the pick a weighted split lowers to: the steps of the branch its draw takes.
 pub(super) fn pick(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
     let (Value::String(label), Value::Array(weights), Value::Array(options), per) = (match args {
         [label, weights, options] => (label, weights, options, None),
@@ -1234,7 +1246,7 @@ pub(super) fn turn(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<Va
 /// How many draws a walk is given. Styling a sentence takes far fewer.
 pub const DRAWN: usize = 32;
 
-/// The numbers a walk's kind may sample by: [`DRAWN`] draws of 53 bits each, addressed like a fork's.
+/// The numbers a walk's kind may sample by: [`DRAWN`] draws of 53 bits each, addressed like a split's.
 pub fn draws(seed: u64, per: &str, label: &str) -> Vec<f64> {
     (0..DRAWN)
         .map(|at| {
@@ -1502,7 +1514,7 @@ fn weight(value: &Known) -> Option<(f64, f64)> {
     }
 }
 
-/// Whether a weighted fork is sure to take a branch without raising.
+/// Whether a weighted split is sure to take a branch without raising.
 ///
 /// It raises for a weight that is negative or no number, and for what it is drawn per
 /// when that is neither a string nor a whole number.
@@ -1521,7 +1533,7 @@ pub(super) fn picks(args: &[Known]) -> bool {
         && per.is_none_or(Known::key)
 }
 
-/// What a weighted fork gives: the steps of a branch that can be taken, or none when no weight is positive.
+/// What a weighted split gives: the steps of a branch that can be taken, or none when no weight is positive.
 pub(super) fn picked(args: &[Known]) -> Known {
     let [_, Known::Items(weights), Known::Items(options), ..] = args else {
         return Known::List(Box::new(Known::Plain));
@@ -1538,7 +1550,7 @@ pub(super) fn picked(args: &[Known]) -> Known {
             None => return Known::List(Box::new(Known::Plain)),
         }
     }
-    // without a weight that is sure to be positive the fork may take nothing
+    // without a weight that is sure to be positive the split may take nothing
     let sure = taken.iter().any(|(_, positive)| *positive);
     let options = taken.into_iter().map(|(option, _)| option);
     let nothing = (!sure).then(|| Known::Items(vec![]));
@@ -1731,7 +1743,7 @@ mod tests {
     // the world beside an agent of one step
     fn shape(world: &str) -> String {
         format!(
-            "{world}\n(a:agent) {{input: \"hi\", output: t.output}};\n(a)-|:next|->(t:task {{name: \"t\"}}) {{input: a.input, output: \"ok\"}};\n"
+            "{world}\n(a:agent) {{input: \"hi\", output: t.output}};\n(a)-|:control|->(t:task {{name: \"t\"}}) {{input: a.input, output: \"ok\"}};\n"
         )
     }
 
@@ -1749,23 +1761,23 @@ mod tests {
         // a function that samples is drawn again for every trace, so the walk would differ from turn to turn
         let told = |function: &str| format!("`{function}` samples again on every trace");
         for (world, function) in [
-            (r#"(ticket:fact {per: "run"}) -|:next|->(:given {value: hex(8)});"#, "hex"),
+            (r#"(ticket:fact {per: "run"}) -|:control|->(:given {value: hex(8)});"#, "hex"),
             (
-                r#"(ticket:fact {per: "run"}) -|:next|->(:given {value: {id: format("T-{}", range(1, 9))}});"#,
+                r#"(ticket:fact {per: "run"}) -|:control|->(:given {value: {id: format("T-{}", range(1, 9))}});"#,
                 "range",
             ),
             (
                 r#"(customer:persona {style: choice("professional", "text_message"), per: "run"})
-        -|:next|->(:statement {subject: "I", person: "first", verb: "wait"});"#,
+        -|:control|->(:statement {subject: "I", person: "first", verb: "wait"});"#,
                 "choice",
             ),
             (
                 r#"(ask:sentence {per: "run"})
-        -|:next|->(:part {subject: "I", person: "first", verb: "need", complement: uuid()});"#,
+        -|:control|->(:part {subject: "I", person: "first", verb: "need", complement: uuid()});"#,
                 "uuid",
             ),
             (
-                r#"(mood:fact {per: "run"}) -|:next|->(:given {value: vary("I am calm.")});"#,
+                r#"(mood:fact {per: "run"}) -|:control|->(:given {value: vary("I am calm.")});"#,
                 "vary",
             ),
         ] {
@@ -1780,28 +1792,28 @@ mod tests {
                 .unwrap_or_else(|errors| panic!("{errors}\n{each_trace}"));
         }
         // it is reported where it is written
-        let source = shape(r#"(ticket:fact {per: "run"}) -|:next|->(:given {value: hex(8)});"#);
+        let source = shape(r#"(ticket:fact {per: "run"}) -|:control|->(:given {value: hex(8)});"#);
         let errors = provider().compile_module(&source, false).unwrap_err();
         let error = errors.into_iter().next().unwrap();
         assert_eq!(&source[error.r#where.start..error.r#where.end], "hex(8)");
         // a walk that is a step and does not say is drawn for what its walk is drawn for
         let inner = r#"(outer:list {per: "run"})
-        -|:next|->(code:fact)
-            -|:next|->(:given {value: hex(8)});"#;
+        -|:control|->(code:fact)
+            -|:control|->(:given {value: hex(8)});"#;
         assert!(rejected(&shape(inner)).contains(&told("hex")));
     }
 
     #[test]
     fn a_walk_that_is_a_step_of_walks_not_drawn_for_the_same_thing_has_to_say() {
         let shared = r#"(code:fact)
-        =|:weighted|=>[
-            -|:next {weight: 1}|->(:given {value: "a"}),
-            -|:next {weight: 1}|->(:given {value: "b"}),
+        =|:exclusive|=>[
+            -|:control {weight: 1}|->(:given {value: "a"}),
+            -|:control {weight: 1}|->(:given {value: "b"}),
         ];
     (once:list {per: "run"})
-        -|:next|->(code);
+        -|:control|->(code);
     (often:list)
-        -|:next|->(code);"#;
+        -|:control|->(code);"#;
         assert!(rejected(&shape(shared)).contains("is a step of walks that are not drawn for the same thing"));
         let said = shared.replace("(code:fact)", r#"(code:fact {per: "run"})"#);
         provider().compile(&shape(&said)).unwrap_or_else(|errors| panic!("{errors}"));

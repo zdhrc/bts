@@ -723,87 +723,87 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("kind.declarations"),
-        summary: "The + marker introduces a root definition, written as a graph statement. Its head is a node declaration whose name is the defined name and whose kind names the construct: node, edge, fork, junction or trait. Edges from the head relate it to other definitions: extends names its base, has attaches a trait, on lists the constructs a trait applies to, and provides and requires declare context keys. A kind without extends derives from its construct root. Bases resolve forward to declared kinds or built-in roots and primitives. Names must be unquoted identifiers in definitions, relationship targets and instances. Kinds and traits are unique in one namespace separate from instance names, cannot shadow built-ins or reserved names, and cannot form inheritance cycles. A kind extends at most one base, and bases and instances must use the same construct category. A definition-only module is valid. Derived kinds retain their base primitive validation and operation identity.",
+        summary: "The + marker introduces a root definition, written as a graph statement. Its head is a node declaration whose name is the defined name and whose head kind is node, edge, split, join or schema. A node is a concrete kind of the abstract vertex construct. A schema applies to vertex with -|:on|->(vertex). Edges from the head relate it to other definitions: extends names its base, has attaches a schema, on lists the constructs a schema applies to, and provides and requires declare context keys. A kind without extends derives from its construct root. Bases resolve forward to declared kinds or built-in roots and primitives. Names must be unquoted identifiers in definitions, relationship targets and instances. Kinds and schemas are unique in one namespace separate from instance names, cannot shadow built-ins or reserved names, and cannot form inheritance cycles. A kind extends at most one base, and bases and instances must use the same construct category. A definition-only module is valid. Derived kinds retain their base primitive validation and operation identity.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("kind.schemas"),
-        summary: "The braces in a definition head hold property descriptors and its body holds field descriptors, mirroring an instance's properties and content. Only node kinds and traits on node have a body. On an edge kind the header key direction is reserved: it takes directed, undirected or either instead of a descriptor. Omitting direction inherits the base allowance. Extensions may narrow either but cannot widen or contradict an inherited allowance. On a node kind the header key open is reserved: it takes a literal boolean instead of a descriptor. A node kind is closed unless open is true, and a kind whose base is closed cannot set it. Each descriptor accepts type, required, default and role, and a field descriptor also accepts value. Types are any, string, number, boolean, array and object. Omitted type is any for a new field and inherited for an override. required is a literal boolean. Defaults are constant expressions without instance references or function evaluation. A value is an expression that computes the field for each instance that omits it. It is lowered once for each such instance as if that instance had written it, so self is the instance. It reads self and context only, and a graph name or a pattern in it is an error. It may sample and call functions. An object literal an instance writes over a value that is an object literal is merged with it, one level deep: the value's keys keep their order, a key the instance writes replaces the value's, and the instance's other keys follow. The keys left to the value stay the kind's expressions and the rest are the instance's. Any other written field, including <- and an object with a spread, replaces the value whole. A descriptor takes a default or a value, not both, and a property descriptor takes no value. An error inside a value is reported at the instance, with the kind and the field named. A computed field affects nothing but itself. role does not install an operation. The input role preserves references to the field and its nested values as runtime reads, even when its authored fallback is constant. Consumers may supply a value at that boundary. Constant folding and branch proofs cannot assume the fallback is the supplied value. Output roles preserve field reference identity without installing evaluation behavior. Other roles remain descriptive metadata. Duplicate keys and unknown descriptors are errors. Nested object schemas and collection element schemas are not yet supported.",
+        summary: "The braces in a definition head hold property descriptors and its body holds field descriptors, mirroring an instance's properties and content. Only node kinds and schemas on vertex have a body. On an edge kind the header key direction is reserved: it takes directed, undirected or either instead of a descriptor. Omitting direction inherits the base allowance. Extensions may narrow either but cannot widen or contradict an inherited allowance. On a node kind the header key open is reserved: it takes a literal boolean instead of a descriptor. A node kind is closed unless open is true, and a kind whose base is closed cannot set it. Each descriptor accepts type, required, default and role, and a field descriptor also accepts value. Types are any, string, number, boolean, array and object. Omitted type is any for a new field and inherited for an override. required is a literal boolean. Defaults are constant expressions without instance references or function evaluation. A value is an expression that computes the field for each instance that omits it. It is lowered once for each such instance as if that instance had written it, so self is the instance. It reads self and context only, and a graph name or a pattern in it is an error. It may sample and call functions. An object literal an instance writes over a value that is an object literal is merged with it, one level deep: the value's keys keep their order, a key the instance writes replaces the value's, and the instance's other keys follow. The keys left to the value stay the kind's expressions and the rest are the instance's. Any other written field, including <- and an object with a spread, replaces the value whole. A descriptor takes a default or a value, not both, and a property descriptor takes no value. An error inside a value is reported at the instance, with the kind and the field named. A computed field affects nothing but itself. role does not install an operation. The input role preserves references to the field and its nested values as runtime reads, even when its authored fallback is constant. Consumers may supply a value at that boundary. Constant folding and branch proofs cannot assume the fallback is the supplied value. Output roles preserve field reference identity without installing evaluation behavior. Other roles remain descriptive metadata. Duplicate keys and unknown descriptors are errors. Nested object schemas and collection element schemas are not yet supported.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("kind.inheritance"),
-        summary: "Extensions inherit properties, fields, requiredness, defaults, values, roles and traits. They may add entries, narrow any to a specific type, require optional fields and override defaults and values. Stating a default replaces an inherited value, and stating a value replaces an inherited default. An object value stated over an inherited object value is merged over it by key, one level deep, the way an object an instance writes is merged over a computed object: the inherited keys keep their place, a stated key replaces the inherited one, and new keys follow. A stated value that is not an object literal, or an object with a spread, replaces the inherited value whole, and so does any value stated over one that is not an object literal. An instance writes over the merged object in the same way. They cannot change a concrete inherited type or make a required field optional. Effective defaults must satisfy the effective type, and a computed value must satisfy it for each instance. Declared properties are strict. Content fields are strict for a closed kind and free for an open one. Described content fields receive type and requiredness checks. Bindings retain declared types for subsequent references even when their values depend on runtime context. Consumers must validate runtime values against these types. Each reachable alternative of a conditional expression must satisfy its expected type, while genuinely unknown runtime values defer validation. Missing fields receive their value or default when available, otherwise required fields must be explicitly supplied. An authored <- counts as a declared input, not a delivered value. Extensions inherit context keys. A declaration may narrow an inherited key from any to a specific type and cannot change a concrete type. One kind may both provide and require a key. The key history cannot be declared.",
+        summary: "Extensions inherit properties, fields, requiredness, defaults, values, roles and schemas. They may add entries, narrow any to a specific type, require optional fields and override defaults and values. Stating a default replaces an inherited value, and stating a value replaces an inherited default. An object value stated over an inherited object value is merged over it by key, one level deep, the way an object an instance writes is merged over a computed object: the inherited keys keep their place, a stated key replaces the inherited one, and new keys follow. A stated value that is not an object literal, or an object with a spread, replaces the inherited value whole, and so does any value stated over one that is not an object literal. An instance writes over the merged object in the same way. They cannot change a concrete inherited type or make a required field optional. Effective defaults must satisfy the effective type, and a computed value must satisfy it for each instance. Declared properties are strict. Content fields are strict for a closed kind and free for an open one. Described content fields receive type and requiredness checks. Bindings retain declared types for subsequent references even when their values depend on runtime context. Consumers must validate runtime values against these types. Each reachable alternative of a conditional expression must satisfy its expected type, while genuinely unknown runtime values defer validation. Missing fields receive their value or default when available, otherwise required fields must be explicitly supplied. An authored <- counts as a declared input, not a delivered value. Extensions inherit context keys. A declaration may narrow an inherited key from any to a specific type and cannot change a concrete type. One kind may both provide and require a key. The key history cannot be declared.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("kind.relationships"),
-        summary: "A relationship is one unnamed directed edge from the definition head to a name: -|:extends|->(base), -|:has|->(trait) or -|:on|->(construct). extends, has and on take no properties. Targets are references resolved in the kind namespace, never declarations. One relationship may follow the head on its line. Two or more are aligned continuation lines, so each starts at the head. A relationship that continues from another relationship's target, an edge list, a fork, a loop-back or an undirected edge is an error. Kinds accept extends and has. Traits accept extends and on. provides and requires each take a brace list of context keys and target the reserved name context: -|:provides {key: {type: \"string\"}}|->(context). Each key takes a descriptor. A required key accepts type alone, any when omitted. A provided key accepts type and value, the expression its elements supply: -|:provides {key: {type: \"string\", value: self.props.name}}|->(context). Kinds and traits on every construct accept both.",
+        summary: "A relationship is one unnamed directed edge from the definition head to a name: -|:extends|->(base), -|:has|->(schema) or -|:on|->(construct). extends, has and on take no properties. Targets are references resolved in the kind namespace, never declarations. One relationship may follow the head on its line. Two or more are aligned continuation lines, so each starts at the head. A relationship that continues from another relationship's target, an edge list, a split, a loop-back or an undirected edge is an error. Kinds accept extends and has. Schemas accept extends and on. provides and requires each take a brace list of context keys and target the reserved name context: -|:provides {key: {type: \"string\"}}|->(context). Each key takes a descriptor. A required key accepts type alone, any when omitted. A provided key accepts type and value, the expression its elements supply: -|:provides {key: {type: \"string\", value: self.props.name}}|->(context). Kinds and schemas on every construct accept both.",
     },
     RuleDesc {
         tags: &[],
-        id: Id::new("kind.traits"),
-        summary: "A trait is a named schema of property and field descriptors and context keys that kinds attach with has. It carries no primitive behavior and cannot be instantiated. A trait lists the constructs it applies to with on, and a kind may only have traits that are on its construct. Only nodes have content fields, so a trait with fields is on node alone. A trait may extend one trait: it inherits that trait's entries under the kind inheritance rules and its on list, and may list on only to narrow it. A trait cannot use has. A kind's traits are those of its base, those it attaches and every trait they extend, and attaching one it already has changes nothing. Trait entries are merged after the base and before the kind's own descriptors, which may restrict them like inherited entries. An entry or context key declared by two unrelated traits, or by a trait and the kind's base, is an error at the has relationship. Models retain each kind's traits.",
+        id: Id::new("kind.schema-attachments"),
+        summary: "A schema declares property and field descriptors and context keys that kinds attach with has. It carries no primitive behavior and cannot be instantiated. A schema lists the constructs it applies to with on, and a kind may only have schemas that are on its construct. Only nodes have content fields, so a schema with fields is on vertex alone. A schema may extend one schema: it inherits that schema's entries under the kind inheritance rules and its on list, and may list on only to narrow it. A schema cannot use has. A kind's schemas are those of its base, those it attaches and every schema they extend, and attaching one it already has changes nothing. Schema entries are merged after the base and before the kind's own descriptors, which may restrict them like inherited entries. An entry or context key declared by two unrelated schemas, or by a schema and the kind's base, is an error at the has relationship. Models retain each kind's schemas.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.inputs"),
-        summary: "A direct node content field with value <- requires upstream data for each occurrence. Lowering preserves an Input with binding identity and the schema type, or any for an undescribed field. Authored expressions may read that input through ordinary references. Runtime data availability is not proven by compilation. Declared inputs suppress schema defaults and values for that field. Defaults and values are for omitted fields, not for undelivered required inputs.",
+        summary: "A direct vertex field gives an expression with -{expression}->, takes a field with <-{field}-, or relays it with <-{field}->. Both <-{}- and <- take the field of the same name. Every immediate control predecessor must give the requested name. Each occurrence takes from its arriving predecessor. After a combining join use a vertex reference such as <-{(order).id}-. A reference can also take from a giver beyond the immediate predecessor. A receiving field keeps its schema type and suppresses its default.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.destinations"),
-        summary: "For feeds and its specializations, into resolves a field identity without reading its value. It must select a direct content field on the edge target explicitly marked <-. Properties, other nodes, missing fields and authored value fields are invalid destinations. The model retains FieldRef separately from Input and BindingRef, so a destination does not add a read dependency. Known payload types are checked against the input type. Multiple suppliers may name the same destination, without defining arrival ordering, merging or runtime delivery.",
+        summary: "Each giving and receiving field pair connects through one directed data edge. A receiving port can list alternatives in inputs. Each entry has a from field and an optional wire reference to a written edge. A relay uses the selected input and gives its value onward. A single pair can reuse a written data edge with the same endpoints. When several pairs share the endpoints, name the written edge on its intended pair. Other pairs infer separate edges. Each edge carries the value of its giving field. Known payload types must fit the receiving field.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.direction"),
-        summary: "Ordinary connectors are -|headers|-> for directed edges and -|headers|- for undirected edges. Each declaration creates a distinct identity, including parallel edges and self-connections. The root edge kind and link permit either direction. next, requires, contains and feeds require directed edges. incidence requires undirected edges. Direction is set in an edge kind's definition header, not an instance property. Directed and undirected connections can coexist between the same nodes.",
+        summary: "Ordinary connectors are -|headers|-> for directed edges and -|headers|- for undirected edges. Each declaration creates a distinct identity, including parallel edges and self-connections. The root edge kind and link permit either direction. control, requires, contains and data require directed edges. incidence requires undirected edges. Direction is set in an edge kind's definition header, not an instance property. Directed and undirected connections can coexist between the same nodes.",
     },
     RuleDesc {
         tags: &[],
-        id: Id::new("graph.network"),
-        summary: "A network is an ordinary node kind with required nodes and edges arrays of statically resolved references. Membership is explicit and unique. Every selected edge must have both endpoints in the node selection. Isolated nodes are allowed. A network creates no containment, copies, activation or implicit membership for itself. Overlapping selections are allowed. Constraints apply only to selected relationships, so a containment DAG and cyclic behavior may coexist.",
+        id: Id::new("graph.subgraph"),
+        summary: "A subgraph selects existing vertices and edges by reference. Write the members inside the parentheses after the optional properties, separated by commas. A trailing comma is allowed. In bts a subgraph is also a vertex so it can be an edge endpoint. Membership is explicit and unique. Every selected edge must have both endpoints in the node selection. Isolated nodes are allowed. A subgraph creates no containment, copies, activation or implicit membership for itself. Overlapping selections are allowed. Constraints apply only to selected relationships, so a containment DAG and cyclic behavior may coexist.",
     },
     RuleDesc {
         tags: &[],
-        id: Id::new("graph.network-policy"),
-        summary: "Network properties are nodes, edges, validate, acyclic, connected, self_loops, max_parallel, incoming, outgoing and degree. validate is definition by default, materialized or both. Compilation always checks configuration and membership. Definition and both enforce structural constraints during compilation. Materialized and both require enforcement within each materialization group by a consumer, which must reject unsupported enforcement rather than silently skip it. Materialized membership expands selected definitions to their occurrences and connections within the same group.",
+        id: Id::new("graph.subgraph-policy"),
+        summary: "Subgraph properties are validate, acyclic, connected, self_loops, max_parallel, incoming, outgoing and degree. validate is definition by default, materialized or both. Compilation always checks configuration and membership. Definition and both enforce structural constraints during compilation. Materialized and both require enforcement within each materialization group by a consumer, which must reject unsupported enforcement rather than silently skip it. Materialized membership expands selected definitions to their occurrences and connections within the same group.",
     },
     RuleDesc {
         tags: &[],
-        id: Id::new("graph.network-structure"),
+        id: Id::new("graph.subgraph-structure"),
         summary: "acyclic is none by default, directed or underlying. directed requires all selected edges to be directed and prohibits directed cycles. underlying ignores direction but preserves distinct edge identities, so parallel edges and self-connections form cycles. connected is none by default, weak or strong. Weak ignores direction. Strong respects directed edges and traverses undirected edges either way. A singleton satisfies either connectivity requirement. An empty selection fails weak and strong connectivity.",
     },
     RuleDesc {
         tags: &[],
-        id: Id::new("graph.network-counts"),
+        id: Id::new("graph.subgraph-counts"),
         summary: "self_loops defaults to true. False rejects selected connections from a node to itself, including loop-back edges. max_parallel is an optional nonnegative integer bound. Directed connections count by ordered endpoint pair and undirected connections by unordered pair, in separate categories. Kind and loop marker do not divide these counts. incoming and outgoing contain optional nonnegative integer min and max bounds for every selected node, counting directed edges only. degree has the same shape and counts undirected edges only. Parallel edges count separately. Directed self-connections contribute one to incoming and outgoing. Undirected self-connections contribute two to degree. Bounds are inclusive and min cannot exceed max. Omitted bounds are unrestricted.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.relations"),
-        summary: "relation nodes and incidence edges encode multi-party relationships without a new primitive. Each undirected incidence connects exactly one relation or relation-derived node to one participant. The role property is member by default, input or output. Member-only relationships are undirected. Directed relationships require at least one input and output and cannot mix member roles. Roles express relationship direction without initiating execution. Relation participants, inputs and outputs accept inclusive min and max incidence-count bounds. unique defaults to true and prohibits repeated participant identity within the same role, while allowing one participant to be both input and output. Separate relation nodes preserve distinct identities even with identical participants.",
+        summary: "hyperedges and incidence edges encode multi-party relationships without a new primitive. Each undirected incidence connects exactly one hyperedge or a vertex derived from hyperedge to one participant. The role property is member by default, input or output. Member-only relationships are undirected. Directed relationships require at least one input and output and cannot mix member roles. Roles express relationship direction without initiating execution. Relation participants, inputs and outputs accept inclusive min and max incidence-count bounds. unique defaults to true and prohibits repeated participant identity within the same role, while allowing one participant to be both input and output. Separate hyperedges preserve distinct identities even with identical participants.",
     },
     RuleDesc {
         tags: &[],
-        id: Id::new("graph.weighted"),
-        summary: "weighted forks select exactly one eligible branch using relative weights and seeded randomness. Each edge in a branch requires an explicit finite nonnegative weight and bundled weights must agree. Evaluate all branch guards before evaluating its weights. Zero excludes a branch. If no positive-weight branch qualifies, no branch is selected and that path stops. Each activation samples again. count is not supported. Known invalid weights fail compilation and dynamic weights are checked by the consumer.",
+        id: Id::new("graph.exclusive-weights"),
+        summary: "An exclusive split with branch weights selects one eligible branch using relative weights and seeded randomness. Each edge in a branch requires an explicit finite nonnegative weight and bundled weights must agree. Evaluate all branch guards before evaluating its weights. Zero excludes a branch. If no positive-weight branch qualifies, no branch is selected and that path stops. Each activation samples again. count is not supported. Known invalid weights fail compilation and dynamic weights are checked by the consumer.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.each"),
-        summary: "each forks require an items array expression. Known non-array values are rejected and runtime values must be checked by consumers. Every array item creates a distinct occurrence of every branch destination, retaining definition identity and ancestry. each provides item and index, the item and its zero-based index, to its branch destinations. Every listed branch participates, so branch guards are prohibited. An optional concurrency property is a positive integer, with runtime-dependent values checked by the consumer. Omission leaves scheduling unconstrained. Empty arrays create no branch occurrences. Compilation preserves the array expression and graph definitions rather than instantiating occurrences.",
+        summary: "An each split takes an items array. The expression a..b yields the integers from a through b inclusive in ascending order. The interval is empty when b is less than a. Both endpoints must be integers. Arithmetic binds more tightly than the interval operator. Known non-array values are rejected and runtime values must be checked by consumers. Every array item creates a distinct occurrence of every branch destination, retaining definition identity and ancestry. each provides item, index and count, the current item, its zero-based position and the collection length, to its branch destinations. Every listed branch participates, so branch guards are prohibited. An optional concurrency property is a positive integer, with runtime-dependent values checked by the consumer. Omission leaves scheduling unconstrained. Empty arrays create no branch occurrences. Compilation preserves the array expression and graph definitions rather than instantiating occurrences.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.observation"),
-        summary: "Built-in junctions accept observe: arrival by default or result. Arrival observes data delivered along a listed edge. Result observes the emitted payload of the destination occurrence reached through that edge, not every occurrence of its node definition. Consumers define payload production through authored values or registered operations. An undirected arrival records which endpoint it reached. Fork context identifies the branch destination. A standalone undirected arrival must carry its destination explicitly.",
+        summary: "Built-in joins accept observe: arrival by default or result. Arrival observes data delivered along a listed edge. Result observes the emitted payload of the destination occurrence reached through that edge, not every occurrence of its node definition. Consumers define payload production through authored values or registered operations. An undirected arrival records which endpoint it reached. Split context identifies the branch destination. A standalone undirected arrival must carry its destination explicitly.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.groups"),
-        summary: "An execution has a default occurrence group. each and repeat create nested iteration groups and retain a shared batch identity for history. Attached junctions observe the fork batch in its enclosing group, so repeated branches can contribute multiple arrivals. Junctions inside an iteration use that iteration group. Cycle visits preserve their enclosing group. A group closes explicitly after all contributing occurrences settle, including failures and cancellations. Outside a fork a consumer must supply group identity and a closing event. Silence and elapsed time do not close groups implicitly. Independent groups are never combined implicitly. Definition identity, occurrence identity, ancestry, correlation and observation identity are distinct runtime responsibilities. An accumulate junction repeatedly consumes one observation per listed input within its group in FIFO order. Unmatched arrivals or a missing listed input fail at closure. reduce consumes repeated observations, including multiple occurrences of the same listed edge.",
+        summary: "An execution has a default occurrence group. Instances create nested iteration groups and retain a shared batch identity for history. Attached joins observe the split batch in its enclosing group, so repeated branches can contribute multiple arrivals. Joins inside an iteration use that iteration group. Cycle visits preserve their enclosing group. A group closes explicitly after all contributing occurrences settle, including failures and cancellations. Outside a split a consumer must supply group identity and a closing event. Silence and elapsed time do not close groups implicitly. Independent groups are never combined implicitly. Definition identity, occurrence identity, ancestry, correlation and observation identity are distinct runtime responsibilities. An accumulate join repeatedly consumes one observation per listed input within its group in FIFO order. Unmatched arrivals or a missing listed input fail at closure. reduce consumes repeated observations, including multiple occurrences of the same listed edge.",
     },
     RuleDesc {
         tags: &[],
@@ -813,23 +813,23 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.failures"),
-        summary: "Built-in junction policies on_failure and on_cancel accept fail by default or skip. A failed required contributor prevents a successful group result under fail. Skip excludes the failed or cancelled contributor. Inactive unselected branches are not failures or cancellations. Skipped contributors cannot satisfy a quorum count, and an impossible quorum must fail when the group closes. A reduce with no surviving contributions emits initial. first and quorum may emit once their criteria are met and do not retroactively retract an emitted result due to unrelated later failures. Waiting junctions must account for inactive inputs explicitly rather than wait for observations that cannot occur.",
+        summary: "Built-in join policies on_failure and on_cancel accept fail by default or skip. A failed required contributor prevents a successful group result under fail. Skip excludes the failed or cancelled contributor. Inactive unselected branches are not failures or cancellations. Skipped contributors cannot satisfy a quorum count, and an impossible quorum must fail when the group closes. A reduce with no surviving contributions emits initial. first and quorum may emit once their criteria are met and do not retroactively retract an emitted result due to unrelated later failures. Waiting joins must account for inactive inputs explicitly rather than wait for observations that cannot occur.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("kind.sources"),
         // provider schemas are opt-in data contracts, not installed runtime operations
-        summary: "Callers may supply named definition sources before compilation through semantics::compile_with_definitions or compile_module_with_definitions. Definition sources contain only definitions, for kinds and traits, and cannot declare graph instances or paths. Supplied and user definitions share one namespace and one inheritance and validation system. Forward references across sources are allowed. Duplicate names, reserved names, unknown bases or traits, inheritance cycles and cross-construct extension remain errors. Supplied definitions are registered in caller order followed by user definitions, without override precedence. Unknown instance kinds are errors. Source ranges retain local byte offsets and a source index, with user source at zero and definitions in caller order starting at one. Models retain source names and resolved kind identities. Empty user source follows the explicit allow_empty policy independently of supplied definitions, and supplied kinds are still validated when empty user source is allowed. No package loading, provider execution or external I/O occurs.",
+        summary: "Callers may supply named definition sources before compilation through semantics::compile_with_definitions or compile_module_with_definitions. Definition sources contain only definitions, for kinds and schemas, and cannot declare graph instances or paths. Supplied and user definitions share one namespace and one inheritance and validation system. Forward references across sources are allowed. Duplicate names, reserved names, unknown bases or schemas, inheritance cycles and cross-construct extension remain errors. Supplied definitions are registered in caller order followed by user definitions, without override precedence. Unknown instance kinds are errors. Source ranges retain local byte offsets and a source index, with user source at zero and definitions in caller order starting at one. Models retain source names and resolved kind identities. Empty user source follows the explicit allow_empty policy independently of supplied definitions, and supplied kinds are still validated when empty user source is allowed. No package loading, provider execution or external I/O occurs.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("kind.contracts"),
-        summary: "Kind schemas describe configuration and data. Kinds check their structural and value rules and describe traversal, nesting, routing, instances and joins. Derived kinds inherit those answers and may add restrictions. Traits add schema entries. A provider can register built kinds with properties, fields, required and provided context keys, and inherited behavior. Computed fields and provided values use the same expression rules as authored definitions. An authored kind can extend a registered kind. Definition sources can also supply schemas.",
+        summary: "Kind schemas describe configuration and data. Kinds check their structural and value rules and describe traversal, nesting, routing, instances and joins. Derived kinds inherit those answers and may add restrictions. Schemas add schema entries. A provider can register built kinds with properties, fields, required and provided context keys, and inherited behavior. Computed fields and provided values use the same expression rules as authored definitions. An authored kind can extend a registered kind. Definition sources can also supply schemas.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.lowering"),
-        summary: "Compilation registers declarations before resolving endpoints and field dependencies. Each node, edge, fork and junction has a model-local identity. Names and source paths do not create implicit containment edges. Root and attached paths preserve authoring structure alongside the flattened graph tables.",
+        summary: "Compilation registers declarations before resolving endpoints and field dependencies. Each node, edge, split and join has a model-local identity. Names and source paths do not create implicit containment edges. Root and attached paths preserve authoring structure alongside the flattened graph tables.",
     },
     RuleDesc {
         tags: &[],
@@ -839,22 +839,22 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.accessors"),
-        summary: "Node fields use node.field or (node).field, and self refers to the owning node. Every configurable element exposes .props. Directed edges expose .source and .target. Undirected edges expose .left and .right in authored order, independent of traversal or pattern orientation. Both expose residual .scope. Forks expose .source and .paths, with no singular target. Within directed edge properties, source and target resolve their endpoints. Within undirected edge properties, left and right resolve their endpoints. Using the wrong orientation accessors is an error. Fork properties expose source.",
+        summary: "Node fields use node.field or (node).field, and self refers to the owning node. Every configurable element exposes .props. Directed edges expose .source and .target. Undirected edges expose .left and .right in authored order, independent of traversal or pattern orientation. Both expose residual .scope. Splits expose .source and .paths, with no singular target. Within directed edge properties, source and target resolve their endpoints. Within undirected edge properties, left and right resolve their endpoints. Using the wrong orientation accessors is an error. Split properties expose source.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.paths"),
-        summary: "A fork's .paths is an ordered array of branch arrays containing exact edge handles. Each branch has one connection step with one or more parallel edge declarations. Taking a branch visits each distinct target once while retaining every edge identity. [fork].[edge] requires direct membership in that fork. Selector membership is checked against branch target identities, including statically resolved aliases.",
+        summary: "A split's .paths is an ordered array of branch arrays containing exact edge handles. Each branch has one connection step with one or more parallel edge declarations. Taking a branch visits each distinct target once while retaining every edge identity. [split].[edge] requires direct membership in that split. Selector membership is checked against branch target identities, including statically resolved aliases.",
     },
     RuleDesc {
         tags: &[],
-        id: Id::new("graph.junctions"),
-        summary: "A junction requires a kind and preserves its explicitly listed input edges and destination. Optional properties follow the kind inside the junction brackets, before its input references. Properties belong to the junction, not its destination, and use the ordinary expression rules. Context reads in those properties belong to the junction. Inputs of an attached junction belong to the attached fork. Root junctions can join separately declared edges. Overlapping input sets on sibling junctions are allowed and do not create implicit edges between their destinations. Built-in junction input lists contain distinct edge identities. Grouped junctions use correlate as an explicit group key when supplied, otherwise a runtime consumer must supply the activation group. Independent groups must not be combined implicitly. Each input has an ordered queue within its execution group and correlation partition. Group closure occurs when no runnable or in-flight work can produce further arrivals, not through silence or elapsed time. A waiting junction alone does not keep the group open. An agent execution owns the default group, each iteration owns a nested group, and cycle visits preserve their group. Correlation partitions a group without extending its lifetime. The kind determines the combination behavior, properties configure it.",
+        id: Id::new("graph.joins"),
+        summary: "A join requires a kind and preserves its explicitly listed input edges and destination. The input references go in brackets before the connector. Its header takes an optional name, the join kind and optional properties. A named join can be referenced as |j| and a named input as |j|.|input|. Properties belong to the join, not its destination, and use the ordinary expression rules. Context reads in those properties belong to the join. Inputs of an attached join belong to the attached split. Root joins can join separately declared edges. An input written as (source)-|name:control|-> creates an incoming arc whose target is the join. Traversing that arc records an arrival. The destination runs only when the join fires. An arc ending at the join has no destination step result. Built-in joins accept control and call inputs. Data delivery requires a receiving field, so a direct data edge to a built-in join is rejected. Overlapping input sets on sibling joins are allowed and do not create implicit edges between their destinations. Built-in join input lists contain distinct edge identities. Grouped joins use correlate as an explicit group key when supplied, otherwise a runtime consumer must supply the activation group. Independent groups must not be combined implicitly. Each input has an ordered queue within its execution group and correlation partition. Group closure occurs when no runnable or in-flight work can produce further arrivals, not through silence or elapsed time. A waiting join alone does not keep the group open. An agent execution owns the default group, each iteration owns a nested group, and cycle visits preserve their group. Correlation partitions a group without extending its lifetime. The kind determines the combination behavior, properties configure it.",
     },
     RuleDesc {
         tags: &[],
-        id: Id::new("graph.junction-scope"),
-        summary: "Junction targets explicitly read context.arrivals records with edge and value keys. Junctions do not merge arrival values into target fields. merge and first inherit the forwarded arrival scope. accumulate, quorum and reduce combine contributing scopes. References shared by those scopes resolve only when they identify the same occurrence. Different occurrences of one definition are ambiguous, rather than selecting whichever completed last. Targets disambiguate through explicitly carried arrival values. Mocking processes arrivals deterministically in scheduled order.",
+        id: Id::new("graph.join-scope"),
+        summary: "Join targets explicitly read context.arrivals records with edge and value keys. Joins do not merge arrival values into target fields. multimerge and discriminator inherit the forwarded arrival scope. synchronize, quorum and reduce combine contributing scopes. References shared by those scopes resolve only when they identify the same occurrence. Different occurrences of one definition are ambiguous, rather than selecting whichever completed last. Targets disambiguate through explicitly carried arrival values. Mocking processes arrivals deterministically in scheduled order.",
     },
     RuleDesc {
         tags: &[],
@@ -864,17 +864,17 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.cycles"),
-        summary: "Cycle punctuation explicitly marks directed loop-back behavior, independently of mathematical cycles. It always requires ~|headers|~> with an arrowhead. There is no undirected loop-back connector. Ordinary self-connections are allowed in either direction category. Compilation does not require a marked edge to close a topological cycle or require unmarked edges to form a DAG. Network acyclicity checks inspect all selected connections regardless of loop markers. Graph cycles do not permit circular field dependencies. Each traversed loop-back creates a fresh target occurrence and evaluates its outgoing paths again. source denotes the current occurrence and target the new occurrence. Explicit feeds supplies values before target evaluation, with no implicit copying of prior fields. max_traversals is an optional nonnegative integer bound on traversals of that edge within its execution group. A qualifying traversal beyond the limit fails rather than silently terminating. Mocking also stops a loop-back that sets no max_traversals after 10000 traversals. Cycle edges can be fork branches and do not implicitly suppress other outgoing edges. Exclusive forks express mutually exclusive retry and exit paths. context.history exposes completed earlier occurrences in the current execution or repetition batch and excludes in-flight occurrences. It is readable on every node. Its view is fixed when the reading occurrence starts, even when its fields are evaluated later.",
+        summary: "Cycle punctuation explicitly marks directed loop-back behavior, independently of mathematical cycles. It always requires ~|headers|~> with an arrowhead. There is no undirected loop-back connector. Ordinary self-connections are allowed in either direction category. Compilation does not require a marked edge to close a topological cycle or require unmarked edges to form a DAG. Subgraph acyclicity checks inspect all selected connections regardless of loop markers. Graph cycles do not permit circular field dependencies. Each traversed loop-back creates a fresh target occurrence and evaluates its outgoing paths again. source denotes the current occurrence and target the new occurrence. An explicit data edge supplies values before target evaluation, with no implicit copying of prior fields. max_traversals is an optional nonnegative integer bound on traversals of that edge within its execution group. A qualifying traversal beyond the limit fails rather than silently terminating. Mocking also stops a loop-back that sets no max_traversals after 10000 traversals. Cycle edges can be split branches and do not implicitly suppress other outgoing edges. Exclusive splits express mutually exclusive retry and exit paths. context.history exposes completed earlier occurrences in the current execution or repetition batch and excludes in-flight occurrences. It is readable on every node. Its view is fixed when the reading occurrence starts, even when its fields are evaluated later.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.guards"),
-        summary: "The when edge property requires a boolean value, with context-dependent checks deferred to evaluation. Conditional forks allow overlapping guards. Parallel forks prohibit guards. Exclusive forks require pairwise disjoint branch predicates. The current proof handles constants, aliases, negation, conjunction and disjunction over up to twelve distinct atoms. Equality to distinct scalar literals on the same subject is mutually exclusive. Equality and inequality, and complementary numeric comparisons at the same bound, share normalized predicates. Shared bindings retain draw identity and independent function calls remain distinct. General arithmetic interval reasoning is not performed. Unproved disjointness is a validation error. Exhaustive coverage and defaults are not required.",
+        summary: "The when edge property requires a boolean value, with context-dependent checks deferred to evaluation. Inclusive splits allow overlapping guards. Parallel splits prohibit guards. Exclusive splits without weights require pairwise disjoint branch predicates. The current proof handles constants, aliases, negation, conjoin and disjoin over up to twelve distinct atoms. Equality to distinct scalar literals on the same subject is mutually exclusive. Equality and inequality, and complementary numeric comparisons at the same bound, share normalized predicates. Shared bindings retain draw identity and independent function calls remain distinct. General arithmetic interval reasoning is not performed. Unproved disjointness is a validation error. Exhaustive coverage and defaults are not required.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.pattern_constraints"),
-        summary: "A pattern contains exactly one @ selection marker on a typed node or edge constraint. Kinds and constant properties filter existing definitions. Runtime-dependent matching is rejected. Each edge constraint in a step matches a distinct edge with the same endpoints, respecting its direction and ordinary or loop-back connector. An undirected pattern matches either endpoint orientation while retaining the selected edge identity and authored left and right endpoints. Patterns do not declare graph elements.",
+        summary: "A fixed path pattern starts with /:all and ends with a slash. Bind a vertex or edge by writing a name before its kind. Select that vertex with .(name) or that edge with .|name| after the final slash. Without access, the selection includes every vertex and edge in the matched paths. Kinds and constant properties filter existing definitions. Runtime-dependent matching is rejected. Each edge constraint in a step matches a distinct edge with the same endpoints, respecting its direction and ordinary or loop-back connector. An undirected pattern matches either endpoint orientation while retaining the selected edge identity and authored left and right endpoints. Patterns do not declare graph elements.",
     },
     RuleDesc {
         tags: &[],
@@ -884,12 +884,12 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.names"),
-        summary: "Named nodes, edges and forks share one document namespace. Forward references are resolved after declaration registration. The names self, source, target, left, right, context, true, false and null are reserved for contextual references and literals, including when quoted. They cannot name graph declarations or comprehension bindings. Property and content keys may use these names.",
+        summary: "Named nodes, edges and splits share one document namespace. Forward references are resolved after declaration registration. The names self, source, target, left, right, context, true, false and null are reserved for contextual references and literals, including when quoted. They cannot name graph declarations or comprehension bindings. Property and content keys may use these names.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.references"),
-        summary: "References preserve graph identity through aliases, statically selected collection elements and constant conditional expressions. Node endpoints must resolve statically to nodes, junction inputs to exact edges. Both node and edge boundaries accept reference expressions, including fields and array indexes. A standalone quoted name inside a boundary looks up that graph name. Dynamic endpoint or input selection is rejected. Referencing an existing edge does not redeclare it or change its endpoints. Properties can read configuration from another edge through its reference.",
+        summary: "References preserve graph identity through aliases, statically selected collection elements and constant conditional expressions. Node endpoints must resolve statically to nodes, join inputs to exact edges. Both node and edge boundaries accept reference expressions, including fields and array indexes. A standalone quoted name inside a boundary looks up that graph name. Dynamic endpoint or input selection is rejected. Referencing an existing edge does not redeclare it or change its endpoints. Properties can read configuration from another edge through its reference.",
     },
     RuleDesc {
         tags: &[],
@@ -899,7 +899,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.attachment"),
-        summary: "Indentation attaches continuation lines. Aligned edge, cycle and fork lines share an origin, the last node of the nearest shallower line. A line indented deeper continues from the last node of the line it sits under. Indentation also attaches selectors and junctions to forks. Selectors must select the opposite endpoints of branches in their attached fork. Fork origin determines the branch destination even for undirected edges.",
+        summary: "Indentation attaches continuation lines. Aligned edge, cycle and split lines share an origin, the last node of the nearest shallower line. A line indented deeper continues from the last node of the line it sits under. Indentation also attaches selectors and joins to splits. Selectors must select the opposite endpoints of branches in their attached split. Split origin determines the branch destination even for undirected edges.",
     },
     RuleDesc {
         tags: &[],
@@ -909,12 +909,12 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.patterns"),
-        summary: "Path-pattern references select one distinct definition. Multiple matching paths to the same definition are allowed.",
+        summary: "Matching paths can select the same element. Each distinct identity appears once. Join inputs and subgraph contents accept plural selections. A vertex or edge endpoint and an ordinary field value require exactly one identity. Array spread collects zero or more references, as in [.../:all (t:task)/.(t)].",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.context"),
-        summary: "A context read is context.key with any further path. It remains a residual value owned by its graph element. A consumer supplies the value, unless the definition that provides the key gives it one. Kinds and traits declare the keys. requires lists the keys an element reads itself. provides lists the keys an element supplies to what it leads to, and the element does not read them itself. An element may read a key that its kind requires or that reaches it. The keys a fork kind provides reach each branch edge and branch destination. The keys a junction kind provides reach its target. The keys a node kind provides reach the edges and forks that leave the node. The keys an edge kind provides reach the edge's target, for any edge kind, and the edge does not read them itself. Keys that reach a node continue along every edge that carries control, including loop-backs, and through a junction to its target. Other edges supply only their own keys. An edge or fork reads what its source carries. An edge carries what its source carries together with the keys its own kind and its fork provide, and a junction reads what its input edges carry. A node reached by several paths may read a key that any of them carries. When one path holds several providers of a key, the nearest provider supplies it. On a single step an edge kind is nearer than its fork, a fork is nearer than its source node, and a junction kind is nearer than its input edges. Models retain, for each node and each key that reaches it, the nearest supplier on every path. A consumer decides what several suppliers mean. A provided key may carry a value, written value: expression in its descriptor. The expression is lowered once for every element of that kind, as if written on that element. self is a providing node, source and target are a providing edge's endpoints, and the expression may read whatever that element may read. A supplied value is checked against the declared type. Models retain each supplied value with its element and key, and a reader takes the value of its nearest supplier. Any other key is an error at the reference, with the nearest available key and the list of available keys. Only the key is checked. Deeper paths are not checked, and declared types are recorded without being enforced. context.history is defined by the language on every node. Its next segment names a node in the document, and an unknown name is an error. The check is static and does not prove that a value exists at run time. A residual .scope read on an edge is not checked.",
+        summary: "A context read is context.key with any further path. It remains a residual value owned by its graph element. A consumer supplies the value, unless the definition that provides the key gives it one. Kinds and schemas declare the keys. requires lists the keys an element reads itself. provides lists the keys an element supplies to what it leads to, and the element does not read them itself. An element may read a key that its kind requires or that reaches it. The keys a split kind provides reach each branch edge and branch destination. The keys a join kind provides reach its target. The keys a node kind provides reach the edges and splits that leave the node. The keys an edge kind provides reach the edge's target, for any edge kind, and the edge does not read them itself. Keys that reach a node continue along every edge that carries control, including loop-backs, and through a join to its target. Other edges supply only their own keys. An edge or split reads what its source carries. An edge carries what its source carries together with the keys its own kind and its split provide, and a join reads what its input edges carry. A node reached by several paths may read a key that any of them carries. When one path holds several providers of a key, the nearest provider supplies it. On a single step an edge kind is nearer than its split, a split is nearer than its source node, and a join kind is nearer than its input edges. Models retain, for each node and each key that reaches it, the nearest supplier on every path. A consumer decides what several suppliers mean. A provided key may carry a value, written value: expression in its descriptor. The expression is lowered once for every element of that kind, as if written on that element. self is a providing node, source and target are a providing edge's endpoints, and the expression may read whatever that element may read. A supplied value is checked against the declared type. Models retain each supplied value with its element and key, and a reader takes the value of its nearest supplier. Any other key is an error at the reference, with the nearest available key and the list of available keys. Only the key is checked. Deeper paths are not checked, and declared types are recorded without being enforced. context.history is defined by the language on every node. Its next segment names a node in the document, and an unknown name is an error. The check is static and does not prove that a value exists at run time. A residual .scope read on an edge is not checked.",
     },
     RuleDesc {
         tags: &[],
@@ -1091,9 +1091,13 @@ const EXPRESSIONS: &[ExprDesc] = &[
     ExprDesc {
         tags: &[],
         id: Id::new("expression.references"),
-        syntax: "(node) | [edge_or_fork] | [fork].[edge] | ?<path>",
-        summary: "Static graph references, with one @ marker in a path pattern.",
-        examples: &["(entry)", "[checks].[lookup]", "?<(entry)-|:next|->(@:task)>"],
+        syntax: "(node), |edge|, |split|.|edge|, /:all path/.(vertex), /:all path/.|edge|",
+        summary: "Static references to graph elements and named parts of matching paths.",
+        examples: &[
+            "(entry)",
+            "|checks|.|lookup|",
+            "/:all (entry)-|:control|->(matched:task)/.(matched)",
+        ],
         rules: &[],
     },
     ExprDesc {
@@ -1117,9 +1121,9 @@ const EXAMPLES: &[Example] = &[
     Example {
         tags: &[],
         id: Id::new("example.kind-input"),
-        summary: "A typed upstream input and a field destination",
+        summary: "A typed input takes a value from its predecessor",
         note: "Compilation retains the input and destination identities without delivering data.",
-        source: r#"+(receiver:node) {id: {type: "string", required: true}}; (a:node) {id: "p-1"} -|:feeds {value: source.id, into: target.id}|->(b:receiver) {id: <-};"#,
+        source: r#"+(receiver:node) {id: {type: "string", required: true}}; (a:node) {id: -{"p-1"}->} -|:control|->(b:receiver) {id: <-};"#,
         valid: true,
     },
     Example {
@@ -1132,26 +1136,26 @@ const EXAMPLES: &[Example] = &[
     },
     Example {
         tags: &[],
-        id: Id::new("example.kind-junction"),
-        summary: "A junction kind retains its base operation",
-        note: "The head names the junction construct, and extends names the base whose operation the kind keeps.",
-        source: "+(joined:junction)-|:extends|->(accumulate); (:node)-|e:link|->(:node); >|:joined |e||>>(:node);",
+        id: Id::new("example.kind-join"),
+        summary: "A join kind retains its base operation",
+        note: "The head names the join construct, and extends names the base whose operation the kind keeps.",
+        source: "+(joined:join)-|:extends|->(synchronize); (:node)-|e:link|->(:node); [|e|]=|:joined|=>(:node);",
         valid: true,
     },
     Example {
         tags: &[],
-        id: Id::new("example.trait"),
-        summary: "A kind has a trait's properties and fields",
-        note: "The trait applies to node kinds. Its property goes in the instance header and its field in the body.",
-        source: r#"+(metered:trait {unit: {type: "string", default: "ms"}}) {metrics: {type: "object", required: true}}-|:on|->(node); +(lookup:node)-|:has|->(metered); (a:lookup {unit: "s"}) {metrics: {elapsed: 2}};"#,
+        id: Id::new("example.schema"),
+        summary: "A kind has a schema's properties and fields",
+        note: "The schema applies to node kinds. Its property goes in the instance header and its field in the body.",
+        source: r#"+(metered:schema {unit: {type: "string", default: "ms"}}) {metrics: {type: "object", required: true}}-|:on|->(vertex); +(lookup:node)-|:has|->(metered); (a:lookup {unit: "s"}) {metrics: {elapsed: 2}};"#,
         valid: true,
     },
     Example {
         tags: &[],
-        id: Id::new("example.trait-collision"),
-        summary: "Two traits cannot declare the same field",
+        id: Id::new("example.schema-collision"),
+        summary: "Two schemas cannot declare the same field",
         note: "The error is reported at the second has relationship.",
-        source: r#"+(metered:trait) {metrics: {type: "object"}}-|:on|->(node); +(counted:trait) {metrics: {type: "object"}}-|:on|->(node); +(lookup:node)
+        source: r#"+(metered:schema) {metrics: {type: "object"}}-|:on|->(vertex); +(counted:schema) {metrics: {type: "object"}}-|:on|->(vertex); +(lookup:node)
     -|:has|->(metered)
     -|:has|->(counted);"#,
         valid: false,
@@ -1184,16 +1188,16 @@ const EXAMPLES: &[Example] = &[
         tags: &[],
         id: Id::new("example.unknown-kind"),
         summary: "An unknown kind is an error",
-        note: "Every kind is a built-in or a definition, for nodes, edges, forks and junctions alike.",
-        source: "(a:node)-|:nxet|->(b:node);",
+        note: "Every kind is a built-in or a definition, for nodes, edges, splits and joins alike.",
+        source: "(a:node)-|:contorl|->(b:node);",
         valid: false,
     },
     Example {
         tags: &[],
         id: Id::new("example.context-read"),
-        summary: "A fork kind provides context to its branch destinations",
-        note: "each provides item and index, so the branch destination may read them.",
-        source: "(a:node) {records: [1, 2]} =|:each {items: source.records}|=>[-|:next|->(b:node) {value: context.item}];",
+        summary: "A split kind provides context to its branch destinations",
+        note: "Each instance can read its item, index and count.",
+        source: "(a:node) {records: [1, 2]} =|:each {items: source.records}|=>[-|:control|->(b:node) {value: context.item}];",
         valid: true,
     },
     Example {
@@ -1201,27 +1205,27 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.context-unavailable"),
         summary: "A context key must reach its reader",
         note: "Nothing upstream of b provides item, so the read is rejected at the reference.",
-        source: "(a:node)-|:next|->(b:node) {value: context.item};",
+        source: "(a:node)-|:control|->(b:node) {value: context.item};",
         valid: false,
     },
     Example {
         tags: &[],
         id: Id::new("example.context-provides"),
-        summary: "A trait provides context to what its kinds lead to",
-        note: "The key travels along the next edge from a to b. A consumer supplies its value.",
-        source: r#"+(tenant_scoped:trait)
-    -|:on|->(node)
-    -|:provides {tenant: {type: "string"}}|->(context); +(entry:node)-|:has|->(tenant_scoped); (a:entry)-|:next|->(b:node) {tenant: context.tenant};"#,
+        summary: "A schema provides context to what its kinds lead to",
+        note: "The key travels along the control edge from a to b. A consumer supplies its value.",
+        source: r#"+(tenant_scoped:schema)
+    -|:on|->(vertex)
+    -|:provides {tenant: {type: "string"}}|->(context); +(entry:node)-|:has|->(tenant_scoped); (a:entry)-|:control|->(b:node) {tenant: context.tenant};"#,
         valid: true,
     },
     Example {
         tags: &[],
         id: Id::new("example.context-value"),
-        summary: "A trait supplies the value of the context it provides",
-        note: "Every element of a kind with the trait supplies its own tenant property. b reads the value a supplies.",
-        source: r#"+(tenant_scoped:trait {tenant: {type: "string", required: true}})
-    -|:on|->(node)
-    -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context); +(entry:node)-|:has|->(tenant_scoped); (a:entry {tenant: "acme"})-|:next|->(b:node) {tenant: context.tenant};"#,
+        summary: "A schema supplies the value of the context it provides",
+        note: "Every element of a kind with the schema supplies its own tenant property. b reads the value a supplies.",
+        source: r#"+(tenant_scoped:schema {tenant: {type: "string", required: true}})
+    -|:on|->(vertex)
+    -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context); +(entry:node)-|:has|->(tenant_scoped); (a:entry {tenant: "acme"})-|:control|->(b:node) {tenant: context.tenant};"#,
         valid: true,
     },
     Example {
@@ -1270,8 +1274,8 @@ const EXAMPLES: &[Example] = &[
         summary: "An edge kind provides context to its target",
         note: "The key reaches b across the delegated edge and continues to c along next. A consumer supplies its value.",
         source: r#"+(delegated:edge {direction: "directed"})
-    -|:extends|->(next)
-    -|:provides {owner: {type: "string"}}|->(context); (a:node)-|:delegated|->(b:node) {by: context.owner}; (b)-|:next|->(c:node) {by: context.owner};"#,
+    -|:extends|->(control)
+    -|:provides {owner: {type: "string"}}|->(context); (a:node)-|:delegated|->(b:node) {by: context.owner}; (b)-|:control|->(c:node) {by: context.owner};"#,
         valid: true,
     },
     Example {
@@ -1280,7 +1284,7 @@ const EXAMPLES: &[Example] = &[
         summary: "An edge's keys do not reach its source",
         note: "The delegated edge provides owner to b. Nothing provides it to a, so the read is rejected.",
         source: r#"+(delegated:edge {direction: "directed"})
-    -|:extends|->(next)
+    -|:extends|->(control)
     -|:provides {owner: {type: "string"}}|->(context); (a:node) {by: context.owner}; (a)-|:delegated|->(b:node);"#,
         valid: false,
     },
@@ -1289,7 +1293,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.graph"),
         summary: "A graph with a forward reference",
         note: "The root node kind takes any property and field.",
-        source: "(a:node)-|:next|->(b); (b:node);",
+        source: "(a:node)-|:control|->(b); (b:node);",
         valid: true,
     },
     Example {
@@ -1297,7 +1301,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.fan-out"),
         summary: "Aligned continuation lines share an origin",
         note: "All three edges leave a. Writing them as separate statements means the same.",
-        source: "(a:node)\n    -|:next|->(b:node)\n    -|:next|->(c:node)\n    -|:next|->(d:node);",
+        source: "(a:node)\n    -|:control|->(b:node)\n    -|:control|->(c:node)\n    -|:control|->(d:node);",
         valid: true,
     },
     Example {
@@ -1305,7 +1309,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.chain"),
         summary: "Deeper continuation lines chain",
         note: "Each line continues from the last node of the line it sits under, so the edges run a to b, b to c and c to d.",
-        source: "(a:node)\n    -|:next|->(b:node)\n        -|:next|->(c:node)\n            -|:next|->(d:node);",
+        source: "(a:node)\n    -|:control|->(b:node)\n        -|:control|->(c:node)\n            -|:control|->(d:node);",
         valid: true,
     },
     Example {
@@ -1351,33 +1355,40 @@ pub static SPEC: std::sync::LazyLock<Spec> = std::sync::LazyLock::new(|| Spec {
         notation: "Typed graph elements with comma-separated properties and content fields.",
         grammar: r#"document = { (root_path | definition), ";" }
 definition = "+(", identifier, ":", construct, [fields], ")", [fields], {relationship}
-construct = "node" | "edge" | "fork" | "junction" | "trait"
+construct = "node" | "edge" | "split" | "join" | "schema"
 relationship = "-|:", ("extends" | "has" | "on"), "|->(", identifier, ")"
     | "-|:", ("provides" | "requires"), fields, "|->(context)"
-root_path = (node | junction), steps
-attached_path = (selector | junction), steps
-steps = {edge | cycle}, [fork | arms]
+root_path = (node | join), steps
+attached_path = (selector | join), steps
+steps = {edge | cycle}, [split | arms]
 arms = arm, {arm}
-arm = (edge | cycle), steps | fork
-node = "(", header, ")", [fields] | "(", reference_expression, ")"
+arm = (edge | cycle), steps | split
+node = "(", header, [reference_expression, {",", reference_expression}, [","]], ")", [fields] | "(", reference_expression, ")"
 header = [name], ":", kind, [fields]
 headers = header, {",", header}, [","]
 edge = "-|", headers, ("|->" | "|-"), node
 cycle = "~|", headers, "|~>", node
-fork = "=|", header, "|=>[", (edge | cycle), {",", (edge | cycle)}, [","], "]", {attached_path}
+split = "=|", header, "|=>[", (edge | cycle), {",", (edge | cycle)}, [","], "]", {attached_path}
 selector = "->(", reference_expression, ")"
-junction = ">|:", kind, [fields], junction_input, {",", junction_input}, [","], "|>>", node
-junction_input = edge_reference | pattern
+join = "[", join_input, {",", join_input}, [","], "]=|", header, "|=>", node
+join_input = edge_reference | pattern | node, "-|", headers, "|->"
 fields = "{", [field, {",", field}, [","]], "}"
-field = identifier, ":", (expression | "<-")
+field = identifier, ":", (expression | port)
+port = "-{", [wire_header], [fields], expression, "}->"
+     | "<-{", [port_source | port_inputs], ("}-" | "}->")
+     | "<-"
+port_inputs = "inputs", ":", "[", port_input, {",", port_input}, [","], "]"
+port_input = "{", ("from", ":", port_source, [",", "wire", ":", edge_reference] | "wire", ":", edge_reference, ",", "from", ":", port_source), [","], "}"
+wire_header = [name], ":", identifier
+port_source = identifier | "(", reference_expression, ")", ".", identifier
 name = identifier | plain_string
 kind = identifier
 edge_reference = "|", reference_expression, "|", {".|", name, "|"}
-pattern = "?<", pattern_node, {pattern_step}, ">"
-pattern_node = "(", reference_expression, ")" | "(", ["@"], ":", kind, [fields], ")"
+pattern = "/:all", pattern_node, {pattern_step}, "/", [".", ("(", name, ")" | "|", name, "|")]
+pattern_node = "(", reference_expression, ")" | "(", [name], ":", kind, [fields], ")"
 pattern_step = ("-|", pattern_headers, ("|->" | "|-") | "~|", pattern_headers, "|~>"), pattern_node
 pattern_headers = pattern_header, {",", pattern_header}, [","]
-pattern_header = ["@"], ":", kind, [fields]
+pattern_header = [name], ":", kind, [fields]
 array = "[", [expression, {",", expression}, [","]], "]"
 object = "{", [field, {",", field}, [","]], "}"
 group = "${", expression, "}"
@@ -1389,7 +1400,8 @@ conditional = logical_or, ["?", expression, ":", conditional]
 logical_or = logical_and, {"||", logical_and}
 logical_and = equality, {"&&", equality}
 equality = comparison, {("==" | "!="), comparison}
-comparison = additive, {("<" | "<=" | ">" | ">="), additive}
+comparison = interval, {("<" | "<=" | ">" | ">="), interval}
+interval = additive, ["..", additive]
 additive = multiplicative, {("+" | "-"), multiplicative}
 multiplicative = unary, {("*" | "/" | "%"), unary}
 unary = ("!" | "-"), unary | postfix
@@ -1402,12 +1414,12 @@ reference_expression = expression
         notes: &[
             "This grammar describes token forms. The layout rules below constrain arm and attached_path repetition and legal positions. Scalar and template tokenization includes quoted, multiline and heredoc strings, interpolation, finite numbers, booleans and null.",
             "Spaces establish continuation levels, with no fixed width. A step that begins a line is a continuation line, and it is indented deeper than the line it attaches to. Aligned continuation lines are siblings. A dedent returns to an established level. Tabs are not indentation. Delimited values and strings do not create graph scope.",
-            "Each arm begins a continuation line. Its origin is the last node of the nearest shallower line, so aligned arms share one origin and a deeper line continues the chain. Steps on one line chain, including a step that follows a node body on its closing line. A fork may be an arm, and arms aligned with it after its attached paths share its origin.",
+            "Each arm begins a continuation line. Its origin is the last node of the nearest shallower line, so aligned arms share one origin and a deeper line continues the chain. Steps on one line chain, including a step that follows a node body on its closing line. A split may be an arm, and arms aligned with it after its attached paths share its origin.",
             "A definition's relationships follow the arm rules: one may sit on the head's line, and two or more each begin an aligned continuation line.",
-            "One selector or junction may continue a fork on the same line. Another sibling requires a new aligned line. Its attachment is to the enclosing fork, never the preceding sibling's final node. Edge and cycle lines do not align with a fork's selectors and junctions.",
+            "One selector or join may continue a split on the same line. Another sibling requires a new aligned line. Its attachment is to the enclosing split, never the preceding sibling's final node. Edge and cycle lines do not align with a split's selectors and joins.",
             "The <- marker is legal only as the entire value of a direct instance node content field. It is not an expression and is forbidden in properties, nested objects, arrays and schema descriptors.",
             "Node bodies contain only fields. Node declarations are legal at path origins and connection targets. No declarations occur in expression values or properties. Empty node parentheses are invalid.",
-            "Fork entries contain exactly one ordinary directed or undirected edge step. Edge lists share their endpoints but retain separate names, properties and identities. Fork lists and junction lists are nonempty.",
+            "Split entries contain exactly one ordinary directed or undirected edge step. Edge lists share their endpoints but retain separate names, properties and identities. Split lists and join lists are nonempty.",
             "Root paths require semicolons. Internal entries require commas between entries on one line or multiple lines. A trailing comma is optional, including for a single entry. Array and object spreads use ...expression in an entry position.",
             "Node references use parentheses and edge references use pipes. Arrays use [ ], and expression grouping uses ${ }.",
             "Built-in, registered and authored kinds share one model. The language unfolds their behavior into a plan and runs it against an environment. The environment supplies inputs, draws, function results and domain values. A provider can also read a plan and its language values to generate code or supply values to another provider. Consumers report unsupported behavior at the element that requires it.",

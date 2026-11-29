@@ -188,10 +188,10 @@ impl<'a> ExpressionModeler<'a> {
         }
         let ast::Expr { kind, range } = expr;
         match kind {
-            ast::ExprKind::Upstream => {
+            ast::ExprKind::Port(_) => {
                 self.reference_errors.push(Diag {
                     when: DiagPhase::Validation,
-                    what: "upstream markers belong on instance content fields".to_owned(),
+                    what: "ports belong on direct vertex body fields".to_owned(),
                     r#where: range,
                 });
                 None
@@ -468,6 +468,25 @@ impl<'a> ExpressionModeler<'a> {
             return None;
         }
 
+        if op == ast::BinOp::Interval {
+            for endpoint in [&lhs, &rhs] {
+                if matches!(endpoint.kind, FoldedKind::Value(Value::Num(Number::Float(_)))) {
+                    self.errors.push(Error::new(ErrorKind::IntervalEndpoint, endpoint.range));
+                    return None;
+                }
+            }
+            return Some(Folded::value(
+                Value::Func {
+                    func: Func::Sequence {
+                        start: Box::new(lhs.into_value()),
+                        end: Box::new(rhs.into_value()),
+                    },
+                    range,
+                },
+                range,
+            ));
+        }
+
         // a constant zero divisor is always an error, even with a dynamic lhs
         if matches!(op, ast::BinOp::Div | ast::BinOp::Rem)
             && let FoldedKind::Value(Value::Num(number)) = &rhs.kind
@@ -672,7 +691,12 @@ impl<'a> ExpressionModeler<'a> {
     }
 
     fn fold_array_spread(&mut self, operand: ast::Expr) -> Option<Vec<FoldedElem>> {
-        let operand = self.fold_expr(operand)?;
+        let operand = if matches!(operand.kind, ast::ExprKind::PatternRef(_)) {
+            let range = operand.range;
+            self.resolve_expr(ast::Expr::new(ast::ExprKind::Spread(Box::new(operand)), range))?
+        } else {
+            self.fold_expr(operand)?
+        };
 
         // a dynamic var splices as accessors into the one evaluated binding
         if let FoldedKind::Value(Value::BindingRef(name, _)) = &operand.kind {
@@ -1311,7 +1335,11 @@ impl<'a> ExpressionModeler<'a> {
                 | Func::Sample { array, count: separator } => {
                     self.value_reaches_context(array) || self.value_reaches_context(separator)
                 }
-                Func::Contains { target, needle } => self.value_reaches_context(target) || self.value_reaches_context(needle),
+                Func::Sequence {
+                    start: target,
+                    end: needle,
+                }
+                | Func::Contains { target, needle } => self.value_reaches_context(target) || self.value_reaches_context(needle),
                 Func::StartsWith { text, prefix } => self.value_reaches_context(text) || self.value_reaches_context(prefix),
                 Func::EndsWith { text, suffix } => self.value_reaches_context(text) || self.value_reaches_context(suffix),
                 Func::Len { target } => self.value_reaches_context(target),
@@ -2356,7 +2384,7 @@ impl<'a> ExpressionModeler<'a> {
             | Func::Uuid
             | Func::Hex { .. }
             | Func::Alphanum { .. } => Some(StaticType::String),
-            Func::Split { .. } | Func::Sample { .. } => Some(StaticType::Array),
+            Func::Sequence { .. } | Func::Split { .. } | Func::Sample { .. } => Some(StaticType::Array),
             Func::Call { returns, .. } => schema_static_type(*returns),
         }
     }
@@ -2419,7 +2447,9 @@ enum OpClass {
 
 fn op_class(op: ast::BinOp) -> OpClass {
     match op {
-        ast::BinOp::Add | ast::BinOp::Sub | ast::BinOp::Mul | ast::BinOp::Div | ast::BinOp::Rem => OpClass::Arith,
+        ast::BinOp::Interval | ast::BinOp::Add | ast::BinOp::Sub | ast::BinOp::Mul | ast::BinOp::Div | ast::BinOp::Rem => {
+            OpClass::Arith
+        }
         ast::BinOp::Lt | ast::BinOp::Le | ast::BinOp::Gt | ast::BinOp::Ge => OpClass::Cmp,
         ast::BinOp::Eq | ast::BinOp::Ne => OpClass::Eq,
         ast::BinOp::And | ast::BinOp::Or => OpClass::Logic,
@@ -2436,6 +2466,7 @@ fn model_unary_op(op: ast::UnaryOp) -> UnaryOp {
 
 fn model_bin_op(op: ast::BinOp) -> BinOp {
     match op {
+        ast::BinOp::Interval => unreachable!("intervals lower to sequences"),
         ast::BinOp::Add => BinOp::Add,
         ast::BinOp::Sub => BinOp::Sub,
         ast::BinOp::Mul => BinOp::Mul,
@@ -2601,6 +2632,7 @@ struct Error {
 type Errors = Vec<Error>;
 #[derive(Debug, Clone)]
 enum ErrorKind {
+    IntervalEndpoint,
     DuplicateObjectKey {
         rule: spec::Id,
         key: String,
@@ -2765,6 +2797,7 @@ impl fmt::Display for ErrorKind {
                 let rule = rule_desc(*rule);
                 write!(formatter, "duplicate object key `{key}`; {}", rule.summary)
             }
+            Self::IntervalEndpoint => formatter.write_str("an interval endpoint must be an integer"),
             Self::InvalidNumber { rule, raw } => {
                 let rule = rule_desc(*rule);
                 write!(formatter, "invalid number `{raw}`; {}", rule.summary)
@@ -3281,7 +3314,11 @@ fn collect_func_refs(func: &Func, found: &mut Vec<BindingId>) {
             collect_refs(array, found);
             collect_refs(separator, found);
         }
-        Func::Contains { target, needle } => {
+        Func::Sequence {
+            start: target,
+            end: needle,
+        }
+        | Func::Contains { target, needle } => {
             collect_refs(target, found);
             collect_refs(needle, found);
         }

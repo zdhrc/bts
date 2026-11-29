@@ -65,10 +65,8 @@ pub enum ErrorKind {
 impl std::fmt::Display for ErrorKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::ExpectedBooleanExpression => {
-                "expected a boolean expression using block.kind, block.name, ==, !=, &&, ||, or !"
-            }
-            Self::ExpectedOperand => "expected block.kind, block.name, a string, or null",
+            Self::ExpectedBooleanExpression => "expected a boolean expression using part.kind, part.name, ==, !=, &&, ||, or !",
+            Self::ExpectedOperand => "expected part.kind, part.name, a string, or null",
         })
     }
 }
@@ -123,8 +121,8 @@ fn compile(expr: Expr) -> Result<FilterExpr, Error> {
 fn operand(expr: Expr) -> Result<Operand, Error> {
     let range = expr.range;
     match expr.kind {
-        ExprKind::Ref { path } if path == ["block", "kind"] => Ok(Operand::Kind),
-        ExprKind::Ref { path } if path == ["block", "name"] => Ok(Operand::Name),
+        ExprKind::Ref { path } if path == ["part", "kind"] => Ok(Operand::Kind),
+        ExprKind::Ref { path } if path == ["part", "name"] => Ok(Operand::Name),
         ExprKind::Str(value) => Ok(Operand::String(value)),
         ExprKind::Null => Ok(Operand::Null),
         _ => Err(Error {
@@ -169,17 +167,18 @@ mod tests {
     use super::WriteFilter;
 
     #[test]
-    fn filters_generated_block_identity() {
-        let filter: WriteFilter = r#"block.kind != "scorer" || block.name == "keep""#.parse().unwrap();
-        assert!(filter.matches("trace", Some("root")));
+    fn filters_generated_part_identity() {
+        let filter: WriteFilter = r#"part.kind != "scorer" || part.name == "keep""#.parse().unwrap();
+        assert!(filter.matches("entry", Some("root")));
         assert!(!filter.matches("scorer", Some("drop")));
         assert!(filter.matches("scorer", Some("keep")));
-        assert!("block.name == null".parse::<WriteFilter>().unwrap().matches("maybe", None));
+        assert!("part.name == null".parse::<WriteFilter>().unwrap().matches("split", None));
     }
 
     #[test]
     fn rejects_values_outside_the_filter_context() {
+        assert!(r#"block.kind == "scorer""#.parse::<WriteFilter>().is_err());
         assert!("trace.output == \"x\"".parse::<WriteFilter>().is_err());
-        assert!("block.kind ==".parse::<WriteFilter>().is_err());
+        assert!("part.kind ==".parse::<WriteFilter>().is_err());
     }
 }

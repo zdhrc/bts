@@ -1,8 +1,8 @@
 # compare two agents against the same five recovery cases
 (basic_agent:agent) {input: {message: "I forgot my password.", email_verified: true, account_locked: false, mfa_available: true}, output: ("basic-flow").output};
-(basic_agent)-|:next|->("basic-flow");
+(basic_agent)-|:control|->("basic-flow");
 (recovery_agent:agent) {input: {message: "I forgot my password.", email_verified: true, account_locked: false, mfa_available: true}, output: ("recovery-flow").output};
-(recovery_agent)-|:next|->("recovery-flow");
+(recovery_agent)-|:control|->("recovery-flow");
 
 ("basic-flow":task) {
     input: basic_agent.input,
@@ -24,7 +24,7 @@
     }
 };
 
-("lookup-account")-|:next|->("draft-reply");
+("lookup-account")-|:control|->("draft-reply");
 ("draft-reply":llm) {
     duration: range (0.4, 0.8),
     input: {request: ("basic-flow").input.message, account: ("lookup-account").output},
@@ -55,7 +55,7 @@
     }
 };
 
-("recovery-flow_lookup-account")-|:next|->("recovery-flow_draft-reply");
+("recovery-flow_lookup-account")-|:control|->("recovery-flow_draft-reply");
 ("recovery-flow_draft-reply":llm {name: "draft-reply"}) {
     duration: range (0.4, 0.8),
     input: {request: ("recovery-flow").input.message, account: ("recovery-flow_lookup-account").output},

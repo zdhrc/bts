@@ -10,37 +10,37 @@ Write a subject in lowercase unless it is a name. A sentence starts with a capit
 
 A `walk` is something the provider builds by walking a graph. Write it as its own root statement, beside the agent and not on its path. The steps it leads to say how one instance is put together.
 
-- The provider starts at the walk and takes what leaves each node in the order written, along `next` edges. Hang the steps under the walk on aligned lines, so the lines read top to bottom as the order. Reordering the lines changes what is built.
-- A `weighted` fork takes one branch by a draw, and an `exclusive` fork takes the branch whose `when` guard holds. A fork needs no junction after it. The walk carries on with the next line. Write a nested fork as its own statement that starts from a named step, since a branch list holds single steps.
+- The provider starts at the walk and takes what leaves each node in the order written, along `control` edges. Hang the steps under the walk on aligned lines, so the lines read top to bottom as the order. Reordering the lines changes what is built.
+- An `exclusive` split draws one eligible branch when its edges have weights. With guards alone, it takes the branch whose `when` guard holds. A split needs no join after it. The walk carries on with the next line. Write a nested split as its own statement that starts from a named step, since a branch list holds single steps.
 - Each visited step hands the walk one value, its `gives` field. The walk reads them in order as `context.steps`, and its kind says what they become.
-- A `repeat` fork with a whole `count` walks its branches once for each round, and a fork inside a round draws for that round alone. An `either` is a step that gives nothing and holds a fork, so `=|:repeat {count: 3}|=>[-|:next|->(pick:either)]` with a weighted fork under `pick` gives three values, each drawn for itself. A walk is built once, so a walk cannot be what a repeat repeats.
-- A walk can be a step of another walk. It gives the outer walk what it built, a sentence its text and an entity its attributes, and the lines indented under it are its own steps. This is how one item of a list varies and is still read by name: make it a `sentence` with a fork and read `fee.text`.
-- A walk emits no span and so do its steps. Junctions, `calls`, `parallel`, `each` and cycles are rejected in a walk.
+- An `each` split with a fixed collection walks its branches once per item, and a split inside a round draws for that round alone. An `either` is a step that gives nothing and holds a split, so `=|:each {items: 0..2}|=>[-|:control|->(pick:either)]` with a weighted split under `pick` gives three values, each drawn for itself. A walk is built once. Put the steps that vary inside the split.
+- A walk can be a step of another walk. It gives the outer walk what it built, a sentence its text and an entity its attributes, and the lines indented under it are its own steps. This is how one item of a list varies and is still read by name: make it a `sentence` with a split and read `fee.text`.
+- A walk emits no span and so do its steps. Joins, `calls`, `parallel`, `each` and cycles are rejected in a walk.
 
 The walks the provider ships:
 
-- A `sentence` is a walk whose steps are parts. A `part` is some of the grammar of a sentence, written with the same properties as a `statement` plus `form` (`statement` or `question`), all optional. A part sets only what it is written with, and a later part's keys win. `text` is the sentence, `clause` is its grammar for functions such as `combine`, and `grammar` is the parts merged over `defaults`. Put a fork wherever there is more than one way to say it. To start a sentence from something other than third person, singular, present tense and a statement, write the keys that change in its `defaults` field. It is a field, so it goes in the body after the node and not among the properties: `(ask:sentence) {defaults: {tense: "past"}}`.
+- A `sentence` is a walk whose steps are parts. A `part` is some of the grammar of a sentence, written with the same properties as a `statement` plus `form` (`statement` or `question`), all optional. A part sets only what it is written with, and a later part's keys win. `text` is the sentence, `clause` is its grammar for functions such as `combine`, and `grammar` is the parts merged over `defaults`. Put a split wherever there is more than one way to say it. To start a sentence from something other than third person, singular, present tense and a statement, write the keys that change in its `defaults` field. It is a field, so it goes in the body after the node and not among the properties: `(ask:sentence) {defaults: {tense: "past"}}`.
 - A `list` is a walk with one item for each step. `items` is what the steps gave and `text` is the items joined into one message by `paragraph`, which keeps a sentence written without its full stop from running into the next. A `statement` gives its text, so a list of statements is a list of sentences.
 - A `policy` is a statement that states a rule. Define the rules an agent works under once, as the steps of a `list`, and read them wherever they are needed.
-- A `fact` is one value in the world, the first its walk gives. A `given` is a step that gives the value written in `value`. `(fare:fact)` with a weighted fork of `given` steps is a fare that differs from trace to trace, read as `fare.value`.
-- An `entity` is something in the world with attributes: a customer, a booking, a flight. Its steps give objects and `attributes` is those objects added up, so one `given` holds what never changes and a fork of `given` steps holds what does. Hand it to the step that returns it, as `output: flight.attributes`, so a tool result and the reply that quotes it agree.
-- A `persona` is someone in the world. The sentences that are its steps are said its way, set by `style` as for `speaker`, and `said` is what they come to. Without `style` a persona talks as `conversational`, which contracts `I will` to `I'll`. A sentence no persona leads to is said plainly, and `plain` is always the sentence as its grammar reads. What a way of talking samples, such as typos, is drawn by the seed like a fork, so it is the same in data and in a generated agent. Nothing about this is built into the provider: a sentence reads `context.speaker`, which is null when nothing leads to it with one, and hands `vary` its `context.draws`.
+- A `fact` is one value in the world, the first its walk gives. A `given` is a step that gives the value written in `value`. `(fare:fact)` with a weighted split of `given` steps is a fare that differs from trace to trace, read as `fare.value`.
+- An `entity` is something in the world with attributes: a customer, a booking, a flight. Its steps give objects and `attributes` is those objects added up, so one `given` holds what never changes and a split of `given` steps holds what does. Hand it to the step that returns it, as `output: flight.attributes`, so a tool result and the reply that quotes it agree.
+- A `persona` is someone in the world. The sentences that are its steps are said its way, set by `style` as for `speaker`, and `said` is what they come to. Without `style` a persona talks as `conversational`, which contracts `I will` to `I'll`. A sentence no persona leads to is said plainly, and `plain` is always the sentence as its grammar reads. What a way of talking samples, such as typos, is drawn by the seed like a split, so it is the same in data and in a generated agent. Nothing about this is built into the provider: a sentence reads `context.speaker`, which is null when nothing leads to it with one, and hands `vary` its `context.draws`.
 
 ### Entities that belong together
 
-A `relation` node joins the walks it has `incidence` edges to, written `(holds:relation); (holds)-|:incidence|-(traveler); (holds)-|:incidence|-(booking);`. Each entity in it reads the others through `related`, an object with one key for each relation the entity is part of, holding what the other walks give: `traveler.related.holds` is a list with the booking's attributes. Name relations of one entity apart. A relation with a direction is read from the other side: with `{role: "input"}` on the traveler's edge and `{role: "output"}` on the booking's, the traveler reads the outputs and the booking reads the inputs.
+A `hyperedge` joins the walks it has `incidence` edges to, written `(holds:hyperedge); (holds)-|:incidence|-(traveler); (holds)-|:incidence|-(booking);`. Each entity in it reads the others through `related`, an object with one key for each relation the entity is part of, holding what the other walks give: `traveler.related.holds` is a list with the booking's attributes. Name relations of one entity apart. A relation with a direction is read from the other side: with `{role: "input"}` on the traveler's edge and `{role: "output"}` on the booking's, the traveler reads the outputs and the booking reads the inputs.
 
-A `setting` gathers walks under one name. It is a network, so the walks go in `nodes`: `(trip:setting {nodes: [(traveler), (booking)], edges: []})`. `trip.members` holds what each of them gives, by name, which is a way to hand a step the whole situation at once.
+A `setting` gathers walks under one name. List the walks inside the subgraph: `(trip:setting (traveler), (booking))`. `trip.members` holds what each of them gives, by name, which is a way to hand a step the whole situation at once.
 
 A walk reads another walk by name, wherever a value is written: in a property, as `(customer:persona {style: tone.value})`, in a guard, as `when: plan.attributes.interval == "annual"`, and in what a step gives, as `(:given {value: {amount: plan.attributes.price}})`. This is how one part of a world depends on another.
 
-A property of a `part` or a `statement` takes an expression like any other property, so a `complement` can be `invoice.attributes.id` or `format("invoice {} for {} dollars", invoice.attributes.id, invoice.attributes.amount)`. A subject or a complement is a piece of one sentence, so it holds no comma, question mark, exclamation mark or semicolon and does not end in a full stop. A value that does, such as the default `format_date`, passes `bts check syntax` and fails the run at the sentence. A guard can read a sentence too, such as one a persona says: `when: ask.plain == "I need a refund."` on one branch and the same with `!=` on the other. Read `plain` there, since `text` and `said` change with the way of talking. An exclusive fork needs guards it can tell apart. `==` and `!=` on one value are told apart, and `contains` beside its negation is not. With more than two ways to go, draw a `fact` and guard on its value.
+A property of a `part` or a `statement` takes an expression like any other property, so a `complement` can be `invoice.attributes.id` or `format("invoice {} for {} dollars", invoice.attributes.id, invoice.attributes.amount)`. A subject or a complement is a piece of one sentence, so it holds no comma, question mark, exclamation mark or semicolon and does not end in a full stop. A value that does, such as the default `format_date`, passes `bts check syntax` and fails the run at the sentence. A guard can read a sentence too, such as one a persona says: `when: ask.plain == "I need a refund."` on one branch and the same with `!=` on the other. Read `plain` there, since `text` and `said` change with the way of talking. An exclusive split needs guards it can tell apart. `==` and `!=` on one value are told apart, and `contains` beside its negation is not. With more than two ways to go, draw a `fact` and guard on its value.
 
 An agent reads a world by name: `policies.text`, `ask.text`, or the field of a step, such as `fee.clause`. A step's own fields say what the step is, whether or not a walk visits it, so read the walk to know what was built. No edge joins the two.
 
-A world reads the agent by name too. It reads the agent's input, as `(:given {value: {name: support.input.name}})` or in a guard such as `when: support.input.tier == "gold"` on a branch of an exclusive fork, which is how the world a caller meets depends on who is calling. It reads what a step returned, as `charge.output.amount`, which is how a receipt in the world quotes the charge the agent made. A step and the part of the world that quotes it cannot read each other in a circle.
+A world reads the agent by name too. It reads the agent's input, as `(:given {value: {name: support.input.name}})` or in a guard such as `when: support.input.tier == "gold"` on a branch of an exclusive split, which is how the world a caller meets depends on who is calling. It reads what a step returned, as `charge.output.amount`, which is how a receipt in the world quotes the charge the agent made. A step and the part of the world that quotes it cannot read each other in a circle.
 
-Each walk happens once for a trace, and every read in that trace sees the same walk. To keep a walk the same across traces, say what it is drawn for with `per`, a string or a whole number. Traces that give the same value see the same walk: `{per: "run"}` draws it once for the whole run, and `{per: floor(context.trace_index / 3)}` draws it once for every three traces, such as the turns of one conversation. Without `per` a walk is drawn for each trace. A walk that is a step of another and does not state `per` is drawn for what that walk is drawn for, so a fork in a sentence of a persona drawn for a conversation is the same on every turn of it. A walk that is a step of walks not drawn for the same thing has to state `per` itself.
+Each walk happens once for a trace, and every read in that trace sees the same walk. To keep a walk the same across traces, say what it is drawn for with `per`, a string or a whole number. Traces that give the same value see the same walk: `{per: "run"}` draws it once for the whole run, and `{per: floor(context.trace_index / 3)}` draws it once for every three traces, such as the turns of one conversation. Without `per` a walk is drawn for each trace. A walk that is a step of another and does not state `per` is drawn for what that walk is drawn for, so a split in a sentence of a persona drawn for a conversation is the same on every turn of it. A walk that is a step of walks not drawn for the same thing has to state `per` itself.
 
 ### Traces that belong together
 
@@ -55,9 +55,9 @@ A `series` is several traces in a row that belong together, such as the turns of
 
 With `up_to`, a trace finds its place by counting series from the start of its block of 256 traces, so the last series of each block ends with the block and may be shorter than `turns`. Its `length` is the turns it has.
 
-To end series somewhere else, declare a kind that extends `series` and states `number`, `turn` and `length` again from `context.trace_index`. A generated agent is one trace. Given `seed` and `trace` it is that trace of the run, so it can be any turn of any series, and without `trace` it is the first. A draw depends only on the seed, the trace and the fork, so the same seed gives the same world in generated data and in a generated agent. Data generation takes `--seed`. A generated agent that reads a walk takes an optional `seed` and `trace` in `run`, `run_details` and `run_traced`. With the seed of a data run it builds the world of that run's first trace, and with `trace` as well the world of that trace, counted from zero. In Python they are keywords, as `run_details(seed=7, trace=3)`. In TypeScript they follow the input and the random source in order, as `runDetails(undefined, Math.random, 7, 3)`, where `undefined` takes the authored input, and a seed too large for a number is given as a bigint. An agent that reads no walk takes neither. Python raises a `TypeError` on the keyword and `tsc` rejects the extra arguments, while Node runs the file without checking its types and ignores them.
+To end series somewhere else, declare a kind that extends `series` and states `number`, `turn` and `length` again from `context.trace_index`. A generated agent is one trace. Given `seed` and `trace` it is that trace of the run, so it can be any turn of any series, and without `trace` it is the first. A draw depends only on the seed, the trace and the split, so the same seed gives the same world in generated data and in a generated agent. Data generation takes `--seed`. A generated agent that reads a walk takes an optional `seed` and `trace` in `run`, `run_details` and `run_traced`. With the seed of a data run it builds the world of that run's first trace, and with `trace` as well the world of that trace, counted from zero. In Python they are keywords, as `run_details(seed=7, trace=3)`. In TypeScript they follow the input and the random source in order, as `runDetails(undefined, Math.random, 7, 3)`, where `undefined` takes the authored input, and a seed too large for a number is given as a bigint. An agent that reads no walk takes neither. Python raises a `TypeError` on the keyword and `tsc` rejects the extra arguments, while Node runs the file without checking its types and ignores them.
 
-Only forks and `context.draws` are drawn this way. A function that samples, such as `hex`, `choice` or `express`, is drawn again for every trace, and a generated agent draws its own. In a walk drawn for each trace that is a new value on each trace, which is what such a walk asks for. In a walk that states `per` it would break what `per` promises, so `bts check syntax` rejects it there. For a value that stays the same across a series, write a fork of `given` steps or compute it from `context.draws` in a kind of your own.
+Only splits and `context.draws` are drawn this way. A function that samples, such as `hex`, `choice` or `express`, is drawn again for every trace, and a generated agent draws its own. In a walk drawn for each trace that is a new value on each trace, which is what such a walk asks for. In a walk that states `per` it would break what `per` promises, so `bts check syntax` rejects it there. For a value that stays the same across a series, write a split of `given` steps or compute it from `context.draws` in a kind of your own.
 
 Use a world graph for what is true of the setting whatever the agent does: rules, facts, and what the people the agent talks to say. Keep what the agent itself does and says on its path. The provider decides what its kinds compute, and an extension changes it. Declare a kind that extends `sentence`, `list`, `part` or `policy` and state the field or the default again, such as `+(shout:node) {text: {value: upper(realize(self.clause))}}` with `-|:extends|->(sentence)` on the next line. A kind or an instance that states an object field again, such as `defaults`, writes only the keys it changes.
 
@@ -73,88 +73,88 @@ One shape with each piece in place: a series, a fact that sets what a thread is 
 
 # how the customer writes, the same for the whole thread
 (tone:fact {per: thread.number})
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(:given {value: "professional"}),
-        -|:next {weight: 2}|->(:given {value: "text_message"}),
+    =|:exclusive|=>[
+        -|:control {weight: 1}|->(:given {value: "professional"}),
+        -|:control {weight: 2}|->(:given {value: "text_message"}),
     ];
 
 # what the thread is about, which the customer and the agent both speak to
 (topic:fact {per: thread.number})
-    =|:weighted|=>[
-        -|:next {weight: 2}|->(:given {value: "charged_twice"}),
-        -|:next {weight: 1}|->(:given {value: "charged_after_canceling"}),
+    =|:exclusive|=>[
+        -|:control {weight: 2}|->(:given {value: "charged_twice"}),
+        -|:control {weight: 1}|->(:given {value: "charged_after_canceling"}),
     ];
 
 (plan:entity {per: thread.number})
-    =|:weighted|=>[
-        -|:next {weight: 3}|->(:given {value: {name: "Team", interval: "monthly", price: 49}}),
-        -|:next {weight: 1}|->(:given {value: {name: "Team", interval: "annual", price: 490}}),
+    =|:exclusive|=>[
+        -|:control {weight: 3}|->(:given {value: {name: "Team", interval: "monthly", price: 49}}),
+        -|:control {weight: 1}|->(:given {value: {name: "Team", interval: "annual", price: 490}}),
     ];
 
 # the invoice reads the plan it bills
 (invoice:entity {per: thread.number})
-    -|:next|->(:given {value: {amount: plan.attributes.price}})
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(:given {value: {id: "INV-20418", issued: "2026-10-02"}}),
-        -|:next {weight: 1}|->(:given {value: {id: "INV-20733", issued: "2026-10-17"}}),
+    -|:control|->(:given {value: {amount: plan.attributes.price}})
+    =|:exclusive|=>[
+        -|:control {weight: 1}|->(:given {value: {id: "INV-20418", issued: "2026-10-02"}}),
+        -|:control {weight: 1}|->(:given {value: {id: "INV-20733", issued: "2026-10-17"}}),
     ];
 
-(billed:relation);
+(billed:hyperedge);
 (billed)-|:incidence|-(plan);
 (billed)-|:incidence|-(invoice);
 
 # two rules are fixed and the refund window follows the plan
 (policies:list {per: thread.number})
-    -|:next|->(:policy {subject: "agents", number: "plural", modal: "must", verb: "check", complement: "the invoice first"})
-    -|:next|->(refund:sentence)
-        -|:next|->(:part {subject: "customers", number: "plural", modal: "can", verb: "request"})
+    -|:control|->(:policy {subject: "agents", number: "plural", modal: "must", verb: "check", complement: "the invoice first"})
+    -|:control|->(refund:sentence)
+        -|:control|->(:part {subject: "customers", number: "plural", modal: "can", verb: "request"})
         =|:exclusive|=>[
-            -|:next {when: plan.attributes.interval == "annual"}|->(:part {complement: "a refund within 30 days"}),
-            -|:next {when: plan.attributes.interval == "monthly"}|->(:part {complement: "a refund within 14 days"}),
+            -|:control {when: plan.attributes.interval == "annual"}|->(:part {complement: "a refund within 30 days"}),
+            -|:control {when: plan.attributes.interval == "monthly"}|->(:part {complement: "a refund within 14 days"}),
         ]
-    -|:next|->(:policy {subject: "refunds", number: "plural", verb: "return", complement: "to the original card"});
+    -|:control|->(:policy {subject: "refunds", number: "plural", verb: "return", complement: "to the original card"});
 
 # what the customer says, one sentence for each turn of the thread
 (customer:persona {style: tone.value, per: thread.number})
-    -|:next|->(:sentence)
-        -|:next|->(:part {subject: "you", person: "second", verb: "charge", tense: "past"})
+    -|:control|->(:sentence)
+        -|:control|->(:part {subject: "you", person: "second", verb: "charge", tense: "past"})
         =|:exclusive|=>[
-            -|:next {when: topic.value == "charged_twice"}|->(:part {complement: "me twice this month"}),
-            -|:next {when: topic.value == "charged_after_canceling"}|->(:part {complement: "me after I canceled"}),
+            -|:control {when: topic.value == "charged_twice"}|->(:part {complement: "me twice this month"}),
+            -|:control {when: topic.value == "charged_after_canceling"}|->(:part {complement: "me after I canceled"}),
         ]
-    -|:next|->(:sentence)
-        -|:next|->(:part {subject: "the invoice number", verb: "be", complement: invoice.attributes.id})
-    -|:next|->(:sentence) {defaults: {form: "question", modal: "can"}}
-        -|:next|->(:part {subject: "you", person: "second", verb: "refund", complement: "the charge"})
-    -|:next|->(:sentence)
-        -|:next|->(:part {subject: "that", verb: "work", complement: "for me"});
+    -|:control|->(:sentence)
+        -|:control|->(:part {subject: "the invoice number", verb: "be", complement: invoice.attributes.id})
+    -|:control|->(:sentence) {defaults: {form: "question", modal: "can"}}
+        -|:control|->(:part {subject: "you", person: "second", verb: "refund", complement: "the charge"})
+    -|:control|->(:sentence)
+        -|:control|->(:part {subject: "that", verb: "work", complement: "for me"});
 
 # what the agent replies, one sentence for each turn, on the same topic
 (helper:persona {per: thread.number})
-    -|:next|->(:sentence)
-        -|:next|->(:part {subject: "I", person: "first", modal: "can", verb: "look"})
+    -|:control|->(:sentence)
+        -|:control|->(:part {subject: "I", person: "first", modal: "can", verb: "look"})
         =|:exclusive|=>[
-            -|:next {when: topic.value == "charged_twice"}|->(:part {complement: "into the second charge"}),
-            -|:next {when: topic.value == "charged_after_canceling"}|->(:part {complement: "into the charge after you canceled"}),
+            -|:control {when: topic.value == "charged_twice"}|->(:part {complement: "into the second charge"}),
+            -|:control {when: topic.value == "charged_after_canceling"}|->(:part {complement: "into the charge after you canceled"}),
         ]
-    -|:next|->(:sentence)
-        -|:next|->(:part {
+    -|:control|->(:sentence)
+        -|:control|->(:part {
             subject: "I",
             person: "first",
             verb: "find",
             tense: "past",
             complement: format("invoice {} for {} dollars", invoice.attributes.id, invoice.attributes.amount),
         })
-    -|:next|->(:sentence)
-        -|:next|->(:part {subject: "I", person: "first", modal: "will", verb: "refund", complement: "the charge to the original card"})
-    -|:next|->(:sentence)
-        -|:next|->(:part {subject: "you", person: "second", verb: "be", complement: "welcome"});
+    -|:control|->(:sentence)
+        -|:control|->(:part {subject: "I", person: "first", modal: "will", verb: "refund", complement: "the charge to the original card"})
+    -|:control|->(:sentence)
+        -|:control|->(:part {subject: "you", person: "second", verb: "be", complement: "welcome"});
 
 (support:agent) {
     input: {message: customer.said[thread.turn], earlier: customer.said[0:thread.turn]},
     output: handle.output,
 };
-(support)-|:next|->(handle:task {name: "handle_message"}) {
+(support)-|:control|->(handle:task {name: "handle_message"}) {
     input: support.input,
     output: reply.output.content,
     metadata: {thread_id: thread.id, turn: thread.turn, topic: topic.value},
@@ -163,7 +163,7 @@ One shape with each piece in place: a series, a fact that sets what a thread is 
         input: {message: handle.input.message},
         output: {invoice: invoice.attributes, plan: invoice.related.billed[0]},
     }
-        -|:next|->(reply:llm {name: "chat_completion"}) {
+        -|:control|->(reply:llm {name: "chat_completion"}) {
             # the rules, every earlier turn with its reply, and the message of this turn
             input: conversation({system: policies.text, user: customer.said, assistant: helper.said, turn: thread.turn}),
             output: {role: "assistant", content: helper.said[thread.turn]},

@@ -61,7 +61,7 @@ fn braintrust_provider_schemas_compile_inherited_spans_and_propagation() {
             .iter()
             .any(|field| field.name == "resource" && field.default.is_some())
     );
-    assert!(model.edges.iter().any(|edge| edge.kind == "feeds"));
+    assert!(model.edges.iter().any(|edge| edge.kind == "data"));
     assert!(model.nodes.iter().any(|node| node.name.is_none() && node.kind == "task"));
 }
 
@@ -88,11 +88,11 @@ fn braintrust_agent_keeps_entry_and_dataflow_separate() {
     let entries: Vec<_> = model
         .edges
         .iter()
-        .filter(|edge| edge.source.node_end().0 == intake && edge.kind == "next")
+        .filter(|edge| edge.source.node_end().0 == intake && edge.kind == "control")
         .collect();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].target.node_end().0, node("request"));
-    for kind in ["calls", "feeds"] {
+    for kind in ["calls", "data"] {
         assert!(model.edges.iter().any(|edge| edge.source.node_end().0 == node("request")
             && edge.target.node_end().0 == node("lookup")
             && edge.kind == kind));
@@ -319,8 +319,8 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     }],
     nodes: &[],
     edges: &[],
-    forks: &[],
-    junctions: &[],
+    splits: &[],
+    joins: &[],
     context: &[],
     functions: PROVIDER_FUNCTIONS,
     kinds: &[],
@@ -584,7 +584,7 @@ fn separates_graph_syntax_from_semantic_resolution() {
 }
 
 #[test]
-fn parses_nested_forks_and_junctions_in_the_fixture() {
+fn parses_nested_splits_and_joins_in_the_fixture() {
     let ast = parse(COMPILATION_SOURCE).unwrap();
     let intake = &ast.paths[2];
     assert_eq!(
@@ -595,21 +595,21 @@ fn parses_nested_forks_and_junctions_in_the_fixture() {
         node_declaration(&edge(&intake.steps[1]).target).header.name.as_deref(),
         Some("lookup")
     );
-    let route = fork(&intake.steps[2]);
+    let route = split(&intake.steps[2]);
     assert_eq!(route.header.kind, "exclusive");
     assert_eq!(route.entries.len(), 2);
-    let review = fork(&route.continuations[0].steps[0]);
+    let review = split(&route.continuations[0].steps[0]);
     assert_eq!(review.header.kind, "exclusive");
-    let checks = fork(&review.continuations[0].steps[0]);
+    let checks = split(&review.continuations[0].steps[0]);
     assert_eq!(checks.header.kind, "parallel");
     assert_eq!(checks.header.name.as_deref(), Some("patient_checks"));
     assert_eq!(checks.entries.len(), 2);
     assert_eq!(checks.continuations.len(), 1);
-    let GraphOrigin::Junction(junction) = &checks.continuations[0].start else {
-        panic!("expected junction")
+    let GraphOrigin::Join(join) = &checks.continuations[0].start else {
+        panic!("expected join")
     };
-    assert_eq!(junction.inputs.len(), 2);
-    assert!(matches!(junction.target, GraphNode::Reference(_)));
+    assert_eq!(join.inputs.len(), 2);
+    assert!(matches!(join.target, GraphNode::Reference(_)));
     assert!(checks.continuations[0].steps.is_empty());
 }
 
@@ -719,7 +719,7 @@ fn separates_declarations_references_properties_and_bodies() {
 
 #[test]
 fn preserves_edge_lists_cycles_and_complete_source_ranges() {
-    let source = "(a:node)-|advance:next {when: source.ready}, :feeds|->(b:node)~|retry:next|~>(a);";
+    let source = "(a:node)-|advance:control {when: source.ready}, :data|->(b:node)~|retry:control|~>(a);";
     let graph = parse(source).unwrap();
     let path = &graph.paths[0];
     assert_eq!(path.range, SrcRange::new(0, source.len()));
@@ -728,18 +728,18 @@ fn preserves_edge_lists_cycles_and_complete_source_ranges() {
     assert!(edge(&path.steps[1]).cycle);
     assert_eq!(edge(&path.steps[0]).edges.len(), 2);
     assert_eq!(edge(&path.steps[0]).edges[0].name.as_deref(), Some("advance"));
-    assert_eq!(edge(&path.steps[0]).edges[1].kind, "feeds");
+    assert_eq!(edge(&path.steps[0]).edges[1].kind, "data");
     assert_eq!(
         node_declaration(&edge(&path.steps[0]).target).header.name.as_deref(),
         Some("b")
     );
     let range = edge(&path.steps[1]).range;
-    assert_eq!(&source[range.start..range.end], "~|retry:next|~>(a)");
+    assert_eq!(&source[range.start..range.end], "~|retry:control|~>(a)");
 }
 
 #[test]
 fn keeps_graph_qualification_distinct_from_value_indexing() {
-    let graph = parse("(refs:vars) {node: (lookup), edge: |found|, selected: |checks|.|coverage|, indexed: |checks|.paths[0][0]}; (|checks|.|coverage|.target)-|:next|->(done);").unwrap();
+    let graph = parse("(refs:vars) {node: (lookup), edge: |found|, selected: |checks|.|coverage|, indexed: |checks|.paths[0][0]}; (|checks|.|coverage|.target)-|:control|->(done);").unwrap();
     let node = declaration(&graph.paths[0].start);
     assert!(matches!(
         field(node, "node").kind,
@@ -829,10 +829,10 @@ fn rejects_declarations_in_values_and_content_on_references() {
         "(a:node {value: (b:node)});",
         "(a:node {value: {nested: [(:node)]}});",
         "(a:node) {value: (:node)};",
-        "(a:node) {value: [edge:next]};",
-        "(a:node) {value: |checks|.[edge:next]};",
-        "(a:node) {value: (b)-|:next|->(c)};",
-        "(a:node)-|:next|->();",
+        "(a:node) {value: [edge:control]};",
+        "(a:node) {value: |checks|.[edge:control]};",
+        "(a:node) {value: (b)-|:control|->(c)};",
+        "(a:node)-|:control|->();",
     ] {
         assert!(parse(source).is_err(), "unexpectedly accepted {source}");
     }
@@ -851,8 +851,8 @@ fn requires_separators_and_typed_connections() {
         "(a:node) {one = 1};",
         "(a:node) {items: [1 2]};",
         "(a)-|next|->(b);",
-        "(a)-|:next|~>(b);",
-        "(a)~|:next|->(b);",
+        "(a)-|:control|~>(b);",
+        "(a)~|:control|->(b);",
     ] {
         let errors = parse(source).expect_err(source);
         assert!(errors.iter().all(|error| error.when == DiagPhase::Parsing));
@@ -877,86 +877,88 @@ fn points_missing_commas_at_the_next_field() {
 
 #[test]
 fn handles_truncated_graph_input_without_panicking() {
-    let source = r#"(a:node {name: "lookup"}) {text: "Value ${hex(8)}", items: [for x in xs: x]}-|next:next|->(b);"#;
+    let source = r#"(a:node {name: "lookup"}) {text: "Value ${hex(8)}", items: [for x in xs: x]}-|next:control|->(b);"#;
     for (end, _) in source.char_indices() {
         let _ = parse(&source[..end]);
     }
     assert!(parse(source).is_ok());
 }
 
-fn fork(step: &GraphStep) -> &bts_lang::syntax::GraphFork {
-    let GraphStep::Fork(fork) = step else {
-        panic!("expected fork")
+fn split(step: &GraphStep) -> &bts_lang::syntax::GraphSplit {
+    let GraphStep::Split(split) = step else {
+        panic!("expected split")
     };
-    fork
+    split
 }
 
 #[test]
 fn attaches_nested_selectors_to_their_indentation_level() {
-    let source = "(a)\n    =|outer:parallel|=>[\n        -|to_b:next|->(b),\n        -|to_d:next|->(d),\n    ]\n        ->(b)\n            =|inner:parallel|=>[-|to_c:next|->(c)]\n                ->(c)-|:next|->(e)\n        ->(|outer|.|to_d|.target)-|:next|->(f);";
+    let source = "(a)\n    =|outer:parallel|=>[\n        -|to_b:control|->(b),\n        -|to_d:control|->(d),\n    ]\n        ->(b)\n            =|inner:parallel|=>[-|to_c:control|->(c)]\n                ->(c)-|:control|->(e)\n        ->(|outer|.|to_d|.target)-|:control|->(f);";
     let graph = parse(source).unwrap();
-    let outer = fork(&graph.paths[0].steps[0]);
+    let outer = split(&graph.paths[0].steps[0]);
     assert_eq!(outer.continuations.len(), 2);
-    let inner = fork(&outer.continuations[0].steps[0]);
+    let inner = split(&outer.continuations[0].steps[0]);
     assert_eq!(inner.continuations.len(), 1);
     assert!(matches!(outer.continuations[1].start, GraphOrigin::Selector(_)));
     assert_eq!(outer.continuations[1].steps.len(), 1);
     let deeper = source.replace("\n        ->(|outer|", "\n                ->(|outer|");
     let graph = parse(&deeper).unwrap();
-    let outer = fork(&graph.paths[0].steps[0]);
+    let outer = split(&graph.paths[0].steps[0]);
     assert_eq!(outer.continuations.len(), 1);
-    let inner = fork(&outer.continuations[0].steps[0]);
+    let inner = split(&outer.continuations[0].steps[0]);
     assert_eq!(inner.continuations.len(), 2);
 }
 
 #[test]
-fn attaches_overlapping_junctions_as_siblings() {
-    let source = "(a)=|:parallel|=>[\n    -|to_b:next|->(b),\n    -|to_c:next|->(c),\n    -|to_d:next|->(d),\n]\n    >|:accumulate |to_b|, |to_c||>>(e)\n    >|:accumulate |to_c|, |to_d||>>(f);";
+fn attaches_overlapping_joins_as_siblings() {
+    let source = "(a)=|:parallel|=>[\n    -|to_b:control|->(b),\n    -|to_c:control|->(c),\n    -|to_d:control|->(d),\n]\n    [|to_b|, |to_c|]=|:synchronize|=>(e)\n    [|to_c|, |to_d|]=|:synchronize|=>(f);";
     let graph = parse(source).unwrap();
-    let fork = fork(&graph.paths[0].steps[0]);
-    assert_eq!(fork.entries.len(), 3);
-    assert_eq!(fork.continuations.len(), 2);
-    for path in &fork.continuations {
-        let GraphOrigin::Junction(junction) = &path.start else {
-            panic!("expected junction")
+    let split = split(&graph.paths[0].steps[0]);
+    assert_eq!(split.entries.len(), 3);
+    assert_eq!(split.continuations.len(), 2);
+    for path in &split.continuations {
+        let GraphOrigin::Join(join) = &path.start else {
+            panic!("expected join")
         };
-        assert_eq!(junction.inputs.len(), 2);
+        assert_eq!(join.inputs.len(), 2);
         assert!(path.steps.is_empty());
     }
 }
 
 #[test]
-fn parses_root_junctions_with_qualified_inputs_and_following_edges() {
+fn parses_root_joins_with_qualified_inputs_and_following_edges() {
     let source =
-        ">|:accumulate |checks|.|coverage|, |records|,|>>(ready:node) {input: |records|.scope}\n    -|:next|->(finish);";
+        "[|checks|.|coverage|, |records|,]=|:synchronize|=>(ready:node) {input: |records|.scope}\n    -|:control|->(finish);";
     let graph = parse(source).unwrap();
-    let GraphOrigin::Junction(junction) = &graph.paths[0].start else {
-        panic!("expected junction")
+    let GraphOrigin::Join(join) = &graph.paths[0].start else {
+        panic!("expected join")
     };
-    assert_eq!(junction.inputs.len(), 2);
-    assert!(matches!(junction.inputs[0].kind, ExprKind::GraphMember { .. }));
-    assert_eq!(node_declaration(&junction.target).header.name.as_deref(), Some("ready"));
+    assert_eq!(join.inputs.len(), 2);
+    assert!(
+        matches!(&join.inputs[0], bts_lang::syntax::GraphJoinInput::Reference(expr) if matches!(expr.kind, ExprKind::GraphMember { .. }))
+    );
+    assert_eq!(node_declaration(&join.target).header.name.as_deref(), Some("ready"));
     assert_eq!(graph.paths[0].steps.len(), 1);
 }
 
 #[test]
 fn preserves_mixed_sibling_continuations_and_cycle_selection() {
-    let source = "(a)\n  =|checks:parallel|=>[-|lookup:next|->(:node), -|note:next|->(b)]\n    ->(|lookup|.target)~|:again|~>(a)\n    >|:accumulate |lookup|, |note||>>(done);";
+    let source = "(a)\n  =|checks:parallel|=>[-|lookup:control|->(:node), -|note:control|->(b)]\n    ->(|lookup|.target)~|:again|~>(a)\n    [|lookup|, |note|]=|:synchronize|=>(done);";
     let graph = parse(source).unwrap();
-    let fork = fork(&graph.paths[0].steps[0]);
-    assert_eq!(fork.continuations.len(), 2);
-    assert!(edge(&fork.continuations[0].steps[0]).cycle);
-    assert!(matches!(fork.continuations[1].start, GraphOrigin::Junction(_)));
-    assert!(matches!(fork.entries[0].target, GraphNode::Declaration(_)));
+    let split = split(&graph.paths[0].steps[0]);
+    assert_eq!(split.continuations.len(), 2);
+    assert!(edge(&split.continuations[0].steps[0]).cycle);
+    assert!(matches!(split.continuations[1].start, GraphOrigin::Join(_)));
+    assert!(matches!(split.entries[0].target, GraphNode::Declaration(_)));
 }
 
 #[test]
-fn allows_one_inline_selector_or_junction() {
+fn allows_one_inline_selector_or_join() {
     for source in [
-        "(a)=|:parallel|=>[-|work:next|->(b)] ->(b)-|:next|->(c);",
-        "(a)=|:parallel|=>[-|work:next|->(b)] >|:accumulate |work||>>(c);",
-        "(a)=|:parallel|=>[-|work:next|->(b)] ->(b)~|:again|~>(a);",
-        "(a)=|:parallel|=>[-|work:next|->(b)] ->(b)=|:parallel|=>[-|:next|->(c)] ->(c)-|:next|->(d);",
+        "(a)=|:parallel|=>[-|work:control|->(b)] ->(b)-|:control|->(c);",
+        "(a)=|:parallel|=>[-|work:control|->(b)] [|work|]=|:synchronize|=>(c);",
+        "(a)=|:parallel|=>[-|work:control|->(b)] ->(b)~|:again|~>(a);",
+        "(a)=|:parallel|=>[-|work:control|->(b)] ->(b)=|:parallel|=>[-|:control|->(c)] ->(c)-|:control|->(d);",
     ] {
         assert!(parse(source).is_ok(), "{source}");
     }
@@ -964,25 +966,25 @@ fn allows_one_inline_selector_or_junction() {
 
 #[test]
 fn anchors_graph_layout_to_declarations_not_body_contents() {
-    let source = "(a:node) {\n    text: \"\"\"\n        ->(not_a_selector)\n    \"\"\",\n}\n  =|:parallel|=>[\n    -|to_b:next|->(b:node) {\n        nested: {items: [1, 2]},\n    },\n  ]\n    # this comment does not affect attachment\n    ->(b)-|:next|->(done);";
+    let source = "(a:node) {\n    text: \"\"\"\n        ->(not_a_selector)\n    \"\"\",\n}\n  =|:parallel|=>[\n    -|to_b:control|->(b:node) {\n        nested: {items: [1, 2]},\n    },\n  ]\n    # this comment does not affect attachment\n    ->(b)-|:control|->(done);";
     let graph = parse(source).unwrap();
-    let fork = fork(&graph.paths[0].steps[0]);
-    assert_eq!(fork.continuations.len(), 1);
-    assert_eq!(fork.entries.len(), 1);
+    let split = split(&graph.paths[0].steps[0]);
+    assert_eq!(split.continuations.len(), 1);
+    assert_eq!(split.entries.len(), 1);
 }
 
 #[test]
 fn rejects_ambiguous_or_unattached_graph_continuations() {
     for source in [
         "(a)->(b);",
-        "(a)=|:parallel|=>[-|:next|->(b)] ->(b) ->(b);",
-        "(a)=|:parallel|=>[-|work:next|->(b)] ->(b) >|:accumulate |work||>>(c);",
-        "(a)=|:parallel|=>[-|work:next|->(b)] >|:accumulate |work||>>(c) ->(b);",
-        "(a)\n    =|:parallel|=>[-|:next|->(b)]\n    ->(b);",
-        "(a)\n    =|:parallel|=>[-|:next|->(b)]\n        ->(b)\n      ->(b);",
-        "(a)\n    =|:parallel|=>[-|:next|->(b)]\n        ->(b)\n          ->(b);",
-        "(a)\n\t=|:parallel|=>[-|:next|->(b)];",
-        "(a)=|:parallel|=>[-|:next|->(b)] ->(new:node);",
+        "(a)=|:parallel|=>[-|:control|->(b)] ->(b) ->(b);",
+        "(a)=|:parallel|=>[-|work:control|->(b)] ->(b) [|work|]=|:synchronize|=>(c);",
+        "(a)=|:parallel|=>[-|work:control|->(b)] [|work|]=|:synchronize|=>(c) ->(b);",
+        "(a)\n    =|:parallel|=>[-|:control|->(b)]\n    ->(b);",
+        "(a)\n    =|:parallel|=>[-|:control|->(b)]\n        ->(b)\n      ->(b);",
+        "(a)\n    =|:parallel|=>[-|:control|->(b)]\n        ->(b)\n          ->(b);",
+        "(a)\n\t=|:parallel|=>[-|:control|->(b)];",
+        "(a)=|:parallel|=>[-|:control|->(b)] ->(new:node);",
     ] {
         assert!(parse(source).is_err(), "unexpectedly accepted {source}");
     }
@@ -1008,7 +1010,7 @@ fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
 
 #[test]
 fn aligned_continuation_lines_share_an_origin() {
-    let source = "(a:node)\n    -|:next|->(b:node)\n    -|:next|->(c:node)\n    -|:next|->(d:node);";
+    let source = "(a:node)\n    -|:control|->(b:node)\n    -|:control|->(c:node)\n    -|:control|->(d:node);";
     let graph = parse(source).unwrap();
     assert_eq!(graph.paths[0].steps.len(), 1);
     let GraphStep::Arms(arms) = &graph.paths[0].steps[0] else {
@@ -1021,7 +1023,7 @@ fn aligned_continuation_lines_share_an_origin() {
 
 #[test]
 fn deeper_continuation_lines_chain() {
-    let source = "(a:node)\n    -|:next|->(b:node)\n        -|:next|->(c:node)\n            -|:next|->(d:node);";
+    let source = "(a:node)\n    -|:control|->(b:node)\n        -|:control|->(c:node)\n            -|:control|->(d:node);";
     let graph = parse(source).unwrap();
     assert_eq!(graph.paths[0].steps.len(), 3);
     assert!(graph.paths[0].steps.iter().all(|step| matches!(step, GraphStep::Edge(_))));
@@ -1030,31 +1032,31 @@ fn deeper_continuation_lines_chain() {
 
 #[test]
 fn a_single_continuation_line_attaches_to_the_last_node_above() {
-    assert_eq!(endpoints("(a:node)\n    -|:next|->(b:node);"), pairs(&[("a", "b")]));
+    assert_eq!(endpoints("(a:node)\n    -|:control|->(b:node);"), pairs(&[("a", "b")]));
     assert_eq!(
-        endpoints("(a:node)-|:next|->(b:node)\n    -|:next|->(c:node);"),
+        endpoints("(a:node)-|:control|->(b:node)\n    -|:control|->(c:node);"),
         pairs(&[("a", "b"), ("b", "c")])
     );
-    let graph = parse("(a:node)-|:next|->(b:node)\n    -|:next|->(c:node);").unwrap();
+    let graph = parse("(a:node)-|:control|->(b:node)\n    -|:control|->(c:node);").unwrap();
     assert_eq!(graph.paths[0].steps.len(), 2);
 }
 
 #[test]
 fn mixes_fan_out_chains_bodies_and_loop_backs() {
-    let source = "(a:node)\n    -|:next|->(b:node)-|:next|->(c:node)\n        -|:next|->(d:node)\n        ~|:next|~>(a)\n    -|:next|->(e:node) {\n        note: 1,\n    }\n    -|:next|->(f:node);";
+    let source = "(a:node)\n    -|:control|->(b:node)-|:control|->(c:node)\n        -|:control|->(d:node)\n        ~|:control|~>(a)\n    -|:control|->(e:node) {\n        note: 1,\n    }\n    -|:control|->(f:node);";
     assert_eq!(
         endpoints(source),
         pairs(&[("a", "b"), ("b", "c"), ("c", "d"), ("c", "a"), ("a", "e"), ("a", "f")])
     );
     assert!(compiled(source).edges[3].cycle);
     // a step after a body on its closing line chains, and the body sets no level
-    let source = "(a:node) {\n        n: 1,\n}-|:next|->(b:node)\n    -|:next|->(c:node)\n    -|:next|->(d:node);";
+    let source = "(a:node) {\n        n: 1,\n}-|:control|->(b:node)\n    -|:control|->(c:node)\n    -|:control|->(d:node);";
     assert_eq!(endpoints(source), pairs(&[("a", "b"), ("b", "c"), ("b", "d")]));
 }
 
 #[test]
-fn fans_out_under_selectors_and_junctions() {
-    let source = "(a:node)=|f:parallel|=>[-|p:next|->(b:node), -|q:next|->(c:node)]\n    ->(b)\n        -|:next|->(d:node)\n        -|:next|->(e:node)\n    >|:accumulate |p|, |q||>>(g:node)\n        -|:next|->(h:node)\n        -|:next|->(i:node);";
+fn fans_out_under_selectors_and_joins() {
+    let source = "(a:node)=|f:parallel|=>[-|p:control|->(b:node), -|q:control|->(c:node)]\n    ->(b)\n        -|:control|->(d:node)\n        -|:control|->(e:node)\n    [|p|, |q|]=|:synchronize|=>(g:node)\n        -|:control|->(h:node)\n        -|:control|->(i:node);";
     assert_eq!(
         endpoints(source),
         pairs(&[("a", "b"), ("a", "c"), ("b", "d"), ("b", "e"), ("g", "h"), ("g", "i")])
@@ -1062,16 +1064,16 @@ fn fans_out_under_selectors_and_junctions() {
 }
 
 #[test]
-fn a_fork_is_an_arm_beside_aligned_edges() {
-    let source = "(a:node)\n    -|:link|->(b:node)\n    =|f:parallel|=>[-|p:next|->(c:node), -|q:next|->(d:node)]\n        ->(c)-|:next|->(e:node)\n    -|:link|->(g:node);";
+fn a_split_is_an_arm_beside_aligned_edges() {
+    let source = "(a:node)\n    -|:link|->(b:node)\n    =|f:parallel|=>[-|p:control|->(c:node), -|q:control|->(d:node)]\n        ->(c)-|:control|->(e:node)\n    -|:link|->(g:node);";
     let graph = parse(source).unwrap();
     let GraphStep::Arms(arms) = &graph.paths[0].steps[0] else {
         panic!("expected arms")
     };
     assert_eq!(arms.len(), 3);
-    assert_eq!(fork(&arms[1][0]).continuations.len(), 1);
+    assert_eq!(split(&arms[1][0]).continuations.len(), 1);
     let model = compiled(source);
-    assert_eq!(model.nodes[model.forks[0].source.node_end().0].name.as_deref(), Some("a"));
+    assert_eq!(model.nodes[model.splits[0].source.node_end().0].name.as_deref(), Some("a"));
     assert_eq!(
         endpoints(source),
         pairs(&[("a", "b"), ("a", "c"), ("a", "d"), ("c", "e"), ("a", "g")])
@@ -1081,28 +1083,31 @@ fn a_fork_is_an_arm_beside_aligned_edges() {
 #[test]
 fn rejects_inconsistent_continuation_indentation() {
     let indentation = "graph continuations require spaces and aligned sibling indentation";
-    let selection = "select a fork target or add a junction before continuing the path";
+    let selection = "select a split target or add a join before continuing the path";
     for (source, message) in [
         // a dedent to a level no earlier line established
-        ("(a:node)\n        -|:next|->(b:node)\n    -|:next|->(c:node);", indentation),
         (
-            "(a:node)\n    -|:next|->(b:node)\n        -|:next|->(d:node)\n      -|:next|->(c:node);",
+            "(a:node)\n        -|:control|->(b:node)\n    -|:control|->(c:node);",
+            indentation,
+        ),
+        (
+            "(a:node)\n    -|:control|->(b:node)\n        -|:control|->(d:node)\n      -|:control|->(c:node);",
             indentation,
         ),
         // a continuation line is deeper than the line it attaches to
-        ("(a:node)\n-|:next|->(b:node);", indentation),
-        ("  (a:node)\n    -|:next|->(b:node)\n-|:next|->(c:node);", indentation),
-        // edge lines do not align with a fork's selectors and junctions
+        ("(a:node)\n-|:control|->(b:node);", indentation),
+        ("  (a:node)\n    -|:control|->(b:node)\n-|:control|->(c:node);", indentation),
+        // edge lines do not align with a split's selectors and joins
         (
-            "(a:node)=|:parallel|=>[-|:next|->(b:node)]\n    ->(b)\n    -|:next|->(c:node);",
+            "(a:node)=|:parallel|=>[-|:control|->(b:node)]\n    ->(b)\n    -|:control|->(c:node);",
             selection,
         ),
         (
-            "(a:node)\n    =|:parallel|=>[-|:next|->(b:node)]\n        ->(b)\n        -|:next|->(c:node);",
+            "(a:node)\n    =|:parallel|=>[-|:control|->(b:node)]\n        ->(b)\n        -|:control|->(c:node);",
             selection,
         ),
         (
-            "(a:node)\n    =|:parallel|=>[-|:next|->(b:node)]-|:next|->(c:node);",
+            "(a:node)\n    =|:parallel|=>[-|:control|->(b:node)]-|:control|->(c:node);",
             selection,
         ),
     ] {
@@ -1114,32 +1119,33 @@ fn rejects_inconsistent_continuation_indentation() {
 }
 
 #[test]
-fn requires_single_steps_and_typed_forks_and_exact_junction_inputs() {
+fn requires_single_steps_and_typed_splits_and_exact_join_inputs() {
     for source in [
-        "(a)=|parallel|=>[-|:next|->(b)];",
-        "(a)=|:parallel|=>[-|:next|->(b)-|:next|->(c)];",
-        "(a)=|:parallel|=>[-|:next|->(b) -|:next|->(c)];",
-        "(a)=|:parallel|=>[-|:next|->(b)=|:parallel|=>[-|:next|->(c)]];",
-        "(a)=|:parallel|=>[-|:next|->(b)]-|:next|->(c);",
-        ">|:accumulate (a), (b)|>>(c);",
-        ">|:accumulate [a:next], |b||>>(c);",
-        ">|:accumulate |a|.target, |b||>>(c);",
-        ">|:accumulate |a|, |b|];",
+        "(a)=|parallel|=>[-|:control|->(b)];",
+        "(a)=|:parallel|=>[-|:control|->(b)-|:control|->(c)];",
+        "(a)=|:parallel|=>[-|:control|->(b) -|:control|->(c)];",
+        "(a)=|:parallel|=>[-|:control|->(b)=|:parallel|=>[-|:control|->(c)]];",
+        "(a)=|:parallel|=>[-|:control|->(b)]-|:control|->(c);",
+        ">|:synchronize (a), (b)|>>(c);",
+        ">|:synchronize [a:control], |b||>>(c);",
+        "[|a|.target, |b|]=|:synchronize|=>(c);",
+        ">|:synchronize |a|, |b|];",
     ] {
         assert!(parse(source).is_err(), "unexpectedly accepted {source}");
     }
 }
 
 #[test]
-fn preserves_fork_contracts_without_enforcing_runtime_policies() {
-    for kind in ["parallel", "conditional", "exclusive", "custom"] {
-        let source = format!("(a)=|choice:{kind} {{policy: true}}|=>[-|one:next {{when: ready}}|->(b), -|two:next|->(c)];");
+fn preserves_split_contracts_without_enforcing_runtime_policies() {
+    for kind in ["parallel", "inclusive", "exclusive", "custom"] {
+        let source =
+            format!("(a)=|choice:{kind} {{policy: true}}|=>[-|one:control {{when: ready}}|->(b), -|two:control|->(c)];");
         let graph = parse(&source).unwrap();
-        let fork = fork(&graph.paths[0].steps[0]);
-        assert_eq!(fork.header.kind, kind);
-        assert_eq!(fork.header.name.as_deref(), Some("choice"));
-        assert_eq!(fork.header.props.as_ref().unwrap().len(), 1);
-        assert!(fork.continuations.is_empty());
+        let split = split(&graph.paths[0].steps[0]);
+        assert_eq!(split.header.kind, kind);
+        assert_eq!(split.header.name.as_deref(), Some("choice"));
+        assert_eq!(split.header.props.as_ref().unwrap().len(), 1);
+        assert!(split.continuations.is_empty());
     }
 }
 
@@ -1149,7 +1155,7 @@ fn parses_compilation_fixture() {
     assert_eq!(graph.paths.len(), 65);
     let intake = &graph.paths[2];
     assert_eq!(intake.steps.len(), 3);
-    let outer = fork(&intake.steps[2]);
+    let outer = split(&intake.steps[2]);
     assert_eq!(outer.header.kind, "exclusive");
     assert_eq!(outer.continuations.len(), 1);
 }
@@ -1177,14 +1183,14 @@ fn public_expressions_use_the_same_syntax_as_node_fields() {
 
 #[test]
 fn accepts_comments_blank_lines_and_crlf_between_sibling_selectors() {
-    let source = "(a)\r\n  =|:parallel|=>[-|:next|->(b), -|:next|->(c)]\r\n    ->(b)-|:next|->(d)\r\n\r\n // comment\r\n    ->(c)-|:next|->(e);";
+    let source = "(a)\r\n  =|:parallel|=>[-|:control|->(b), -|:control|->(c)]\r\n    ->(b)-|:control|->(d)\r\n\r\n // comment\r\n    ->(c)-|:control|->(e);";
     let graph = parse(source).unwrap();
-    assert_eq!(fork(&graph.paths[0].steps[0]).continuations.len(), 2);
+    assert_eq!(split(&graph.paths[0].steps[0]).continuations.len(), 2);
 }
 
 #[test]
-fn handles_truncated_forks_and_junctions_without_panicking() {
-    let source = "(a)=|work:parallel|=>[-|one:next|->(b), -|two:next|->(c)]\n    ->(b)-|:next|->(d)\n    >|:accumulate |one|, |two||>>(finish);";
+fn handles_truncated_splits_and_joins_without_panicking() {
+    let source = "(a)=|work:parallel|=>[-|one:control|->(b), -|two:control|->(c)]\n    ->(b)-|:control|->(d)\n    [|one|, |two|]=|:synchronize|=>(finish);";
     for (end, _) in source.char_indices() {
         let _ = parse(&source[..end]);
     }
@@ -1194,7 +1200,7 @@ fn handles_truncated_forks_and_junctions_without_panicking() {
 #[test]
 fn pattern_references_select_nodes_or_edges_without_declarations() {
     use bts_lang::syntax::GraphPatternNode;
-    let source = "(refs:vars) {node: ?<(collect)-|:next|->(@:node)>, edge: ?<(collect)-|@:next|->(lookup)>};";
+    let source = "(refs:vars) {node: /:all (collect)-|:control|->(matched:node)/.(matched), edge: /:all (collect)-|matched:control|->(lookup)/.|matched|};";
     let graph = parse(source).unwrap();
     let refs = declaration(&graph.paths[0].start);
     let ExprKind::PatternRef(node) = &field(refs, "node").kind else {
@@ -1204,22 +1210,25 @@ fn pattern_references_select_nodes_or_edges_without_declarations() {
     let GraphPatternNode::Constraint(target) = &node.steps[0].target else {
         panic!("expected node constraint")
     };
-    assert!(target.selected);
+    assert_eq!(target.name.as_deref(), Some("matched"));
     assert_eq!(target.kind, "node");
-    assert!(!node.steps[0].edges[0].selected);
+    assert!(node.steps[0].edges[0].name.is_none());
     let ExprKind::PatternRef(edge) = &field(refs, "edge").kind else {
         panic!("expected pattern")
     };
-    assert!(edge.steps[0].edges[0].selected);
-    assert_eq!(edge.steps[0].edges[0].kind, "next");
+    assert_eq!(edge.steps[0].edges[0].name.as_deref(), Some("matched"));
+    assert_eq!(edge.steps[0].edges[0].kind, "control");
     assert!(matches!(edge.steps[0].target, GraphPatternNode::Reference(_)));
-    assert_eq!(&source[node.range.start..node.range.end], "?<(collect)-|:next|->(@:node)>");
+    assert_eq!(
+        &source[node.range.start..node.range.end],
+        "/:all (collect)-|:control|->(matched:node)/.(matched)"
+    );
 }
 
 #[test]
 fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
     use bts_lang::syntax::GraphPatternNode;
-    let source = "?<(@:node {name: \"start\"})-|:next {when: score > 1}, :feeds|->(:node {tags: [\"a\"]})~|:again|~>(start)>";
+    let source = "/:all (matched:node {name: \"start\"})-|:control {when: score > 1}, :data|->(:node {tags: [\"a\"]})~|:again|~>(start)/.(matched)";
     let expr = bts_lang::syntax::parse_expression(source).unwrap();
     let ExprKind::PatternRef(pattern) = expr.kind else {
         panic!("expected pattern")
@@ -1227,7 +1236,7 @@ fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
     let GraphPatternNode::Constraint(start) = &pattern.start else {
         panic!("expected constraint")
     };
-    assert!(start.selected);
+    assert_eq!(start.name.as_deref(), Some("matched"));
     assert_eq!(start.props.as_ref().unwrap()[0].key, "name");
     assert_eq!(pattern.steps.len(), 2);
     assert_eq!(pattern.steps[0].edges.len(), 2);
@@ -1236,8 +1245,8 @@ fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
 }
 
 #[test]
-fn pattern_references_work_in_endpoints_junctions_and_accessors() {
-    let source = "(a)-|:next|->(?<(b)-|:next|->(@:node)>); >|:accumulate ?<(a)-|@:next|->(b)>, |other||>>(done); (values:vars) {name: ?<(a)-|:next|->(@:node)>.props.name, text: \"Found ${?<(@:node)>.props.name}\"};";
+fn pattern_references_work_in_endpoints_joins_and_accessors() {
+    let source = "(a)-|:control|->(/:all (b)-|:control|->(matched:node)/.(matched)); [/:all (a)-|matched:control|->(b)/.|matched|, |other|]=|:synchronize|=>(done); (values:vars) {name: /:all (a)-|:control|->(matched:node)/.(matched).props.name, text: \"Found ${/:all (matched:node)/.(matched).props.name}\"};";
     let graph = parse(source).unwrap();
     let GraphNode::Reference(expr) = &edge(&graph.paths[0].steps[0]).target else {
         panic!("expected reference")
@@ -1246,10 +1255,12 @@ fn pattern_references_work_in_endpoints_junctions_and_accessors() {
         panic!("expected node reference")
     };
     assert!(matches!(target.kind, ExprKind::PatternRef(_)));
-    let GraphOrigin::Junction(junction) = &graph.paths[1].start else {
-        panic!("expected junction")
+    let GraphOrigin::Join(join) = &graph.paths[1].start else {
+        panic!("expected join")
     };
-    assert!(matches!(junction.inputs[0].kind, ExprKind::PatternRef(_)));
+    assert!(
+        matches!(&join.inputs[0], bts_lang::syntax::GraphJoinInput::Reference(expr) if matches!(expr.kind, ExprKind::PatternRef(_)))
+    );
     assert!(matches!(
         field(declaration(&graph.paths[2].start), "name").kind,
         ExprKind::Index { .. }
@@ -1259,7 +1270,7 @@ fn pattern_references_work_in_endpoints_junctions_and_accessors() {
 #[test]
 fn separates_pattern_closers_from_adjacent_expression_operators() {
     for (operator, op) in [("==", BinOp::Eq), ("!=", BinOp::Ne), (">", BinOp::Gt), (">=", BinOp::Ge)] {
-        let source = format!("?<(@:node)>{operator}(lookup)");
+        let source = format!("/:all (matched:node)/.(matched){operator}(lookup)");
         let expression = bts_lang::syntax::parse_expression(&source).unwrap();
         let ExprKind::Binary { op: actual, lhs, .. } = expression.kind else {
             panic!("expected binary expression")
@@ -1267,46 +1278,43 @@ fn separates_pattern_closers_from_adjacent_expression_operators() {
         assert_eq!(actual, op);
         assert!(matches!(lhs.kind, ExprKind::PatternRef(_)));
     }
-    assert!(bts_lang::syntax::parse_expression("?<(@:node {text: \"> -> ~>\", nested: [{ready: score >= 2}]})>").is_ok());
+    assert!(
+        bts_lang::syntax::parse_expression(
+            "/:all (matched:node {text: \"> -> ~>\", nested: [{ready: score >= 2}]})/.(matched)"
+        )
+        .is_ok()
+    );
 }
 
 #[test]
-fn rejects_patterns_with_missing_or_multiple_selection_markers() {
+fn rejects_unknown_or_wrong_kind_pattern_access() {
     for source in [
-        "?<(a)-|:next|->(:node)>",
-        "?<(@:node)-|@:next|->(b)>",
-        "?<(@:node)-|:next|->(@:node)>",
+        "/:all (a)-|:control|->(task:node)/.(missing)",
+        "/:all (a)-|:control|->(task:node)/.|task|",
+        "/:all (a)-|wire:control|->(task:node)/.(wire)",
     ] {
-        let errors = bts_lang::syntax::parse_expression(source).unwrap_err();
-        assert!(
-            errors.iter().any(|error| error.what.contains("exactly one `@`")),
-            "{errors:?}"
-        );
+        assert!(bts_lang::syntax::parse_expression(source).is_err(), "{source}");
     }
 }
 
 #[test]
-fn rejects_declarations_and_malformed_steps_in_patterns() {
+fn rejects_malformed_pattern_steps_and_the_old_spelling() {
     for source in [
-        "?<(created:node)-|:next|->(@:node)>",
-        "?<(a)-|created:next|->(@:node)>",
-        "?<(@:node) {output: true}>",
-        "?<(@:node {value: (created:node)})>",
-        "?<(a)-|@next|->(b)>",
-        "?<(a)-|@:next|~>(b)>",
-        "?<(a)~|@:next|->(b)>",
-        "?<>",
+        "?<(a)-|:control|->(@:node)>",
+        "/:all (a) {output: true}/",
+        "/:all (:node {value: (created:node)})/",
+        "/:all (a)-|@control|->(b)/",
+        "/:all (a)-|:control|~>(b)/",
+        "/:all (a)~|:control|->(b)/",
+        "/:all /",
     ] {
-        assert!(
-            bts_lang::syntax::parse_expression(source).is_err(),
-            "unexpectedly accepted {source}"
-        );
+        assert!(bts_lang::syntax::parse_expression(source).is_err(), "{source}");
     }
 }
 
 #[test]
 fn handles_truncated_pattern_references_without_panicking() {
-    let source = "?<(@:node {values: [1, 2], text: \"${hex(8)}\"})-|:next|->(done)>";
+    let source = "/:all (matched:node {values: [1, 2], text: \"${hex(8)}\"})-|:control|->(done)/.(matched)";
     for (end, _) in source.char_indices() {
         let _ = bts_lang::syntax::parse_expression(&source[..end]);
     }
@@ -1331,13 +1339,13 @@ fn lowers_the_compilation_fixture_to_a_domain_neutral_graph() {
     assert_eq!(supplied("assess"), supplied("discharge"));
     assert!(model.nodes.len() > 30);
     assert!(model.edges.len() > 30);
-    assert!(model.forks.len() > 5);
-    assert!(model.junctions.len() > 2);
+    assert!(model.splits.len() > 5);
+    assert!(model.joins.len() > 2);
     let traits = |kind: &str| -> Vec<&str> {
         model.kinds[model.kind_names[kind].0]
-            .traits
+            .schemas
             .iter()
-            .map(|id| model.traits[id.0].name.as_str())
+            .map(|id| model.schemas[id.0].name.as_str())
             .collect()
     };
     assert_eq!(traits("patient_export"), ["consented", "audited", "retained"]);
@@ -1345,7 +1353,7 @@ fn lowers_the_compilation_fixture_to_a_domain_neutral_graph() {
 }
 
 // a node kind for tests that need a value only a consumer can supply
-// it reads these keys itself and passes them to its edges, forks and junctions
+// it reads these keys itself and passes them to its edges, splits and joins
 const SUPPLIED: &str = r#"
 +(supplied:node {open: true})
     -|:requires {member: {}, route: {}, flag: {}, decision: {}}|->(context)
@@ -1391,11 +1399,11 @@ fn lowers_open_kinds_forward_references_and_identity_aliases() {
 fn reports_semantic_errors_at_valid_source_ranges() {
     for (source, message) in [
         ("(a:node); (a:node);", "duplicate graph name"),
-        ("(a:node)-|a:next|->(:node);", "duplicate graph name"),
+        ("(a:node)-|a:control|->(:node);", "duplicate graph name"),
         ("(a:node) {value: 1, value: 2};", "duplicate field"),
         ("(a:node) {props: 1};", "reserved"),
         ("(missing);", "unresolved"),
-        ("(a:node)-|e:next|->(:node); (e);", "boundary"),
+        ("(a:node)-|e:control|->(:node); (e);", "boundary"),
         ("(a:node) {value: |a|};", "boundary"),
         ("(a:node) {value: self.missing};", "unknown field"),
         ("(a:node) {value: self.value};", "circular field dependency"),
@@ -1405,7 +1413,7 @@ fn reports_semantic_errors_at_valid_source_ranges() {
         ),
         ("(a:node) {value: source.value};", "endpoint"),
         ("(a:vars {evaluate: \"sometimes\"});", "evaluate"),
-        ("(a:node)-|:next {when: 1}|->(:node);", "boolean"),
+        ("(a:node)-|:control {when: 1}|->(:node);", "boolean"),
         ("(a:node); (b:node) {value: a.output};", "unknown field"),
     ] {
         let errors = compile(source).expect_err(source);
@@ -1432,7 +1440,7 @@ fn reports_semantic_errors_at_valid_source_ranges() {
 
 #[test]
 fn retains_explicit_cycles_and_independent_field_dependencies() {
-    let model = compiled("(a:node) {metrics: {base: 3, total: self.metrics.base + 2}} -|:next|->(b:node) ~|:next|~>(a);");
+    let model = compiled("(a:node) {metrics: {base: 3, total: self.metrics.base + 2}} -|:control|->(b:node) ~|:control|~>(a);");
     assert!(!model.edges[0].cycle);
     assert!(model.edges[1].cycle);
     assert_eq!(model.edges[1].target, model.edges[0].source);
@@ -1459,7 +1467,7 @@ fn preserves_dynamic_binding_identity_through_aliases() {
 fn resolves_edge_context_against_explicit_endpoints() {
     let model = compiled(
         &[
-            "+(summed:edge {sum: {type: \"number\"}})-|:extends|->(next); (:node) {value: 2} -|e:summed {sum: source.value + target.value}|->(:node) {value: 3}; (v:supplied) {scope: |e|.scope.member, external: context.member};",
+            "+(summed:edge {sum: {type: \"number\"}})-|:extends|->(control); (:node) {value: 2} -|e:summed {sum: source.value + target.value}|->(:node) {value: 3}; (v:supplied) {scope: |e|.scope.member, external: context.member};",
             SUPPLIED,
         ]
         .concat(),
@@ -1483,53 +1491,86 @@ fn resolves_edge_context_against_explicit_endpoints() {
 }
 
 #[test]
-fn lowers_overlapping_junctions_without_implicit_connections() {
+fn lowers_overlapping_joins_without_implicit_connections() {
     let model = compiled(
-        "(a:node)\n    =|f:parallel|=>[-|eb:next|->(b:node), -|ec:next|->(c:node), -|ed:next|->(d:node)]\n        >|:accumulate |eb|, |ec||>>(e:node)\n        >|:accumulate |ec|, |ed||>>(g:node);",
+        "(a:node)\n    =|f:parallel|=>[-|eb:control|->(b:node), -|ec:control|->(c:node), -|ed:control|->(d:node)]\n        [|eb|, |ec|]=|:synchronize|=>(e:node)\n        [|ec|, |ed|]=|:synchronize|=>(g:node);",
     );
     assert_eq!(model.edges.len(), 3);
-    assert_eq!(model.junctions.len(), 2);
-    assert_eq!(model.junctions[0].inputs[1], model.junctions[1].inputs[0]);
-    assert_ne!(model.junctions[0].target, model.junctions[1].target);
-    assert_eq!(model.forks[0].continuations.len(), 2);
+    assert_eq!(model.joins.len(), 2);
+    assert_eq!(model.joins[0].inputs[1], model.joins[1].inputs[0]);
+    assert_ne!(model.joins[0].target, model.joins[1].target);
+    assert_eq!(model.splits[0].continuations.len(), 2);
 }
 
 #[test]
-fn enforces_fork_membership() {
+fn named_joins_resolve_their_own_input_edges() {
+    let source = r#"
+        (a:node)-|input:control|->(b:node);
+        [|input|,]=|gate:synchronize|=>(c:node);
+        (refs:vars) {gate: |gate|, input: |gate|.|input|};
+    "#;
+    let model = compiled(source);
+    assert_eq!(model.joins[0].name.as_deref(), Some("gate"));
+    assert_eq!(model.names["gate"], bts_lang::ElementId::Join(bts_lang::JoinId(0)));
+    assert_eq!(model.joins[0].inputs, [bts_lang::EdgeId(0)]);
+    let other = format!(
+        "(x:node)-|other:control|->(y:node); {}",
+        source.replace(".|input|", ".|other|")
+    );
+    assert!(
+        compile(&other)
+            .unwrap_err()
+            .iter()
+            .any(|error| error.what.contains("not an input"))
+    );
+    let data = compile("[(a:node)-|wire:data|->]=|:synchronize|=>(b:node);").unwrap_err();
+    assert!(
+        data.iter()
+            .any(|error| error.what.contains("cannot receive a data edge directly"))
+    );
+    let old = compile("(a:node)-|input:control|->(b:node); >|:synchronize |input||>>(c:node);").unwrap_err();
+    assert!(
+        old.iter()
+            .any(|error| error.what.contains("write join inputs before the connector"))
+    );
+}
+
+#[test]
+fn enforces_split_membership() {
     for source in [
-        "(a:node) =|f:parallel|=>[-|eb:next|->(b:node)] ->(c); (c:node);",
-        "(a:node) =|f:parallel|=>[-|eb:next|->(b:node)] >|:accumulate |ec||>>(d:node); (c:node)-|ec:next|->(b);",
-        "(a:node) =|f:parallel|=>[-|eb:next|->(b:node)]; (c:node)-|ec:next|->(b); (v:vars) {value: |f|.|ec|};",
+        "(a:node) =|f:parallel|=>[-|eb:control|->(b:node)] ->(c); (c:node);",
+        "(a:node) =|f:parallel|=>[-|eb:control|->(b:node)] [|ec|]=|:synchronize|=>(d:node); (c:node)-|ec:control|->(b);",
+        "(a:node) =|f:parallel|=>[-|eb:control|->(b:node)]; (c:node)-|ec:control|->(b); (v:vars) {value: |f|.|ec|};",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
-    compiled("(a:node) =|f:parallel|=>[-|eb:next|->(b:node)] ->(|f|.|eb|.target)-|:next|->(c:node);");
+    compiled("(a:node) =|f:parallel|=>[-|eb:control|->(b:node)] ->(|f|.|eb|.target)-|:control|->(c:node);");
 }
 
 #[test]
 fn validates_graph_primitives_without_demanding_defaults() {
     for (kind, guards, valid) in [
-        ("parallel", "-|:next|->(:node), -|:next|->(:node)", true),
-        ("parallel", "-|:next {when: true}|->(:node)", false),
+        ("parallel", "-|:control|->(:node), -|:control|->(:node)", true),
+        ("parallel", "-|:control {when: true}|->(:node)", false),
         (
-            "conditional",
-            "-|:next {when: true}|->(:node), -|:next {when: true}|->(:node)",
+            "inclusive",
+            "-|:control {when: true}|->(:node), -|:control {when: true}|->(:node)",
             true,
         ),
         (
             "exclusive",
-            "-|:next {when: false}|->(:node), -|:next {when: false}|->(:node)",
+            "-|:control {when: false}|->(:node), -|:control {when: false}|->(:node)",
             true,
         ),
-        ("exclusive", "-|:next|->(:node), -|:next|->(:node)", false),
+        ("exclusive", "-|:control|->(:node), -|:control|->(:node)", false),
         (
             "exclusive",
-            "-|:next {when: source.flag}|->(:node), -|:next {when: !source.flag}|->(:node)",
+            "-|:control {when: source.flag}|->(:node), -|:control {when: !source.flag}|->(:node)",
             true,
         ),
         (
             "exclusive",
-            "-|:next {when: chance(0.5)}|->(:node), -|:next {when: !chance(0.5)}|->(:node)",
+            "-|:control {when: chance(0.5)}|->(:node), -|:control {when: !chance(0.5)}|->(:node)",
             false,
         ),
     ] {
@@ -1539,17 +1580,50 @@ fn validates_graph_primitives_without_demanding_defaults() {
 }
 
 #[test]
+fn patterns_collect_in_spreads_subgraphs_and_join_inputs() {
+    let source = r#"
+        (a:node)-|one:control|->(b:node);
+        (a)-|two:control|->(c:node);
+        (refs:vars) {
+            nodes: [.../:all (a)-|:control|->(t:node)/.(t)],
+            none: [.../:all (b)-|:control|->(t:node)/.(t)],
+            whole: [.../:all (a)-|:control|->(:node)/],
+            single: /:all (a)-|chosen:control|->(b)/.|chosen|,
+            ratio: 12 / 3 / 2,
+        };
+        (region:subgraph /:all (a)-|:control|->(:node)/);
+        [/:all (a)-|wire:control|->(:node)/.|wire|]=|gate:synchronize|=>(finished:node);
+    "#;
+    let model = compiled(source);
+    let closed = compiled(
+        "(a:node)-|e:control|->(a); (v:vars) {same: /:all (n:node)-|:control|->(n)/.(n), different: [.../:all (n:node)-|:control|->(m:node)/.(m)]};",
+    );
+    assert!(matches!(&binding(&closed, "v", "same").value, Value::GraphRef { .. }));
+    assert!(matches!(&binding(&closed, "v", "different").value, Value::Array(a) if a.elem.is_empty()));
+    for (key, size) in [("nodes", 2), ("none", 0), ("whole", 5)] {
+        let Value::Array(value) = &binding(&model, "refs", key).value else {
+            panic!("expected an array")
+        };
+        assert_eq!(value.elem.len(), size);
+    }
+    assert!(matches!(binding(&model, "refs", "single").value, Value::GraphRef { .. }));
+    assert_eq!(model.subgraphs[0].nodes.len(), 3);
+    assert_eq!(model.subgraphs[0].edges, model.joins[0].inputs);
+    assert_eq!(model.joins[0].inputs.len(), 2);
+}
+
+#[test]
 fn resolves_patterns_by_distinct_identity() {
     let model = compiled(
-        "+(marked:edge {selected: {type: \"boolean\"}})-|:extends|->(next); (a:node)-|e:marked {selected: true}|->(b:node {selected: true}); (a)-|:next|->(b); (v:vars) {node: ?<(a)-|:next|->(@:node {selected: true})>, edge: ?<(a)-|@:marked {selected: true}|->(b)>};",
+        "+(marked:edge {selected: {type: \"boolean\"}})-|:extends|->(control); (a:node)-|e:marked {selected: true}|->(b:node {selected: true}); (a)-|:control|->(b); (v:vars) {node: /:all (a)-|:control|->(matched:node {selected: true})/.(matched), edge: /:all (a)-|matched:marked {selected: true}|->(b)/.|matched|};",
     );
     let Value::GraphRef { ref_id, .. } = binding(&model, "v", "node").value else {
         panic!()
     };
     assert_eq!(model.refs[ref_id.0].target, model.names["b"]);
     for source in [
-        "(a:node); (v:vars) {value: ?<(a)-|:next|->(@:node)>};",
-        "(a:node)-|:next|->(b:node); (a)-|:next|->(c:node); (v:vars) {value: ?<(a)-|:next|->(@:node)>};",
+        "(a:node); (v:vars) {value: /:all (a)-|:control|->(matched:node)/.(matched)};",
+        "(a:node)-|:control|->(b:node); (a)-|:control|->(c:node); (v:vars) {value: /:all (a)-|:control|->(matched:node)/.(matched)};",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -1692,14 +1766,14 @@ fn preserves_function_result_types_and_argument_checks() {
 
 #[test]
 fn resolves_pattern_endpoints_without_unrelated_dependency_cycles() {
-    let model = compiled("(a:node)-|:next|->(b:node); (c:node)-|:link|->(?<(a)-|:next|->(@:node)>);");
+    let model = compiled("(a:node)-|:control|->(b:node); (c:node)-|:link|->(/:all (a)-|:control|->(matched:node)/.(matched));");
     assert_eq!(model.edges[0].target, model.edges[1].target);
 }
 
 #[test]
 fn proves_complementary_comparisons_without_conflating_calls() {
     compiled(
-        "(a:node) {n: range(1, 9)} =|:exclusive|=>[-|:next {when: source.n > 5}|->(:node), -|:next {when: !${source.n > 5}}|->(:node)];",
+        "(a:node) {n: range(1, 9)} =|:exclusive|=>[-|:control {when: source.n > 5}|->(:node), -|:control {when: !${source.n > 5}}|->(:node)];",
     );
 }
 
@@ -1741,8 +1815,8 @@ fn reserves_contextual_names_without_reserving_field_keys() {
         for source in [
             format!("({name}:task);"),
             format!("(\"{name}\":node);"),
-            format!("(:node)-|{name}:next|->(:node);"),
-            format!("(:node)=|{name}:parallel|=>[-|:next|->(:node)];"),
+            format!("(:node)-|{name}:control|->(:node);"),
+            format!("(:node)=|{name}:parallel|=>[-|:control|->(:node)];"),
         ] {
             let errors = compile(&source).expect_err(&source);
             assert!(errors.iter().any(|error| error.what.contains("reserved graph name")));
@@ -1766,8 +1840,8 @@ fn resolves_graph_identities_through_collections_and_static_expressions() {
             selected: self.alias[0].value,
             nested_value: self.nested[0][0].value,
         };
-        (refs.alias[0])-|:next|->(refs.mixed[0]);
-        (true ? refs.nodes[0] : refs.nodes[1])-|:next|->([(b)][0]);"#,
+        (refs.alias[0])-|:control|->(refs.mixed[0]);
+        (true ? refs.nodes[0] : refs.nodes[1])-|:control|->([(b)][0]);"#,
     );
     let a = model.names["a"];
     assert_eq!(model.edges[0].source, a);
@@ -1786,68 +1860,68 @@ fn resolves_graph_identities_through_collections_and_static_expressions() {
 }
 
 #[test]
-fn resolves_edge_expressions_and_stored_fork_paths() {
+fn resolves_edge_expressions_and_stored_split_paths() {
     let model = compiled(
-        r#"+(limited:edge {limit: {type: "number"}})-|:extends|->(next);
-        (a:node) =|split:parallel|=>[-|input_left:limited {limit: 3}|->(:node), -|input_right:next|->(:node)];
+        r#"+(limited:edge {limit: {type: "number"}})-|:extends|->(control);
+        (a:node) =|split:parallel|=>[-|input_left:limited {limit: 3}|->(:node), -|input_right:control|->(:node)];
         (refs:vars) {paths: |split|.paths, edges: [|input_left|, |input_right|], alias: self.edges[0]};
         (refs.paths[0][0].target)-|follow:limited {limit: |refs.alias|.props.limit}|->(b:node);
-        >|:accumulate |refs.alias|, |refs.edges[1]||>>(b);"#,
+        [|refs.alias|, |refs.edges[1]|]=|:synchronize|=>(b);"#,
     );
     assert_eq!(model.edges[2].source, model.edges[0].target);
-    assert_eq!(model.junctions[0].inputs, [bts_lang::EdgeId(0), bts_lang::EdgeId(1)]);
+    assert_eq!(model.joins[0].inputs, [bts_lang::EdgeId(0), bts_lang::EdgeId(1)]);
     assert!(matches!(
         model.bindings[model.edges[2].props[0].0].value,
         Value::Num(bts_lang::Number::Int(3))
     ));
     for source in [
         "(a:node); (v:vars) {node: (a), wrong: |self.node|};",
-        "(a:node)-|edge:next|->(b:node); (v:vars) {edge: |edge|}; (v.edge);",
+        "(a:node)-|edge:control|->(b:node); (v:vars) {edge: |edge|}; (v.edge);",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
 }
 
 #[test]
-fn keeps_junction_properties_separate_from_destination_properties() {
+fn keeps_join_properties_separate_from_destination_properties() {
     let source = &[
         r#"(config:vars) {policy: "all"};
-        (a:supplied) =|f:parallel|=>[-|input_left:next|->(b:node), -|input_right:next|->(c:node)]
-            >|:gathered {mode: config.policy, correlate: context.request_id} |input_left|, |input_right||>>(d:node {accumulate: "each"});
-        >|:custom {custom: |input_right|.target} |input_left||>>(d);
-        +(gathered:junction {mode: {type: "string"}})-|:extends|->(accumulate);
-        +(custom:junction {custom: {type: "any"}});"#,
+        (a:supplied) =|f:parallel|=>[-|input_left:control|->(b:node), -|input_right:control|->(c:node)]
+            [|input_left|, |input_right|]=|:gathered {mode: config.policy, correlate: context.request_id}|=>(d:node {accumulate: "each"});
+        [|input_left|]=|:custom {custom: |input_right|.target}|=>(d);
+        +(gathered:join {mode: {type: "string"}})-|:extends|->(synchronize);
+        +(custom:join {custom: {type: "any"}});"#,
         SUPPLIED,
     ]
     .concat();
     let ast = parse(source).unwrap();
-    let GraphOrigin::Junction(junction) = &fork(&ast.paths[1].steps[0]).continuations[0].start else {
+    let GraphOrigin::Join(join) = &split(&ast.paths[1].steps[0]).continuations[0].start else {
         panic!()
     };
-    assert_eq!(junction.props.as_ref().unwrap().len(), 2);
-    let range = junction.props.as_ref().unwrap()[0].range;
+    assert_eq!(join.props.as_ref().unwrap().len(), 2);
+    let range = join.props.as_ref().unwrap()[0].range;
     assert_eq!(&source[range.start..range.end], "mode: config.policy");
     let model = compiled(source);
-    let props = &model.junctions[0].props;
+    let props = &model.joins[0].props;
     assert_eq!(props.len(), 2);
     assert_eq!(
         model.bindings[props[0].0].owner,
-        bts_lang::ElementId::Junction(bts_lang::JunctionId(0))
+        bts_lang::ElementId::Join(bts_lang::JoinId(0))
     );
     assert!(matches!(&model.bindings[props[0].0].value, Value::Str(value) if value == "all"));
     assert!(
-        matches!(&model.bindings[props[1].0].value, Value::Context {owner: bts_lang::ElementId::Junction(id), path} if id.0 == 0 && path == &["request_id"])
+        matches!(&model.bindings[props[1].0].value, Value::Context {owner: bts_lang::ElementId::Join(id), path} if id.0 == 0 && path == &["request_id"])
     );
-    let target = &model.nodes[model.junctions[0].target.node_end().0];
+    let target = &model.nodes[model.joins[0].target.node_end().0];
     assert!(matches!(&model.bindings[target.props[0].0].value, Value::Str(value) if value == "each"));
-    assert_eq!(model.junctions[1].props.len(), 1);
+    assert_eq!(model.joins[1].props.len(), 1);
     for props in [
         "{limit: 1, limit: 2}",
         "{limit: config.missing}",
         "{limit: upper(2)}",
         "{limit: (bad:node)}",
     ] {
-        let source = format!("(a:node)-|edge:next|->(b:node); >|:accumulate {props} |edge||>>(c:node);");
+        let source = format!("(a:node)-|edge:control|->(b:node); [|edge|]=|:synchronize {props}|=>(c:node);");
         assert!(compile(&source).is_err(), "{source}");
     }
 }
@@ -1855,17 +1929,17 @@ fn keeps_junction_properties_separate_from_destination_properties() {
 #[test]
 fn cycle_edges_keep_independent_kinds_properties_and_references() {
     let model = compiled(
-        r#"+(attempted:edge {max_attempts: {type: "number"}})-|:extends|->(next);
+        r#"+(attempted:edge {max_attempts: {type: "number"}})-|:extends|->(control);
         (settings:vars) {limit: 3};
-        (a:node)-|advance:next|->(b:node)
-            ~|retry:attempted {max_attempts: settings.limit}, feedback:feeds {value: source.props}|~>(a);
+        (a:node)-|advance:control|->(b:node)
+            ~|retry:attempted {max_attempts: settings.limit}, feedback:data|~>(a);
         (refs:vars) {retry_edge: |retry|, limit: |retry|.props.max_attempts};"#,
     );
     assert_eq!(model.edges.len(), 3);
     assert!(!model.edges[0].cycle);
     assert!(model.edges[1].cycle && model.edges[2].cycle);
     assert_eq!(model.edges[1].kind, "attempted");
-    assert_eq!(model.edges[2].kind, "feeds");
+    assert_eq!(model.edges[2].kind, "data");
     assert_ne!(model.edges[1].props, model.edges[2].props);
     assert!(matches!(
         binding(&model, "refs", "limit").value,
@@ -1877,7 +1951,9 @@ fn cycle_edges_keep_independent_kinds_properties_and_references() {
 fn matches_parallel_edges_without_enumerating_permutations() {
     let headers = (0..16).map(|i| format!("edge_{i}:link")).collect::<Vec<_>>().join(",");
     let constraints = vec![":link"; 16].join(",");
-    let source = format!("(a:node)-|{headers}|->(b:node); (refs:vars) {{selected: ?<(a)-|{constraints}|->(@:node)>}};");
+    let source = format!(
+        "(a:node)-|{headers}|->(b:node); (refs:vars) {{selected: /:all (a)-|{constraints}|->(matched:node)/.(matched)}};"
+    );
     let model = compiled(&source);
     let Value::GraphRef { ref_id, .. } = binding(&model, "refs", "selected").value else {
         panic!()
@@ -1885,12 +1961,12 @@ fn matches_parallel_edges_without_enumerating_permutations() {
     assert_eq!(model.refs[ref_id.0].target, model.names["b"]);
 
     compiled(
-        "+(tagged:edge {special: {type: \"boolean\"}})-|:extends|->(link); (a:node)-|one:tagged {special: true}, two:link|->(b:node); (v:vars) {selected: ?<(a)-|:link, @:tagged {special: true}|->(b)>};",
+        "+(tagged:edge {special: {type: \"boolean\"}})-|:extends|->(link); (a:node)-|one:tagged {special: true}, two:link|->(b:node); (v:vars) {selected: /:all (a)-|:link, matched:tagged {special: true}|->(b)/.|matched|};",
     );
     for source in [
-        "(a:node)-|one:link, two:link|->(b:node); (v:vars) {selected: ?<(a)-|@:link, :link|->(b)>};",
-        "(a:node)-|one:link|->(b:node); (v:vars) {selected: ?<(a)-|:link, :link|->(@:node)>};",
-        "(a:node)-|one:link {p: true}, two:link, three:link|->(b:node); (v:vars) {selected: ?<(a)-|:link {p: true}, :link {p: true}, :link|->(@:node)>};",
+        "(a:node)-|one:link, two:link|->(b:node); (v:vars) {selected: /:all (a)-|matched:link, :link|->(b)/.|matched|};",
+        "(a:node)-|one:link|->(b:node); (v:vars) {selected: /:all (a)-|:link, :link|->(matched:node)/.(matched)};",
+        "(a:node)-|one:link {p: true}, two:link, three:link|->(b:node); (v:vars) {selected: /:all (a)-|:link {p: true}, :link {p: true}, :link|->(matched:node)/.(matched)};",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -1919,7 +1995,7 @@ fn proves_common_exclusive_conditions_and_preserves_independent_draws() {
     ] {
         let source = format!(
             r#"(a:supplied) {{flag: chance(0.5), alias: self.flag, route: context.route, n: range(0, 10), draw: range(1, 2), other_draw: range(1, 2)}}
-            =|:exclusive|=>[-|:next {{when: {left}}}|->(:node), -|:next {{when: {right}}}|->(:node)];
+            =|:exclusive|=>[-|:control {{when: {left}}}|->(:node), -|:control {{when: {right}}}|->(:node)];
             {SUPPLIED}"#
         );
         assert_eq!(compile(&source).is_ok(), valid, "{source}\n{:?}", compile(&source));
@@ -1927,25 +2003,25 @@ fn proves_common_exclusive_conditions_and_preserves_independent_draws() {
 }
 
 #[test]
-fn requires_typed_junctions_with_enclosed_properties() {
+fn requires_typed_joins_with_enclosed_properties() {
     for source in [
         ">[[input_left], [input_right]|>>(target);",
         ">[[input_left], [input_right]] {mode: \"all\"}->(target);",
-        ">|:accumulate |input_left|, |input_right|] {mode: \"all\"}->(target);",
-        ">|:accumulate {}|>>(target);",
+        ">|:synchronize |input_left|, |input_right|] {mode: \"all\"}->(target);",
+        ">|:synchronize {}|>>(target);",
     ] {
         assert!(parse(source).is_err(), "{source}");
     }
     let model = compiled(
-        "+(custom:junction {policy: {type: \"number\"}}); (a:node)-|edge:link|->(b:node); >|:custom {policy: 1} |edge||>>(b);",
+        "+(custom:join {policy: {type: \"number\"}}); (a:node)-|edge:link|->(b:node); [|edge|]=|:custom {policy: 1}|=>(b);",
     );
-    assert_eq!(model.junctions[0].kind, "custom");
-    assert_eq!(model.junctions[0].props.len(), 1);
+    assert_eq!(model.joins[0].kind, "custom");
+    assert_eq!(model.joins[0].props.len(), 1);
 }
 
 #[test]
 fn registers_edge_primitives_and_requires_defined_consumer_kinds() {
-    for kind in ["link", "next", "requires", "contains", "feeds"] {
+    for kind in ["link", "control", "requires", "contains", "data"] {
         let primitive = bts_lang::spec::SPEC.primitive("edge", kind).unwrap();
         assert_eq!(primitive.name, kind);
         let model = compiled(&format!("(a:node)-|:{kind}|->(b:node);"));
@@ -1958,18 +2034,18 @@ fn registers_edge_primitives_and_requires_defined_consumer_kinds() {
 }
 
 #[test]
-fn validates_builtin_junction_configuration() {
+fn validates_builtin_join_configuration() {
     let definitions = "(a:node)-|input_left:link|->(b:node); (a)-|input_right:link|->(c:node);";
-    for kind in ["accumulate", "merge", "first", "quorum"] {
-        assert!(bts_lang::spec::SPEC.primitive("junction", kind).is_some());
+    for kind in ["synchronize", "multimerge", "discriminator", "quorum"] {
+        assert!(bts_lang::spec::SPEC.primitive("join", kind).is_some());
         let props = if kind == "quorum" { "{count: 2}" } else { "{}" };
         let model = compiled(&format!(
-            "{definitions} >|:{kind} {props} |input_left|, |input_right||>>(d:node);"
+            "{definitions} [|input_left|, |input_right|]=|:{kind} {props}|=>(d:node);"
         ));
-        assert_eq!(model.junctions[0].kind, kind);
+        assert_eq!(model.joins[0].kind, kind);
         assert!(
             compile(&format!(
-                "{definitions} >|:{kind} {props} |input_left|, |input_left||>>(d:node);"
+                "{definitions} [|input_left|, |input_left|]=|:{kind} {props}|=>(d:node);"
             ))
             .is_err()
         );
@@ -1984,13 +2060,13 @@ fn validates_builtin_junction_configuration() {
     ] {
         assert!(
             compile(&format!(
-                "{definitions} >|:quorum {props} |input_left|, |input_right||>>(d:node);"
+                "{definitions} [|input_left|, |input_right|]=|:quorum {props}|=>(d:node);"
             ))
             .is_err()
         );
     }
     compiled(&format!(
-        "{definitions} (config:vars) {{count: 1 + 1}}; >|:quorum {{count: config.count}} |input_left|, |input_right||>>(d:node);"
+        "{definitions} (config:vars) {{count: 1 + 1}}; [|input_left|, |input_right|]=|:quorum {{count: config.count}}|=>(d:node);"
     ));
 }
 
@@ -1999,14 +2075,17 @@ fn fixture_lowers_kind_schemas_upstream_inputs_and_destinations() {
     use bts_lang::{ElementId, FieldType};
     let ast = parse(COMPILATION_SOURCE).unwrap();
     assert_eq!(ast.definitions.len(), 20);
-    assert_eq!(ast.definitions[0].head.header.kind, "trait");
+    assert_eq!(ast.definitions[0].head.header.kind, "schema");
     assert_eq!(ast.definitions[3].head.header.kind, "node");
     assert_eq!(ast.definitions[4].head.header.kind, "edge");
-    assert_eq!(ast.definitions[5].head.header.kind, "fork");
-    assert_eq!(ast.definitions[6].head.header.kind, "junction");
+    assert_eq!(ast.definitions[5].head.header.kind, "split");
+    assert_eq!(ast.definitions[6].head.header.kind, "join");
     let marker = field(node_declaration(&edge(&ast.paths[37].steps[0]).target), "patient_id");
-    assert!(matches!(marker.kind, ExprKind::Upstream));
-    assert_eq!(&COMPILATION_SOURCE[marker.range.start..marker.range.end], "<-");
+    assert!(matches!(&marker.kind, ExprKind::Port(port) if matches!(port.direction, bts_lang::syntax::PortDirection::Take(_))));
+    assert_eq!(
+        &COMPILATION_SOURCE[marker.range.start..marker.range.end],
+        "<-{(patient_request).patient_id}-"
+    );
     let model = compile_fixture();
     assert_eq!(binding(&model, "patient_request", "patient_id").ty, FieldType::String);
     assert!(matches!(
@@ -2034,13 +2113,7 @@ fn fixture_lowers_kind_schemas_upstream_inputs_and_destinations() {
     let ElementId::Edge(delivery) = model.names["patient_delivery"] else {
         panic!()
     };
-    let into = model.edges[delivery.0]
-        .props
-        .iter()
-        .map(|id| &model.bindings[id.0])
-        .find(|binding| binding.path == ["into"])
-        .unwrap();
-    let Value::FieldRef(input) = into.value else { panic!() };
+    let input = model.edges[delivery.0].wire.as_ref().unwrap().take;
     assert_eq!(model.bindings[input.0].owner, model.names["patient_step"]);
     assert_eq!(model.bindings[input.0].path, ["patient_id"]);
     assert!(
@@ -2049,7 +2122,7 @@ fn fixture_lowers_kind_schemas_upstream_inputs_and_destinations() {
             .iter()
             .any(|kind| kind.name == "patient_data" && kind.def.data().is_some())
     );
-    assert!(model.junctions.iter().any(|junction| junction.kind == "patient_join"));
+    assert!(model.joins.iter().any(|join| join.kind == "patient_join"));
 }
 
 #[test]
@@ -2073,7 +2146,7 @@ fn resolves_forward_kind_bases_and_validates_specialization() {
         "+(a:node); +(a:node);",
         "+(node:node);",
         "+(self:node);",
-        "+(a:node)-|:extends|->(feeds);",
+        "+(a:node)-|:extends|->(data);",
         "+(a:edge)-|:extends|->(node);",
         "+(base:node); (:base)-|:base|->(:node);",
         "+(base:node) {v: {type: \"string\", required: true}}; +(child:node) {v: {required: false}}-|:extends|->(base);",
@@ -2115,16 +2188,16 @@ fn keeps_properties_strict_and_fields_open_with_typed_defaults() {
 fn feeds_references_input_destinations_without_reading_them() {
     let schema = "+(receiver:node) {id: {type: \"string\", required: true}, upper: {type: \"string\"}};";
     let model = compiled(&format!(
-        "{schema} (a:node) {{id: \"p-1\"}} -|:feeds {{value: source.id, into: target.id}}|->(b:receiver) {{id: <-, upper: upper(self.id)}};"
+        "{schema} (a:node) {{id: -{{\"p-1\"}}->}} -|:control|->(b:receiver) {{id: <-, upper: upper(self.id)}};"
     ));
     assert!(matches!(binding(&model, "b", "upper").value, Value::Func { .. }));
     for path in [
-        "(a:node)-|:feeds {value: 1, into: target.id}|->(b:receiver) {id: <-};",
-        "(a:node)-|:feeds {value: \"p-1\", into: target.id}|->(b:receiver) {id: \"fixed\"};",
-        "(a:node)-|:feeds {value: \"p-1\", into: target.missing}|->(b:receiver) {id: <-};",
-        "(a:node) {id: <-} -|:feeds {value: \"p-1\", into: source.id}|->(b:receiver) {id: <-};",
-        "(a:node)-|:feeds {into: target.id}|->(b:receiver) {id: <-};",
-        "(a:node)-|:feeds {value: \"p-1\", into: \"id\"}|->(b:receiver) {id: <-};",
+        "(a:node)-|:data {value: 1, into: target.id}|->(b:receiver) {id: <-};",
+        "(a:node)-|:data {value: \"p-1\", into: target.id}|->(b:receiver) {id: \"fixed\"};",
+        "(a:node)-|:data {value: \"p-1\", into: target.missing}|->(b:receiver) {id: <-};",
+        "(a:node) {id: <-} -|:data {value: \"p-1\", into: source.id}|->(b:receiver) {id: <-};",
+        "(a:node)-|:data {into: target.id}|->(b:receiver) {id: <-};",
+        "(a:node)-|:data {value: \"p-1\", into: \"id\"}|->(b:receiver) {id: <-};",
         "(b:receiver) {id: <-, wrong: self.id + 1};",
         "(a:node {config: <-});",
         "(a:node) {nested: {input: <-}};",
@@ -2135,25 +2208,50 @@ fn feeds_references_input_destinations_without_reading_them() {
 }
 
 #[test]
+fn each_wire_connects_one_pair_of_ports() {
+    let source = r#"
+(a:node) {id: -{7}->, total: -{42}->}
+    -|:control, handoff:data|->(b:node) {total: <-, id: <-{inputs: [{from: (a).id, wire: |handoff|}]}-};
+(refs:vars) {wire: |handoff|};
+"#;
+    let model = compiled(source);
+    let wires: Vec<_> = model
+        .edges
+        .iter()
+        .filter_map(|edge| Some((edge.name.as_deref(), edge.wire.as_ref()?)))
+        .collect();
+    assert_eq!(wires.len(), 2);
+    for (name, wire) in wires {
+        let field = if name == Some("handoff") { "id" } else { "total" };
+        assert_eq!(model.bindings[wire.give.0].path, [field]);
+        assert_eq!(model.bindings[wire.take.0].path, [field]);
+    }
+    assert!(compile(&source.replace("<-{inputs: [{from: (a).id, wire: |handoff|}]}-", "<-")).is_err());
+    let single = compiled("(a:node) {id: -{1}->} -|:control, handoff:data|->(b:node) {id: <-};");
+    assert_eq!(single.edges.len(), 2);
+    assert!(single.edges[1].wire.is_some());
+}
+
+#[test]
 fn specialized_primitives_keep_their_builtin_validation() {
     for source in [
-        "+(choice:fork)-|:extends|->(exclusive); (:node)=|:choice|=>[-|:next|->(:node), -|:next|->(:node)];",
-        "+(all:fork)-|:extends|->(parallel); (:node)=|:all|=>[-|:next {when: true}|->(:node)];",
-        "+(some:junction)-|:extends|->(quorum); (:node)-|e:link|->(:node); >|:some {count: 2} |e||>>(:node);",
+        "+(choice:split)-|:extends|->(exclusive); (:node)=|:choice|=>[-|:control|->(:node), -|:control|->(:node)];",
+        "+(all:split)-|:extends|->(parallel); (:node)=|:all|=>[-|:control {when: true}|->(:node)];",
+        "+(some:join)-|:extends|->(quorum); (:node)-|e:link|->(:node); [|e|]=|:some {count: 2}|=>(:node);",
         "+(values:node)-|:extends|->(vars); (:values {evaluate: \"sometimes\"});",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
-    compiled("+(joined:junction)-|:extends|->(accumulate); (:node)-|e:link|->(:node); >|:joined |e||>>(:node);");
+    compiled("+(joined:join)-|:extends|->(synchronize); (:node)-|e:link|->(:node); [|e|]=|:joined|=>(:node);");
 }
 
 #[test]
 fn rejects_invalid_kind_placements_and_handles_truncated_declarations() {
     let sources = [
         "+(span:node) {input: {type: \"string\"}};",
-        "+(payload:edge {label: {type: \"string\"}})-|:extends|->(feeds);",
-        "+(split:fork)-|:extends|->(parallel);",
-        "+(joined:junction)-|:extends|->(accumulate);",
+        "+(payload:edge {label: {type: \"string\"}})-|:extends|->(data);",
+        "+(dispatch:split)-|:extends|->(parallel);",
+        "+(joined:join)-|:extends|->(synchronize);",
         "(a:node) {id: <-};",
     ];
     for source in sources {
@@ -2170,7 +2268,7 @@ fn rejects_invalid_kind_placements_and_handles_truncated_declarations() {
         "+(span:node) {extra: 1};",
         "+(span:node); (a:span) {values: [<-]};",
         "+(span:node); (a:span) {input: <- + 1};",
-        ">>|:accumulate |e||->(a);",
+        ">>|:synchronize |e||->(a);",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -2181,8 +2279,8 @@ fn upstream_requirements_suppress_defaults_and_allow_alternative_suppliers() {
     let model = compiled(
         r#"+(receiver:node {open: true}) {id: {type: "string", default: "fallback"}};
         (b:receiver) {id: <-, text: "Patient ${self.id}"};
-        (a:node)-|:feeds {value: "first", into: target.id}|->(b);
-        (c:node)-|:feeds {value: "second", into: target.id}|->(b);
+        (a:node) {id: -{"first"}->}-|:control|->(b);
+        (c:node) {id: -{"second"}->}-|:control|->(b);
         (d:receiver);"#,
     );
     assert!(matches!(&binding(&model, "d", "id").value, Value::Str(value) if value == "fallback"));
@@ -2190,16 +2288,9 @@ fn upstream_requirements_suppress_defaults_and_allow_alternative_suppliers() {
     let destinations: Vec<_> = model
         .edges
         .iter()
-        .map(|edge| {
-            edge.props
-                .iter()
-                .find_map(|id| match model.bindings[id.0].value {
-                    Value::FieldRef(destination) => Some(destination),
-                    _ => None,
-                })
-                .unwrap()
-        })
+        .filter_map(|edge| edge.wire.as_ref().map(|wire| wire.take))
         .collect();
+    assert_eq!(destinations.len(), 2);
     assert_eq!(destinations[0], destinations[1]);
     assert!(matches!(binding(&model, "b", "text").value, Value::Template(_)));
 }
@@ -2223,7 +2314,7 @@ fn preserves_schema_types_through_context_and_aliases() {
     }
     let source = format!(
         r#"{schema} +(receiver:node) {{id: {{type: "number"}}}};
-        (a:record) {{id: context.id}} -|:feeds {{value: source.id, into: target.id}}|->(b:receiver) {{id: <-}};"#
+        (a:record) {{id: -{{context.id}}->}} -|:control|->(b:receiver) {{id: <-}};"#
     );
     assert!(
         compile(&source)
@@ -2250,7 +2341,7 @@ fn checks_every_possible_conditional_type() {
     }
     for guard in ["context.flag ? true : 1", "source.guard"] {
         let source = format!(
-            "(a:supplied) {{guard: context.flag ? true : 1}} =|:conditional|=>[-|:next {{when: {guard}}}|->(b:node)]; {SUPPLIED}"
+            "(a:supplied) {{guard: context.flag ? true : 1}} =|:inclusive|=>[-|:control {{when: {guard}}}|->(b:node)]; {SUPPLIED}"
         );
         assert!(
             compile(&source)
@@ -2265,7 +2356,7 @@ fn checks_every_possible_conditional_type() {
 
 #[test]
 fn requires_identifier_kind_names_for_every_construct() {
-    for construct in ["node", "edge", "fork", "junction", "trait -|:on|->(node)"] {
+    for construct in ["node", "edge", "split", "join", "schema -|:on|->(vertex)"] {
         let (construct, relationship) = construct.split_once(' ').unwrap_or((construct, ""));
         compiled(&format!("+(patient_kind:{construct}){relationship};"));
         for name in ["\"patient span\"", "\"patient_kind\""] {
@@ -2276,7 +2367,7 @@ fn requires_identifier_kind_names_for_every_construct() {
     for source in [
         "+(span);",
         "+(:node);",
-        "+>|:accumulate |e||>>(a:node);",
+        "+[|e|]=|:synchronize|=>(a:node);",
         "+-|a:link]-;",
         "+(a::node {});",
     ] {
@@ -2292,7 +2383,7 @@ fn undirected_edges_match_in_reverse_without_changing_endpoint_identity() {
         (a:node) {value: 2}; (b:node) {value: 3};
         (a)-|ab:summed {sum: left.value + right.value}|-(b);
         +(summed:edge {sum: {type: "number"}})-|:extends|->(link);
-        (refs:node) {edge: ?<(b)-|@:summed|-(a)>, l: |ab|.left, r: |ab|.right};
+        (refs:node) {edge: /:all (b)-|matched:summed|-(a)/.|matched|, l: |ab|.left, r: |ab|.right};
     "#;
     let ast = parse(source).unwrap();
     assert_eq!(edge(&ast.paths[2].steps[0]).direction, Direction::Undirected);
@@ -2312,7 +2403,12 @@ fn undirected_edges_match_in_reverse_without_changing_endpoint_identity() {
     for wrong in ["[ab].source", "[ab].target"] {
         assert!(compile(&format!("{source} (bad:node) {{value: {wrong}}};")).is_err());
     }
-    assert!(compile(&format!("{source} (bad:node) {{value: ?<(a)-|@:link|->(b)>}};")).is_err());
+    assert!(
+        compile(&format!(
+            "{source} (bad:node) {{value: /:all (a)-|matched:link|->(b)/.|matched|}};"
+        ))
+        .is_err()
+    );
     compiled("(a:node)-|:link|-(a); (a)~|:link|~>(a);");
     assert!(parse("(a:node)~|:link]~(a);").is_err());
     assert!(compile("(a:node)-|:link {value: source} |-(b:node);").is_err());
@@ -2335,63 +2431,64 @@ fn inherits_and_narrows_edge_direction_allowances() {
         Some(Directions::Undirected)
     );
     for source in [
-        "+(bad:edge {direction: \"either\"})-|:extends|->(next);",
+        "+(bad:edge {direction: \"either\"})-|:extends|->(control);",
         "+(base:edge {direction: \"undirected\"})-|:extends|->(link); +(bad:edge {direction: \"directed\"})-|:extends|->(base);",
         "+(bad:node {direction: \"either\"});",
         "+(bad:edge {direction: \"sideways\"})-|:extends|->(link);",
-        "(a:node)-|:next|-(b:node);",
-        "(a:node)-|:feeds|-(b:node);",
+        "(a:node)-|:control|-(b:node);",
+        "(a:node)-|:data|-(b:node);",
         "+(friendship:edge {direction: \"undirected\"})-|:extends|->(link); (a:node)~|:friendship|~>(a);",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
-    compiled("(a:node) =|:parallel|=>[-|ab:link|-(b:node)] ->(b)-|:next|->(c:node);");
-    compiled("(a:node) =|:parallel|=>[-|ab:link|-(b:node)] >|:accumulate |ab||>>(c:node);");
+    compiled("(a:node) =|:parallel|=>[-|ab:link|-(b:node)] ->(b)-|:control|->(c:node);");
+    compiled("(a:node) =|:parallel|=>[-|ab:link|-(b:node)] [|ab|]=|:synchronize|=>(c:node);");
 }
 
 #[test]
-fn validates_explicit_network_membership_and_preserves_runtime_obligations() {
+fn validates_explicit_subgraph_membership_and_preserves_runtime_obligations() {
     use bts_lang::ValidationStage;
     let definitions = "(a:node)-|ab:link|->(b:node); (c:node);";
-    for properties in [
-        "nodes: [(a)], edges: [|ab|]",
-        "nodes: [(a), (b), (a)], edges: [|ab|]",
-        "nodes: [(a), (b)], edges: [|ab|, |ab|]",
-        "nodes: [|ab|], edges: []",
-        "nodes: [(a), (b)], edges: [(a)]",
-        "nodes: [(a)]",
-        "nodes: context.nodes, edges: []",
-        "nodes: [(a)], edges: [], connected: \"maybe\"",
-        "nodes: [(a)], edges: [], incoming: {max: -1}",
-        "nodes: [(a)], edges: [], degree: {min: 2, max: 1}",
-        "nodes: [(a)], edges: [], outgoing: {limit: 1}",
-        "nodes: [(a)], edges: [], validate: \"later\"",
-        "nodes: [(a)], edges: [], self_loops: 1",
-        "nodes: [(a)], edges: [], max_parallel: 1.5",
-        "nodes: [(a)], edges: [], unknown: true",
+    for contents in [
+        "(a), |ab|",
+        "(a), (b), (a), |ab|",
+        "(a), (b), |ab|, |ab|",
+        "(ab)",
+        "|a|",
+        "(missing)",
+        "(a:node)",
+        "(a) (b)",
+        "(a); (b)",
+        "{nodes: [(a)], edges: []}",
+        "{connected: \"maybe\"} (a)",
+        "{incoming: {max: -1}} (a)",
+        "{degree: {min: 2, max: 1}} (a)",
+        "{outgoing: {limit: 1}} (a)",
+        "{validate: \"later\"} (a)",
+        "{self_loops: 1} (a)",
+        "{max_parallel: 1.5} (a)",
+        "{unknown: true} (a)",
     ] {
-        let source = format!("{definitions} (g:network {{{properties}}});");
+        let source = format!("{definitions} (g:subgraph {contents});");
         assert!(compile(&source).is_err(), "{source}");
     }
     for (stage, valid) in [("definition", false), ("both", false), ("materialized", true)] {
-        let source = format!(
-            "{definitions} (g:network {{nodes: [(a), (b), (c)], edges: [|ab|], connected: \"weak\", validate: \"{stage}\"}});"
-        );
+        let source = format!("{definitions} (g:subgraph {{connected: \"weak\", validate: \"{stage}\"}} (a), |ab|, (b), (c),);");
         let result = compile(&source);
         assert_eq!(result.is_ok(), valid, "{result:?}");
         if let Ok(model) = result {
-            assert_eq!(model.networks[0].validate, ValidationStage::Materialized);
+            assert_eq!(model.subgraphs[0].validate, ValidationStage::Materialized);
         }
     }
-    let model = compiled(&format!(
-        "{definitions} (g:network {{nodes: [(a), (b), (c)], edges: [|ab|]}});"
-    ));
-    assert_eq!(model.networks[0].nodes.len(), 3);
-    assert_eq!(model.networks[0].edges.len(), 1);
+    let model = compiled(&format!("(g:subgraph (a), (b), (c), |ab|); {definitions}"));
+    let old = compile("(g:network {nodes: [], edges: []});").unwrap_err();
+    assert!(old.iter().any(|error| error.what.contains("use subgraph")));
+    assert_eq!(model.subgraphs[0].nodes.len(), 3);
+    assert_eq!(model.subgraphs[0].edges.len(), 1);
 }
 
 #[test]
-fn checks_network_cycles_connectivity_and_multigraph_counts() {
+fn checks_subgraph_cycles_connectivity_and_multigraph_counts() {
     for (edges, rule, valid) in [
         (
             "(a)-|ab:link|->(b); (b)-|bc:link|->(c);",
@@ -2422,27 +2519,21 @@ fn checks_network_cycles_connectivity_and_multigraph_counts() {
             true,
         ),
     ] {
-        let source = format!(
-            "(a:node); (b:node); (c:node); {edges} (g:network {{nodes: [(a), (b), (c)], edges: [|ab|, |bc|], {rule}}});"
-        );
+        let source = format!("(a:node); (b:node); (c:node); {edges} (g:subgraph {{{rule}}} (a), (b), (c), |ab|, |bc|);");
         assert_eq!(compile(&source).is_ok(), valid, "{source}");
     }
     for connected in ["weak", "strong"] {
-        assert!(compile(&format!("(g:network {{nodes: [], edges: [], connected: \"{connected}\"}});")).is_err());
-        compiled(&format!(
-            "(a:node); (g:network {{nodes: [(a)], edges: [], connected: \"{connected}\"}});"
-        ));
+        assert!(compile(&format!("(g:subgraph {{connected: \"{connected}\"}});")).is_err());
+        compiled(&format!("(a:node); (g:subgraph {{connected: \"{connected}\"}} (a));"));
     }
-    compiled(
-        "(a:node)-|ab:contains|->(b:node)~|:next|~>(a); (g:network {nodes: [(a), (b)], edges: [|ab|], acyclic: \"directed\"});",
-    );
+    compiled("(a:node)-|ab:contains|->(b:node)~|:control|~>(a); (g:subgraph {acyclic: \"directed\"} (a), (b), |ab|);");
 }
 
 #[test]
 fn relation_incidence_roles_preserve_hyperedge_identity() {
     compiled(
         r#"
-        +(conversion:node {label: {type: "string"}})-|:extends|->(relation);
+        +(conversion:node {label: {type: "string"}})-|:extends|->(hyperedge);
         +(participant:edge)-|:extends|->(incidence);
         (r:conversion {label: "convert", inputs: {min: 2}, outputs: {min: 1}, participants: {max: 3}});
         (a:node)-|:participant {role: "input"}|-(r);
@@ -2450,19 +2541,19 @@ fn relation_incidence_roles_preserve_hyperedge_identity() {
         (r)-|:participant {role: "output"}|-(c:node);
     "#,
     );
-    compiled("(r:relation); (r)-|:incidence|-(a:node); (s:relation); (s)-|:incidence|-(a);");
+    compiled("(r:hyperedge); (r)-|:incidence|-(a:node); (s:hyperedge); (s)-|:incidence|-(a);");
     for source in [
         "(a:node)-|:incidence|-(b:node);",
-        "(a:relation)-|:incidence|-(b:relation);",
-        "(r:relation)-|:incidence|->(a:node);",
-        "(r:relation)-|:incidence {role: \"input\"}|-(a:node);",
-        "(r:relation)-|:incidence {role: \"bad\"}|-(a:node);",
-        "(r:relation)-|:incidence|-(a:node); (r)-|:incidence|-(a);",
-        "(r:relation {participants: {min: 1}});",
+        "(a:hyperedge)-|:incidence|-(b:hyperedge);",
+        "(r:hyperedge)-|:incidence|->(a:node);",
+        "(r:hyperedge)-|:incidence {role: \"input\"}|-(a:node);",
+        "(r:hyperedge)-|:incidence {role: \"bad\"}|-(a:node);",
+        "(r:hyperedge)-|:incidence|-(a:node); (r)-|:incidence|-(a);",
+        "(r:hyperedge {participants: {min: 1}});",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
-    compiled("(r:relation {unique: false})-|:incidence|-(a:node); (r)-|:incidence|-(a);");
+    compiled("(r:hyperedge {unique: false})-|:incidence|-(a:node); (r)-|:incidence|-(a);");
 }
 
 #[test]
@@ -2477,33 +2568,39 @@ fn weighted_each_and_reduce_validate_configuration_without_executing() {
         ("", "context.weight", true),
     ] {
         let source = format!(
-            "(a:supplied) =|:weighted {{{props}}}|=>[-|:next {{weight: {weights}}}|->(b:node), -|:next {{weight: 1}}|->(c:node)]; {SUPPLIED}"
+            "(a:supplied) =|:exclusive {{{props}}}|=>[-|:control {{weight: {weights}}}|->(b:node), -|:control {{weight: 1}}|->(c:node)]; {SUPPLIED}"
         );
         assert_eq!(compile(&source).is_ok(), valid, "{source}");
     }
-    compiled("(a:node) =|:weighted|=>[-|:link {weight: 2}, :link {weight: 2}|-(b:node)];");
-    compiled("(a:node) =|:weighted|=>[-|:next {weight: 0, when: false}|->(b:node)];");
+    compiled("(a:node) =|:exclusive|=>[-|:link {weight: 2}, :link {weight: 2}|-(b:node)];");
+    compiled("(a:node) =|:exclusive|=>[-|:control {weight: 0, when: false}|->(b:node)];");
     compiled(&format!(
-        "(a:supplied) =|:each {{items: context.items, concurrency: context.limit}}|=>[-|:next|->(b:node)]; {SUPPLIED}"
+        "(a:supplied) =|:each {{items: context.items, concurrency: context.limit}}|=>[-|:control|->(b:node)]; {SUPPLIED}"
     ));
-    assert!(compile("(a:node) =|:weighted|=>[-|:next|->(b:node)];").is_err());
-    assert!(compile("(a:node) =|:weighted|=>[-|:link {weight: 1}, :link {weight: 2}|-(b:node)];").is_err());
+    assert!(compile("(a:node) =|:exclusive|=>[-|:control {weight: 1}|->(b:node), -|:control|->(c:node)];").is_err());
+    assert!(
+        compile("(a:node) =|:weighted|=>[-|:control|->(b:node)];")
+            .unwrap_err()
+            .iter()
+            .any(|d| d.what.contains("exclusive split with branch weights"))
+    );
+    assert!(compile("(a:node) =|:exclusive|=>[-|:link {weight: 1}, :link {weight: 2}|-(b:node)];").is_err());
     for props in ["", "{items: 1}", "{items: [], concurrency: 0}"] {
-        assert!(compile(&format!("(a:node) =|:each {props}|=>[-|:next|->(b:node)];")).is_err());
+        assert!(compile(&format!("(a:node) =|:each {props}|=>[-|:control|->(b:node)];")).is_err());
     }
     let source = &[
         r#"
-        +(batch:fork)-|:extends|->(each); +(sum:junction)-|:extends|->(reduce);
-        (a:supplied) =|work:batch {items: context.records}|=>[-|done:next|->(b:node) {item: context.item, index: context.index}]
-            >|:sum {observe: "result", initial: 0, combine: context.accumulator + context.arrival.value, on_failure: "skip"} |done||>>(c:node);
+        +(batch:split)-|:extends|->(each); +(sum:join)-|:extends|->(reduce);
+        (a:supplied) =|work:batch {items: context.records}|=>[-|done:control|->(b:node) {item: context.item, index: context.index}]
+            [|done|]=|:sum {observe: "result", initial: 0, combine: context.accumulator + context.arrival.value, on_failure: "skip"}|=>(c:node);
     "#,
         SUPPLIED,
     ]
     .concat();
     let model = compiled(source);
     assert_eq!(model.nodes.len(), 3);
-    assert_eq!(model.forks[0].kind, "batch");
-    assert_eq!(model.junctions[0].kind, "sum");
+    assert_eq!(model.splits[0].kind, "batch");
+    assert_eq!(model.joins[0].kind, "sum");
     for props in [
         "initial: 0",
         "combine: context.value",
@@ -2511,27 +2608,27 @@ fn weighted_each_and_reduce_validate_configuration_without_executing() {
         "initial: 0, combine: 1, on_failure: \"ignore\"",
         "initial: 0, combine: 1, order: \"random\"",
     ] {
-        let source = format!("(a:node)-|ab:next|->(b:node); >|:reduce {{{props}}} |ab||>>(c:node);");
+        let source = format!("(a:node)-|ab:control|->(b:node); [|ab|]=|:reduce {{{props}}}|=>(c:node);");
         assert!(compile(&source).is_err(), "{source}");
     }
 }
 
 #[test]
-fn fixture_covers_networks_hyperrelations_and_runtime_kind_contracts() {
+fn fixture_covers_subgraphs_hyperedges_and_runtime_kind_contracts() {
     let model = compile_fixture();
-    assert_eq!(model.networks.len(), 2);
-    assert_eq!(model.networks[0].acyclic, bts_lang::Acyclic::Underlying);
-    assert_eq!(model.networks[1].validate, bts_lang::ValidationStage::Materialized);
+    assert_eq!(model.subgraphs.len(), 2);
+    assert_eq!(model.subgraphs[0].acyclic, bts_lang::Acyclic::Underlying);
+    assert_eq!(model.subgraphs[1].validate, bts_lang::ValidationStage::Materialized);
     assert!(
         model
             .edges
             .iter()
             .any(|edge| edge.direction == bts_lang::Direction::Undirected)
     );
-    for kind in ["weighted", "each"] {
-        assert!(model.forks.iter().any(|fork| fork.kind == kind));
+    for kind in ["exclusive", "each"] {
+        assert!(model.splits.iter().any(|split| split.kind == kind));
     }
-    assert!(model.junctions.iter().any(|junction| junction.kind == "reduce"));
+    assert!(model.joins.iter().any(|join| join.kind == "reduce"));
     assert_eq!(model.edges.iter().filter(|edge| edge.kind == "incidence").count(), 3);
 }
 
@@ -2558,7 +2655,7 @@ fn supplied_kinds_cover_every_construct_and_cross_source_forward_inheritance() {
     let definitions = [
         Source {
             name: "derived.bt",
-            text: "+(tool_span:node)-|:extends|->(span); +(delivery:edge)-|:extends|->(feeds); +(split:fork)-|:extends|->(parallel); +(join:junction)-|:extends|->(accumulate);",
+            text: "+(tool_span:node)-|:extends|->(span); +(delivery:edge)-|:extends|->(data); +(dispatch:split)-|:extends|->(parallel); +(gather:join)-|:extends|->(synchronize);",
         },
         Source {
             name: "base.bt",
@@ -2569,12 +2666,12 @@ fn supplied_kinds_cover_every_construct_and_cross_source_forward_inheritance() {
         name: "user.bt",
         text: r#"
         +(special:node)-|:extends|->(tool_span);
-        (a:special) {id: "p-1"}
-            =|branches:split|=>[
-                -|one:delivery {value: source.id, into: target.id}|->(b:tool_span) {id: <-},
-                -|two:next|->(c:span)
+        (a:special) {id: -{"p-1"}->}
+            =|branches:dispatch|=>[
+                -|one:delivery|->(b:tool_span) {id: <-{(a).id}-},
+                -|two:control|->(c:span)
             ]
-                >|:join |one|, |two||>>(d:span);
+                [|one|, |two|]=|:gather|=>(d:span);
     "#,
     };
     let model = compile_with_definitions(source, &definitions).unwrap();
@@ -2584,7 +2681,7 @@ fn supplied_kinds_cover_every_construct_and_cross_source_forward_inheritance() {
     assert!(model.kind_of(model.names["branches"]).derives(kinds::Parallel));
     assert!(
         model
-            .kind_of(bts_lang::ElementId::Junction(bts_lang::JunctionId(0)))
+            .kind_of(bts_lang::ElementId::Join(bts_lang::JoinId(0)))
             .derives(kinds::Synchronize)
     );
     assert_eq!(model.kinds[model.kind_names["span"].0].range.source, 2);
@@ -2769,27 +2866,26 @@ fn input_roles_preserve_fallbacks_without_folding_caller_reads() {
 +(flags:node) {first: {type: "boolean", role: "input"}, second: {type: "boolean", role: "input"}};
 (a:flags) {first: true, second: false}
     =|:exclusive|=>[
-        -|:next {when: a.first}|->(b:node),
-        -|:next {when: a.second}|->(c:node),
+        -|:control {when: a.first}|->(b:node),
+        -|:control {when: a.second}|->(c:node),
     ];
 "#;
     assert!(compile(source).is_err(), "fallbacks cannot prove caller inputs disjoint");
 }
 
 #[test]
-fn repeat_forks_require_nonnegative_integer_counts() {
+fn each_intervals_require_integer_endpoints() {
     for source in [
-        "(a:node)=|:repeat {count: 0}|=>[-|:next|->(b:node)];",
-        "(a:supplied)=|:repeat {count: context.count}|=>[-|:next|->(b:node)];",
+        "(a:node)=|:each {items: 0..-1}|=>[-|:control|->(b:node)];",
+        "(a:supplied)=|:each {items: 0..context.count - 1}|=>[-|:control|->(b:node)];",
     ] {
         compiled(&[source, SUPPLIED].concat());
     }
     for source in [
-        "(a:node)=|:repeat|=>[-|:next|->(b:node)];",
-        "(a:node)=|:repeat {count: -1}|=>[-|:next|->(b:node)];",
-        "(a:node)=|:repeat {count: 1.5}|=>[-|:next|->(b:node)];",
-        "(a:node)=|:repeat {count: true}|=>[-|:next|->(b:node)];",
-        "(a:node)=|:repeat {count: 2}|=>[-|:next {when: true}|->(b:node)];",
+        "(a:node)=|:repeat|=>[-|:control|->(b:node)];",
+        "(a:node)=|:each {items: 0..1.5 - 1}|=>[-|:control|->(b:node)];",
+        "(a:node)=|:each {items: 0..true - 1}|=>[-|:control|->(b:node)];",
+        "(a:node)=|:each {items: 0..1}|=>[-|:control {when: true}|->(b:node)];",
     ] {
         assert!(bts_lang::semantics::compile(source).is_err(), "{source}");
     }
@@ -2798,38 +2894,40 @@ fn repeat_forks_require_nonnegative_integer_counts() {
 #[test]
 fn cycle_traversal_limits_belong_to_cycle_edges() {
     for limit in ["0", "3", "context.limit"] {
-        compiled(&format!("(a:supplied)~|:next {{max_traversals: {limit}}}|~>(a); {SUPPLIED}"));
+        compiled(&format!(
+            "(a:supplied)~|:control {{max_traversals: {limit}}}|~>(a); {SUPPLIED}"
+        ));
     }
     for limit in ["-1", "1.5", "true", "\"three\""] {
-        assert!(compile(&format!("(a:node)~|:next {{max_traversals: {limit}}}|~>(a);")).is_err());
+        assert!(compile(&format!("(a:node)~|:control {{max_traversals: {limit}}}|~>(a);")).is_err());
     }
-    assert!(compile("(a:node)-|:next {max_traversals: 3}|->(b:node);").is_err());
+    assert!(compile("(a:node)-|:control {max_traversals: 3}|->(b:node);").is_err());
 }
 
 #[test]
-fn fork_branches_preserve_cycle_identity_and_bundle_configuration() {
+fn split_branches_preserve_cycle_identity_and_bundle_configuration() {
     let model = compiled(
         &[
             r#"
-(a:supplied) {output: context.decision};
+(a:supplied) {input: -{self.output.value}->, output: context.decision};
 (b:node) {input: <-};
 (a) =|:exclusive|=>[
-    ~|retry:next {when: source.output.retry, max_traversals: 3},
-      carried:feeds {when: source.output.retry, value: source.output.value, into: target.input}|~>(b),
-    -|done:next {when: !source.output.retry}|->(finish:node),
+    ~|retry:control {when: source.output.retry, max_traversals: 3},
+      carried:data {when: source.output.retry}|~>(b),
+    -|done:control {when: !source.output.retry}|->(finish:node),
 ];
 "#,
             SUPPLIED,
         ]
         .concat(),
     );
-    let fork = &model.forks[0];
-    assert_eq!(fork.branches[0].len(), 2);
-    assert!(fork.branches[0].iter().all(|edge| model.edges[edge.0].cycle));
-    assert!(!model.edges[fork.branches[1][0].0].cycle);
+    let split = &model.splits[0];
+    assert_eq!(split.branches[0].len(), 2);
+    assert!(split.branches[0].iter().all(|edge| model.edges[edge.0].cycle));
+    assert!(!model.edges[split.branches[1][0].0].cycle);
     assert_eq!(
-        model.edges[fork.branches[0][0].0].target,
-        model.edges[fork.branches[0][1].0].target
+        model.edges[split.branches[0][0].0].target,
+        model.edges[split.branches[0][1].0].target
     );
 }
 
@@ -2838,11 +2936,11 @@ fn reports_every_independent_mistake_at_its_own_location_without_cascades() {
     let source = r#"
 (start:node) {value: 1};
 (start:node) {value: 2};
-(start)-|:next|->(a:node) {seen: missing.value, again: self.seen};
-(a)-|:next {when: 5}|->(b:node);
-(b)-|:next|->(nowhere)-|:next|->(c:node);
-(c)=|:parallel|=>[-|one:next|->(d:node), -|two:next|->(e:node)]
-    >|:quorum {count: 9} |one|, |ghost||>>(f:node);
+(start)-|:control|->(a:node) {seen: missing.value, again: self.seen};
+(a)-|:control {when: 5}|->(b:node);
+(b)-|:control|->(nowhere)-|:control|->(c:node);
+(c)=|:parallel|=>[-|one:control|->(d:node), -|two:control|->(e:node)]
+    [|one|, |ghost|]=|:quorum {count: 9}|=>(f:node);
 "#;
     let errors = compile(source).unwrap_err();
     let reported: Vec<_> = errors
@@ -2855,7 +2953,7 @@ fn reports_every_independent_mistake_at_its_own_location_without_cascades() {
         ("start", "previous declaration of `start`"),
         // an unresolved endpoint, reported once for the two edges that share it
         ("nowhere", "unresolved graph name `nowhere`"),
-        // a bad junction input, without a quorum count error for the unresolved junction
+        // a bad join input, without a quorum count error for the unresolved join
         ("ghost", "unresolved graph name `ghost`"),
         // an unresolved field reference, reported once although `again` reads the same field
         ("missing.value", "unresolved graph name `missing`"),
@@ -2904,10 +3002,10 @@ fn a_kind_has_its_traits_and_those_of_its_base() {
     use bts_lang::{Construct, FieldType};
     let model = compiled(
         r#"
-        +(metered:trait {unit: {type: "string", default: "ms"}}) {metrics: {type: "object"}}
-            -|:on|->(node);
-        +(audited:trait {auditor: {type: "string"}})
-            -|:on|->(node)
+        +(metered:schema {unit: {type: "string", default: "ms"}}) {metrics: {type: "object"}}
+            -|:on|->(vertex);
+        +(audited:schema {auditor: {type: "string"}})
+            -|:on|->(vertex)
             -|:on|->(edge);
         +(span:node) {input: {type: "any"}}
             -|:has|->(metered);
@@ -2924,16 +3022,16 @@ fn a_kind_has_its_traits_and_those_of_its_base() {
     );
     let names = |kind: &str| -> Vec<&str> {
         model.kinds[model.kind_names[kind].0]
-            .traits
+            .schemas
             .iter()
-            .map(|id| model.traits[id.0].name.as_str())
+            .map(|id| model.schemas[id.0].name.as_str())
             .collect()
     };
     assert_eq!(names("span"), ["metered"]);
     assert_eq!(names("tool"), ["metered", "audited"]);
     assert_eq!(names("reviewed"), ["audited"]);
-    let audited = &model.traits[model.trait_names["audited"].0];
-    assert_eq!(audited.on, [Construct::Node, Construct::Edge]);
+    let audited = &model.schemas[model.schema_names["audited"].0];
+    assert_eq!(audited.on, [Construct::Vertex, Construct::Edge]);
     assert!(!model.kind_names.contains_key("metered"));
     let tool = &model.kinds[model.kind_names["tool"].0];
     let metrics = tool.fields.iter().find(|field| field.name == "metrics").unwrap();
@@ -2943,8 +3041,8 @@ fn a_kind_has_its_traits_and_those_of_its_base() {
     assert!(matches!(&binding(&model, "a", "shown").value, Value::Str(unit) if unit == "ms"));
     // trait properties are strict like any declared property, and trait fields are typed
     for source in [
-        "+(m:trait {unit: {type: \"string\"}})-|:on|->(node); +(k:node)-|:has|->(m); (a:k {typo: 1});",
-        "+(m:trait) {metrics: {type: \"object\"}}-|:on|->(node); +(k:node)-|:has|->(m); (a:k) {metrics: 1};",
+        "+(m:schema {unit: {type: \"string\"}})-|:on|->(vertex); +(k:node)-|:has|->(m); (a:k {typo: 1});",
+        "+(m:schema) {metrics: {type: \"object\"}}-|:on|->(vertex); +(k:node)-|:has|->(m); (a:k) {metrics: 1};",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -2955,13 +3053,13 @@ fn a_trait_extends_one_trait_and_narrows_where_it_applies() {
     use bts_lang::Construct;
     let model = compiled(
         r#"
-        +(metered:trait {unit: {type: "string"}})
-            -|:on|->(node)
+        +(metered:schema {unit: {type: "string"}})
+            -|:on|->(vertex)
             -|:on|->(edge);
-        +(billed:trait {unit: {required: true}}) {cost: {type: "number"}}
+        +(billed:schema {unit: {required: true}}) {cost: {type: "number"}}
             -|:extends|->(metered)
-            -|:on|->(node);
-        +(timed:trait)-|:extends|->(metered);
+            -|:on|->(vertex);
+        +(timed:schema)-|:extends|->(metered);
         +(base:node)-|:has|->(metered);
         +(priced:node)
             -|:extends|->(base)
@@ -2969,62 +3067,66 @@ fn a_trait_extends_one_trait_and_narrows_where_it_applies() {
         (a:priced {unit: "usd"}) {cost: 2};
         "#,
     );
-    let billed = &model.traits[model.trait_names["billed"].0];
-    assert_eq!(billed.base, Some(model.trait_names["metered"]));
-    assert_eq!(billed.on, [Construct::Node]);
+    let billed = &model.schemas[model.schema_names["billed"].0];
+    assert_eq!(billed.base, Some(model.schema_names["metered"]));
+    assert_eq!(billed.on, [Construct::Vertex]);
     assert_eq!(
-        model.traits[model.trait_names["timed"].0].on,
-        [Construct::Node, Construct::Edge]
+        model.schemas[model.schema_names["timed"].0].on,
+        [Construct::Vertex, Construct::Edge]
     );
     let priced = &model.kinds[model.kind_names["priced"].0];
-    assert_eq!(priced.traits, [model.trait_names["metered"], model.trait_names["billed"]]);
+    assert_eq!(priced.schemas, [model.schema_names["metered"], model.schema_names["billed"]]);
     assert!(priced.props.iter().any(|field| field.name == "unit" && field.required));
     assert_eq!(priced.props.iter().filter(|field| field.name == "unit").count(), 1);
     for (source, message, at) in [
         (
-            "+(m:trait)-|:on|->(node); +(b:trait)\n -|:extends|->(m)\n -|:on|->(fork);",
-            "trait `m` is not on fork",
-            "-|:on|->(fork)",
+            "+(m:schema)-|:on|->(vertex); +(b:schema)\n -|:extends|->(m)\n -|:on|->(split);",
+            "schema `m` is not on split",
+            "-|:on|->(split)",
         ),
         (
-            "+(m:trait)-|:on|->(node); +(b:trait)\n -|:on|->(node)\n -|:has|->(m);",
-            "cannot have traits",
+            "+(m:schema)-|:on|->(vertex); +(b:schema)\n -|:on|->(vertex)\n -|:has|->(m);",
+            "cannot have schemas",
             "-|:has|->(m)",
         ),
         (
-            "+(k:node); +(b:trait)-|:extends|->(k);",
-            "can only extend a trait",
+            "+(k:node); +(b:schema)-|:extends|->(k);",
+            "can only extend a schema",
             "-|:extends|->(k)",
         ),
         (
-            "+(b:trait)-|:extends|->(missing);",
-            "unknown trait `missing`",
+            "+(b:schema)-|:extends|->(missing);",
+            "unknown schema `missing`",
             "-|:extends|->(missing)",
         ),
         (
-            "+(a:trait)-|:extends|->(b); +(b:trait)-|:extends|->(a);",
-            "circular trait extension",
-            "+(a:trait)-|:extends|->(b);",
+            "+(a:schema)-|:extends|->(b); +(b:schema)-|:extends|->(a);",
+            "circular schema extension",
+            "+(a:schema)-|:extends|->(b);",
         ),
         (
-            "+(m:trait)-|:on|->(node); +(n:trait)-|:on|->(node); +(b:trait)\n -|:extends|->(m)\n -|:extends|->(n);",
-            "at most one trait",
+            "+(m:schema)-|:on|->(vertex); +(n:schema)-|:on|->(vertex); +(b:schema)\n -|:extends|->(m)\n -|:extends|->(n);",
+            "at most one schema",
             "-|:extends|->(n)",
         ),
         (
-            "+(m:trait {unit: {type: \"string\"}});",
+            "+(m:schema {unit: {type: \"string\"}});",
             "at least one `on`",
-            "+(m:trait {unit: {type: \"string\"}});",
+            "+(m:schema {unit: {type: \"string\"}});",
         ),
-        ("+(m:trait)-|:on|->(span);", "`on` targets a construct", "-|:on|->(span)"),
+        ("+(m:schema)-|:on|->(span);", "`on` targets a construct", "-|:on|->(span)"),
         (
-            "+(m:trait) {metrics: {type: \"object\"}}\n -|:on|->(node)\n -|:on|->(edge);",
+            "+(m:schema) {metrics: {type: \"object\"}}\n -|:on|->(vertex)\n -|:on|->(edge);",
             "only nodes have content fields",
-            "+(m:trait) {metrics: {type: \"object\"}}\n -|:on|->(node)\n -|:on|->(edge);",
+            "+(m:schema) {metrics: {type: \"object\"}}\n -|:on|->(vertex)\n -|:on|->(edge);",
         ),
-        ("+(m:trait)-|:on|->(node); (a:m);", "`m` is a trait, not a kind", "m"),
-        ("+(m:trait)-|:on|->(node); +(m:node);", "duplicate kind or trait name", "m"),
-        ("+(trait:node);", "reserved", "trait"),
+        ("+(m:schema)-|:on|->(vertex); (a:m);", "`m` is a schema, not a kind", "m"),
+        (
+            "+(m:schema)-|:on|->(vertex); +(m:node);",
+            "duplicate kind or schema name",
+            "m",
+        ),
+        ("+(schema:node);", "reserved", "schema"),
     ] {
         let errors = located(source);
         assert!(
@@ -3037,18 +3139,18 @@ fn a_trait_extends_one_trait_and_narrows_where_it_applies() {
 #[test]
 fn locates_definition_relationship_errors() {
     let traits =
-        "+(m:trait) {metrics: {type: \"object\"}}-|:on|->(node); +(n:trait) {metrics: {type: \"object\"}}-|:on|->(node);";
+        "+(m:schema) {metrics: {type: \"object\"}}-|:on|->(vertex); +(n:schema) {metrics: {type: \"object\"}}-|:on|->(vertex);";
     for (source, message, at) in [
         ("+(k:node)-|:extends|->(missing);".to_owned(), "unknown base kind `missing`", "-|:extends|->(missing)"),
-        ("+(k:node)-|:has|->(missing);".to_owned(), "unknown trait `missing`", "-|:has|->(missing)"),
-        ("+(b:node); +(k:node)-|:has|->(b);".to_owned(), "`b` is a kind, not a trait", "-|:has|->(b)"),
-        ("+(k:node)-|:has|->(vars);".to_owned(), "`vars` is a kind, not a trait", "-|:has|->(vars)"),
+        ("+(k:node)-|:has|->(missing);".to_owned(), "unknown schema `missing`", "-|:has|->(missing)"),
+        ("+(b:node); +(k:node)-|:has|->(b);".to_owned(), "`b` is a kind, not a schema", "-|:has|->(b)"),
+        ("+(k:node)-|:has|->(vars);".to_owned(), "`vars` is a kind, not a schema", "-|:has|->(vars)"),
         (
             "+(a:node); +(b:node); +(k:node)\n -|:extends|->(a)\n -|:extends|->(b);".to_owned(),
             "a kind extends one base",
             "-|:extends|->(b)",
         ),
-        ("+(k:node)-|:extends|->(feeds);".to_owned(), "crosses graph construct categories", "-|:extends|->(feeds)"),
+        ("+(k:node)-|:extends|->(data);".to_owned(), "crosses graph construct categories", "-|:extends|->(data)"),
         (
             "+(e:edge); +(k:node)-|:extends|->(e);".to_owned(),
             "crosses graph construct categories",
@@ -3056,23 +3158,23 @@ fn locates_definition_relationship_errors() {
         ),
         (
             format!("{traits} +(k:node)\n -|:has|->(m)\n -|:has|->(n);"),
-            "field `metrics` is declared by both trait `m` and trait `n`",
+            "field `metrics` is declared by both schema `m` and schema `n`",
             "-|:has|->(n)",
         ),
         (
-            "+(m:trait) {input: {type: \"any\"}}-|:on|->(node); +(b:node) {input: {type: \"any\"}}; +(k:node)\n -|:extends|->(b)\n -|:has|->(m);"
+            "+(m:schema) {input: {type: \"any\"}}-|:on|->(vertex); +(b:node) {input: {type: \"any\"}}; +(k:node)\n -|:extends|->(b)\n -|:has|->(m);"
                 .to_owned(),
-            "trait `m` declares field `input`, which `k` already has from its base",
+            "schema `m` declares field `input`, which `k` already has from its base",
             "-|:has|->(m)",
         ),
         (
-            "+(m:trait {when: {type: \"boolean\"}})-|:on|->(edge); +(k:edge)-|:has|->(m);".to_owned(),
-            "trait `m` declares property `when`",
+            "+(m:schema {when: {type: \"boolean\"}})-|:on|->(edge); +(k:edge)-|:has|->(m);".to_owned(),
+            "schema `m` declares property `when`",
             "-|:has|->(m)",
         ),
         (
-            "+(m:trait)-|:on|->(node); +(k:edge)-|:has|->(m);".to_owned(),
-            "trait `m` is not on edge",
+            "+(m:schema)-|:on|->(vertex); +(k:edge)-|:has|->(m);".to_owned(),
+            "schema `m` is not on edge",
             "-|:has|->(m)",
         ),
         (
@@ -3080,8 +3182,8 @@ fn locates_definition_relationship_errors() {
             "circular kind extension",
             "+(a:node)-|:extends|->(b);",
         ),
-        ("+(m:trait)-|:on|->(node); +(k:node)-|:extends|->(m);".to_owned(), "a kind cannot extend a trait", "-|:extends|->(m)"),
-        ("+(k:node)-|:on|->(node);".to_owned(), "`on` belongs to a trait definition", "-|:on|->(node)"),
+        ("+(m:schema)-|:on|->(vertex); +(k:node)-|:extends|->(m);".to_owned(), "a kind cannot extend a schema", "-|:extends|->(m)"),
+        ("+(k:node)-|:on|->(vertex);".to_owned(), "`on` belongs to a schema definition", "-|:on|->(vertex)"),
         ("+(tool:span);".to_owned(), "a definition head names its construct", "tool:span"),
         ("+(k:node)-|:calls|->(node);".to_owned(), "unknown relationship `calls`", ":calls"),
         ("+(b:node); +(k:node)-|:extends, :has|->(b);".to_owned(), "holds one relationship", "-|:extends, :has|->(b)"),
@@ -3089,21 +3191,21 @@ fn locates_definition_relationship_errors() {
         ("+(b:node); +(k:node)-|e:extends|->(b);".to_owned(), "no name and no properties", "e:extends"),
         ("+(b:node); +(k:node)-|:extends|-(b);".to_owned(), "is written -|:kind|->", "-|:extends|-(b)"),
         (
-            "+(m:trait)-|:on|->(node); +(b:node); +(k:node)-|:extends|->(b)-|:has|->(m);".to_owned(),
+            "+(m:schema)-|:on|->(vertex); +(b:node); +(k:node)-|:extends|->(b)-|:has|->(m);".to_owned(),
             "starts at the definition head",
             "-|:has|->(m)",
         ),
         (
-            "+(m:trait)-|:on|->(node); +(b:node); +(k:node)-|:extends|->(b)\n -|:has|->(m);".to_owned(),
+            "+(m:schema)-|:on|->(vertex); +(b:node); +(k:node)-|:extends|->(b)\n -|:has|->(m);".to_owned(),
             "starts at the definition head",
             "-|:has|->(m)",
         ),
         (
-            "+(k:node)=|:parallel|=>[-|:next|->(:node)];".to_owned(),
+            "+(k:node)=|:parallel|=>[-|:control|->(:node)];".to_owned(),
             "relationship edges only",
-            "=|:parallel|=>[-|:next|->(:node)]",
+            "=|:parallel|=>[-|:control|->(:node)]",
         ),
-        ("+(k:fork) {label: {type: \"string\"}};".to_owned(), "only node kinds have content fields", "label: {type: \"string\"}"),
+        ("+(k:split) {label: {type: \"string\"}};".to_owned(), "only node kinds have content fields", "label: {type: \"string\"}"),
         ("+(k:node {direction: \"directed\"});".to_owned(), "schema descriptors must be objects", "\"directed\""),
     ] {
         let errors = located(&source);
@@ -3157,28 +3259,28 @@ fn closed_roots_unknown_kinds_and_strict_properties_are_located_errors() {
         ),
         (
             format!("{record} (a:recrod);"),
-            "unknown node kind `recrod`, did you mean `record`?",
+            "unknown vertex kind `recrod`, did you mean `record`?",
             "recrod",
         ),
-        ("(q:tol);".to_owned(), "unknown node kind `tol`", "tol"),
+        ("(q:tol);".to_owned(), "unknown vertex kind `tol`", "tol"),
         (
-            "(a:node)-|:nxet|->(b:node);".to_owned(),
-            "unknown edge kind `nxet`, did you mean `next`?",
-            "nxet",
+            "(a:node)-|:contorl|->(b:node);".to_owned(),
+            "unknown edge kind `contorl`, did you mean `control`?",
+            "contorl",
         ),
         (
-            "(a:node)=|:exclusiv|=>[-|:next|->(b:node)];".to_owned(),
-            "unknown fork kind `exclusiv`, did you mean `exclusive`?",
+            "(a:node)=|:exclusiv|=>[-|:control|->(b:node)];".to_owned(),
+            "unknown split kind `exclusiv`, did you mean `exclusive`?",
             "exclusiv",
         ),
         (
-            "(a:node)-|e:link|->(b:node); >|:acumulate |e||>>(c:node);".to_owned(),
-            "unknown junction kind `acumulate`, did you mean `accumulate`?",
-            "acumulate",
+            "(a:node)-|e:link|->(b:node); [|e|]=|:synchonize|=>(c:node);".to_owned(),
+            "unknown join kind `synchonize`, did you mean `synchronize`?",
+            "synchonize",
         ),
         (
-            "(a:node)-|:next {whne: true}|->(b:node);".to_owned(),
-            "unknown property `whne` for built-in kind `next`, did you mean `when`?",
+            "(a:node)-|:control {whne: true}|->(b:node);".to_owned(),
+            "unknown property `whne` for built-in kind `control`, did you mean `when`?",
             "whne",
         ),
         (
@@ -3232,45 +3334,45 @@ fn context_reads_name_declared_keys_that_reach_them() {
     let key = |name: &str, ty| (name.to_owned(), ty);
     let model = compiled(
         r#"
-        +(tenant_scoped:trait)
-            -|:on|->(node)
+        +(tenant_scoped:schema)
+            -|:on|->(vertex)
             -|:provides {tenant: {type: "string"}}|->(context)
             -|:requires {caller: {}}|->(context);
-        +(regional:trait)
+        +(regional:schema)
             -|:extends|->(tenant_scoped)
             -|:provides {region: {type: "string"}}|->(context);
         +(entry:node {name: {type: "any"}})
             -|:has|->(regional)
             -|:provides {request_id: {type: "string"}}|->(context);
-        +(batch:fork)-|:extends|->(each);
-        +(sum:junction)
+        +(batch:split)-|:extends|->(each);
+        +(sum:join)
             -|:extends|->(reduce)
             -|:provides {accumulator: {type: "number"}}|->(context);
-        +(handoff:edge)-|:extends|->(next);
+        +(handoff:edge)-|:extends|->(control);
 
-        # a kind reads what it requires, its edges, forks and junctions read what it provides
+        # a kind reads what it requires, its edges, splits and joins read what it provides
         (a:entry {name: context.caller})
             -|first:handoff {when: context.tenant == "acme"}|->(b:node) {tenant: context.tenant, region: context.region}
-                -|:next|->(c:node) {records: [1, 2], id: context.request_id, earlier: context.history.b};
-        # fork keys reach branch destinations and what follows them along next edges
+                -|:control|->(c:node) {records: [1, 2], id: context.request_id, earlier: context.history.b};
+        # split keys reach branch destinations and what follows them along control edges
         (c)
             =|work:batch {items: source.records, concurrency: len(context.request_id)}|=>[
-                -|done:next|->(d:node) {item: context.item, index: context.index},
+                -|done:control|->(d:node) {item: context.item, index: context.index},
             ]
-                ->(d)-|:next|->(e:node) {item: context.item}
-                >|:sum {initial: 0, combine: context.accumulator + context.arrival.value + context.index} |done||>>(f:node) {
+                ->(d)-|:control|->(e:node) {item: context.item}
+                [|done|]=|:sum {initial: 0, combine: context.accumulator + context.arrival.value + context.index}|=>(f:node) {
                     total: context.accumulator,
                     seen: context.arrivals,
                 };
         # a loop-back carries context, and a node reached by several paths reads what any of them carries
         (g:node) {tenant: context.tenant};
-        (b)-|:next|->(g);
-        (g)~|:next|~>(g);
-        (plain:node)-|:next|->(g);
+        (b)-|:control|->(g);
+        (g)~|:control|~>(g);
+        (plain:node)-|:control|->(g);
         "#,
     );
     let kind = |name: &str| &model.kinds[model.kind_names[name].0];
-    let regional = &model.traits[model.trait_names["regional"].0];
+    let regional = &model.schemas[model.schema_names["regional"].0];
     assert_eq!(
         keys(&regional.provides),
         [key("tenant", FieldType::String), key("region", FieldType::String)]
@@ -3288,7 +3390,11 @@ fn context_reads_name_declared_keys_that_reach_them() {
     // built-in kinds declare their context in the language reference and derived kinds inherit it
     assert_eq!(
         keys(&kind("batch").provides),
-        [key("item", FieldType::Any), key("index", FieldType::Number)]
+        [
+            key("item", FieldType::Any),
+            key("count", FieldType::Number),
+            key("index", FieldType::Number)
+        ]
     );
     assert_eq!(
         keys(&kind("sum").provides),
@@ -3303,12 +3409,12 @@ fn context_reads_name_declared_keys_that_reach_them() {
     let scoped = r#"+(scoped:node {open: true})-|:provides {tenant: {type: "string"}}|->(context);"#;
     for (source, message, at) in [
         (
-            "(a:node)=|:parallel|=>[-|one:next|->(b:node), -|two:next|->(c:node)] >|:accumulate |one|, |two||>>(d:node) {seen: context.arivals};".to_owned(),
+            "(a:node)=|:parallel|=>[-|one:control|->(b:node), -|two:control|->(c:node)] [|one|, |two|]=|:synchronize|=>(d:node) {seen: context.arivals};".to_owned(),
             "context key `arivals` is not available here, did you mean `arrivals`? (available: arrivals, history)",
             "context.arivals",
         ),
         (
-            "(a:node)-|:next|->(b:node) {value: context.item};".to_owned(),
+            "(a:node)-|:control|->(b:node) {value: context.item};".to_owned(),
             "context key `item` is not available here (available: history)",
             "context.item",
         ),
@@ -3318,7 +3424,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
             "context key `tenant` is not available here (available: history)",
             "context.tenant",
         ),
-        // only next edges carry context
+        // only control edges carry context
         (
             format!("{scoped} (a:scoped)-|:link|->(b:node) {{tenant: context.tenant}};"),
             "context key `tenant` is not available here (available: history)",
@@ -3331,18 +3437,18 @@ fn context_reads_name_declared_keys_that_reach_them() {
         ),
         // an edge reads what its source carries, not what its target receives
         (
-            "(a:node)-|e:link|->(b:node); >|:merge |e||>>(c:node)-|:next {when: context.arrivals == 1}|->(d:node); (x:node)-|:next {when: context.arrivals == 1}|->(c);".to_owned(),
+            "(a:node)-|e:link|->(b:node); [|e|]=|:multimerge|=>(c:node)-|:control {when: context.arrivals == 1}|->(d:node); (x:node)-|:control {when: context.arrivals == 1}|->(c);".to_owned(),
             "context key `arrivals` is not available here (none are available)",
             "context.arrivals",
         ),
         // the reduce target does not read the single arrival its combine property requires
         (
-            "(a:node)-|e:next|->(b:node); >|:reduce {initial: 0, combine: context.arrival.value} |e||>>(c:node) {last: context.arrival};".to_owned(),
+            "(a:node)-|e:control|->(b:node); [|e|]=|:reduce {initial: 0, combine: context.arrival.value}|=>(c:node) {last: context.arrival};".to_owned(),
             "context key `arrival` is not available here, did you mean `arrivals`? (available: accumulator, arrivals, history)",
             "context.arrival",
         ),
         (
-            "(a:node)=|:repeat {count: context.count}|=>[-|:next|->(b:node)];".to_owned(),
+            "(a:node)=|:each {items: 0..context.count - 1}|=>[-|:control|->(b:node)];".to_owned(),
             "context key `count` is not available here (none are available)",
             "context.count",
         ),
@@ -3352,7 +3458,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
             "context.history.lokup",
         ),
         (
-            "(a:node)-|e:next {when: len(context.history.a) > 1}|->(b:node);".to_owned(),
+            "(a:node)-|e:control {when: len(context.history.a) > 1}|->(b:node);".to_owned(),
             "context key `history` is not available here (none are available)",
             "context.history.a",
         ),
@@ -3421,18 +3527,18 @@ fn context_reads_name_declared_keys_that_reach_them() {
             "history",
         ),
         (
-            "+(a:junction)\n    -|:extends|->(accumulate)\n    -|:provides {arrivals: {type: \"string\"}}|->(context);",
+            "+(a:join)\n    -|:extends|->(synchronize)\n    -|:provides {arrivals: {type: \"string\"}}|->(context);",
             "a context key cannot change its inherited type",
             "arrivals: {type: \"string\"}",
         ),
         (
-            "+(t:trait)\n    -|:on|->(node)\n    -|:provides {tenant: {}}|->(context);\n+(u:trait)\n    -|:on|->(node)\n    -|:provides {tenant: {}}|->(context);\n+(a:node)\n    -|:has|->(t)\n    -|:has|->(u);",
-            "provided context key `tenant` is declared by both trait `t` and trait `u`",
+            "+(t:schema)\n    -|:on|->(vertex)\n    -|:provides {tenant: {}}|->(context);\n+(u:schema)\n    -|:on|->(vertex)\n    -|:provides {tenant: {}}|->(context);\n+(a:node)\n    -|:has|->(t)\n    -|:has|->(u);",
+            "provided context key `tenant` is declared by both schema `t` and schema `u`",
             "-|:has|->(u)",
         ),
         (
-            "+(t:trait)\n    -|:on|->(junction)\n    -|:provides {arrivals: {}}|->(context);\n+(a:junction)\n    -|:extends|->(merge)\n    -|:has|->(t);",
-            "trait `t` declares provided context key `arrivals`, which `a` already has from its base",
+            "+(t:schema)\n    -|:on|->(join)\n    -|:provides {arrivals: {}}|->(context);\n+(a:join)\n    -|:extends|->(multimerge)\n    -|:has|->(t);",
+            "schema `t` declares provided context key `arrivals`, which `a` already has from its base",
             "-|:has|->(t)",
         ),
     ] {
@@ -3449,35 +3555,35 @@ fn context_reads_name_declared_keys_that_reach_them() {
 fn edge_kinds_provide_context_and_models_record_suppliers() {
     let definitions = r#"
         +(delegated:edge {direction: "directed", note: {type: "any"}})
-            -|:extends|->(next)
+            -|:extends|->(control)
             -|:provides {owner: {type: "string"}}|->(context);
         +(gated:edge {direction: "directed"})
             -|:extends|->(requires)
             -|:provides {owner: {type: "string"}}|->(context);
         +(owning:node {open: true})-|:provides {owner: {type: "string"}}|->(context);
         +(counted:edge {direction: "directed"})
-            -|:extends|->(next)
+            -|:extends|->(control)
             -|:provides {index: {type: "number"}}|->(context);
-        +(claimed:junction)
-            -|:extends|->(merge)
+        +(claimed:join)
+            -|:extends|->(multimerge)
             -|:provides {owner: {type: "string"}}|->(context);
     "#;
     let model = compiled(&format!(
         r#"{definitions}
         (a:node)-|e1:delegated|->(b:node) {{by: context.owner}};
-        (b)-|:next|->(c:node) {{by: context.owner}};
+        (b)-|:control|->(c:node) {{by: context.owner}};
         (c)-|e2:delegated|->(d:node) {{by: context.owner}};
-        (d)~|:next|~>(d);
+        (d)~|:control|~>(d);
         (a)-|e3:gated|->(g:node) {{by: context.owner}};
         (c)-|:requires|->(h:node);
-        (n:owning)-|:next|->(p:node) {{by: context.owner}};
+        (n:owning)-|:control|->(p:node) {{by: context.owner}};
         (n)-|e4:delegated|->(q:node) {{by: context.owner}};
         (b)-|e5:delegated|->(q);
-        (r:node)=|f:repeat {{count: 2}}|=>[-|e6:counted|->(s:node) {{at: context.index}}, -|e7:next|->(t:node) {{at: context.index}}];
+        (r:node)=|f:each {{items: 0..1}}|=>[-|e6:counted|->(s:node) {{at: context.index}}, -|e7:control|->(t:node) {{at: context.index}}];
         (u:node)=|:parallel|=>[-|e8:delegated|->(v:node), -|e9:delegated|->(w:node)]
-            >|:merge |e8|, |e9||>>(x:node) {{by: context.owner}};
-        (u2:node)=|:parallel|=>[-|e10:delegated|->(v2:node), -|e11:next|->(w2:node)]
-            >|:claimed |e10|, |e11||>>(x2:node) {{by: context.owner}};
+            [|e8|, |e9|]=|:multimerge|=>(x:node) {{by: context.owner}};
+        (u2:node)=|:parallel|=>[-|e10:delegated|->(v2:node), -|e11:control|->(w2:node)]
+            [|e10|, |e11|]=|:claimed|=>(x2:node) {{by: context.owner}};
         "#
     ));
     let suppliers = |node: &str, key: &str| -> Vec<bts_lang::ElementId> {
@@ -3508,16 +3614,13 @@ fn edge_kinds_provide_context_and_models_record_suppliers() {
     assert_eq!(suppliers("p", "owner"), named(&["n"]));
     // two paths give two suppliers
     assert_eq!(suppliers("q", "owner"), named(&["e4", "e5"]));
-    // an edge kind is nearer than its fork
+    // an edge kind is nearer than its split
     assert_eq!(suppliers("s", "index"), named(&["e6"]));
     assert_eq!(suppliers("t", "index"), named(&["f"]));
-    // a junction target receives what its input edges carry
+    // a join target receives what its input edges carry
     assert_eq!(suppliers("x", "owner"), named(&["e8", "e9"]));
-    // a junction kind is nearer than its input edges
-    assert_eq!(
-        suppliers("x2", "owner"),
-        [bts_lang::ElementId::Junction(bts_lang::JunctionId(1))]
-    );
+    // a join kind is nearer than its input edges
+    assert_eq!(suppliers("x2", "owner"), [bts_lang::ElementId::Join(bts_lang::JoinId(1))]);
 
     for (source, at) in [
         // the key does not reach the edge's source
@@ -3578,14 +3681,14 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
         +(counted:node) {quantity: {value: self.price + 1}}
             -|:extends|->(order);
         # a trait computes a field for every kind that has it
-        +(labelled:trait) {label: {type: "string", value: "order ${self.props.code}"}}
-            -|:on|->(node);
+        +(labelled:schema) {label: {type: "string", value: "order ${self.props.code}"}}
+            -|:on|->(vertex);
         +(coded:node {code: {type: "string", required: true}})
             -|:extends|->(order)
             -|:has|->(labelled);
         # a value reads the context that reaches the instance, samples and calls functions
-        +(tenant_scoped:trait {tenant: {type: "string", required: true}})
-            -|:on|->(node)
+        +(tenant_scoped:schema {tenant: {type: "string", required: true}})
+            -|:on|->(vertex)
             -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context);
         +(entry:node)-|:has|->(tenant_scoped);
         +(billed:node) {
@@ -3600,14 +3703,14 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
         (a:order) {{price: 4, quantity: 3}};
         (b:order) {{price: 4}};
         (c:order) {{price: 4, total: 10}};
-        (d:order) {{price: 4, total: <-}};
+        (s:node) {{total: -{{4}}->}} -|:control|->(d:order) {{price: 4, total: <-}};
         (e:kept) {{price: 2, quantity: 5}};
         (f:doubled) {{price: 2, quantity: 5}};
         (g:flat) {{price: 2, quantity: 5}};
         (h:counted) {{price: 2}};
         (i:coded {{code: "A1"}}) {{price: 1}};
-        (start:entry {{tenant: "acme"}})-|:next|->(j:billed);
-        (other:entry {{tenant: "globex"}})-|:next|->(k:billed);
+        (start:entry {{tenant: "acme"}})-|:control|->(j:billed);
+        (other:entry {{tenant: "globex"}})-|:control|->(k:billed);
         "#
     ));
     let total = |node: &str| binding(&model, node, "total").value.clone();
@@ -3817,7 +3920,7 @@ fn computed_fields_are_restricted_and_report_at_the_instance() {
             "(b:copy)",
         ),
         (
-            r#"+(copy:node) {held: {value: ?<(@:node)>.held}}; (a:node) {held: 1}; (b:copy);"#,
+            r#"+(copy:node) {held: {value: /:all (matched:node)/.(matched).held}}; (a:node) {held: 1}; (b:copy);"#,
             "computed field `held` of kind `copy`: a computed field reads self and context, a graph pattern is not available to a kind",
             "(b:copy)",
         ),
@@ -3874,12 +3977,12 @@ fn computed_fields_are_restricted_and_report_at_the_instance() {
 #[test]
 fn provided_context_keys_carry_values_lowered_for_each_element() {
     let definitions = r#"
-        +(tenant_scoped:trait {tenant: {type: "string", required: true}})
-            -|:on|->(node)
+        +(tenant_scoped:schema {tenant: {type: "string", required: true}})
+            -|:on|->(vertex)
             -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context);
         +(entry:node {open: true})-|:has|->(tenant_scoped);
         +(stamped:edge {direction: "directed"})
-            -|:extends|->(next)
+            -|:extends|->(control)
             -|:provides {stamp: {type: "object", value: {from: source.label}}}|->(context);
         +(narrowed:node {open: true})
             -|:extends|->(entry)
@@ -3889,7 +3992,7 @@ fn provided_context_keys_carry_values_lowered_for_each_element() {
         r#"{definitions}
         (a:entry {{tenant: "acme"}}) {{label: "first"}};
         (a)-|e:stamped|->(b:node) {{tenant: context.tenant, stamp: context.stamp}};
-        (c:narrowed {{tenant: "globex"}})-|:next|->(d:node) {{tenant: context.tenant}};
+        (c:narrowed {{tenant: "globex"}})-|:control|->(d:node) {{tenant: context.tenant}};
         "#
     ));
     let supplied = |owner: &str, key: &str| -> &bts_lang::Binding {
@@ -3916,7 +4019,7 @@ fn provided_context_keys_carry_values_lowered_for_each_element() {
     for (source, message, at) in [
         (
             // the value must match the declared type
-            r#"+(t:trait)-|:on|->(node)-|:provides {tenant: {type: "string", value: 7}}|->(context);
+            r#"+(t:schema)-|:on|->(vertex)-|:provides {tenant: {type: "string", value: 7}}|->(context);
             +(k:node)-|:has|->(t); (a:k);"#,
             "",
             "value: 7",
