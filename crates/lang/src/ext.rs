@@ -113,6 +113,18 @@ macro_rules! builder {
                 self
             }
 
+            /// Supplies a typed description for consumers. A derived kind can replace it.
+            pub fn describes<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+                self.0.describe(value);
+                self
+            }
+
+            /// Attaches a reusable schema from the provider's definition sources.
+            pub fn has(mut self, name: &str) -> Self {
+                self.0.attached.push(name.to_owned());
+                self
+            }
+
             /// Declares a property. One the base declared is replaced.
             pub fn property(mut self, name: &str, ty: FieldType) -> Self {
                 self.0.property(name, ty);
@@ -136,6 +148,16 @@ macro_rules! builder {
             /// When no property or field was declared before it.
             pub fn default(mut self, value: impl Into<Value>) -> Self {
                 self.0.last().default = Some(value.into());
+                self
+            }
+
+            /// Computes the preceding field or provided context key from a bts expression.
+            ///
+            /// # Panics
+            ///
+            /// When the preceding entry is neither a field nor a provided key.
+            pub fn value(mut self, expression: &'static str) -> Self {
+                self.0.value(expression);
                 self
             }
 
@@ -213,6 +235,12 @@ impl VertexBuilder {
     /// Declares a content field. One the base declared is replaced.
     pub fn field(mut self, name: &str, ty: FieldType) -> Self {
         self.0.field(name, ty);
+        self
+    }
+
+    /// Assigns a role to the preceding schema entry.
+    pub fn role(mut self, role: &str) -> Self {
+        self.0.last().role = Some(role.to_owned());
         self
     }
 

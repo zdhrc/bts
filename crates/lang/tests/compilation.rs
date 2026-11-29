@@ -5,20 +5,21 @@ use bts_lang::syntax::{
     BinOp, Expr, ExprKind, GraphNode, GraphNodeDecl, GraphOrigin, GraphReferenceKind, GraphStep, ObjectItem, TemplatePart,
     parse,
 };
-use bts_lang::{DiagPhase, Primitive, Value, semantics::compile, syntax::parse_traversal};
+use bts_lang::{DiagPhase, Value, kinds, semantics::compile, syntax::parse_traversal};
 use bts_lang::{FieldType, FunctionDesc, ParamDesc, ProviderSchema, ResultShape};
 
 const COMPILATION_SOURCE: &str = include_str!("fixtures/compilation.bt");
 
-// compile the provider's actual source while core awaits its graph migration
-#[path = "../../core/src/providers/braintrust/defs.rs"]
-mod braintrust_defs;
+// use the same kinds the provider registers
+#[path = "../../core/src/providers/braintrust/kinds.rs"]
+mod braintrust_kinds;
 const BRAINTRUST_FIXTURE: &str = include_str!("../../core/tests/fixtures/braintrust.bt");
 
 fn compile_braintrust(source: &str) -> Result<bts_lang::Model, bts_lang::Diags> {
     // the provider's kinds call its functions, so they compile with a provider that declares them
     let provider = ProviderSchema {
-        definitions: &[braintrust_defs::SOURCE],
+        definitions: &[],
+        kinds: braintrust_kinds::KINDS,
         ..PROVIDER
     };
     let source = Source {
@@ -31,12 +32,16 @@ fn compile_braintrust(source: &str) -> Result<bts_lang::Model, bts_lang::Diags> 
 #[test]
 fn braintrust_provider_schemas_compile_inherited_spans_and_propagation() {
     let model = compile_braintrust(BRAINTRUST_FIXTURE).unwrap_or_else(|errors| panic!("{errors:#?}"));
-    assert_eq!(model.sources, ["user.bt", "braintrust.bt"]);
+    let agent = &model.kinds[model.kind_names["agent"].0].def;
+    assert_eq!(agent.detail::<braintrust_kinds::Resource>().unwrap().name(), "agent");
+    let task = &model.kinds[model.kind_names["task"].0].def;
+    assert!(task.detail::<braintrust_kinds::Entry>().unwrap().accepts(task));
+    assert_eq!(model.sources, ["user.bt", "<provider expression>"]);
     for name in ["tool", "task", "llm", "function", "scorer"] {
         let kind = model.kinds.iter().find(|kind| kind.name == name).unwrap();
         assert_eq!(kind.base, "span");
-        assert_eq!(kind.primitive, Primitive::Node);
-        assert_eq!(kind.range.source, 1);
+        assert!(kind.def.derives(kinds::Node));
+        assert!(braintrust_kinds::KINDS.iter().any(|make| make() == kind.def));
         assert!(
             kind.fields
                 .iter()
@@ -2042,7 +2047,7 @@ fn fixture_lowers_kind_schemas_upstream_inputs_and_destinations() {
         model
             .kinds
             .iter()
-            .any(|kind| kind.name == "patient_data" && kind.primitive == Primitive::Feeds)
+            .any(|kind| kind.name == "patient_data" && kind.def.data().is_some())
     );
     assert!(model.junctions.iter().any(|junction| junction.kind == "patient_join"));
 }
@@ -2573,33 +2578,15 @@ fn supplied_kinds_cover_every_construct_and_cross_source_forward_inheritance() {
     "#,
     };
     let model = compile_with_definitions(source, &definitions).unwrap();
-    assert_eq!(model.kinds[model.kind_names["special"].0].primitive, Primitive::Node);
-    assert_eq!(model.kinds[model.kind_names["delivery"].0].primitive, Primitive::Feeds);
-    assert_eq!(model.kinds[model.kind_names["split"].0].primitive, Primitive::Parallel);
-    assert_eq!(model.kinds[model.kind_names["join"].0].primitive, Primitive::Accumulate);
-    // every element carries the primitive its kind resolves to
-    let named = |name: &str| model.nodes.iter().find(|node| node.name.as_deref() == Some(name)).unwrap();
-    assert_eq!(named("a").primitive, Primitive::Node);
-    assert_eq!(
+    assert!(model.kind_of(model.names["a"]).derives(kinds::Node));
+    assert!(model.kind_of(model.names["one"]).data().is_some());
+    assert!(model.kind_of(model.names["two"]).control().is_some());
+    assert!(model.kind_of(model.names["branches"]).derives(kinds::Parallel));
+    assert!(
         model
-            .edges
-            .iter()
-            .find(|edge| edge.name.as_deref() == Some("one"))
-            .unwrap()
-            .primitive,
-        Primitive::Feeds
+            .kind_of(bts_lang::ElementId::Junction(bts_lang::JunctionId(0)))
+            .derives(kinds::Synchronize)
     );
-    assert_eq!(
-        model
-            .edges
-            .iter()
-            .find(|edge| edge.name.as_deref() == Some("two"))
-            .unwrap()
-            .primitive,
-        Primitive::Next
-    );
-    assert_eq!(model.forks[0].primitive, Primitive::Parallel);
-    assert_eq!(model.junctions[0].primitive, Primitive::Accumulate);
     assert_eq!(model.kinds[model.kind_names["span"].0].range.source, 2);
 }
 
@@ -3954,21 +3941,10 @@ fn provided_context_keys_carry_values_lowered_for_each_element() {
 
 #[test]
 fn primitives_match_the_language_reference() {
-    // the reference lists every primitive that is not a construct root, under the same construct
-    for described in bts_lang::spec::SPEC.primitives {
-        let construct = Primitive::ALL
-            .into_iter()
-            .find(|primitive| primitive.is_root() && primitive.name() == described.construct)
-            .unwrap()
-            .construct();
-        let primitive = Primitive::named(construct, described.name);
-        assert!(primitive.is_some(), "{} has no primitive", described.name);
-    }
-    for primitive in Primitive::ALL {
-        assert_eq!(Primitive::named(primitive.construct(), primitive.name()), Some(primitive));
-        if !primitive.is_root() {
-            let described = bts_lang::spec::SPEC.primitive(primitive.construct().name(), primitive.name());
-            assert!(described.is_some(), "{} is not in the reference", primitive.name());
-        }
+    let descriptions: Vec<_> = kinds::all().into_iter().filter(|kind| kind.base().is_some()).collect();
+    assert_eq!(descriptions.len(), bts_lang::spec::SPEC.primitives.len());
+    for kind in descriptions {
+        let construct = kind.description().construct;
+        assert!(bts_lang::spec::SPEC.primitive(construct.name(), kind.name()).is_some());
     }
 }

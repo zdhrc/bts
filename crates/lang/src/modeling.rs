@@ -162,11 +162,88 @@ impl Modeler {
         }
     }
 
-    fn definitions(&mut self, definitions: &[ast::Definition], built: &[fn() -> KindDef]) {
+    fn definitions(&mut self, definitions: &[ast::Definition], built: &[fn() -> KindDef], source_count: usize) {
         let mut resolver = Definitions {
             built: built.iter().map(|kind| kind()).collect(),
             ..Default::default()
         };
+        let sources = crate::model::expression_sources(built);
+        let mut expressions = HashMap::new();
+        for (index, source) in sources.iter().enumerate() {
+            let source_id = source_count + index + 1;
+            let expression = crate::lexing::lex(source.text).and_then(|mut tokens| {
+                for token in &mut tokens {
+                    token.range.source = source_id;
+                }
+                crate::parsing::parse_expression(tokens, source.text)
+            });
+            match expression {
+                Ok(expr) => {
+                    let range = expr.range;
+                    expressions.insert(source.text, range);
+                    self.values.insert((range.source, range.start, range.end), expr);
+                }
+                Err(mut errors) => {
+                    for error in &mut errors {
+                        error.r#where.source = source_id;
+                    }
+                    self.errors.extend(errors);
+                }
+            }
+        }
+        for def in &resolver.built {
+            let schema = def.description();
+            let name = def.name();
+            // Source-backed providers can still attach behavior to a kind declared in their source.
+            if definitions
+                .iter()
+                .any(|declaration| declaration.range.source != 0 && declaration.head.header.name.as_deref() == Some(name))
+            {
+                continue;
+            }
+            let range = SrcRange::new(0, 0);
+            if self.model.kind_names.contains_key(name) || builtin_construct(name).is_some() || reserved_name(name) {
+                self.errors.extend(error(range, "duplicate kind or trait name"));
+                continue;
+            }
+            let Some(base) = def.base() else {
+                self.errors.extend(error(range, "a provider kind needs a base"));
+                continue;
+            };
+            let mut fields = schema.fields.clone();
+            let mut provides = schema.provides.clone();
+            for ((context, key), text) in &def.parts().expressions {
+                let entries = if *context { &mut provides } else { &mut fields };
+                if let Some(field) = entries.iter_mut().find(|entry| entry.name == *key) {
+                    field.value = expressions.get(text).copied();
+                }
+            }
+            let id = KindId(self.model.kinds.len());
+            self.model.kind_names.insert(name.to_owned(), id);
+            self.defined.insert(name.to_owned());
+            self.model.kinds.push(Kind {
+                name: name.to_owned(),
+                base: base.name().to_owned(),
+                base_kind: None,
+                construct: schema.construct,
+
+                direction: schema.direction,
+                props: schema.properties.clone(),
+                fields,
+                open: schema.open,
+                provides,
+                requires: schema.requires.clone(),
+                traits: Vec::new(),
+                def: def.clone(),
+                range,
+            });
+        }
+        for kind in &mut self.model.kinds {
+            kind.base_kind = self.model.kind_names.get(&kind.base).copied();
+            resolver
+                .registered
+                .insert(kind.name.clone(), (self.model.kind_names[&kind.name], kind.clone()));
+        }
         for definition in definitions {
             let header = &definition.head.header;
             let defined = match construct_named(&header.kind) {
@@ -202,10 +279,25 @@ impl Modeler {
             }
             if builtin_construct(name).is_some() || reserved_name(name) || name == "trait" {
                 self.errors.extend(error(range, "definition name is reserved"));
-            } else if resolver.names.contains_key(name) {
+            } else if resolver.names.contains_key(name) || resolver.registered.contains_key(name) {
                 self.errors.extend(error(range, "duplicate kind or trait name"));
             } else {
                 resolver.add(name, defined, &definition.head, relationships, definition.range, broken);
+            }
+        }
+        for kind in &mut self.model.kinds {
+            let attached = kind.def.parts().attached.clone();
+            let range = kind.range;
+            let mut origins = HashMap::new();
+            match resolver.attach(kind, attached.iter().map(|name| (name.as_str(), range)), &mut origins) {
+                Ok(()) => {
+                    if !attached.is_empty() {
+                        kind.def = define(kind, kind.def.clone());
+                    }
+                    resolver.registered.get_mut(&kind.name).unwrap().1 = kind.clone();
+                    resolver.registered_origins.insert(kind.name.clone(), origins);
+                }
+                Err(diags) => self.errors.extend(diags),
             }
         }
         for index in 0..resolver.entries.len() {
@@ -245,7 +337,7 @@ impl Modeler {
                         base: construct.name().to_owned(),
                         base_kind: None,
                         construct,
-                        primitive: construct.root(),
+
                         direction: None,
                         props: Vec::new(),
                         fields: Vec::new(),
@@ -290,14 +382,6 @@ impl Modeler {
     fn kind_schema(&self, owner: ElementId) -> Option<&Kind> {
         let (name, _) = self.element_kind(owner);
         self.model.kind_names.get(name).map(|id| &self.model.kinds[id.0])
-    }
-
-    // kinds are declared before any element, so an element's primitive is known when it is created
-    fn resolved(&self, construct: Construct, kind: &str) -> Primitive {
-        match self.model.kind_names.get(kind) {
-            Some(id) => self.model.kinds[id.0].primitive,
-            None => legacy_primitive(construct, kind),
-        }
     }
 
     fn field_type(&self, slot: &Slot) -> FieldType {
@@ -509,7 +593,8 @@ impl Modeler {
                 let element = ElementId::Node(id);
                 self.model.nodes.push(Node {
                     name: node.header.name.clone(),
-                    primitive: self.resolved(Construct::Node, &node.header.kind),
+
+                    def: self.model.definition(Construct::Node, &node.header.kind),
                     kind: node.header.kind.clone(),
                     props: Vec::new(),
                     fields: Vec::new(),
@@ -537,7 +622,8 @@ impl Modeler {
                 let element = ElementId::Edge(id);
                 self.model.edges.push(Edge {
                     name: header.name.clone(),
-                    primitive: self.resolved(Construct::Edge, &header.kind),
+
+                    def: self.model.definition(Construct::Edge, &header.kind),
                     kind: header.kind.clone(),
                     source: NodeId(usize::MAX).into(),
                     target: NodeId(usize::MAX).into(),
@@ -564,7 +650,8 @@ impl Modeler {
         let id = JunctionId(self.model.junctions.len());
         let target = self.node(&junction.target, fork.map(ElementId::Fork));
         self.model.junctions.push(Junction {
-            primitive: self.resolved(Construct::Junction, &junction.kind),
+            id,
+            def: self.model.definition(Construct::Junction, &junction.kind),
             kind: junction.kind.clone(),
             inputs: Vec::new(),
             props: Vec::new(),
@@ -619,7 +706,9 @@ impl Modeler {
                     let element = ElementId::Fork(id);
                     self.model.forks.push(Fork {
                         name: fork.header.name.clone(),
-                        primitive: self.resolved(Construct::Fork, &fork.header.kind),
+
+                        id,
+                        def: self.model.definition(Construct::Fork, &fork.header.kind),
                         kind: fork.header.kind.clone(),
                         source: NodeId(usize::MAX).into(),
                         props: Vec::new(),
@@ -1970,11 +2059,6 @@ fn schema_field(
     Ok(())
 }
 
-// the primitive recorded on the model for the providers that still read it
-fn legacy_primitive(construct: Construct, name: &str) -> Primitive {
-    Primitive::named(construct, name).unwrap_or(construct.root())
-}
-
 // the key of a property or field, without its value
 fn key_range(field: &ast::Attr) -> SrcRange {
     SrcRange {
@@ -2068,11 +2152,13 @@ struct Definitions<'a> {
     kinds: Vec<Option<Kind>>,
     traits: Vec<Option<Trait>>,
     // the trait entry that supplied a property, field or context key of a kind
+    registered_origins: HashMap<String, HashMap<(Entry, String), usize>>,
     origins: Vec<HashMap<(Entry, String), usize>>,
     // each value an extension states over one it inherits, in the order the definitions resolve
     over: Vec<(SrcRange, SrcRange)>,
     // kinds a provider built in Rust, which give a definition of the same name its trait answers
     built: Vec<KindDef>,
+    registered: HashMap<String, (KindId, Kind)>,
 }
 
 impl<'a> Definitions<'a> {
@@ -2098,7 +2184,11 @@ impl<'a> Definitions<'a> {
             relationships,
             range,
         });
-        self.ids.push(id);
+        self.ids.push(if defined == Defined::Trait {
+            id
+        } else {
+            id + self.registered.len()
+        });
         // malformed relationships were reported where they were read
         self.states.push(if broken { FAILED } else { PENDING });
         self.kinds.push(None);
@@ -2162,7 +2252,7 @@ impl<'a> Definitions<'a> {
                     extended = true;
                     match self.names.get(target) {
                         Some(&found) if self.entries[found].defined == Defined::Trait => base = Some(found),
-                        None if builtin_construct(target).is_none() => {
+                        None if builtin_construct(target).is_none() && !self.registered.contains_key(target) => {
                             errors.extend(error(relationship.range, format!("unknown trait `{target}`")));
                         }
                         _ => errors.extend(error(
@@ -2254,6 +2344,112 @@ impl<'a> Definitions<'a> {
         resolved
     }
 
+    fn attach<'b>(
+        &mut self,
+        kind: &mut Kind,
+        has: impl Iterator<Item = (&'b str, SrcRange)>,
+        origins: &mut HashMap<(Entry, String), usize>,
+    ) -> Result<()> {
+        let mut errors = Vec::new();
+        // a dependency that already reported its own failure fails this kind without another diagnostic
+        let mut failed = false;
+        for (target, at) in has {
+            let found = match self.names.get(target).copied() {
+                Some(found) if self.entries[found].defined == Defined::Trait => found,
+                None if builtin_construct(target).is_none() && !self.registered.contains_key(target) => {
+                    errors.extend(error(at, format!("unknown trait `{target}`")));
+                    continue;
+                }
+                _ => {
+                    errors.extend(error(at, format!("`{target}` is a kind, not a trait")));
+                    continue;
+                }
+            };
+            let attached = match self.resolve_trait(found) {
+                Ok(attached) => attached,
+                Err(diags) => {
+                    errors.extend(diags);
+                    failed = true;
+                    continue;
+                }
+            };
+            if !attached.on.contains(&kind.construct) {
+                errors.extend(error(at, format!("trait `{target}` is not on {}", kind.construct.name())));
+                continue;
+            }
+            if kind.traits.contains(&TraitId(self.ids[found])) {
+                continue;
+            }
+            // the trait and every trait it extends
+            let mut lineage = vec![found];
+            let mut next = attached.base;
+            while let Some(base) = next {
+                let Some(position) = (0..self.entries.len())
+                    .find(|&entry| self.entries[entry].defined == Defined::Trait && self.ids[entry] == base.0)
+                else {
+                    break;
+                };
+                lineage.push(position);
+                next = self.traits[position].as_ref().and_then(|extended| extended.base);
+            }
+            for (entry, supplied) in [
+                (Entry::Property, &attached.props),
+                (Entry::Field, &attached.fields),
+                (Entry::Provides, &attached.provides),
+                (Entry::Requires, &attached.requires),
+            ] {
+                let (entries, what) = match entry {
+                    Entry::Property => (&mut kind.props, "property"),
+                    Entry::Field => (&mut kind.fields, "field"),
+                    Entry::Provides => (&mut kind.provides, "provided context key"),
+                    Entry::Requires => (&mut kind.requires, "required context key"),
+                };
+                for field in supplied {
+                    let key = (entry, field.name.clone());
+                    let Some(position) = entries.iter().position(|entry| entry.name == field.name) else {
+                        entries.push(field.clone());
+                        origins.insert(key, found);
+                        continue;
+                    };
+                    match origins.get(&key).copied() {
+                        // an extended trait already supplied this entry, the extension restricts it
+                        Some(origin) if lineage.contains(&origin) => match narrows(&entries[position], field, at) {
+                            Ok(()) => {
+                                entries[position] = field.clone();
+                                origins.insert(key, found);
+                            }
+                            Err(diags) => errors.extend(diags),
+                        },
+                        Some(origin) => errors.extend(error(
+                            at,
+                            format!(
+                                "{what} `{}` is declared by both trait `{}` and trait `{target}`",
+                                field.name, self.entries[origin].name
+                            ),
+                        )),
+                        None => errors.extend(error(
+                            at,
+                            format!(
+                                "trait `{target}` declares {what} `{}`, which `{}` already has from its base",
+                                field.name, kind.name
+                            ),
+                        )),
+                    }
+                }
+            }
+            for member in lineage {
+                let id = TraitId(self.ids[member]);
+                if !kind.traits.contains(&id) {
+                    kind.traits.push(id);
+                }
+            }
+        }
+        if failed && errors.is_empty() {
+            return Err(errors);
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+
     fn resolve_kind_definition(&mut self, index: usize, construct: Construct) -> Result<Kind> {
         let entry = &self.entries[index];
         let (name, head, range) = (entry.name, entry.head, entry.range);
@@ -2294,7 +2490,7 @@ impl<'a> Definitions<'a> {
                 base: base.to_owned(),
                 base_kind: None,
                 construct,
-                primitive: legacy_primitive(construct, base),
+
                 direction: description.direction,
                 props: placed(&description.properties),
                 fields: Vec::new(),
@@ -2329,6 +2525,17 @@ impl<'a> Definitions<'a> {
                         origins = self.origins[found].clone();
                         kind
                     }
+                    None if self.registered.contains_key(target) => {
+                        let (id, base) = &self.registered[target];
+                        if base.construct != construct {
+                            return Err(crosses(relationship.range));
+                        }
+                        origins = self.registered_origins.get(target).cloned().unwrap_or_default();
+                        let mut inherited = base.clone();
+                        inherited.base = target.to_owned();
+                        inherited.base_kind = Some(*id);
+                        inherited
+                    }
                     None => {
                         let found = builtin_construct(target)
                             .ok_or_else(|| error(relationship.range, format!("unknown base kind `{target}`")))?;
@@ -2342,108 +2549,7 @@ impl<'a> Definitions<'a> {
         };
         kind.name = name.to_owned();
         kind.range = range;
-        // a dependency that already reported its own failure fails this kind without another diagnostic
-        let mut failed = false;
-        for relationship in has {
-            let target = relationship.target.as_str();
-            let found = match self.names.get(target).copied() {
-                Some(found) if self.entries[found].defined == Defined::Trait => found,
-                None if builtin_construct(target).is_none() => {
-                    errors.extend(error(relationship.range, format!("unknown trait `{target}`")));
-                    continue;
-                }
-                _ => {
-                    errors.extend(error(relationship.range, format!("`{target}` is a kind, not a trait")));
-                    continue;
-                }
-            };
-            let attached = match self.resolve_trait(found) {
-                Ok(attached) => attached,
-                Err(diags) => {
-                    errors.extend(diags);
-                    failed = true;
-                    continue;
-                }
-            };
-            if !attached.on.contains(&construct) {
-                errors.extend(error(
-                    relationship.range,
-                    format!("trait `{target}` is not on {}", construct.name()),
-                ));
-                continue;
-            }
-            if kind.traits.contains(&TraitId(self.ids[found])) {
-                continue;
-            }
-            // the trait and every trait it extends
-            let mut lineage = vec![found];
-            let mut next = attached.base;
-            while let Some(base) = next {
-                let Some(position) = (0..self.entries.len())
-                    .find(|&entry| self.entries[entry].defined == Defined::Trait && self.ids[entry] == base.0)
-                else {
-                    break;
-                };
-                lineage.push(position);
-                next = self.traits[position].as_ref().and_then(|extended| extended.base);
-            }
-            for (entry, supplied) in [
-                (Entry::Property, &attached.props),
-                (Entry::Field, &attached.fields),
-                (Entry::Provides, &attached.provides),
-                (Entry::Requires, &attached.requires),
-            ] {
-                let (entries, what) = match entry {
-                    Entry::Property => (&mut kind.props, "property"),
-                    Entry::Field => (&mut kind.fields, "field"),
-                    Entry::Provides => (&mut kind.provides, "provided context key"),
-                    Entry::Requires => (&mut kind.requires, "required context key"),
-                };
-                for field in supplied {
-                    let key = (entry, field.name.clone());
-                    let Some(position) = entries.iter().position(|entry| entry.name == field.name) else {
-                        entries.push(field.clone());
-                        origins.insert(key, found);
-                        continue;
-                    };
-                    match origins.get(&key).copied() {
-                        // an extended trait already supplied this entry, the extension restricts it
-                        Some(origin) if lineage.contains(&origin) => {
-                            match narrows(&entries[position], field, relationship.range) {
-                                Ok(()) => {
-                                    entries[position] = field.clone();
-                                    origins.insert(key, found);
-                                }
-                                Err(diags) => errors.extend(diags),
-                            }
-                        }
-                        Some(origin) => errors.extend(error(
-                            relationship.range,
-                            format!(
-                                "{what} `{}` is declared by both trait `{}` and trait `{target}`",
-                                field.name, self.entries[origin].name
-                            ),
-                        )),
-                        None => errors.extend(error(
-                            relationship.range,
-                            format!(
-                                "trait `{target}` declares {what} `{}`, which `{name}` already has from its base",
-                                field.name
-                            ),
-                        )),
-                    }
-                }
-            }
-            for member in lineage {
-                let id = TraitId(self.ids[member]);
-                if !kind.traits.contains(&id) {
-                    kind.traits.push(id);
-                }
-            }
-        }
-        if failed && errors.is_empty() {
-            return Err(errors);
-        }
+        self.attach(&mut kind, has.into_iter().map(|r| (r.target.as_str(), r.range)), &mut origins)?;
         let mut props = head.header.props.as_deref().unwrap_or(&[]).to_vec();
         // a declared kind is closed unless it says otherwise, and a closed base stays closed
         let base_open = std::mem::replace(&mut kind.open, false);
@@ -2585,12 +2691,15 @@ impl Model {
     ///
     /// An element whose kind failed to resolve reads as the root of its construct.
     pub fn kind_of(&self, element: ElementId) -> KindDef {
-        let (name, construct) = match element {
-            ElementId::Node(id) => (&self.nodes[id.0].kind, Construct::Node),
-            ElementId::Edge(id) => (&self.edges[id.0].kind, Construct::Edge),
-            ElementId::Fork(id) => (&self.forks[id.0].kind, Construct::Fork),
-            ElementId::Junction(id) => (&self.junctions[id.0].kind, Construct::Junction),
-        };
+        match element {
+            ElementId::Node(id) => self.nodes[id.0].def.clone(),
+            ElementId::Edge(id) => self.edges[id.0].def.clone(),
+            ElementId::Fork(id) => self.forks[id.0].def.clone(),
+            ElementId::Junction(id) => self.junctions[id.0].def.clone(),
+        }
+    }
+
+    fn definition(&self, construct: Construct, name: &str) -> KindDef {
         match self.kind_names.get(name) {
             Some(id) => self.kinds[id.0].def.clone(),
             None => kinds::named(construct, name).unwrap_or_else(|| kinds::root(construct)),
@@ -2938,13 +3047,18 @@ fn disjoint(a: &Value, b: &Value, bindings: &[Binding]) -> bool {
     })
 }
 
-pub(super) fn model(ast: ast::GraphDocument, functions: &[FunctionDesc], built: &[fn() -> KindDef]) -> Result<Model> {
+pub(super) fn model(
+    ast: ast::GraphDocument,
+    functions: &[FunctionDesc],
+    built: &[fn() -> KindDef],
+    source_count: usize,
+) -> Result<Model> {
     let mut modeler = Modeler::new(functions);
     // no phase stops the next one: a failed element is marked, and later checks that
     // depend on it are skipped, so each independent mistake is reported once
-    modeler.definitions(&ast.definitions, built);
+    modeler.definitions(&ast.definitions, built, source_count);
     let paths: Vec<_> = ast.paths.iter().map(|path| modeler.path(path, None)).collect();
-    if paths.is_empty() && ast.definitions.is_empty() {
+    if paths.is_empty() && ast.definitions.is_empty() && built.is_empty() {
         return Err(error(SrcRange::new(0, 0), "expected at least one graph statement"));
     }
     let mut resolved = Vec::new();
@@ -3458,6 +3572,7 @@ pub mod kinds {
         Hyperedge: Endpoint => VertexKind,
         vertex("relation")
             .extends(Node)
+            .describes(crate::Participants)
             .summary("One multi-party relationship represented by incidence edges. Member incidences form an undirected relationship. Input and output incidences form a directed relationship with at least one of each. Membership does not imply execution.")
             .property("participants", FieldType::Object)
             .property("inputs", FieldType::Object)
@@ -3472,6 +3587,7 @@ pub mod kinds {
         Incidence: Endpoint, Connector => EdgeKind,
         edge("incidence")
             .extends(Edge)
+            .describes(crate::Membership::Incidence)
             .summary("Undirected membership between one relation node and one participant. The role property is member, input or output. Input and output roles describe the direction of the relationship, not execution along the incidence edge.")
             .property("role", FieldType::String)
             .undirected()
@@ -3639,6 +3755,7 @@ pub mod kinds {
         Contains: Element, Endpoint, Connector => EdgeKind,
         edge("contains")
             .extends(Edge)
+            .describes(crate::Membership::Contains)
             .summary("The source structurally contains the target. Membership alone does not activate the target, merge scopes, or impose single-parent tree constraints.")
             .directed()
             .build()
@@ -4416,16 +4533,6 @@ pub mod kinds {
 mod tests {
     use super::*;
 
-    fn kind_of(primitive: Primitive) -> KindDef {
-        let mut found = kinds::all().into_iter().filter(|kind| {
-            let description = kind.description();
-            description.construct == primitive.construct() && description.name == primitive.name()
-        });
-        let kind = found.next().unwrap_or_else(|| panic!("{} has no kind", primitive.name()));
-        assert!(found.next().is_none(), "{} has two kinds", primitive.name());
-        kind
-    }
-
     fn entries(schemas: &[FieldSchema]) -> Vec<(&str, FieldType, bool)> {
         schemas
             .iter()
@@ -4434,23 +4541,15 @@ mod tests {
     }
 
     #[test]
-    fn every_primitive_has_a_kind_that_agrees_with_it() {
-        assert_eq!(kinds::all().len(), Primitive::ALL.len());
-        for primitive in Primitive::ALL {
-            let kind = kind_of(primitive);
+    fn built_in_kinds_have_the_root_and_direction_of_their_construct() {
+        for kind in kinds::all() {
             let description = kind.description();
-            let name = primitive.name();
-            assert_eq!(
-                description.direction.is_some(),
-                primitive.construct() == Construct::Edge,
-                "{name}"
-            );
-            assert!(description.fields.is_empty() && description.open, "{name}");
-            // a root has no base, and every other built-in extends the root of its construct
-            let root = kind_of(primitive.construct().root());
-            assert_eq!(kind.base().is_none(), primitive.is_root(), "{name}");
-            assert!(kind.derives(root), "{name}");
-            assert_eq!(kinds::built_in(&kind), kind, "{name}");
+            assert_eq!(description.direction.is_some(), description.construct == Construct::Edge);
+            assert!(description.fields.is_empty() && description.open);
+            let root = kinds::root(description.construct);
+            assert_eq!(kind.base().is_none(), kind == root);
+            assert!(kind.derives(root));
+            assert_eq!(kinds::built_in(&kind), kind);
         }
     }
 

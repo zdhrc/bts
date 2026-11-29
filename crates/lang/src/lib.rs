@@ -161,13 +161,14 @@ pub mod semantics {
         }
         supplied_definitions.append(&mut ast.definitions);
         ast.definitions = supplied_definitions;
-        let mut compiled = if ast.paths.is_empty() && ast.definitions.is_empty() {
+        let mut compiled = if ast.paths.is_empty() && ast.definitions.is_empty() && kinds.is_empty() {
             Model::default()
         } else {
-            tracing::info_span!("model").in_scope(|| model(ast, functions, kinds))?
+            tracing::info_span!("model").in_scope(|| model(ast, functions, kinds, definitions.len()))?
         };
         compiled.sources = std::iter::once(source)
             .chain(definitions.iter().copied())
+            .chain(crate::model::expression_sources(kinds))
             .map(|source| source.name.to_owned())
             .collect();
         Ok(compiled)

@@ -40,6 +40,20 @@ fn rejected(source: &str) -> String {
     errors.into_iter().map(|error| error.what).collect::<Vec<_>>().join("\n")
 }
 
+#[test]
+fn a_branch_with_parallel_edges_visits_its_target_once() {
+    let world = r#"(w:list)
+        =|:weighted|=>[
+            -|one:next {weight: 1}, two:next {weight: 1}|->(g:given {value: "hello"}),
+        ];"#;
+    assert_eq!(outputs(&shape(world, "w.items"), 0..1), [json!(["hello"])]);
+    let guarded = world
+        .replace(":weighted", ":exclusive")
+        .replacen("weight: 1", "when: true", 1)
+        .replace("weight: 1", "when: false");
+    assert_eq!(outputs(&shape(&guarded, "w.items"), 0..1), [json!([])]);
+}
+
 const ASK: &str = r#"(ask:sentence)
     -|:next|->(:part {subject: "I", person: "first"})
     =|:weighted|=>[

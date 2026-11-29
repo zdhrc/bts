@@ -21,9 +21,11 @@
 //! A walk that is a step of another and does not say is drawn for what that walk is
 //! drawn for, so what is nested in a walk stays the same as long as the walk does.
 
+use super::kinds::{Build, Verb};
 use crate::mocking::data::Value;
 use crate::mocking::{EvaluateError, Evaluation, Known};
 use crate::providers::{Supplied, Supply};
+use bts_lang::walking::{self, Part, Routing, Split};
 use bts_lang::{
     Array, ArrayElem, BindingId, Diag, DiagPhase, Diags, Direction, EdgeId, ElementId, FieldType, ForkId, Func, Model, NodeId,
     Object, SrcRange, Value as Graph,
@@ -50,10 +52,6 @@ pub const RELATED: &str = "related";
 pub const PICK: &str = "world.pick";
 /// The kind of several traces in a row that belong together.
 pub const SERIES: &str = "series";
-/// The kinds that take a verb, the property they take it in, and the field a sentence starts from.
-const STATEMENT: &str = "statement";
-const PART: &str = "part";
-const SENTENCE: &str = "sentence";
 const VERB: &str = "verb";
 const DEFAULTS: &str = "defaults";
 /// The context key a series reads its identifier through.
@@ -76,16 +74,9 @@ const PLACE_SHAPE: bts_lang::ResultShape = bts_lang::ResultShape::Object(&[
     ("length", bts_lang::ResultShape::Scalar(FieldType::Number)),
 ]);
 
-// what leaves a node, in the order written
-#[derive(Clone, Copy)]
-enum Leaving {
-    Edge(EdgeId),
-    Fork(ForkId),
-}
-
 fn roots(model: &Model) -> impl Iterator<Item = NodeId> + '_ {
     (model.nodes.iter().enumerate())
-        .filter(|(_, node)| model.derives(&node.kind, WALK))
+        .filter(|(_, node)| node.def.detail::<Build>() == Some(&Build::Steps))
         .map(|(index, _)| NodeId(index))
 }
 
@@ -105,10 +96,13 @@ fn inner(model: &Model, walk: NodeId) -> Vec<NodeId> {
     let mut pending = vec![walk];
     while let Some(node) = pending.pop() {
         for edge in &model.edges {
-            if edge.source.node_end() != node || !model.derives(&edge.kind, "next") || !seen.insert(edge.target.node_end()) {
+            if edge.source.node_end() != node
+                || !edge.def.control().is_some() && edge.def.call().is_none()
+                || !seen.insert(edge.target.node_end())
+            {
                 continue;
             }
-            if model.derives(&model.nodes[edge.target.node_end().0].kind, WALK) {
+            if model.nodes[edge.target.node_end().0].def.detail::<Build>() == Some(&Build::Steps) {
                 found.push(edge.target.node_end());
             } else {
                 pending.push(edge.target.node_end());
@@ -172,24 +166,8 @@ fn drawn_per(model: &Model) -> Result<BTreeMap<NodeId, Option<Graph>>, Diag> {
 
 fn each_series(model: &Model) -> impl Iterator<Item = NodeId> + '_ {
     (model.nodes.iter().enumerate())
-        .filter(|(_, node)| model.derives(&node.kind, SERIES))
+        .filter(|(_, node)| node.def.detail::<Build>() == Some(&Build::Series))
         .map(|(index, _)| NodeId(index))
-}
-
-fn leaving(model: &Model, node: NodeId) -> Vec<Leaving> {
-    let mut found: Vec<(SrcRange, Leaving)> = Vec::new();
-    for (index, edge) in model.edges.iter().enumerate() {
-        if edge.source.node_end() == node && edge.fork.is_none() && model.derives(&edge.kind, "next") {
-            found.push((edge.range, Leaving::Edge(EdgeId(index))));
-        }
-    }
-    for (index, fork) in model.forks.iter().enumerate() {
-        if fork.source.node_end() == node {
-            found.push((fork.range, Leaving::Fork(ForkId(index))));
-        }
-    }
-    found.sort_by_key(|(range, _)| (range.source, range.start));
-    found.into_iter().map(|(_, leaving)| leaving).collect()
 }
 
 /// The elements the world provider checks against its schema: what it walks, without the walks and their steps.
@@ -200,8 +178,10 @@ pub fn checked(model: &Model) -> Vec<ElementId> {
     (elements(model).into_iter())
         .filter(|element| match element {
             ElementId::Node(node) => {
-                let kind = &model.nodes[node.0].kind;
-                model.derives(kind, SERIES) || model.derives(kind, "relation") || model.derives(kind, "network")
+                let def = &model.nodes[node.0].def;
+                def.detail::<Build>() == Some(&Build::Series)
+                    || def.detail::<bts_lang::Participants>().is_some()
+                    || def.selection().is_some()
             }
             _ => true,
         })
@@ -223,7 +203,7 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
         for (index, edge) in model.edges.iter().enumerate() {
             if edge.source.node_end() == node {
                 elements.insert(ElementId::Edge(EdgeId(index)));
-                if model.derives(&edge.kind, "next") {
+                if edge.def.control().is_some() && edge.def.call().is_none() {
                     pending.push(edge.target.node_end());
                 }
             }
@@ -235,7 +215,7 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
         }
     }
     for network in &model.networks {
-        if (network.nodes.iter()).any(|member| model.derives(&model.nodes[member.0].kind, WALK)) {
+        if (network.nodes.iter()).any(|member| model.nodes[member.0].def.detail::<Build>() == Some(&Build::Steps)) {
             elements.insert(ElementId::Node(network.node));
         }
     }
@@ -263,11 +243,11 @@ pub fn verbs(model: &Model) -> Diags {
     let mut diags = Diags::new();
     for binding in &model.bindings {
         let ElementId::Node(node) = binding.owner else { continue };
-        let kind = &model.nodes[node.0].kind;
+        let verb = model.nodes[node.0].def.detail::<Verb>();
         let written = if binding.property {
-            binding.path == [VERB] && (model.derives(kind, STATEMENT) || model.derives(kind, PART))
+            binding.path == [VERB] && verb == Some(&Verb::Property)
         } else {
-            binding.path == [DEFAULTS, VERB] && model.derives(kind, SENTENCE)
+            binding.path == [DEFAULTS, VERB] && verb == Some(&Verb::Defaults)
         };
         if written
             && binding.range.source == 0
@@ -306,11 +286,14 @@ pub fn samples(model: &Model) -> Diags {
         while let Some(node) = pending.pop() {
             for (index, edge) in model.edges.iter().enumerate() {
                 if edge.source.node_end() == node
-                    && model.derives(&edge.kind, "next")
+                    && edge.def.control().is_some()
+                    && edge.def.call().is_none()
                     && owners.insert(ElementId::Edge(EdgeId(index)))
                 {
                     let target = edge.target;
-                    if !model.derives(&model.nodes[edge.target.node_end().0].kind, WALK) && owners.insert(target) {
+                    if model.nodes[edge.target.node_end().0].def.detail::<Build>() != Some(&Build::Steps)
+                        && owners.insert(target)
+                    {
                         pending.push(edge.target.node_end());
                     }
                 }
@@ -482,12 +465,9 @@ fn fail(range: SrcRange, what: impl Into<String>) -> Diag {
 
 struct Walker<'a> {
     model: &'a Model,
-    root: NodeId,
     name: String,
     // what the walk is drawn for, when it says
     per: Option<Graph>,
-    // the steps being visited, to find a path that returns to itself
-    path: Vec<NodeId>,
     // each fork's place in the walk, so a fork reached along two paths draws once
     forks: Vec<ForkId>,
     // the round of each repeat fork being walked, outermost first
@@ -497,10 +477,6 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
-    fn prop(&self, edge: EdgeId, name: &str) -> Option<BindingId> {
-        (self.model.edges[edge.0].props.iter().copied()).find(|id| self.model.bindings[id.0].path == [name])
-    }
-
     // the value a binding holds, read through references to other bindings
     fn resolved<'v>(&'v self, mut value: &'v Graph) -> &'v Graph {
         while let Graph::BindingRef(id, _) = value {
@@ -532,64 +508,59 @@ impl Walker<'_> {
         })
     }
 
-    // one step and everything it leads to
-    fn step(&mut self, edge: EdgeId) -> Result<Vec<ArrayElem>, Diag> {
-        let edge = &self.model.edges[edge.0];
-        if edge.kind != "next" {
-            return Err(fail(edge.range, format!("a walk follows `next` edges, not `{}`", edge.kind)));
-        }
-        if edge.direction != Direction::Directed {
-            return Err(fail(edge.range, "a walk follows directed edges"));
-        }
-        if edge.cycle || self.path.contains(&edge.target.node_end()) || self.root == edge.target.node_end() {
-            return Err(fail(edge.range, "a walk cannot return to a step it has visited yet"));
-        }
-        if edge.fork.is_none()
-            && let Some(id) = edge.props.first()
-        {
-            return Err(fail(
-                self.model.bindings[id.0].range,
-                "a step outside a fork is always taken, so its edge takes no properties",
-            ));
-        }
-        let target = edge.target.node_end();
-        // a step that gives null adds nothing, which is how a step holds a fork and no value
-        let mut steps = match self.gives(target)? {
-            Graph::Null => vec![],
-            gives => vec![ArrayElem::Item(gives)],
-        };
-        // a walk that is a step gives what it built, and what it leads to builds it, not this walk
-        if self.model.derives(&self.model.nodes[target.0].kind, WALK) {
-            // one walk is built once, so inside a repeat every round would give the same thing
-            if !self.rounds.is_empty() {
-                return Err(fail(
-                    self.model.nodes[target.0].range,
-                    "a walk inside a repeat is built once, so every round would give the same. Repeat an `either` with a fork under it",
-                ));
-            }
-            self.inner.push(target);
-        } else {
-            steps.extend(self.leads(target)?);
-        }
-        Ok(steps)
-    }
-
-    // what a node leads to, in the order written
-    fn leads(&mut self, node: NodeId) -> Result<Vec<ArrayElem>, Diag> {
-        self.path.push(node);
+    fn parts(&mut self, parts: &[Part]) -> Result<Vec<ArrayElem>, Diag> {
         let mut steps = Vec::new();
-        for leaving in leaving(self.model, node) {
-            match leaving {
-                Leaving::Edge(edge) => steps.extend(self.step(edge)?),
-                Leaving::Fork(fork) => steps.push(ArrayElem::Spread(self.fork(fork)?)),
+        for part in parts {
+            match part {
+                Part::Step(step) => {
+                    let target = step.element.node_end();
+                    let gives = self.gives(target)?;
+                    if !matches!(gives, Graph::Null) {
+                        steps.push(ArrayElem::Item(gives));
+                    }
+                    if self.model.nodes[target.0].def.detail::<Build>() == Some(&Build::Steps) {
+                        if !self.rounds.is_empty() {
+                            return Err(fail(
+                                self.model.nodes[target.0].range,
+                                "a walk inside a repeat is built once, so every round would give the same. Repeat an `either` with a fork under it",
+                            ));
+                        }
+                        self.inner.push(target);
+                    }
+                }
+                Part::Instances(group) => {
+                    let ElementId::Fork(id) = group.by else { unreachable!() };
+                    let fork = &self.model.forks[id.0];
+                    for id in &fork.props {
+                        let binding = &self.model.bindings[id.0];
+                        if binding.path != ["count"] {
+                            return Err(fail(binding.range, "a repeat fork in a walk takes a count and nothing else"));
+                        }
+                    }
+                    let count = fork
+                        .props
+                        .first()
+                        .ok_or_else(|| fail(fork.range, "a repeat fork needs a count"))?;
+                    let rounds = group.expanded.as_ref().ok_or_else(|| {
+                        fail(
+                            self.model.bindings[count.0].range,
+                            "a repeat fork in a walk is written with a whole count from 0 to 64",
+                        )
+                    })?;
+                    for round in rounds {
+                        self.rounds.push(round.index);
+                        steps.extend(self.parts(&round.parts)?);
+                        self.rounds.pop();
+                    }
+                }
+                Part::Split(split) if matches!(split.routing, Routing::All) => {
+                    for branch in &split.branches {
+                        steps.extend(self.parts(&branch.parts)?);
+                    }
+                }
+                Part::Split(split) => steps.push(ArrayElem::Spread(self.fork(split)?)),
+                _ => unreachable!("world flow is checked before reading the plan"),
             }
-        }
-        self.path.pop();
-        // an edge of another primitive leaves the walk without saying where it goes
-        if let Some(edge) = (self.model.edges.iter())
-            .find(|edge| edge.source.node_end() == node && edge.fork.is_none() && !self.model.derives(&edge.kind, "next"))
-        {
-            return Err(fail(edge.range, format!("a walk follows `next` edges, not `{}`", edge.kind)));
         }
         Ok(steps)
     }
@@ -599,43 +570,9 @@ impl Walker<'_> {
         self.rounds.iter().map(|round| format!("#{round}")).collect()
     }
 
-    // every branch of a repeat fork, walked once for each round
-    fn repeat(&mut self, id: ForkId) -> Result<Graph, Diag> {
+    fn fork(&mut self, split: &Split) -> Result<Graph, Diag> {
+        let ElementId::Fork(id) = split.by else { unreachable!() };
         let fork = &self.model.forks[id.0];
-        let mut count = None;
-        for prop in &fork.props {
-            let binding = &self.model.bindings[prop.0];
-            match (binding.path[0].as_str(), self.resolved(&binding.value)) {
-                ("count", Graph::Num(bts_lang::Number::Int(rounds))) if (0..=64).contains(rounds) => {
-                    count = Some(*rounds as usize);
-                }
-                ("count", _) => {
-                    return Err(fail(
-                        binding.range,
-                        "a repeat fork in a walk is written with a whole count from 0 to 64",
-                    ));
-                }
-                _ => return Err(fail(binding.range, "a repeat fork in a walk takes a count and nothing else")),
-            }
-        }
-        let count = count.ok_or_else(|| fail(fork.range, "a repeat fork needs a count"))?;
-        let mut steps = Vec::new();
-        for round in 0..count {
-            self.rounds.push(round);
-            for edge in fork.branches.iter().flatten() {
-                steps.extend(self.step(*edge)?);
-            }
-            self.rounds.pop();
-        }
-        Ok(Graph::Array(Array { elem: steps }))
-    }
-
-    // the steps of whichever branch the fork takes
-    fn fork(&mut self, id: ForkId) -> Result<Graph, Diag> {
-        let fork = &self.model.forks[id.0];
-        if self.model.derives(&fork.kind, "repeat") {
-            return self.repeat(id);
-        }
         if let Some(prop) = fork.props.first() {
             return Err(fail(
                 self.model.bindings[prop.0].range,
@@ -650,27 +587,29 @@ impl Walker<'_> {
             }
         };
         let mut branches = Vec::new();
-        for branch in &fork.branches {
-            let mut steps = Vec::new();
-            for edge in branch {
-                steps.extend(self.step(*edge)?);
-            }
-            let first = *branch.first().ok_or_else(|| fail(fork.range, "a branch needs a step"))?;
+        for branch in &split.branches {
+            let steps = self.parts(&branch.parts)?;
+            let first = *branch
+                .edges
+                .first()
+                .ok_or_else(|| fail(fork.range, "a branch needs a step"))?;
             branches.push((first, Graph::Array(Array { elem: steps })));
         }
         let value = |binding: BindingId| self.model.bindings[binding.0].value.clone();
-        match () {
-            () if self.model.derives(&fork.kind, "weighted") => {
+        match &split.routing {
+            Routing::OneOf(routes) => {
                 let mut weights = Vec::new();
-                for (edge, _) in &branches {
-                    if let Some(guard) = self.prop(*edge, "when") {
+                for (route, (edge, _)) in routes.iter().zip(&branches) {
+                    if let Some(guard) = route.when.first() {
                         return Err(fail(
                             self.model.bindings[guard.0].range,
                             "a weighted fork in a walk chooses by weight alone, guards are not supported yet",
                         ));
                     }
-                    let weight = self
-                        .prop(*edge, "weight")
+                    let weight = route
+                        .weights
+                        .first()
+                        .copied()
                         .ok_or_else(|| fail(self.model.edges[edge.0].range, "a weighted branch needs a weight"))?;
                     weights.push(ArrayElem::Item(value(weight)));
                 }
@@ -691,18 +630,30 @@ impl Walker<'_> {
                     range: fork.range,
                 })
             }
-            () if self.model.derives(&fork.kind, "exclusive") => {
+            Routing::Where {
+                disjoint: true,
+                conditions,
+            } => {
                 // the language proves the guards disjoint, so their order decides nothing
                 let mut taken = Graph::Array(Array { elem: vec![] });
-                for (edge, steps) in branches.into_iter().rev() {
-                    let guard = self.prop(edge, "when").ok_or_else(|| {
-                        fail(
-                            self.model.edges[edge.0].range,
-                            "a branch of an exclusive fork in a walk needs a `when` guard",
-                        )
-                    })?;
+                for ((edge, steps), guards) in branches.into_iter().zip(conditions).rev() {
+                    let guard = guards
+                        .iter()
+                        .map(|id| value(*id))
+                        .reduce(|lhs, rhs| Graph::Binary {
+                            op: bts_lang::BinOp::And,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                            range: self.model.edges[edge.0].range,
+                        })
+                        .ok_or_else(|| {
+                            fail(
+                                self.model.edges[edge.0].range,
+                                "a branch of an exclusive fork in a walk needs a `when` guard",
+                            )
+                        })?;
                     taken = Graph::Cond {
-                        cond: Box::new(value(guard)),
+                        cond: Box::new(guard),
                         then: Box::new(steps),
                         otherwise: Box::new(taken),
                     };
@@ -733,12 +684,12 @@ fn role(model: &Model, edge: EdgeId) -> &str {
 fn relations(model: &Model) -> Vec<(NodeId, Vec<(EdgeId, NodeId)>)> {
     let mut found = Vec::new();
     for (index, node) in model.nodes.iter().enumerate() {
-        if !model.derives(&node.kind, "relation") {
+        if node.def.detail::<bts_lang::Participants>().is_none() {
             continue;
         }
         let relation = NodeId(index);
         let joined: Vec<_> = (model.edges.iter().enumerate())
-            .filter(|(_, edge)| model.derives(&edge.kind, "incidence"))
+            .filter(|(_, edge)| edge.def.detail::<bts_lang::Membership>() == Some(&bts_lang::Membership::Incidence))
             .filter_map(
                 |(edge, joins)| match (joins.source.node_end() == relation, joins.target.node_end() == relation) {
                     (true, false) => Some((EdgeId(edge), joins.target.node_end())),
@@ -749,7 +700,7 @@ fn relations(model: &Model) -> Vec<(NodeId, Vec<(EdgeId, NodeId)>)> {
             .collect();
         if joined
             .iter()
-            .any(|(_, other)| model.derives(&model.nodes[other.0].kind, WALK))
+            .any(|(_, other)| model.nodes[other.0].def.detail::<Build>() == Some(&Build::Steps))
         {
             found.push((relation, joined));
         }
@@ -779,7 +730,7 @@ fn related(model: &Model, walk: NodeId) -> Result<Graph, Diag> {
         for (edge, other) in joined.iter().filter(|(edge, other)| *other != walk && read(*edge)) {
             let gives = (model.bindings.iter())
                 .position(|binding| binding.owner == ElementId::Node(*other) && !binding.property && binding.path == [GIVES])
-                .filter(|_| model.derives(&model.nodes[other.0].kind, WALK))
+                .filter(|_| model.nodes[other.0].def.detail::<Build>() == Some(&Build::Steps))
                 .ok_or_else(|| {
                     fail(
                         model.edges[edge.0].range,
@@ -817,6 +768,38 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         _ => None,
     }) {
         return Err(fail(junction.range, "a walk takes one path, so nothing in it is joined"));
+    }
+    for element in &supplied.elements {
+        let ElementId::Edge(id) = element else { continue };
+        let edge = &model.edges[id.0];
+        if edge.def.detail::<bts_lang::Membership>() == Some(&bts_lang::Membership::Incidence)
+            && model.nodes[edge.source.node_end().0]
+                .def
+                .detail::<bts_lang::Participants>()
+                .is_some()
+        {
+            continue;
+        }
+        if model.nodes[edge.source.node_end().0].def.detail::<Build>() == Some(&Build::Series) {
+            continue;
+        }
+        if !Build::accepts_step(edge) {
+            return Err(fail(edge.range, format!("a walk follows `next` edges, not `{}`", edge.kind)));
+        }
+        if edge.direction != Direction::Directed {
+            return Err(fail(edge.range, "a walk follows directed edges"));
+        }
+        if edge.cycle {
+            return Err(fail(edge.range, "a walk cannot return to a step it has visited yet"));
+        }
+        if edge.fork.is_none()
+            && let Some(id) = edge.props.first()
+        {
+            return Err(fail(
+                model.bindings[id.0].range,
+                "a step outside a fork is always taken, so its edge takes no properties",
+            ));
+        }
     }
     // a series has no steps, and its identifier is drawn for its number
     for series in each_series(model) {
@@ -882,15 +865,25 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         let per = drawn.remove(&root).flatten();
         let mut walker = Walker {
             model,
-            root,
             name: name.clone(),
             per,
-            path: Vec::new(),
             forks: Vec::new(),
             rounds: Vec::new(),
             inner: Vec::new(),
         };
-        let steps = walker.leads(root)?;
+        let plan = walking::unfold_until(model, ElementId::Node(root), |node| {
+            model.nodes[node.0].def.detail::<Build>() == Some(&Build::Steps)
+        })
+        .map_err(|diags| {
+            let diag = diags.into_iter().next().expect("unfold reports its failure");
+            if diag.what.contains("returns to a step it came through") {
+                fail(diag.r#where, "a walk cannot return to a step it has visited yet")
+            } else {
+                diag
+            }
+        })?;
+        let plan = walking::unroll(model, plan, 64);
+        let steps = walker.parts(&plan.root.parts)?;
         supplied.context.push(Supply {
             node: root,
             key: STEPS.to_owned(),
@@ -961,7 +954,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             let node = &model.nodes[member.0];
             let gives = (model.bindings.iter())
                 .position(|binding| binding.owner == ElementId::Node(*member) && !binding.property && binding.path == [GIVES])
-                .filter(|_| model.derives(&node.kind, WALK));
+                .filter(|_| node.def.detail::<Build>() == Some(&Build::Steps));
             let (Some(gives), Some(name)) = (gives, &node.name) else {
                 return Err(fail(
                     node.range,

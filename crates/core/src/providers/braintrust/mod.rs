@@ -2,7 +2,6 @@
 pub mod client;
 #[cfg(feature = "native")]
 pub mod config;
-pub mod defs;
 #[cfg(feature = "native")]
 pub mod features;
 pub mod functions;

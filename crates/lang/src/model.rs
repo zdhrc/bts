@@ -126,152 +126,6 @@ impl Construct {
             Self::Junction => "junction",
         }
     }
-    /// The root kind of this construct.
-    pub fn root(self) -> Primitive {
-        match self {
-            Self::Node => Primitive::Node,
-            Self::Edge => Primitive::Edge,
-            Self::Fork => Primitive::Fork,
-            Self::Junction => Primitive::Junction,
-        }
-    }
-}
-
-/// A kind the language defines: a construct root or a built-in primitive.
-///
-/// Every element resolves to one, whatever kind it was authored with, since a
-/// derived kind keeps the primitive of its base.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Primitive {
-    /// The root node kind.
-    Node,
-    /// The root edge kind.
-    Edge,
-    /// The root fork kind.
-    Fork,
-    /// The root junction kind.
-    Junction,
-    /// A node that validates a set of nodes and edges as a network.
-    Network,
-    /// A node that relates participants.
-    Relation,
-    /// A node that holds values.
-    Vars,
-    /// An edge that attaches a participant to a relation.
-    Incidence,
-    /// An edge that associates two nodes.
-    Link,
-    /// An edge that schedules its target after its source.
-    Next,
-    /// An edge that makes its target wait for its source.
-    Requires,
-    /// An edge that makes its target a member of its source.
-    Contains,
-    /// An edge that supplies a value to a field of its target.
-    Feeds,
-    /// A fork that selects one branch by weight.
-    Weighted,
-    /// A fork that runs its branches a number of times.
-    Repeat,
-    /// A fork that runs its branches once for each item.
-    Each,
-    /// A fork that runs every branch.
-    Parallel,
-    /// A fork that runs every branch whose guard holds.
-    Conditional,
-    /// A fork that runs the one branch whose guard holds.
-    Exclusive,
-    /// A junction that folds its arrivals into one value.
-    Reduce,
-    /// A junction that collects its arrivals.
-    Accumulate,
-    /// A junction that passes each arrival on.
-    Merge,
-    /// A junction that passes the first arrival on.
-    First,
-    /// A junction that waits for a number of arrivals.
-    Quorum,
-}
-impl Primitive {
-    /// Every primitive, roots first.
-    pub const ALL: [Self; 24] = [
-        Self::Node,
-        Self::Edge,
-        Self::Fork,
-        Self::Junction,
-        Self::Network,
-        Self::Relation,
-        Self::Vars,
-        Self::Incidence,
-        Self::Link,
-        Self::Next,
-        Self::Requires,
-        Self::Contains,
-        Self::Feeds,
-        Self::Weighted,
-        Self::Repeat,
-        Self::Each,
-        Self::Parallel,
-        Self::Conditional,
-        Self::Exclusive,
-        Self::Reduce,
-        Self::Accumulate,
-        Self::Merge,
-        Self::First,
-        Self::Quorum,
-    ];
-    /// The kind name authors write.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Node => "node",
-            Self::Edge => "edge",
-            Self::Fork => "fork",
-            Self::Junction => "junction",
-            Self::Network => "network",
-            Self::Relation => "relation",
-            Self::Vars => "vars",
-            Self::Incidence => "incidence",
-            Self::Link => "link",
-            Self::Next => "next",
-            Self::Requires => "requires",
-            Self::Contains => "contains",
-            Self::Feeds => "feeds",
-            Self::Weighted => "weighted",
-            Self::Repeat => "repeat",
-            Self::Each => "each",
-            Self::Parallel => "parallel",
-            Self::Conditional => "conditional",
-            Self::Exclusive => "exclusive",
-            Self::Reduce => "reduce",
-            Self::Accumulate => "accumulate",
-            Self::Merge => "merge",
-            Self::First => "first",
-            Self::Quorum => "quorum",
-        }
-    }
-    /// The construct the primitive belongs to.
-    pub fn construct(self) -> Construct {
-        match self {
-            Self::Node | Self::Network | Self::Relation | Self::Vars => Construct::Node,
-            Self::Edge | Self::Incidence | Self::Link | Self::Next | Self::Requires | Self::Contains | Self::Feeds => {
-                Construct::Edge
-            }
-            Self::Fork | Self::Weighted | Self::Repeat | Self::Each | Self::Parallel | Self::Conditional | Self::Exclusive => {
-                Construct::Fork
-            }
-            Self::Junction | Self::Reduce | Self::Accumulate | Self::Merge | Self::First | Self::Quorum => Construct::Junction,
-        }
-    }
-    /// The primitive a built-in kind name means within a construct.
-    pub fn named(construct: Construct, name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|primitive| primitive.construct() == construct && primitive.name() == name)
-    }
-    /// Whether this is a construct root, which installs no behavior of its own.
-    pub fn is_root(self) -> bool {
-        self == self.construct().root()
-    }
 }
 
 /// A schema value type independent of runtime evaluation.
@@ -427,8 +281,6 @@ pub struct Kind {
     pub base: String,
     /// Resolved base identity for a user-defined base.
     pub base_kind: Option<KindId>,
-    /// Inherited primitive or neutral root operation.
-    pub primitive: Primitive,
     /// Edge direction allowance, absent for other constructs.
     pub direction: Option<Directions>,
     /// Effective property schema, including inherited entries.
@@ -601,6 +453,19 @@ pub enum Flow {
     Call,
 }
 
+/// A vertex whose participants attach through incidence edges.
+#[derive(Clone, Copy, Debug)]
+pub struct Participants;
+
+/// The structural relationship a connector represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Membership {
+    /// The source contains the target.
+    Contains,
+    /// An endpoint participates in a relation.
+    Incidence,
+}
+
 /// Every fact about a kind that is data.
 ///
 /// The values are effective: what the kinds it extends declared is already merged in.
@@ -629,6 +494,14 @@ pub struct Description {
     pub rejects: Vec<Flow>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum EntryList {
+    Property,
+    Field,
+    Provides,
+    Requires,
+}
+
 // what a kind is made of, the builders fill one in and seal it
 #[derive(Debug, Clone)]
 pub(crate) struct KindParts {
@@ -645,7 +518,11 @@ pub(crate) struct KindParts {
     // the junction methods a builder answered with closures, which share one trait object
     pub(crate) routes: Routes,
     // whether the entry declared last is a property, and where it is
-    last: Option<(bool, usize)>,
+    last: Option<(EntryList, usize)>,
+    annotations: BTreeMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
+    pub(crate) attached: Vec<String>,
+    // Computed expressions are parsed in the provider's function namespace.
+    pub(crate) expressions: BTreeMap<(bool, String), &'static str>,
 }
 
 type Answer<T> = Option<Arc<dyn Fn(&crate::walking::Site<'_>) -> T + Send + Sync>>;
@@ -719,7 +596,14 @@ impl KindParts {
             selection: None,
             routes: Routes::default(),
             last: None,
+            expressions: BTreeMap::new(),
+            attached: Vec::new(),
+            annotations: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn describe<T: Send + Sync + 'static>(&mut self, value: T) {
+        self.annotations.insert(std::any::TypeId::of::<T>(), Arc::new(value));
     }
 
     // a kind that starts as its base: the same data and the same traits, under a new name
@@ -768,47 +652,67 @@ impl KindParts {
 
     pub(crate) fn property(&mut self, name: &str, ty: FieldType) {
         let position = Self::declare(&mut self.description.properties, Self::entry(name, ty));
-        self.last = Some((true, position));
+        self.last = Some((EntryList::Property, position));
     }
 
     pub(crate) fn field(&mut self, name: &str, ty: FieldType) {
+        self.expressions.remove(&(false, name.to_owned()));
         let position = Self::declare(&mut self.description.fields, Self::entry(name, ty));
-        self.last = Some((false, position));
+        self.last = Some((EntryList::Field, position));
     }
 
     pub(crate) fn property_schema(&mut self, schema: FieldSchema) {
         let position = Self::declare(&mut self.description.properties, schema);
-        self.last = Some((true, position));
+        self.last = Some((EntryList::Property, position));
     }
 
     pub(crate) fn field_schema(&mut self, schema: FieldSchema) {
+        self.expressions.remove(&(false, schema.name.clone()));
         let position = Self::declare(&mut self.description.fields, schema);
-        self.last = Some((false, position));
+        self.last = Some((EntryList::Field, position));
     }
 
     pub(crate) fn provides_schema(&mut self, schema: FieldSchema) {
-        Self::declare(&mut self.description.provides, schema);
+        self.expressions.remove(&(true, schema.name.clone()));
+        let position = Self::declare(&mut self.description.provides, schema);
+        self.last = Some((EntryList::Provides, position));
     }
 
     pub(crate) fn requires_schema(&mut self, schema: FieldSchema) {
-        Self::declare(&mut self.description.requires, schema);
+        let position = Self::declare(&mut self.description.requires, schema);
+        self.last = Some((EntryList::Requires, position));
     }
 
     // the property or field declared last, which `required` and `default` apply to
     pub(crate) fn last(&mut self) -> &mut FieldSchema {
         match self.last {
-            Some((true, position)) => &mut self.description.properties[position],
-            Some((false, position)) => &mut self.description.fields[position],
-            None => panic!("declare a property or a field first"),
+            Some((EntryList::Property, position)) => &mut self.description.properties[position],
+            Some((EntryList::Field, position)) => &mut self.description.fields[position],
+            Some((EntryList::Provides, position)) => &mut self.description.provides[position],
+            Some((EntryList::Requires, position)) => &mut self.description.requires[position],
+            None => panic!("declare a schema entry first"),
         }
     }
 
+    pub(crate) fn value(&mut self, expression: &'static str) {
+        let provided = match self.last {
+            Some((EntryList::Field, _)) => false,
+            Some((EntryList::Provides, _)) => true,
+            _ => panic!("declare a field or provided context key first"),
+        };
+        let name = self.last().name.clone();
+        self.expressions.insert((provided, name), expression);
+    }
+
     pub(crate) fn provides(&mut self, key: &str, ty: FieldType) {
-        Self::declare(&mut self.description.provides, Self::entry(key, ty));
+        self.expressions.remove(&(true, key.to_owned()));
+        let position = Self::declare(&mut self.description.provides, Self::entry(key, ty));
+        self.last = Some((EntryList::Provides, position));
     }
 
     pub(crate) fn requires(&mut self, key: &str, ty: FieldType) {
-        Self::declare(&mut self.description.requires, Self::entry(key, ty));
+        let position = Self::declare(&mut self.description.requires, Self::entry(key, ty));
+        self.last = Some((EntryList::Requires, position));
     }
 
     pub(crate) fn rejects(&mut self, flow: Flow) {
@@ -861,6 +765,34 @@ impl KindDef {
             kind = found.base();
         }
         false
+    }
+
+    /// The expression used to compute a field or a provided context key.
+    pub fn expression(&self, field: &str, provided: bool) -> Option<&'static str> {
+        self.0.expressions.get(&(provided, field.to_owned())).copied()
+    }
+
+    /// The reusable schemas this kind attaches, including inherited attachments.
+    pub fn attachments(&self) -> &[String] {
+        &self.0.attached
+    }
+
+    /// Whether this definition is admitted by a provider's declared base names.
+    pub fn supported_by(&self, names: &[&str]) -> bool {
+        let construct = self.description().construct.name();
+        let mut next = Some(self);
+        while let Some(kind) = next {
+            if names.contains(&kind.name()) && (kind.name() != construct || kind == self) {
+                return true;
+            }
+            next = kind.base();
+        }
+        false
+    }
+
+    /// Reads a typed description supplied by a builder. Derived kinds inherit it.
+    pub fn detail<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.0.annotations.get(&std::any::TypeId::of::<T>())?.downcast_ref()
     }
 
     /// Whether an element of this kind accepts a connector of a flow pointing at it.
@@ -1018,12 +950,12 @@ impl From<NodeId> for ElementId {
 /// An authored node with no domain-specific schema.
 #[derive(Debug, Clone)]
 pub struct Node {
+    /// The element's resolved definition.
+    pub def: KindDef,
     /// Optional authored name.
     pub name: Option<String>,
     /// Open node-kind identifier.
     pub kind: String,
-    /// The language primitive the kind resolves to.
-    pub primitive: Primitive,
     /// Configuration properties.
     pub props: Vec<BindingId>,
     /// Content fields.
@@ -1035,12 +967,12 @@ pub struct Node {
 /// A connection between two existing endpoints.
 #[derive(Debug, Clone)]
 pub struct Edge {
+    /// The element's resolved definition.
+    pub def: KindDef,
     /// Optional authored name.
     pub name: Option<String>,
     /// Open edge-kind identifier.
     pub kind: String,
-    /// The language primitive the kind resolves to.
-    pub primitive: Primitive,
     /// Instance orientation.
     pub direction: Direction,
     /// Source or authored left endpoint.
@@ -1060,12 +992,14 @@ pub struct Edge {
 /// A typed graph split from one endpoint.
 #[derive(Debug, Clone)]
 pub struct Fork {
+    /// Identity in the compiled model.
+    pub id: ForkId,
+    /// The element's resolved definition.
+    pub def: KindDef,
     /// Optional authored name.
     pub name: Option<String>,
     /// Authored kind, including the built-in graph primitives.
     pub kind: String,
-    /// The language primitive the kind resolves to.
-    pub primitive: Primitive,
     /// Source endpoint.
     pub source: ElementId,
     /// Configuration properties.
@@ -1081,10 +1015,12 @@ pub struct Fork {
 /// Explicit convergence of the listed incoming edges.
 #[derive(Debug, Clone)]
 pub struct Junction {
+    /// Identity in the compiled model.
+    pub id: JunctionId,
+    /// The element's resolved definition.
+    pub def: KindDef,
     /// Authored kind defining how incoming data is combined.
     pub kind: String,
-    /// The language primitive the kind resolves to.
-    pub primitive: Primitive,
     /// Exact incoming edge identities.
     pub inputs: Vec<EdgeId>,
     /// Configuration properties without an implied arrival policy.
@@ -1754,6 +1690,7 @@ pub struct ProviderSchema<'a> {
     pub functions: &'a [FunctionDesc],
     /// Kinds the provider builds in Rust with [`ext`](crate::ext), each given by the function that returns it.
     ///
+    /// Registered kinds supply their schema and behavior and can be bases for authored kinds.
     /// A built kind whose name one of the `definitions` also declares gives that
     /// definition its trait answers, and the definition gives the schema. The built
     /// kind is, or extends, the kind the definition extends. Each function returns
@@ -1822,12 +1759,35 @@ pub struct CallSite<'m> {
     pub range: SrcRange,
 }
 
+pub(crate) fn expression_sources(kinds: &[fn() -> KindDef]) -> Vec<crate::semantics::Source<'static>> {
+    let mut sources = Vec::new();
+    for make in kinds {
+        for &text in make().parts().expressions.values() {
+            if !sources
+                .iter()
+                .any(|source: &crate::semantics::Source<'_>| source.text == text)
+            {
+                sources.push(crate::semantics::Source {
+                    name: "<provider expression>",
+                    text,
+                });
+            }
+        }
+    }
+    sources
+}
+
 impl<'a> ProviderSchema<'a> {
     /// Returns the definition source a source range index refers to.
     ///
-    /// Index zero is the user's source, which the caller holds, so it returns `None`.
+    /// Index zero is the user's source. Definition sources come next, followed by built kind expressions.
     pub fn definition(&self, source: usize) -> Option<crate::semantics::Source<'a>> {
-        self.definitions.get(source.checked_sub(1)?).copied()
+        let index = source.checked_sub(1)?;
+        self.definitions.get(index).copied().or_else(|| {
+            expression_sources(self.kinds)
+                .get(index.checked_sub(self.definitions.len())?)
+                .copied()
+        })
     }
 }
 
@@ -1878,14 +1838,7 @@ impl Model {
                     provider.junctions,
                 ),
             };
-            let supports = |base: &&str| {
-                if *base == construct {
-                    kind == base
-                } else {
-                    model.derives(kind, base)
-                }
-            };
-            if !supported.iter().any(supports) {
+            if !model.kind_of(*element).supported_by(supported) {
                 diags.push(Diag {
                     when: DiagPhase::Validation,
                     what: format!("{construct} kind `{kind}` is not supported by {}", provider.name),

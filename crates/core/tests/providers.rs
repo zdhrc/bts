@@ -328,7 +328,7 @@ fn a_provider_joined_by_a_contributor_has_the_kinds_and_functions_of_both() {
     let schema = joined.schema();
     assert_eq!((schema.id, schema.name), ("braintrust", "Braintrust mocking"));
     let sources: Vec<_> = schema.definitions.iter().map(|source| source.name).collect();
-    assert_eq!(sources, ["braintrust.bt", "world.bt"]);
+    assert_eq!(sources, ["world.bt"]);
     assert_eq!(schema.functions.len(), 20);
     assert_eq!(joined.functions().len(), 24);
     assert_eq!(joined.internal().len(), 4);
@@ -605,7 +605,14 @@ fn a_provider_compiles_source_against_its_own_definitions() {
     let errors = Inconsistent.compile_module("(a:span);", false).unwrap_err();
     assert!(errors[0].what.contains("span"), "{errors:?}");
     assert!(Inconsistent.compile_module("(a:widget);", false).is_ok());
-    assert_eq!(braintrust::Bundle.schema().definition(1).unwrap().name, "braintrust.bt");
+    assert!(
+        braintrust::Bundle
+            .schema()
+            .definition(1)
+            .unwrap()
+            .text
+            .contains("tokens(self.input)")
+    );
     assert!(braintrust::Bundle.schema().definition(0).is_none());
 }
 

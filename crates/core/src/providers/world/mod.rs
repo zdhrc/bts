@@ -1,6 +1,6 @@
 //! The world provider: what a shape's agents talk about and who they talk to.
 //!
-//! It contributes English. A [`defs`] kind writes a sentence as its grammar or an
+//! It contributes English. A world kind writes a sentence as its grammar or an
 //! intent as the ways to say it, and the [`functions`] do the same work inside an
 //! expression.
 //!
@@ -9,12 +9,13 @@
 //! turns each walk into a value and supplies it, so it joins a provider that lowers
 //! a model through [`With`](super::With) and has no lowered form of its own.
 
-pub mod defs;
 pub mod english;
 pub mod functions;
+mod kinds;
 pub(crate) mod runtime;
 pub mod skill;
-pub mod walk;
+pub mod supply;
+pub use supply as walk;
 
 /// The world provider: its definitions, its functions and its guidance.
 #[derive(Clone, Copy, Debug, Default)]
@@ -28,7 +29,7 @@ impl super::Bundle for Bundle {
 pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     id: "world",
     name: "World",
-    definitions: &[defs::SOURCE],
+    definitions: &[kinds::SPEAKER],
     // a step of a walk is any node that gives something, so only the walk is listed beside the series
     // a relation says which walks belong together
     // a network gathers walks under one name
@@ -50,7 +51,7 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
         walk::MEMBERS,
     ],
     functions: functions::DESCRIPTORS,
-    kinds: &[],
+    kinds: kinds::KINDS,
 };
 
 impl super::Contributor for Bundle {

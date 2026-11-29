@@ -266,6 +266,27 @@ pub struct Carry {
     pub back: bool,
 }
 
+impl crate::Fork {
+    /// The routing rule this split supplies at its position in the model.
+    pub fn routing(&self, model: &Model) -> Routing {
+        let site = Site::new(model, ElementId::Fork(self.id));
+        self.def.junction().map_or_else(|| route(&site), |split| split.route(&site))
+    }
+
+    /// The instance group this split starts, if any.
+    pub fn instances(&self, model: &Model) -> Option<Instancing> {
+        self.def.junction()?.instances(&Site::new(model, ElementId::Fork(self.id)))
+    }
+}
+
+impl crate::Junction {
+    /// The rule that enables this join to emit.
+    pub fn enabling(&self, model: &Model) -> Enabled {
+        let site = Site::new(model, ElementId::Junction(self.id));
+        self.def.junction().map_or_else(|| enabled(&site), |join| join.enabled(&site))
+    }
+}
+
 // the language's answer for arriving at an endpoint
 pub(crate) fn arrive(site: &Site<'_>) -> Arrival {
     match site.element() {
@@ -500,8 +521,19 @@ pub struct Instances {
     pub by: ElementId,
     /// How many there are.
     pub how: Instancing,
-    /// What one instance does.
+    /// The body used for a dynamic count.
     pub parts: Vec<Part>,
+    /// Fixed rounds laid out by unroll. Each keeps its position in the instance group.
+    pub expanded: Option<Vec<Round>>,
+}
+
+/// A statically laid out instance. Its position and its parts' addresses identify each step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Round {
+    /// Zero-based position in the instance group.
+    pub index: usize,
+    /// The parts reached in this instance.
+    pub parts: std::sync::Arc<[Part]>,
 }
 
 /// A join, with what it leads to.
@@ -706,10 +738,19 @@ impl Plan {
 /// to a step it came through, a loop-back to a step that does not lead to it, or a
 /// split whose branches go both inside their source and after it.
 pub fn unfold(model: &Model, root: ElementId) -> Result<Plan, Diags> {
+    unfold_until(model, root, |_| false)
+}
+
+/// Lays out a plan in which arriving at a boundary node finishes that path.
+pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) -> bool) -> Result<Plan, Diags> {
     let Some(node) = root.node() else {
         return Err(fail(range(model, root), "a plan starts from a node"));
     };
-    let mut unfolder = Unfolder { model, open: Vec::new() };
+    let mut unfolder = Unfolder {
+        model,
+        boundary: &boundary,
+        open: Vec::new(),
+    };
     unfolder.open.push(Open { node, backs: Vec::new() });
     let left = unfolder.leave(node)?;
     let backs = unfolder.open.pop().map(|open| open.backs).unwrap_or_default();
@@ -733,6 +774,59 @@ pub fn unfold(model: &Model, root: ElementId) -> Result<Plan, Diags> {
     address(&mut plan.root.parts, &Address::root());
     place(model, &mut plan.root.parts)?;
     Ok(plan)
+}
+
+/// Lays out fixed instance counts up to the limit chosen by the caller.
+///
+/// Addresses inside a round retain their position in the template. The round index
+/// distinguishes its occurrences. Runs evaluate the count and use the template when
+/// an environment supplies a different value.
+pub fn unroll(model: &Model, mut plan: Plan, limit: usize) -> Plan {
+    fn count(model: &Model, how: &Instancing) -> Option<usize> {
+        let Instancing::Cardinality(id) = how else { return None };
+        let mut value = &model.bindings[id.0].value;
+        while let Value::BindingRef(id, _) = value {
+            value = &model.bindings[id.0].value;
+        }
+        match value {
+            Value::Num(Number::Int(number)) => usize::try_from(*number).ok(),
+            _ => None,
+        }
+    }
+
+    fn expand(model: &Model, parts: &mut [Part], limit: usize) {
+        for part in parts {
+            match part {
+                Part::Step(step) => {
+                    if let Some(scope) = &mut step.inside {
+                        expand(model, &mut scope.parts, limit);
+                    }
+                }
+                Part::Scope(scope) => expand(model, &mut scope.parts, limit),
+                Part::Split(split) => {
+                    for branch in &mut split.branches {
+                        expand(model, &mut branch.parts, limit);
+                    }
+                }
+                Part::Loop(part) => expand(model, &mut part.parts, limit),
+                Part::Join(join) => expand(model, &mut join.parts, limit),
+                Part::Instances(instances) => {
+                    expand(model, &mut instances.parts, limit);
+                    instances.expanded = count(model, &instances.how).filter(|count| *count <= limit).map(|count| {
+                        let body: std::sync::Arc<[Part]> = instances.parts.clone().into();
+                        (0..count)
+                            .map(|index| Round {
+                                index,
+                                parts: body.clone(),
+                            })
+                            .collect()
+                    });
+                }
+            }
+        }
+    }
+    expand(model, &mut plan.root.parts, limit);
+    plan
 }
 
 fn fail(range: SrcRange, what: impl Into<String>) -> Diags {
@@ -779,6 +873,7 @@ enum Way {
 }
 
 struct Unfolder<'a> {
+    boundary: &'a dyn Fn(NodeId) -> bool,
     model: &'a Model,
     open: Vec<Open>,
 }
@@ -814,7 +909,11 @@ impl Unfolder<'_> {
             ));
         }
         self.open.push(Open { node, backs: Vec::new() });
-        let left = self.leave(node);
+        let left = if (self.boundary)(node) {
+            Ok(Left::default())
+        } else {
+            self.leave(node)
+        };
         let backs = self.open.pop().map(|open| open.backs).unwrap_or_default();
         let left = left?;
         let takes = (self.model.edges.iter().enumerate())
@@ -999,6 +1098,7 @@ impl Unfolder<'_> {
                 address: Address::root(),
                 by: element,
                 how,
+                expanded: None,
                 parts: vec![part],
             });
         }
@@ -2594,6 +2694,7 @@ impl<'a> Runner<'a> {
         };
         match count {
             Ok(count) => {
+                let expanded = part.expanded.as_ref().filter(|rounds| rounds.len() == count);
                 for index in 0..count {
                     let round = self.add(
                         Some(occurrence),
@@ -2601,7 +2702,8 @@ impl<'a> Runner<'a> {
                         Occurred::Round { index, count },
                         Held::Instances,
                     );
-                    self.parts(&part.parts, round);
+                    let body = expanded.map_or(part.parts.as_slice(), |rounds| rounds[index].parts.as_ref());
+                    self.parts(body, round);
                 }
             }
             Err(failure) => self.record(failure),

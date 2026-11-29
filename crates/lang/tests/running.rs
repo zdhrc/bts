@@ -848,3 +848,33 @@ fn the_environment_supplies_a_field_in_place_of_what_is_written_and_opens_its_ow
         [FailureKind::Shape]
     );
 }
+
+#[test]
+fn unrolling_preserves_occurrences_with_written_and_replaced_counts() {
+    let model = compile(
+        r#"
+(root:task)-|:next|->(a:task);
+(a) =|:repeat {count: 2}|=>[-|:calls|->(b:task) {output: context.index, prior: context.history.b}];
+"#,
+    );
+    let plan = unfold(&model, model.names["root"]).unwrap();
+    let expanded = bts_lang::walking::unroll(&model, plan.clone(), 2);
+    assert_ne!(plan, expanded);
+    assert_eq!(bts_lang::walking::unroll(&model, expanded.clone(), 1), plan);
+    let original = run(&model, &plan, &Fixed(first), 0);
+    assert!(original.failures.is_empty());
+    assert_eq!(run(&model, &expanded, &Fixed(first), 0), original);
+    let env = Supplying {
+        instead: model.forks[0].props[0],
+    };
+    let changed = run(&model, &plan, &env, 0);
+    assert_eq!(
+        changed
+            .occurrences
+            .iter()
+            .filter(|o| matches!(o.what, Occurred::Round { .. }))
+            .count(),
+        100
+    );
+    assert_eq!(run(&model, &expanded, &env, 0), changed);
+}

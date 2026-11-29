@@ -342,7 +342,7 @@ impl Environment for Mocking<'_> {
         }
         // a scorer reads the span it runs inside
         if matches!(key, "input" | "output" | "expected" | "metadata")
-            && self.model.derives(&self.model.nodes[node.0].kind, "scorer")
+            && self.model.nodes[node.0].def.detail::<super::super::kinds::Output>() == Some(&super::super::kinds::Output::Score)
         {
             let parent = self.holders.get(&node)?;
             return Some(match self.field(*parent, key) {
