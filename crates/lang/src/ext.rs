@@ -250,6 +250,12 @@ impl VertexBuilder {
         self
     }
 
+    /// Makes this vertex a container with its own boundary and output.
+    pub fn container(mut self, answers: impl crate::traits::Container) -> Self {
+        self.0.container = Some(Arc::new(answers));
+        self
+    }
+
     /// Makes this a selection, answered by a type that implements [`Selection`].
     pub fn selection(mut self, answers: impl Selection) -> Self {
         self.0.selection = Some(Arc::new(answers));

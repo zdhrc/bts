@@ -159,6 +159,8 @@ pub enum Nesting {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Routing {
+    /// Continue once the preceding container has reached an exit.
+    Exited,
     /// Every branch.
     All,
     /// Every branch whose conditions all hold. A branch with none is always taken.
@@ -248,6 +250,8 @@ pub enum Observe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Arrival {
+    /// Each selected vertex receives the arrival.
+    Members,
     /// The element runs. This is a node.
     Runs,
     /// The element is traversed. This is an edge.
@@ -648,11 +652,11 @@ impl Plan {
         fn named(model: &Model, element: ElementId) -> String {
             let (name, kind) = match element {
                 ElementId::Node(id) => (model.nodes[id.0].name.as_ref(), &model.nodes[id.0].kind),
+                ElementId::Connection(a, b) => return edges(model, &(a.0..=b.0).map(EdgeId).collect::<Vec<_>>()),
                 ElementId::Edge(id) => (model.edges[id.0].name.as_ref(), &model.edges[id.0].kind),
                 ElementId::Split(id) => (model.splits[id.0].name.as_ref(), &model.splits[id.0].kind),
                 ElementId::Join(id) => (model.joins[id.0].name.as_ref(), &model.joins[id.0].kind),
             };
-                ElementId::Connection(a, b) => return edges(model, &(a.0..=b.0).map(EdgeId).collect::<Vec<_>>()),
             name.cloned().unwrap_or_else(|| format!(":{kind}"))
         }
         fn edges(model: &Model, edges: &[EdgeId]) -> String {
@@ -675,6 +679,7 @@ impl Plan {
                     }
                     Part::Split(split) => {
                         let routing = match &split.routing {
+                            Routing::Exited => "exited",
                             Routing::All => "all",
                             Routing::Where { disjoint: true, .. } => "one where",
                             Routing::Where { .. } => "where",
@@ -921,11 +926,6 @@ impl Unfolder<'_> {
     // the parts for arriving at an endpoint, and what they cover
     fn arrive(&mut self, to: ElementId, via: Option<EdgeId>) -> Result<(Vec<Part>, Reached), Diags> {
         let at = via.map_or(range(self.model, to), |edge| self.model.edges[edge.0].range);
-        let Some(node) = to.node() else {
-            return Err(fail(at, "control arrives at a node"));
-        };
-        if self.open.iter().any(|open| open.node == node) {
-            return Err(fail(
         if let ElementId::Connection(first, last) = to {
             let edges: Vec<_> = (first.0..=last.0).map(EdgeId).collect();
             let mut conditions = Vec::new();
@@ -975,15 +975,15 @@ impl Unfolder<'_> {
             left.inside.extend(left.after);
             return Ok((left.inside, left.reached));
         }
+        let Some(node) = to.node() else {
+            return Err(fail(at, "control arrives at a node"));
+        };
+        if self.open.iter().any(|open| open.node == node) {
+            return Err(fail(
                 at,
                 "this returns to a step it came through, which only a loop-back edge can do",
             ));
         }
-        self.open.push(Open { node, backs: Vec::new() });
-        let left = if (self.boundary)(node) {
-            Ok(Left::default())
-        } else {
-            self.leave(node)
         if self
             .model
             .kind_of(to)
@@ -992,6 +992,11 @@ impl Unfolder<'_> {
         {
             return Err(fail(at, "a graph receiving control needs an entry"));
         }
+        self.open.push(Open { node, backs: Vec::new() });
+        let left = if (self.boundary)(node) {
+            Ok(Left::default())
+        } else {
+            self.leave(node)
         };
         let backs = self.open.pop().map(|open| open.backs).unwrap_or_default();
         let left = left?;
@@ -999,11 +1004,6 @@ impl Unfolder<'_> {
             .filter(|(_, edge)| edge.target == to && edge.source.node().is_some() && edge.def.data().is_some())
             .map(|(index, _)| EdgeId(index))
             .collect();
-        let step = Step {
-            address: Address::root(),
-            element: to,
-            via,
-            takes,
         if self
             .model
             .kind_of(to)
@@ -1023,6 +1023,11 @@ impl Unfolder<'_> {
             parts.extend(left.after);
             return Ok((parts, reached));
         }
+        let step = Step {
+            address: Address::root(),
+            element: to,
+            via,
+            takes,
             inside: (!left.inside.is_empty()).then_some(Scope {
                 address: Address::root(),
                 holder: to,
@@ -1060,9 +1065,14 @@ impl Unfolder<'_> {
     // everything that leaves a step, in the order written
     fn leave(&mut self, node: NodeId) -> Result<Left, Diags> {
         let from = ElementId::Node(node);
+        let kind = self.model.kind_of(from);
+        let entries = kind.container().map(|container| container.entries(&self.site(from)));
         let mut ways: Vec<(usize, Way)> = Vec::new();
         for (index, edge) in self.model.edges.iter().enumerate() {
-            if edge.source == from && edge.split.is_none() {
+            if edge.source == from
+                && edge.split.is_none()
+                && !entries.as_ref().is_some_and(|entries| entries.contains(&EdgeId(index)))
+            {
                 ways.push((index, Way::Edge(EdgeId(index))));
             }
         }
@@ -1078,6 +1088,29 @@ impl Unfolder<'_> {
             match way {
                 Way::Edge(edge) => self.edge(from, edge, &mut left)?,
                 Way::Split(split) => self.split(split, &mut left)?,
+            }
+        }
+        if let Some(entries) = entries {
+            let mut inner = Left::default();
+            for entry in entries {
+                self.edge(from, entry, &mut inner)?;
+            }
+            inner.inside.extend(inner.after);
+            left.reached.extend(inner.reached);
+            let mut onward = std::mem::take(&mut left.inside);
+            onward.append(&mut left.after);
+            left.inside = inner.inside;
+            if !onward.is_empty() {
+                left.after.push(Part::Split(Split {
+                    address: Address::root(),
+                    by: from,
+                    routing: Routing::Exited,
+                    branches: vec![Branch {
+                        address: Address::root(),
+                        edges: Vec::new(),
+                        parts: onward,
+                    }],
+                }));
             }
         }
         left.reached.nodes.insert(node);
@@ -1106,6 +1139,10 @@ impl Unfolder<'_> {
         let Some(traversal) = self.traversal(edge) else {
             return Ok(());
         };
+        self.follow(from, edge, traversal, left)
+    }
+
+    fn follow(&mut self, from: ElementId, edge: EdgeId, traversal: Traversal, left: &mut Left) -> Result<(), Diags> {
         let guarded = |when: Option<BindingId>, parts: Vec<Part>| {
             Part::Split(Split {
                 address: Address::root(),
@@ -1125,6 +1162,15 @@ impl Unfolder<'_> {
             })
         };
         match traversal {
+            Traversal::Forward { to, when }
+                if self
+                    .model
+                    .kind_of(to)
+                    .container()
+                    .is_some_and(|c| c.exits(&self.site(to)).contains(&edge)) =>
+            {
+                left.after.push(guarded(when, Vec::new()));
+            }
             Traversal::Forward {
                 to: ElementId::Join(_),
                 when,
@@ -1140,10 +1186,6 @@ impl Unfolder<'_> {
                     parts
                 };
                 if self.nests(edge) {
-        self.follow(from, edge, traversal, left)
-    }
-
-    fn follow(&mut self, from: ElementId, edge: EdgeId, traversal: Traversal, left: &mut Left) -> Result<(), Diags> {
                     left.inside.extend(parts);
                 } else {
                     left.after.extend(parts);
@@ -1163,15 +1205,6 @@ impl Unfolder<'_> {
         let (routing, instancing) = match kind.split() {
             Some(join) => (join.route(&self.site(element)), join.instances(&self.site(element))),
             None => (route(&self.site(element)), None),
-            Traversal::Forward { to, when }
-                if self
-                    .model
-                    .kind_of(to)
-                    .container()
-                    .is_some_and(|c| c.exits(&self.site(to)).contains(&edge)) =>
-            {
-                left.after.push(guarded(when, Vec::new()));
-            }
         };
         let mut branches = Vec::new();
         let (mut inside, mut after) = (false, false);
@@ -1791,9 +1824,9 @@ impl Resolver<'_> {
             }
         }
         if key == "history"
-            && let Some(element) = path.get(1).and_then(|name| self.model.names.get(name))
-            && let Some(reach) = self.plan.history(at, *element)
-            && let ElementId::Node(read) = *element
+            && let Some(element) = path.get(1).and_then(|name| self.model.lookup(name, Some(owner)))
+            && let Some(reach) = self.plan.history(at, element)
+            && let ElementId::Node(read) = element
         {
             for binding in self.model.nodes[read.0].fields.clone() {
                 self.reads.push(Read {
@@ -2317,6 +2350,8 @@ pub struct Occurrence {
     pub children: Vec<usize>,
     /// The fields of this occurrence that could not be computed, each with the position of its failure in the outcome's failures.
     pub failed: Vec<(String, usize)>,
+    /// The combined member outputs of this container occurrence.
+    pub gathered: Option<Datum>,
     /// What occurred.
     pub what: Occurred,
 }
@@ -2452,6 +2487,7 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
         failures: Vec::new(),
         values: HashMap::new(),
         items: HashMap::new(),
+        exited: BTreeSet::new(),
         again: HashMap::new(),
         folds: Vec::new(),
         cx: Cx {
@@ -2473,6 +2509,9 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
     runner.parts(&plan.root.parts, root);
     let halted = runner.failures.len();
     runner.yields();
+    if model.nodes.iter().any(|n| n.def.container().is_some()) {
+        runner.gather();
+    }
     Outcome {
         occurrences: runner.occurrences,
         failures: runner.failures,
@@ -2524,6 +2563,7 @@ struct Runner<'a> {
     // the collection of each instances part that has one, by its occurrence
     items: HashMap<usize, Vec<Datum>>,
     // the loop-back edges traversed in each round of a loop
+    exited: BTreeSet<usize>,
     again: HashMap<usize, Vec<EdgeId>>,
     // the running value and the arrival of each fold being computed, innermost last
     folds: Vec<(Datum, Datum)>,
@@ -2540,6 +2580,7 @@ impl<'a> Runner<'a> {
             parent,
             children: Vec::new(),
             failed: Vec::new(),
+            gathered: None,
             what,
         });
         self.held.push(held);
@@ -2704,6 +2745,24 @@ impl<'a> Runner<'a> {
             );
             // a branch that loops back tells the loop it is in to go round again
             for edge in &branch.edges {
+                let target = self.model.edges[edge.0].target;
+                if self
+                    .model
+                    .kind_of(target)
+                    .container()
+                    .is_some_and(|c| c.exits(&Site::new(self.model, target)).contains(edge))
+                {
+                    let mut ancestor = Some(frame);
+                    while let Some(at) = ancestor {
+                        if matches!(self.occurrences[at].what, Occurred::Step {element, ..} if element == target)
+                            || matches!(self.occurrences[at].what, Occurred::Scope {holder, ..} if holder == target)
+                        {
+                            self.exited.insert(at);
+                            break;
+                        }
+                        ancestor = self.occurrences[at].parent;
+                    }
+                }
                 if let Some(round) = self.loop_round(inside, *edge) {
                     self.again.entry(round).or_default().push(*edge);
                 }
@@ -2727,6 +2786,18 @@ impl<'a> Runner<'a> {
             Ok(true)
         };
         match &split.routing {
+            Routing::Exited => {
+                let graph = self.occurrences[site]
+                    .children
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(
+                        |index| matches!(self.occurrences[*index].what, Occurred::Step { element, .. } if element == split.by),
+                    )
+                    .unwrap_or(site);
+                Ok(if self.exited.contains(&graph) { vec![0] } else { vec![] })
+            }
             Routing::All => Ok((0..split.branches.len()).collect()),
             Routing::Where { conditions, .. } => {
                 let mut taken = Vec::new();
@@ -3120,6 +3191,46 @@ impl<'a> Runner<'a> {
         false
     }
 
+    fn gather(&mut self) {
+        let mut outputs: HashMap<usize, Vec<Datum>> = HashMap::new();
+        for i in (0..self.occurrences.len()).rev() {
+            let (element, fields) = match &self.occurrences[i].what {
+                Occurred::Step { element, yielded }
+                | Occurred::Scope {
+                    holder: element,
+                    yielded,
+                } => (*element, yielded),
+                _ => continue,
+            };
+            let kind = self.model.kind_of(element);
+            let value = if let Some(container) = kind.container() {
+                let mut values = outputs.remove(&i).unwrap_or_default();
+                values.reverse();
+                let gathered = container.gather(values);
+                self.occurrences[i].gathered = Some(gathered.clone());
+                gathered
+            } else {
+                let role = kind.description().fields.iter().find(|f| f.role.as_deref() == Some("output"));
+                let Some((_, value)) = role.and_then(|r| fields.iter().find(|(name, _)| name == &r.name)) else {
+                    continue;
+                };
+                value.clone()
+            };
+            let mut ancestor = self.occurrences[i].parent;
+            while let Some(parent) = ancestor {
+                let element = match self.occurrences[parent].what {
+                    Occurred::Step { element, .. } | Occurred::Scope { holder: element, .. } => Some(element),
+                    _ => None,
+                };
+                if element.is_some_and(|e| self.model.kind_of(e).container().is_some()) {
+                    outputs.entry(parent).or_default().push(value);
+                    break;
+                }
+                ancestor = self.occurrences[parent].parent;
+            }
+        }
+    }
+
     // what every step yielded, computed once every occurrence exists
     fn yields(&mut self) {
         // a loop that ran out of budget leaves ten thousand rounds that nothing will read
@@ -3450,7 +3561,7 @@ impl<'a> Runner<'a> {
                         return Err(self.failure(FailureKind::Unsupplied, at));
                     };
                     rest = &path[2..];
-                    self.history(site, name)?
+                    self.history(site, owner, name)?
                 }
                 _ => return Err(self.failure(FailureKind::Unsupplied, at)),
             }
@@ -3510,15 +3621,15 @@ impl<'a> Runner<'a> {
         {
             return None;
         }
-        let element = self.model.names.get(name)?;
-        self.plan.history(&self.occurrences[site].address, *element)
+        let element = self.model.lookup(name, Some(*owner))?;
+        self.plan.history(&self.occurrences[site].address, element)
     }
 
     // The records of a named step in the rounds before the reader's, of the innermost
     // loop, instances or join they share. A round the step did not occur in gives null.
-    fn history(&mut self, site: usize, name: &str) -> Computed {
+    fn history(&mut self, site: usize, owner: ElementId, name: &str) -> Computed {
         let at = self.cx.range;
-        let Some(element) = self.model.names.get(name).copied() else {
+        let Some(element) = self.model.lookup(name, Some(owner)) else {
             return Err(self.failure(FailureKind::Unsupplied, at));
         };
         let Some(reach) = self.plan.history(&self.occurrences[site].address, element) else {

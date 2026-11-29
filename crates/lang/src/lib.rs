@@ -101,7 +101,17 @@ pub mod semantics {
         provider: &crate::ProviderSchema<'_>,
         allow_empty: bool,
     ) -> Result<Model, Diags> {
-        compile_sources(source, provider.definitions, provider.functions, provider.kinds, allow_empty)
+        compile_files(&[source], provider, allow_empty)
+    }
+
+    /// Compiles all user files in one namespace, followed by provider sources.
+    /// A diagnostic's source index selects its file and its offsets are local to that file.
+    pub fn compile_files(
+        files: &[Source<'_>],
+        provider: &crate::ProviderSchema<'_>,
+        allow_empty: bool,
+    ) -> Result<Model, Diags> {
+        compile_sources(files, provider.definitions, provider.functions, provider.kinds, allow_empty)
     }
 
     /// Compiles with supplied definitions and an explicit empty user module policy.
@@ -113,11 +123,11 @@ pub mod semantics {
         definitions: &[Source<'_>],
         allow_empty: bool,
     ) -> Result<Model, Diags> {
-        compile_sources(source, definitions, &[], &[], allow_empty)
+        compile_sources(&[source], definitions, &[], &[], allow_empty)
     }
 
     fn compile_sources(
-        source: Source<'_>,
+        files: &[Source<'_>],
         definitions: &[Source<'_>],
         functions: &[crate::FunctionDesc],
         kinds: &[fn() -> crate::KindDef],
@@ -138,11 +148,28 @@ pub mod semantics {
             tracing::info_span!("parse").in_scope(|| parse(tokens, source.text))
         }
 
-        let mut ast = document(source, 0)?;
+        let mut ast = crate::ast::GraphDocument {
+            paths: Vec::new(),
+            definitions: Vec::new(),
+        };
+        let mut errors = Diags::new();
+        for (index, &file) in files.iter().enumerate() {
+            match document(file, index) {
+                Ok(parsed) => {
+                    ast.paths.extend(parsed.paths);
+                    ast.definitions.extend(parsed.definitions);
+                }
+                Err(more) => errors.extend(more),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
         let empty = ast.paths.is_empty() && ast.definitions.is_empty();
         let mut supplied_definitions = Vec::new();
         for (index, definition) in definitions.iter().enumerate() {
-            let supplied = document(*definition, index + 1)?;
+            let supplied = document(*definition, index + files.len())?;
             if let Some(path) = supplied.paths.first() {
                 return Err(vec![Diag {
                     when: DiagPhase::Validation,
@@ -164,9 +191,12 @@ pub mod semantics {
         let mut compiled = if ast.paths.is_empty() && ast.definitions.is_empty() && kinds.is_empty() {
             Model::default()
         } else {
-            tracing::info_span!("model").in_scope(|| model(ast, functions, kinds, definitions.len()))?
+            tracing::info_span!("model").in_scope(|| model(ast, functions, kinds, files.len(), definitions.len()))?
         };
-        compiled.sources = std::iter::once(source)
+        compiled.user_sources = files.len();
+        compiled.sources = files
+            .iter()
+            .copied()
             .chain(definitions.iter().copied())
             .chain(crate::model::expression_sources(kinds))
             .map(|source| source.name.to_owned())
@@ -186,9 +216,11 @@ pub mod syntax {
     pub use crate::ast::{Attr, BinOp, Expr, ExprKind, ObjectItem, Port, PortDirection, PortSource, TemplatePart, UnaryOp};
     pub use crate::ast::{
         Definition, GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphJoinInput, GraphNode, GraphNodeDecl,
-        GraphOrigin, GraphPath, GraphReferenceKind, GraphSplit, GraphStep,
+        GraphOrigin, GraphPath, GraphReferenceKind, GraphSplit, GraphStep, IndexBinding,
     };
-    pub use crate::ast::{GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep, PatternPosition};
+    pub use crate::ast::{
+        GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep, PatternCount, PatternPosition,
+    };
 
     /// Parses a source graph without checking its meaning.
     ///

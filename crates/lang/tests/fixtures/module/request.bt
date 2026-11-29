@@ -1,0 +1,1 @@
+(request:task) {input: dispatch.input, output: "ready"};

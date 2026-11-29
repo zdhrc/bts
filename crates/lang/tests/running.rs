@@ -916,3 +916,135 @@ fn unrolling_preserves_occurrences_with_written_and_replaced_counts() {
     );
     assert_eq!(run(&model, &expanded, &env, 0), changed);
 }
+
+#[test]
+fn control_arriving_at_an_edge_obeys_its_guard() {
+    let source = r#"
+        (root:task) {ready: true} -|trigger:control|->|handoff|;
+        (draft:task)-|handoff:control {when: root.ready}|->(review:task) {output: "done"};
+    "#;
+    let (model, outcome) = ran(source);
+    assert_eq!(outcome.failures, []);
+    assert_eq!(
+        pairs(&yields(&model, &outcome, "output")),
+        [("review", Datum::Str("done".into()))]
+    );
+    let (model, outcome) = ran(&source.replace("ready: true", "ready: false"));
+    assert_eq!(outcome.failures, []);
+    assert!(names(&model, &outcome).is_empty());
+}
+
+#[test]
+fn an_edge_sourced_data_connection_has_no_port_value() {
+    let source = r#"
+        (root:task)-|:control|->(draft:task) {id: -{42}->}
+            -|handoff:control|->(review:task)-|:control|->(audit:task) {
+                output: <-{(draft).id}-,
+            };
+        |handoff|-|record:data|->(audit);
+    "#;
+    let (model, outcome) = ran(source);
+    let ElementId::Edge(record) = model.names["record"] else {
+        panic!()
+    };
+    assert!(model.edges[record.0].wire.is_none());
+    let plan = unfold(&model, model.names["root"]).unwrap();
+    let audit = plan
+        .steps()
+        .into_iter()
+        .find(|step| step.element == model.names["audit"])
+        .unwrap();
+    let [wire] = audit.takes.as_slice() else {
+        panic!("audit takes one wire")
+    };
+    assert_eq!(model.edges[wire.0].source, model.names["draft"]);
+    assert!(model.edges[wire.0].wire.is_some());
+    assert!(outcome.failures.is_empty());
+    assert_eq!(yields(&model, &outcome, "output").last().unwrap().1, int(42));
+
+    let wrong_wire = source.replace("<-{(draft).id}-", "<-{inputs: [{from: (draft).id, wire: |record|}]}-");
+    let errors = compile_module_with_provider(
+        Source {
+            name: "wire.bt",
+            text: &wrong_wire,
+        },
+        &PROVIDER,
+        false,
+    )
+    .unwrap_err();
+    assert!(errors.iter().any(|error| error.what.contains("different connection")));
+}
+
+#[test]
+fn a_join_delivers_through_an_edge() {
+    for delivery in ["|out:data|->(report:task) {output: context.arrivals}", "|out|"] {
+        let mut source = format!("(root:task)-|:control|->(a:task); [(a)-|ticket:control|->]=|gate:multimerge|=>{delivery};");
+        if delivery == "|out|" {
+            source.push_str("(other:task)-|out:link|->(report:task) {output: context.arrivals};");
+        }
+        source.push_str("[|out|]=|:multimerge|=>(receipt:task);");
+        let (model, outcome) = ran(&source);
+        assert_eq!(names(&model, &outcome), ["a", "report", "receipt"]);
+        assert_eq!(model.joins[0].target, model.names["out"]);
+        assert_eq!(
+            pairs(&yields(&model, &outcome, "output")),
+            [
+                ("a", Datum::Null),
+                ("report", Datum::Array(vec![arrival("ticket", Datum::Null)])),
+                ("receipt", Datum::Null)
+            ]
+        );
+        if delivery != "|out|" {
+            let ElementId::Edge(out) = model.names["out"] else { panic!() };
+            assert_eq!(model.edges[out.0].source, model.names["gate"]);
+        }
+    }
+}
+
+#[test]
+fn graph_scope_runs_its_entries_and_waits_for_an_exit() {
+    let source = r#"
+        (root:task) {on: true};
+        (root)-|:control|->(kitchen:graph
+            -|:entry|->(prep:task) {output: 1}-|:exit {when: root.on}|->,
+            -|:entry|->(cook:task) {output: 2}-|:exit {when: root.on}|->,
+        ) {dish: (cook).output}-|:control|->(serve:task) {output: kitchen.dish};
+    "#;
+    for (on, wanted) in [
+        (true, vec!["kitchen", "prep", "cook", "serve"]),
+        (false, vec!["kitchen", "prep", "cook"]),
+    ] {
+        let (model, outcome) = ran(&source.replace("on: true", &format!("on: {on}")));
+        assert_eq!(outcome.failures, []);
+        assert_eq!(names(&model, &outcome), wanted);
+        let graph = outcome.steps().next().unwrap().0;
+        assert_eq!(outcome.occurrences[graph].gathered, Some(Datum::Array(vec![int(1), int(2)])));
+        if on {
+            assert_eq!(yields(&model, &outcome, "output").last().unwrap().1, int(2));
+        }
+    }
+}
+
+#[test]
+fn a_control_arrival_at_a_set_runs_each_vertex() {
+    let (model, outcome) = ran("(root:task)-|deliver:control|->(:set (cake:task), (smell:task));");
+    assert_eq!(outcome.failures, []);
+    assert_eq!(names(&model, &outcome), ["cake", "smell"]);
+}
+
+#[test]
+fn control_visits_each_graph_instances_own_steps() {
+    let (model, outcome) = ran(r#"
+        +(review:graph -|:entry|->(draft:task)-|:control|->(approve:task)-|:exit|->);
+        (root:task)-|:control|->(legal:review)-|:control|->(finance:review)-|:control|->(done:task);
+    "#);
+    assert_eq!(outcome.failures, []);
+    assert_eq!(
+        names(&model, &outcome),
+        ["legal", "draft", "approve", "finance", "draft", "approve", "done"]
+    );
+    assert_ne!(
+        model.graphs[&model.names["legal"].node_end()].names["draft"],
+        model.graphs[&model.names["finance"].node_end()].names["draft"]
+    );
+}

@@ -218,14 +218,18 @@ pub trait Provider: Contributor {
     ///
     /// Everything the provider does not support is reported together.
     fn compile_module(&self, source: &str, allow_empty: bool) -> Result<Self::Lowered, Diags> {
-        let model = bts_lang::semantics::compile_module_with_provider(
-            Source {
+        self.compile_files(
+            &[Source {
                 name: "input.bt",
                 text: source,
-            },
-            &self.schema(),
+            }],
             allow_empty,
-        )?;
+        )
+    }
+
+    /// Compiles and lowers the files of one module together.
+    fn compile_files(&self, files: &[Source<'_>], allow_empty: bool) -> Result<Self::Lowered, Diags> {
+        let model = bts_lang::semantics::compile_files(files, &self.schema(), allow_empty)?;
         let unsupported = self.unsupported(&model);
         if !unsupported.is_empty() {
             return Err(unsupported);
@@ -335,7 +339,7 @@ impl<P: Provider + 'static, C: Contributor + 'static> Contributor for With<P, C>
             }
             let range = match element {
                 ElementId::Node(id) => model.nodes[id.0].range,
-                ElementId::Edge(id) => model.edges[id.0].range,
+                ElementId::Connection(id, _) | ElementId::Edge(id) => model.edges[id.0].range,
                 ElementId::Split(id) => model.splits[id.0].range,
                 ElementId::Join(id) => model.joins[id.0].range,
             };

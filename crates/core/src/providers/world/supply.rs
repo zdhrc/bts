@@ -97,7 +97,7 @@ fn inner(model: &Model, walk: NodeId) -> Vec<NodeId> {
     while let Some(node) = pending.pop() {
         for edge in &model.edges {
             let Some(target) = edge.target.node() else { continue };
-            if edge.source.node_end() != node
+            if edge.source != ElementId::Node(node)
                 || !edge.def.control().is_some() && edge.def.call().is_none()
                 || !seen.insert(target)
             {
@@ -202,7 +202,7 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
         }
         elements.insert(ElementId::Node(node));
         for (index, edge) in model.edges.iter().enumerate() {
-            if edge.source.node_end() == node {
+            if edge.source == ElementId::Node(node) {
                 elements.insert(ElementId::Edge(EdgeId(index)));
                 if edge.def.control().is_some() && edge.def.call().is_none() {
                     pending.extend(edge.target.node());
@@ -210,7 +210,7 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
             }
         }
         for (index, split) in model.splits.iter().enumerate() {
-            if split.source.node_end() == node {
+            if split.source == ElementId::Node(node) {
                 elements.insert(ElementId::Split(SplitId(index)));
             }
         }
@@ -225,8 +225,8 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
         elements.extend(joined.into_iter().map(|(edge, _)| ElementId::Edge(edge)));
     }
     for (index, join) in model.joins.iter().enumerate() {
-        let joins = nodes.contains(&join.target.node_end())
-            || (join.inputs.iter()).any(|input| nodes.contains(&model.edges[input.0].source.node_end()));
+        let joins = join.target.node().is_some_and(|node| nodes.contains(&node))
+            || (join.inputs.iter()).any(|input| model.edges[input.0].source.node().is_some_and(|node| nodes.contains(&node)));
         if joins {
             elements.insert(ElementId::Join(bts_lang::JoinId(index)));
         }
@@ -251,7 +251,7 @@ pub fn verbs(model: &Model) -> Diags {
             binding.path == [DEFAULTS, VERB] && verb == Some(&Verb::Defaults)
         };
         if written
-            && binding.range.source == 0
+            && binding.range.source < model.user_sources
             && let Graph::Str(verb) = &binding.value
             && super::english::Verb::lookup(verb).is_none()
         {
@@ -286,7 +286,7 @@ pub fn samples(model: &Model) -> Diags {
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
             for (index, edge) in model.edges.iter().enumerate() {
-                if edge.source.node_end() == node
+                if edge.source == ElementId::Node(node)
                     && edge.def.control().is_some()
                     && edge.def.call().is_none()
                     && owners.insert(ElementId::Edge(EdgeId(index)))
@@ -301,7 +301,7 @@ pub fn samples(model: &Model) -> Diags {
                 }
             }
             for (index, split) in model.splits.iter().enumerate() {
-                if split.source.node_end() == node {
+                if split.source == ElementId::Node(node) {
                     owners.insert(ElementId::Split(SplitId(index)));
                 }
             }
@@ -314,7 +314,7 @@ pub fn samples(model: &Model) -> Diags {
             sampled(&binding.value, &mut found);
             for (function, range) in found {
                 // a kind the provider ships samples by its draws
-                if range.source != 0 {
+                if range.source >= model.user_sources {
                     continue;
                 }
                 diags.push(fail(
@@ -699,13 +699,16 @@ fn relations(model: &Model) -> Vec<(NodeId, Vec<(EdgeId, NodeId)>)> {
         let relation = NodeId(index);
         let joined: Vec<_> = (model.edges.iter().enumerate())
             .filter(|(_, edge)| edge.def.detail::<bts_lang::Membership>() == Some(&bts_lang::Membership::Incidence))
-            .filter_map(
-                |(edge, joins)| match (joins.source.node_end() == relation, joins.target.node_end() == relation) {
-                    (true, false) => Some((EdgeId(edge), joins.target.node_end())),
-                    (false, true) => Some((EdgeId(edge), joins.source.node_end())),
+            .filter_map(|(edge, joins)| {
+                match (
+                    joins.source == ElementId::Node(relation),
+                    joins.target == ElementId::Node(relation),
+                ) {
+                    (true, false) => joins.target.node().map(|node| (EdgeId(edge), node)),
+                    (false, true) => joins.source.node().map(|node| (EdgeId(edge), node)),
                     _ => None,
-                },
-            )
+                }
+            })
             .collect();
         if joined
             .iter()
@@ -781,15 +784,13 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
     for element in &supplied.elements {
         let ElementId::Edge(id) = element else { continue };
         let edge = &model.edges[id.0];
+        let Some(source) = edge.source.node() else { continue };
         if edge.def.detail::<bts_lang::Membership>() == Some(&bts_lang::Membership::Incidence)
-            && model.nodes[edge.source.node_end().0]
-                .def
-                .detail::<bts_lang::Participants>()
-                .is_some()
+            && model.nodes[source.0].def.detail::<bts_lang::Participants>().is_some()
         {
             continue;
         }
-        if model.nodes[edge.source.node_end().0].def.detail::<Build>() == Some(&Build::Series) {
+        if model.nodes[source.0].def.detail::<Build>() == Some(&Build::Series) {
             continue;
         }
         if !Build::accepts_step(edge) {
@@ -816,10 +817,10 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
     // a series has no steps, and its identifier is drawn for its number
     for series in each_series(model) {
         let node = &model.nodes[series.0];
-        if let Some(edge) = model.edges.iter().find(|edge| edge.source.node_end() == series) {
+        if let Some(edge) = model.edges.iter().find(|edge| edge.source == ElementId::Node(series)) {
             return Err(fail(edge.range, "a series has no steps, so nothing leaves it"));
         }
-        if let Some(split) = model.splits.iter().find(|split| split.source.node_end() == series) {
+        if let Some(split) = model.splits.iter().find(|split| split.source == ElementId::Node(series)) {
             return Err(fail(split.range, "a series has no steps, so nothing leaves it"));
         }
         let number = (model.bindings.iter())

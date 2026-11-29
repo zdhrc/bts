@@ -5,7 +5,9 @@ use std::sync::Arc;
 /// A compiled graph with stable model-local identities and resolved references.
 #[derive(Debug, Clone, Default)]
 pub struct Model {
-    /// Source names indexed by source ranges, with user source at zero.
+    /// Number of user files at the start of the source list.
+    pub user_sources: usize,
+    /// Source names indexed by source ranges, with user files first.
     pub sources: Vec<String>,
     /// Resolved kind schemas with inherited fields.
     pub kinds: Vec<Kind>,
@@ -25,6 +27,10 @@ pub struct Model {
     pub joins: Vec<Join>,
     /// Resolved subgraph memberships and structural validation policies.
     pub subgraphs: Vec<Subgraph>,
+    /// Local names and statements of each graph vertex.
+    pub graphs: BTreeMap<NodeId, GraphBody>,
+    /// The graph that directly contains an element.
+    pub containers: BTreeMap<ElementId, NodeId>,
     /// Authored root paths.
     pub paths: Vec<GraphPath>,
     /// Field and property expressions indexed by binding identity.
@@ -39,6 +45,15 @@ pub struct Model {
     pub context_values: Vec<ContextValue>,
     /// Every context read with the element that owns it, in source order.
     pub context_reads: Vec<ContextRead>,
+}
+
+/// The contents of one graph vertex.
+#[derive(Debug, Clone, Default)]
+pub struct GraphBody {
+    /// Names declared directly inside this graph.
+    pub names: BTreeMap<String, ElementId>,
+    /// Paths in their written order.
+    pub paths: Vec<GraphPath>,
 }
 
 /// The value one element supplies for a context key.
@@ -64,6 +79,22 @@ pub struct ContextRead {
 }
 
 impl Model {
+    pub(crate) fn lookup(&self, name: &str, owner: Option<ElementId>) -> Option<ElementId> {
+        let mut scope = owner.and_then(|owner| {
+            owner
+                .node()
+                .filter(|id| self.graphs.contains_key(id))
+                .or_else(|| self.containers.get(&owner).copied())
+        });
+        while let Some(id) = scope {
+            if let Some(member) = self.graphs[&id].names.get(name) {
+                return Some(*member);
+            }
+            scope = self.containers.get(&ElementId::Node(id)).copied();
+        }
+        self.names.get(name).copied()
+    }
+
     /// Whether a kind is `base` or derives from it.
     pub fn derives(&self, kind: &str, base: &str) -> bool {
         let mut name = kind;
@@ -444,6 +475,18 @@ pub mod traits {
         }
     }
 
+    /// A vertex that runs its contents as a scope.
+    pub trait Container: Element {
+        /// The boundary edges that start the scope.
+        fn entries(&self, site: &Site<'_>) -> Vec<super::EdgeId>;
+        /// The boundary edges that permit the graph to continue.
+        fn exits(&self, site: &Site<'_>) -> Vec<super::EdgeId>;
+        /// Combines member outputs in their occurrence order.
+        fn gather(&self, outputs: Vec<walking::Datum>) -> walking::Datum {
+            walking::Datum::Array(outputs)
+        }
+    }
+
     /// An element that picks elements that exist elsewhere, and does not hold them.
     pub trait Selection: Element {
         /// The elements one selection picks.
@@ -535,6 +578,7 @@ pub(crate) struct KindParts {
     pub(crate) call: Option<Arc<dyn Call>>,
     pub(crate) split: Option<Arc<dyn traits::Split>>,
     pub(crate) join: Option<Arc<dyn traits::Join>>,
+    pub(crate) container: Option<Arc<dyn traits::Container>>,
     pub(crate) selection: Option<Arc<dyn Selection>>,
     // the join methods a builder answered with closures, which share one trait object
     pub(crate) routes: Routes,
@@ -617,6 +661,7 @@ impl KindParts {
             call: None,
             split: None,
             join: None,
+            container: None,
             selection: None,
             routes: Routes::default(),
             last: None,
@@ -861,6 +906,11 @@ impl KindDef {
         self.0.join.as_deref()
     }
 
+    /// The boundary and output behavior of a container.
+    pub fn container(&self) -> Option<&dyn traits::Container> {
+        self.0.container.as_deref()
+    }
+
     /// This kind as a selection, when it picks elements that exist elsewhere.
     pub fn selection(&self) -> Option<&dyn Selection> {
         self.0.selection.as_deref()
@@ -945,6 +995,8 @@ pub enum ElementId {
     Node(NodeId),
     /// An edge definition.
     Edge(EdgeId),
+    /// All facets of one inline connection, from the first through the last.
+    Connection(EdgeId, EdgeId),
     /// A split definition.
     Split(SplitId),
     /// A join definition.
@@ -952,6 +1004,14 @@ pub enum ElementId {
 }
 
 impl ElementId {
+    pub(crate) fn facets(facets: &[EdgeId]) -> Self {
+        match facets {
+            [one] => Self::Edge(*one),
+            [first, .., last] => Self::Connection(*first, *last),
+            [] => unreachable!("a connection has at least one facet"),
+        }
+    }
+
     /// The node this identity names, or nothing when it names another sort of element.
     pub fn node(self) -> Option<NodeId> {
         match self {
@@ -995,8 +1055,6 @@ pub struct Node {
     pub range: SrcRange,
 }
 
-    /// All facets of one inline connection, from the first through the last.
-    Connection(EdgeId, EdgeId),
 /// The fields connected by one wire of the data flow graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wire {
@@ -1004,14 +1062,6 @@ pub struct Wire {
     pub give: BindingId,
     /// The receiving field.
     pub take: BindingId,
-    pub(crate) fn facets(facets: &[EdgeId]) -> Self {
-        match facets {
-            [one] => Self::Edge(*one),
-            [first, .., last] => Self::Connection(*first, *last),
-            [] => unreachable!("a connection has at least one facet"),
-        }
-    }
-
     /// The control edges whose arrivals select this giver for a take by name.
     pub arrivals: Vec<EdgeId>,
 }
@@ -1845,7 +1895,12 @@ pub(crate) fn expression_sources(kinds: &[fn() -> KindDef]) -> Vec<crate::semant
 }
 
 impl<'a> ProviderSchema<'a> {
-    /// Returns the definition source a source range index refers to.
+    /// Returns a provider source using a source index from a module of user files.
+    pub fn module_definition(&self, user_files: usize, source: usize) -> Option<crate::semantics::Source<'a>> {
+        self.definition(source.checked_sub(user_files)? + 1)
+    }
+
+    /// Returns the definition source a single-file compilation refers to.
     ///
     /// Index zero is the user's source. Definition sources come next, followed by built kind expressions.
     pub fn definition(&self, source: usize) -> Option<crate::semantics::Source<'a>> {
@@ -1895,6 +1950,7 @@ impl Model {
         let mut diags = Vec::new();
         for element in elements {
             let (construct, kind, range, supported) = match *element {
+                ElementId::Connection(_, _) => continue,
                 ElementId::Node(id) => ("node", &model.nodes[id.0].kind, model.nodes[id.0].range, provider.nodes),
                 ElementId::Edge(id) => ("edge", &model.edges[id.0].kind, model.edges[id.0].range, provider.edges),
                 ElementId::Split(id) => ("split", &model.splits[id.0].kind, model.splits[id.0].range, provider.splits),
@@ -1933,4 +1989,3 @@ impl Model {
         diags
     }
 }
-                ElementId::Connection(_, _) => continue,
