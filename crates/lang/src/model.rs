@@ -964,7 +964,7 @@ impl ElementId {
     ///
     /// # Panics
     ///
-    /// When the end is not a node, which nothing in the language can author yet.
+    /// When the endpoint names another kind of element.
     pub fn node_end(self) -> NodeId {
         self.node().expect("a vertex endpoint is required here")
     }
@@ -995,6 +995,8 @@ pub struct Node {
     pub range: SrcRange,
 }
 
+    /// All facets of one inline connection, from the first through the last.
+    Connection(EdgeId, EdgeId),
 /// The fields connected by one wire of the data flow graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wire {
@@ -1002,6 +1004,14 @@ pub struct Wire {
     pub give: BindingId,
     /// The receiving field.
     pub take: BindingId,
+    pub(crate) fn facets(facets: &[EdgeId]) -> Self {
+        match facets {
+            [one] => Self::Edge(*one),
+            [first, .., last] => Self::Connection(*first, *last),
+            [] => unreachable!("a connection has at least one facet"),
+        }
+    }
+
     /// The control edges whose arrivals select this giver for a take by name.
     pub arrivals: Vec<EdgeId>,
 }
@@ -1093,14 +1103,14 @@ pub struct GraphPath {
 /// The start of a root or attached path.
 #[derive(Debug, Clone)]
 pub enum PathOrigin {
-    /// A root node.
-    Node(NodeId),
+    /// The element at the start of the path.
+    Element(ElementId),
     /// A selector attached to one split.
     Selector {
         /// The enclosing split.
         split: SplitId,
-        /// The selected target node.
-        target: NodeId,
+        /// The selected endpoint.
+        target: ElementId,
     },
     /// A join destination.
     Join(JoinId),
@@ -1923,3 +1933,4 @@ impl Model {
         diags
     }
 }
+                ElementId::Connection(_, _) => continue,

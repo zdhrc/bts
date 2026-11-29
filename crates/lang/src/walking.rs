@@ -109,6 +109,7 @@ impl<'a> Site<'a> {
 fn properties(model: &Model, element: ElementId) -> &[BindingId] {
     match element {
         ElementId::Node(id) => &model.nodes[id.0].props,
+        ElementId::Connection(_, _) => &[],
         ElementId::Edge(id) => &model.edges[id.0].props,
         ElementId::Split(id) => &model.splits[id.0].props,
         ElementId::Join(id) => &model.joins[id.0].props,
@@ -118,7 +119,7 @@ fn properties(model: &Model, element: ElementId) -> &[BindingId] {
 fn range(model: &Model, element: ElementId) -> SrcRange {
     match element {
         ElementId::Node(id) => model.nodes[id.0].range,
-        ElementId::Edge(id) => model.edges[id.0].range,
+        ElementId::Connection(id, _) | ElementId::Edge(id) => model.edges[id.0].range,
         ElementId::Split(id) => model.splits[id.0].range,
         ElementId::Join(id) => model.joins[id.0].range,
     }
@@ -291,7 +292,7 @@ impl crate::Join {
 pub(crate) fn arrive(site: &Site<'_>) -> Arrival {
     match site.element() {
         ElementId::Node(_) => Arrival::Runs,
-        ElementId::Edge(_) => Arrival::Traversed,
+        ElementId::Connection(_, _) | ElementId::Edge(_) => Arrival::Traversed,
         ElementId::Split(_) | ElementId::Join(_) => Arrival::Counted,
     }
 }
@@ -651,6 +652,7 @@ impl Plan {
                 ElementId::Split(id) => (model.splits[id.0].name.as_ref(), &model.splits[id.0].kind),
                 ElementId::Join(id) => (model.joins[id.0].name.as_ref(), &model.joins[id.0].kind),
             };
+                ElementId::Connection(a, b) => return edges(model, &(a.0..=b.0).map(EdgeId).collect::<Vec<_>>()),
             name.cloned().unwrap_or_else(|| format!(":{kind}"))
         }
         fn edges(model: &Model, edges: &[EdgeId]) -> String {
@@ -924,6 +926,55 @@ impl Unfolder<'_> {
         };
         if self.open.iter().any(|open| open.node == node) {
             return Err(fail(
+        if let ElementId::Connection(first, last) = to {
+            let edges: Vec<_> = (first.0..=last.0).map(EdgeId).collect();
+            let mut conditions = Vec::new();
+            let mut parts = Vec::new();
+            let mut reached = Reached::default();
+            let mut targets = Vec::new();
+            for &edge in &edges {
+                let site = self.site(ElementId::Edge(edge));
+                match self.traversal(edge).unwrap_or_else(|| traverse(&site)) {
+                    Traversal::Forward { to, when } => {
+                        conditions.extend(when);
+                        if !targets.contains(&to) {
+                            targets.push(to);
+                            let (arrived, seen) = self.arrive(to, Some(edge))?;
+                            parts.extend(arrived);
+                            reached.extend(seen);
+                        }
+                    }
+                    Traversal::Back { to, when, bound } => {
+                        conditions.extend(when);
+                        self.back(edge, to, bound)?;
+                    }
+                }
+            }
+            let branch = Branch {
+                address: Address::root(),
+                edges,
+                parts,
+            };
+            return Ok((
+                vec![Part::Split(Split {
+                    address: Address::root(),
+                    by: to,
+                    routing: Routing::Where {
+                        conditions: vec![conditions],
+                        disjoint: false,
+                    },
+                    branches: vec![branch],
+                })],
+                reached,
+            ));
+        }
+        if let ElementId::Edge(edge) = to {
+            let mut left = Left::default();
+            let traversal = self.traversal(edge).unwrap_or_else(|| traverse(&self.site(to)));
+            self.follow(to, edge, traversal, &mut left)?;
+            left.inside.extend(left.after);
+            return Ok((left.inside, left.reached));
+        }
                 at,
                 "this returns to a step it came through, which only a loop-back edge can do",
             ));
@@ -933,11 +984,19 @@ impl Unfolder<'_> {
             Ok(Left::default())
         } else {
             self.leave(node)
+        if self
+            .model
+            .kind_of(to)
+            .container()
+            .is_some_and(|c| c.entries(&self.site(to)).is_empty())
+        {
+            return Err(fail(at, "a graph receiving control needs an entry"));
+        }
         };
         let backs = self.open.pop().map(|open| open.backs).unwrap_or_default();
         let left = left?;
         let takes = (self.model.edges.iter().enumerate())
-            .filter(|(index, edge)| edge.target == to && self.model.kind_of(ElementId::Edge(EdgeId(*index))).data().is_some())
+            .filter(|(_, edge)| edge.target == to && edge.source.node().is_some() && edge.def.data().is_some())
             .map(|(index, _)| EdgeId(index))
             .collect();
         let step = Step {
@@ -945,6 +1004,25 @@ impl Unfolder<'_> {
             element: to,
             via,
             takes,
+        if self
+            .model
+            .kind_of(to)
+            .endpoint()
+            .is_some_and(|endpoint| endpoint.arrive(&self.site(to)) == Arrival::Members)
+        {
+            let mut parts = Vec::new();
+            let mut reached = left.reached;
+            self.open.push(Open { node, backs: Vec::new() });
+            for member in self.model.nodes[node.0].members.nodes.clone() {
+                let (arrived, seen) = self.arrive(member.into(), via)?;
+                parts.extend(arrived);
+                reached.extend(seen);
+            }
+            self.open.pop();
+            parts.extend(left.inside);
+            parts.extend(left.after);
+            return Ok((parts, reached));
+        }
             inside: (!left.inside.is_empty()).then_some(Scope {
                 address: Address::root(),
                 holder: to,
@@ -1009,7 +1087,12 @@ impl Unfolder<'_> {
                 !left.reached.joins.contains(&JoinId(*index))
                     && !join.inputs.is_empty()
                     && (join.inputs.iter()).all(|input| {
-                        (self.model.edges[input.0].source.node()).is_some_and(|source| left.reached.nodes.contains(&source))
+                        self.model.edges[input.0]
+                            .source
+                            .node()
+                            .is_some_and(|source| left.reached.nodes.contains(&source))
+                            || traversed(&left.inside, *input).is_some()
+                            || traversed(&left.after, *input).is_some()
                     })
             });
             let Some((index, _)) = ready else { break };
@@ -1051,11 +1134,16 @@ impl Unfolder<'_> {
             Traversal::Forward { to, when } => {
                 let (parts, reached) = self.arrive(to, Some(edge))?;
                 left.reached.extend(reached);
-                let parts = match when {
-                    Some(_) => vec![guarded(when, parts)],
-                    None => parts,
+                let parts = if when.is_some() || matches!(to, ElementId::Edge(_) | ElementId::Connection(_, _)) {
+                    vec![guarded(when, parts)]
+                } else {
+                    parts
                 };
                 if self.nests(edge) {
+        self.follow(from, edge, traversal, left)
+    }
+
+    fn follow(&mut self, from: ElementId, edge: EdgeId, traversal: Traversal, left: &mut Left) -> Result<(), Diags> {
                     left.inside.extend(parts);
                 } else {
                     left.after.extend(parts);
@@ -1075,6 +1163,15 @@ impl Unfolder<'_> {
         let (routing, instancing) = match kind.split() {
             Some(join) => (join.route(&self.site(element)), join.instances(&self.site(element))),
             None => (route(&self.site(element)), None),
+            Traversal::Forward { to, when }
+                if self
+                    .model
+                    .kind_of(to)
+                    .container()
+                    .is_some_and(|c| c.exits(&self.site(to)).contains(&edge)) =>
+            {
+                left.after.push(guarded(when, Vec::new()));
+            }
         };
         let mut branches = Vec::new();
         let (mut inside, mut after) = (false, false);
@@ -3131,7 +3228,7 @@ impl<'a> Runner<'a> {
             ElementId::Edge(edge) => self.site(reader, self.model.edges[edge.0].source),
             ElementId::Split(split) => self.site(reader, self.model.splits[split.0].source),
             // a join is read where it is asked
-            ElementId::Join(_) => Ok(Some(reader)),
+            ElementId::Connection(_, _) | ElementId::Join(_) => Ok(Some(reader)),
         }
     }
 

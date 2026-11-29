@@ -44,7 +44,7 @@ const FAILED: u8 = 3;
 enum Anchor {
     Join(JoinId),
     Node(NodeId),
-    Reference(ast::Expr, Option<ElementId>),
+    Reference(ast::Expr, Option<ElementId>, IndexValues),
 }
 // a field an element takes from its kind's value
 #[derive(Clone)]
@@ -69,6 +69,8 @@ struct RawSplit {
 #[derive(Clone)]
 enum RawInput {
     Reference(ast::Expr),
+    MissingBoundary,
+    Inline(ElementId),
     Arc(EdgeId),
 }
 #[derive(Clone)]
@@ -157,6 +159,7 @@ impl Modeler {
             split_state: Vec::new(),
             join_state: Vec::new(),
             slots: HashMap::new(),
+    source_reads: HashSet<ElementId>,
             visiting: HashSet::new(),
             defaults: HashMap::new(),
             unchecked: HashSet::new(),
@@ -204,6 +207,7 @@ impl Modeler {
             let name = def.name();
             // Source-backed providers can still attach behavior to a kind declared in their source.
             if definitions
+            source_reads: HashSet::new(),
                 .iter()
                 .any(|declaration| declaration.range.source != 0 && declaration.head.header.name.as_deref() == Some(name))
             {
@@ -445,6 +449,7 @@ impl Modeler {
                 name.as_str(),
                 "self" | "source" | "target" | "left" | "right" | "context" | "true" | "false" | "null"
             ) {
+            ElementId::Connection(_, _) => ("edge", Construct::Edge),
                 self.errors.extend(error(range, format!("reserved graph name `{name}`")));
                 return;
             }
@@ -636,7 +641,7 @@ impl Modeler {
     fn element_range(&self, owner: ElementId) -> SrcRange {
         match owner {
             ElementId::Node(id) => self.model.nodes[id.0].range,
-            ElementId::Edge(id) => self.model.edges[id.0].range,
+            ElementId::Connection(id, _) | ElementId::Edge(id) => self.model.edges[id.0].range,
             ElementId::Split(id) => self.model.splits[id.0].range,
             ElementId::Join(id) => self.model.joins[id.0].range,
         }
@@ -644,7 +649,12 @@ impl Modeler {
 
     fn node(&mut self, node: &ast::GraphNode, owner: Option<ElementId>) -> Anchor {
         match node {
-            ast::GraphNode::Reference(expr) => Anchor::Reference(expr.clone(), owner),
+            ast::GraphNode::Boundary => self.container.map(Anchor::Node).unwrap_or(Anchor::MissingBoundary),
+            ast::GraphNode::Reference(expr) | ast::GraphNode::Iteration(_, expr) => Anchor::Reference(
+                expr.clone(),
+                owner.or(self.container.map(ElementId::Node)),
+                self.indices.clone(),
+            ),
             ast::GraphNode::Declaration(node) => {
                 let id = NodeId(self.model.nodes.len());
                 let element = ElementId::Node(id);
@@ -676,7 +686,17 @@ impl Modeler {
 
     fn edge(&mut self, step: &ast::GraphEdgeStep, source: Anchor, split: Option<SplitId>) -> Vec<EdgeId> {
         let target = self.node(&step.target, split.map(ElementId::Split));
-        self.connect(&step.edges, source, target, step.cycle, step.direction, split)
+        let outer = self.connect(&step.edges, source.clone(), target.clone(), step.cycle, step.direction, split);
+        let mut previous = outer.clone();
+        for (headers, direction) in &step.series {
+            let facets = self.connect(headers, source.clone(), target.clone(), false, *direction, split);
+            let connection = ElementId::facets(&facets);
+            for edge in previous {
+                self.raw_edges[edge.0].target = Anchor::Inline(connection);
+            }
+            previous = facets;
+        }
+        (outer, target)
     }
 
     fn connect(
@@ -720,8 +740,7 @@ impl Modeler {
             .collect()
     }
 
-    fn join(&mut self, join: &ast::GraphJoin, split: Option<SplitId>) -> JoinId {
-        let id = JoinId(self.model.joins.len());
+    fn join(&mut self, join: &ast::GraphJoin, split: Option<SplitId>) -> (JoinId, Anchor) {
         let target = self.node(&join.target, split.map(ElementId::Split));
         self.model.joins.push(Join {
             name: join.name.clone(),
@@ -751,9 +770,33 @@ impl Modeler {
                 }
             }
         }
-        self.raw_joins.push(RawJoin { inputs, target });
-        self.join_state.push(0);
-        id
+        let delivery = match &join.delivery {
+            Some((headers, direction)) => {
+                let facets = self.connect(headers, Anchor::Join(id), target.clone(), false, *direction, None);
+                Anchor::Inline(ElementId::facets(&facets))
+            }
+            None => target.clone(),
+        };
+        self.raw_joins[id.0] = RawJoin {
+            inputs,
+            target: delivery,
+        };
+        (id, target)
+    }
+
+    fn paths(&mut self, path: &ast::GraphPath, parent: Option<SplitId>) -> Vec<RawPath> {
+        let mut result = Vec::new();
+        let bindings = match &path.start {
+            ast::GraphOrigin::Node(node) => self.node_indices(node).iter().collect(),
+            ast::GraphOrigin::Join(join) => {
+                let mut bindings = self.header_indices(join.delivery.iter().flat_map(|(headers, _)| headers));
+                bindings.extend(self.node_indices(&join.target));
+                bindings
+            }
+            _ => Vec::new(),
+        };
+        self.each_index(&bindings, &mut |this| result.push(this.path(path, parent)));
+        result
     }
 
     fn path(&mut self, path: &ast::GraphPath, parent: Option<SplitId>) -> RawPath {
@@ -764,12 +807,12 @@ impl Modeler {
             }
             ast::GraphOrigin::Selector(expr) => {
                 let split = parent.expect("parser attaches selectors to splits");
-                let anchor = Anchor::Reference(expr.clone(), Some(ElementId::Split(split)));
+                let anchor = Anchor::Reference(expr.clone(), Some(ElementId::Split(split)), self.indices.clone());
                 (RawOrigin::Selector(split, anchor.clone()), anchor)
             }
             ast::GraphOrigin::Join(join) => {
-                let id = self.join(join, parent);
-                (RawOrigin::Join(id), self.raw_joins[id.0].target.clone())
+                let (id, end) = self.join(join, parent);
+                (RawOrigin::Join(id), end)
             }
         };
         RawPath {
@@ -833,15 +876,17 @@ impl Modeler {
         steps
     }
 
-    fn endpoint(&mut self, anchor: &Anchor) -> Result<NodeId> {
+    fn endpoint(&mut self, anchor: &Anchor) -> Result<ElementId> {
         match anchor {
-            Anchor::Node(node) => Ok(*node),
-            Anchor::Join(id) => Err(error(self.model.joins[id.0].range, "this endpoint requires a node")),
-            Anchor::Reference(expr, owner) => {
-                let cursor = self.cursor(expr, *owner)?;
-                match self.element(cursor, expr.range)? {
-                    ElementId::Node(node) => Ok(node),
-                    _ => Err(error(expr.range, "path endpoint must reference a node")),
+            Anchor::MissingBoundary => Err(error(SrcRange::new(0, 0), "an open end belongs to a graph")),
+            Anchor::Inline(element) => {
+                let (first, last) = match *element {
+                    ElementId::Connection(a, b) => (a, b),
+                    ElementId::Edge(a) => (a, a),
+                    _ => unreachable!(),
+                };
+                for i in first.0..=last.0 {
+                    self.resolve_edge(EdgeId(i))?;
                 }
             }
         }
@@ -853,7 +898,7 @@ impl Modeler {
             ElementId::Edge(id) => self.edge_state[id.0] = FAILED,
             ElementId::Split(id) => self.split_state[id.0] = FAILED,
             ElementId::Join(id) => self.join_state[id.0] = FAILED,
-            ElementId::Node(_) => {}
+            ElementId::Connection(_, _) | ElementId::Node(_) => {}
         }
         self.errors.extend(diags);
         Err(Vec::new())
@@ -869,10 +914,7 @@ impl Modeler {
         self.edge_state[id.0] = RESOLVING;
         let raw = self.raw_edges[id.0].clone();
         let source = self.endpoint(&raw.source);
-        let target = match &raw.target {
-            Anchor::Join(join) => Ok(ElementId::Join(*join)),
-            anchor => self.endpoint(anchor).map(ElementId::Node),
-        };
+        let target = self.endpoint(&raw.target);
         match both(source, target) {
             Ok((source, target)) => {
                 self.model.edges[id.0].source = source.into();
@@ -896,7 +938,7 @@ impl Modeler {
         let mut diags = Vec::new();
         let mut failed = false;
         match self.endpoint(&raw.source) {
-            Ok(source) => self.model.splits[id.0].source = source.into(),
+            Ok(source) => self.model.splits[id.0].source = source,
             Err(more) => {
                 failed = true;
                 diags.extend(more);
@@ -930,6 +972,12 @@ impl Modeler {
             inputs.push(edge);
         }
         Ok(inputs)
+        let id = JoinId(self.model.joins.len());
+        self.raw_joins.push(RawJoin {
+            inputs: Vec::new(),
+            target: target.clone(),
+        });
+        self.join_state.push(0);
     }
 
     fn resolve_join(&mut self, id: JoinId) -> Result<()> {
@@ -958,7 +1006,7 @@ impl Modeler {
             }
         }
         match self.endpoint(&raw.target) {
-            Ok(target) => self.model.joins[id.0].target = target.into(),
+            Ok(target) => self.model.joins[id.0].target = target,
             Err(more) => {
                 failed = true;
                 diags.extend(more);
@@ -984,7 +1032,7 @@ impl Modeler {
 
     fn lower_origin(&mut self, origin: RawOrigin, range: SrcRange) -> Result<PathOrigin> {
         match origin {
-            RawOrigin::Node(anchor) => Ok(PathOrigin::Node(self.endpoint(&anchor)?)),
+            RawOrigin::Node(anchor) => Ok(PathOrigin::Element(self.endpoint(&anchor)?)),
             RawOrigin::Selector(split, anchor) => {
                 // the selector is resolved even under a failed split so its own mistake is reported
                 let target = self.endpoint(&anchor);
@@ -994,7 +1042,7 @@ impl Modeler {
                     .branches
                     .iter()
                     .flatten()
-                    .any(|edge| self.model.edges[edge.0].target == ElementId::Node(target))
+                    .any(|edge| self.model.edges[edge.0].target == target)
                 {
                     return Err(error(range, "selector target does not belong to the attached split"));
                 }
@@ -1095,6 +1143,20 @@ impl Modeler {
         if rest < slot.path.len()
             && let ast::ExprKind::Port(port) = &expr.kind
             && let ast::PortDirection::Give(value) = &port.direction
+                Ok(*element)
+            }
+            Anchor::Node(node) => Ok((*node).into()),
+            Anchor::Join(join) => Ok(ElementId::Join(*join)),
+            Anchor::Reference(expr, owner, variables) => {
+                let cursor = self.cursor_in(expr, *owner, variables)?;
+                let element = self.element(cursor, expr.range)?;
+                if let ElementId::Edge(edge) = element {
+                    if self.edge_state[edge.0] == RESOLVING {
+                        return Err(error(expr.range, "circular static endpoint dependency"));
+                    }
+                    self.resolve_edge(edge)?;
+                }
+                Ok(element)
         {
             expr = value.clone();
         }
@@ -1309,7 +1371,7 @@ impl Modeler {
             Cursor::Element(ElementId::Edge(edge)) => match name {
                 "source" | "left" if (name == "source") == (self.model.edges[edge.0].direction == Direction::Directed) => {
                     let source = self.raw_edges[edge.0].source.clone();
-                    Ok(Cursor::Element(ElementId::Node(self.endpoint(&source)?)))
+                    self.source_read(ElementId::Split(split), &source, range)
                 }
                 "target" | "right" if (name == "target") == (self.model.edges[edge.0].direction == Direction::Directed) => {
                     self.resolve_edge(edge)?;
@@ -1321,7 +1383,7 @@ impl Modeler {
             Cursor::Element(ElementId::Split(split)) => match name {
                 "source" => {
                     let source = self.raw_splits[split.0].source.clone();
-                    Ok(Cursor::Element(ElementId::Node(self.endpoint(&source)?)))
+                    self.source_read(ElementId::Edge(edge), &source, range)
                 }
                 "paths" => {
                     self.resolve_split(split)?;
@@ -1529,7 +1591,18 @@ impl Modeler {
             _ => return Ok(false),
         };
         if kind != &constraint.kind {
-            return Ok(false);
+            let ElementId::Edge(id) = element else { return Ok(false) };
+            if constraint.kind != "hyperedge" {
+                return Ok(false);
+            }
+            self.resolve_edge(id)?;
+            let edge = &self.model.edges[id.0];
+            if ![edge.source, edge.target]
+                .iter()
+                .any(|end| self.model.kind_of(*end).derives(kinds::Set))
+            {
+                return Ok(false);
+            }
         }
         for prop in constraint.props.as_deref().unwrap_or(&[]) {
             let slot = Slot {
@@ -1583,6 +1656,15 @@ impl Modeler {
                     && bind_match(names, constraint.name.as_deref(), element))
             }
         }
+    fn source_read(&mut self, owner: ElementId, source: &Anchor, range: SrcRange) -> Result<Cursor> {
+        if !self.source_reads.insert(owner) {
+            return Err(error(range, "circular static endpoint dependency"));
+        }
+        let result = self.endpoint(source).map(Cursor::Element);
+        self.source_reads.remove(&owner);
+        result
+    }
+
     }
 
     fn matched_elements(&mut self, expr: &ast::Expr, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
@@ -1603,6 +1685,7 @@ impl Modeler {
         }
         let mut positions = Vec::new();
         if let Some(position) = pattern.access {
+                "tail" | "head" | "vertices" => self.hyperedge_members(edge, name, range),
             positions.push(position);
         } else {
             positions.push(Vertex(0));
@@ -1652,10 +1735,13 @@ impl Modeler {
                         continue;
                     }
                     let anchor = self.raw_edges[i].source.clone();
-                    let left = self.endpoint(&anchor)?;
+                    let Some(left) = self.endpoint(&anchor)?.node() else {
+                        continue;
+                    };
                     if left == source {
                         self.resolve_edge(EdgeId(i))?;
                         targets.extend(self.model.edges[i].target.node());
+            Cursor::Element(ElementId::Connection(_, _)) => Err(error(range, "select a named facet to read its properties")),
                     } else if step.direction == Direction::Undirected {
                         self.resolve_edge(EdgeId(i))?;
                         if self.model.edges[i].target == ElementId::Node(source) {
@@ -1742,7 +1828,83 @@ impl Modeler {
             }
             paths = next.into_iter().collect();
         }
-        Ok(paths.into_iter().filter_map(|(_, selected, _)| selected).collect())
+        short.extend(paths.into_iter().filter_map(|(_, selected, _)| selected));
+        Ok(short)
+    }
+
+    fn resolve_set(&mut self, id: NodeId) -> Result<Vec<NodeId>> {
+        let Some(vertices) = self.sets.remove(&id) else {
+            return Ok(self.model.nodes[id.0].members.nodes.clone());
+        };
+        let mut nodes = Vec::new();
+        let mut seen = HashSet::new();
+        for vertex in vertices {
+            let elements = if let Anchor::Reference(expr, owner, variables) = &vertex {
+                let cursor = self.cursor_in(expr, *owner, variables)?;
+                match cursor {
+                    Cursor::Family(key, prefix) => self.families[&key].elements(&prefix),
+                    other => vec![self.element(other, expr.range)?],
+                }
+            } else {
+                vec![self.endpoint(&vertex)?]
+            };
+            for element in elements {
+                let Some(member) = element.node() else {
+                    return Err(error(self.model.nodes[id.0].range, "a set selects vertices"));
+                };
+                if !seen.insert(member) {
+                    return Err(error(self.model.nodes[id.0].range, "duplicate vertex set member"));
+                }
+                nodes.push(member);
+            }
+        }
+        if nodes.is_empty() {
+            return Err(error(
+                self.model.nodes[id.0].range,
+                "a vertex set requires at least one member",
+            ));
+        }
+        self.model.nodes[id.0].members.nodes = nodes.clone();
+        Ok(nodes)
+    }
+
+    fn hyperedge_members(&mut self, edge: EdgeId, accessor: &str, range: SrcRange) -> Result<Cursor> {
+        self.resolve_edge(edge)?;
+        let edge = &self.model.edges[edge.0];
+        let (source, target, direction) = (edge.source, edge.target, edge.direction);
+        if ![source, target]
+            .iter()
+            .any(|end| self.model.kind_of(*end).derives(kinds::Set))
+        {
+            return Err(error(range, "this accessor requires a hyperedge"));
+        }
+        let ends = match (direction, accessor) {
+            (Direction::Directed, "tail") => vec![source],
+            (Direction::Directed, "head") => vec![target],
+            (Direction::Undirected, "vertices") => vec![source, target],
+            _ => return Err(error(range, "hyperedge accessor does not match its direction")),
+        };
+        let mut found = Vec::new();
+        for end in ends {
+            let Some(node) = end.node() else {
+                return Err(error(range, "a hyperedge connects vertices"));
+            };
+            let members = if self.model.nodes[node.0].def.derives(kinds::Set) {
+                self.resolve_set(node)?
+            } else {
+                vec![node]
+            };
+            for member in members {
+                if !found.contains(&member) {
+                    found.push(member);
+                }
+            }
+        }
+        let elem = found
+            .into_iter()
+            .map(|id| ArrayElem::Item(self.graph_value(id.into(), range).value))
+            .collect();
+        Ok(Cursor::Value(self.reference_value(Value::Array(Array { elem }))))
     }
 
     fn lower_memberships(&mut self) {
@@ -2032,6 +2194,18 @@ impl Modeler {
         let mut sources = BTreeMap::<_, Vec<_>>::new();
         for (index, edge) in self.model.edges.iter().enumerate() {
             if edge.target == ElementId::Node(target) && edge.def.control().is_some() && self.edge_state[index] == RESOLVED {
+        let mut short = BTreeSet::new();
+        if pattern.steps.is_empty()
+            && let ast::GraphPatternNode::Constraint(constraint) = &pattern.start
+            && constraint.kind == "hyperedge"
+        {
+            for index in 0..self.model.edges.len() {
+                let element = ElementId::Edge(EdgeId(index));
+                if self.matches_constraint(element, constraint, owner)? {
+                    short.insert(element);
+                }
+            }
+        }
                 let giver = edge.source.node_end();
                 if explicit.is_none_or(|node| node == giver) {
                     sources.entry((giver, edge.cycle)).or_default().push(EdgeId(index));
@@ -2186,34 +2360,40 @@ impl Modeler {
             }
         };
         // keys that reach each node from upstream, with the nearest supplier on every path
-        let mut reach: Vec<Keys> = vec![Keys::new(); model.nodes.len()];
-        let leaving = |reach: &[Keys], node: NodeId| {
-            let mut keys = reach[node.0].clone();
-            provide(&mut keys, ElementId::Node(node));
+        let mut reach: BTreeMap<ElementId, Keys> = BTreeMap::new();
+        let leaving = |reach: &BTreeMap<ElementId, Keys>, element: ElementId| {
+            let mut keys = reach.get(&element).cloned().unwrap_or_default();
+            provide(&mut keys, element);
             keys
         };
         // what an edge sees at its source
-        let seen = |reach: &[Keys], edge: &Edge| {
-            let mut keys = leaving(reach, edge.source.node_end());
+        let seen = |reach: &BTreeMap<ElementId, Keys>, index: usize| {
+            let edge = &model.edges[index];
+            let mut keys = leaving(reach, edge.source);
+            if let Some(arrivals) = reach.get(&ElementId::Edge(EdgeId(index))) {
+                for (key, suppliers) in arrivals {
+                    keys.entry(key.clone()).or_default().extend(suppliers);
+                }
+            }
             if let Some(split) = edge.split {
                 provide(&mut keys, ElementId::Split(split));
             }
             keys
         };
         // what an edge hands on, which is also what a join receives from it
-        let carried = |reach: &[Keys], index: usize| {
-            let mut keys = seen(reach, &model.edges[index]);
+        let carried = |reach: &BTreeMap<ElementId, Keys>, index: usize| {
+            let mut keys = seen(reach, index);
             provide(&mut keys, ElementId::Edge(EdgeId(index)));
             keys
         };
         loop {
-            let mut arriving: Vec<(NodeId, Keys)> = Vec::new();
+            let mut arriving: Vec<(ElementId, Keys)> = Vec::new();
             for (index, edge) in model.edges.iter().enumerate() {
                 // keys that reach a node travel along edges of the control flow graph only
                 let mut keys = if model.kind_of(ElementId::Edge(EdgeId(index))).control().is_some() {
-                    leaving(&reach, edge.source.node_end())
+                    seen(&reach, index)
                 } else {
-                    Keys::new()
+                    reach.get(&ElementId::Edge(EdgeId(index))).cloned().unwrap_or_default()
                 };
                 // a split's keys reach each branch destination
                 if let Some(split) = edge.split {
@@ -2222,13 +2402,17 @@ impl Modeler {
                     } else {
                         let mut branch = Keys::new();
                         provide(&mut branch, ElementId::Split(split));
-                        arriving.push((edge.source.node_end(), branch));
+                        arriving.push((edge.source, branch));
                     }
                 }
                 // an edge kind's keys reach its target
                 provide(&mut keys, ElementId::Edge(EdgeId(index)));
-                if let Some(target) = edge.target.node() {
-                    arriving.push((target, keys));
+                if let ElementId::Connection(first, last) = edge.target {
+                    for facet in first.0..=last.0 {
+                        arriving.push((ElementId::Edge(EdgeId(facet)), keys.clone()));
+                    }
+                } else {
+                    arriving.push((edge.target, keys));
                 }
             }
             for (index, join) in model.joins.iter().enumerate() {
@@ -2239,12 +2423,12 @@ impl Modeler {
                     }
                 }
                 provide(&mut keys, ElementId::Join(JoinId(index)));
-                arriving.push((join.target.node_end(), keys));
+                arriving.push((join.target, keys));
             }
             let mut changed = false;
             for (node, keys) in arriving {
                 for (key, suppliers) in keys {
-                    let known = reach[node.0].entry(key).or_default();
+                    let known = reach.entry(node).or_default().entry(key).or_default();
                     for supplier in suppliers {
                         changed |= known.insert(supplier);
                     }
@@ -2260,7 +2444,12 @@ impl Modeler {
             let mut available: BTreeSet<String> = self.declared_context(*owner, false).into_iter().collect();
             match *owner {
                 ElementId::Node(node) => {
-                    available.extend(reach[node.0].keys().cloned());
+                    available.extend(
+                        reach
+                            .get(&ElementId::Node(node))
+                            .into_iter()
+                            .flat_map(|keys| keys.keys().cloned()),
+                    );
                     // history is defined by the language for every node and is keyed by node name
                     available.insert("history".to_owned());
                     if key == "history" {
@@ -2270,7 +2459,10 @@ impl Modeler {
                                 .map(|(name, _)| name.as_str())
                         };
                         if let Some(name) = path.get(1)
-                            && !nodes().any(|node| node == name)
+                            && model
+                                .lookup(name, Some(ElementId::Node(node)))
+                                .and_then(ElementId::node)
+                                .is_none()
                         {
                             errors.extend(error(
                                 *range,
@@ -2280,10 +2472,9 @@ impl Modeler {
                         continue;
                     }
                 }
-                ElementId::Edge(edge) => available.extend(seen(&reach, &model.edges[edge.0]).into_keys()),
-                ElementId::Split(split) => {
-                    available.extend(leaving(&reach, model.splits[split.0].source.node_end()).into_keys())
-                }
+                ElementId::Connection(_, _) => {}
+                ElementId::Edge(edge) => available.extend(seen(&reach, edge.0).into_keys()),
+                ElementId::Split(split) => available.extend(leaving(&reach, model.splits[split.0].source).into_keys()),
                 ElementId::Join(join) => {
                     for input in &model.joins[join.0].inputs {
                         available.extend(carried(&reach, input.0).into_keys());
@@ -2314,8 +2505,8 @@ impl Modeler {
                 range: *range,
             })
             .collect();
-        self.model.context = reach
-            .into_iter()
+        self.model.context = (0..self.model.nodes.len())
+            .map(|index| reach.remove(&ElementId::Node(NodeId(index))).unwrap_or_default())
             .map(|keys| {
                 keys.into_iter()
                     .map(|(key, suppliers)| ContextSupply {
@@ -3319,12 +3510,16 @@ fn relationship(step: &ast::GraphEdgeStep) -> Result<Relationship> {
             },
         ));
     }
-    if step.cycle || step.direction != Direction::Directed {
+    if !step.series.is_empty() || step.cycle || step.direction != Direction::Directed {
         return Err(error(step.range, "a relationship edge is written -|:kind|->"));
     }
     let target = match &step.target {
         ast::GraphNode::Reference(ast::Expr {
-            kind: ast::ExprKind::GraphRef { target, .. },
+            kind:
+                ast::ExprKind::GraphRef {
+                    kind: ast::GraphReferenceKind::Node,
+                    target,
+                },
             ..
         }) => match &target.kind {
             ast::ExprKind::Ref { path } if path.len() == 1 => Some(path[0].clone()),
@@ -3661,6 +3856,7 @@ pub(super) fn model(
 ///
 /// A kind's [`Element::check`](crate::traits::Element::check) receives one for each
 /// element of the kind whose properties fit their schema. A check reads the element,
+            ElementId::Connection(_, _) => kinds::root(Construct::Edge),
 /// its properties and its neighbors, and reports what the kind rejects. It changes nothing.
 pub struct Check<'a> {
     model: &'a Model,
@@ -3714,7 +3910,7 @@ impl Scope {
 fn element_range(model: &Model, owner: ElementId) -> SrcRange {
     match owner {
         ElementId::Node(id) => model.nodes[id.0].range,
-        ElementId::Edge(id) => model.edges[id.0].range,
+        ElementId::Connection(id, _) | ElementId::Edge(id) => model.edges[id.0].range,
         ElementId::Split(id) => model.splits[id.0].range,
         ElementId::Join(id) => model.joins[id.0].range,
     }
@@ -4383,6 +4579,7 @@ pub mod kinds {
                         when: branch.iter().filter_map(|edge| property(edge, "when")).collect(),
                     })
                     .collect(),
+        ElementId::Connection(_, _) => &[],
             )
         }
     }
@@ -4471,7 +4668,7 @@ pub mod kinds {
         };
         let edge = &cx.model().edges[id.0];
         let attaches = |end: ElementId| cx.model().kind_of(end).derives(Hyperedge);
-        let Some(target) = edge.target.node() else {
+        let (Some(source), Some(target)) = (edge.source.node(), edge.target.node()) else {
             return cx.error("incidence requires vertex endpoints");
         };
         let (left, right) = (attaches(edge.source), attaches(edge.target));
@@ -4480,9 +4677,9 @@ pub mod kinds {
         }
         let role = cx.choice("role", "member", &["member", "input", "output"])?;
         Ok(if left {
-            (edge.source.node_end(), target, role)
+            (source, target, role)
         } else {
-            (target, edge.source.node_end(), role)
+            (target, source, role)
         })
     }
 

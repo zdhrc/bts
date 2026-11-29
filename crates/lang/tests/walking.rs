@@ -513,3 +513,77 @@ fn a_built_kind_must_extend_what_its_definition_extends() {
         "the kind built as `several` does not extend what this definition extends"
     );
 }
+
+#[test]
+fn control_traverses_a_referenced_edge() {
+    let (model, triggered) = plan(
+        "(root:node)-|trigger:control|->|handoff|; (a:node)-|handoff:control|->(b:node); |handoff|-|record:data|->(audit:node);",
+    );
+    let steps = triggered.steps();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].element, model.names["b"]);
+    assert_eq!(steps[0].via.map(ElementId::Edge), Some(model.names["handoff"]));
+    assert_eq!(model.edges[2].source, model.names["handoff"]);
+    assert!(matches!(model.paths[2].origin, bts_lang::PathOrigin::Element(id) if id == model.names["handoff"]));
+    let (_, structural) = plan("(root:node)-|:link|->|handoff|; (a:node)-|handoff:control|->(b:node);");
+    assert!(structural.steps().is_empty());
+}
+
+#[test]
+fn edge_endpoint_errors_point_to_the_authored_failure() {
+    for (source, message, location) in [
+        (
+            "(a:node)-|e:control|->(b:node); (b)-|d:data|->|e|;",
+            "does not accept data",
+            "d:data",
+        ),
+        (
+            "[(a:node)-|ticket:control|->]=|gate:multimerge|=>|out:data|->|ticket|;",
+            "does not accept data",
+            "out:data",
+        ),
+        ("(a:node)-|e:link|->|a|;", "reference boundary", "|a|"),
+        ("(a:node)-|e:link|->|missing|;", "unresolved graph name", "missing"),
+        (
+            "(a:node)-|e:link|->|f|; (a)-|f:link|->|e|;",
+            "circular static endpoint",
+            "|e|",
+        ),
+    ] {
+        let errors = compile_module_with_provider(
+            Source {
+                name: "test.bt",
+                text: source,
+            },
+            &PROVIDER,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.what.contains(message) && &source[d.r#where.start..d.r#where.end] == location),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn inline_series_preserve_topology_and_control_order() {
+    let (inline, first) = plan("(root:node)-|x:control|->|y:link|->|z:control|->(b:node)-|w:control|->(c:node);");
+    let (named, second) =
+        plan("(root:node)-|x:control|->|y|; (root)-|y:link|->|z|; (root)-|z:control|->(b:node)-|w:control|->(c:node);");
+    assert_eq!(first.outline(&inline), second.outline(&named));
+    for (edge, other) in inline.edges.iter().zip(&named.edges) {
+        assert_eq!((edge.source, edge.target), (other.source, other.target));
+    }
+    let (model, bundled) = plan("(root:node)-|enter:control|->|a:link, b:link|->(n:node);");
+    assert_eq!(bundled.steps().len(), 1);
+    assert_eq!(bundled.steps()[0].element, model.names["n"]);
+    let (model, _) = plan("(root:node)-|whole:link|-|a:control, b:data|->(n:node); (root)-|one:link|->|b|;");
+    assert_eq!(
+        model.edges[0].target,
+        ElementId::Connection(bts_lang::EdgeId(1), bts_lang::EdgeId(2))
+    );
+    assert_eq!(model.edges[3].target, model.names["b"]);
+}
