@@ -8,6 +8,7 @@ const PROVIDER: With<braintrust::Bundle, world::Bundle> = With(braintrust::Bundl
 
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
+export type ModuleSource = string | Record<string, string>;
 export interface Diagnostic {
   phase: "lexing" | "parsing" | "validation" | "generation";
   message: string;
@@ -51,8 +52,7 @@ export type GenerateResult = OperationResult<GenerateOutput>;
 struct OperationError {
     stage: &'static str,
     message: String,
-    #[serde(serialize_with = "serialize_diagnostics")]
-    diagnostics: Vec<bts_lang::Diag>,
+    diagnostics: Vec<WebDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<serde_json::Value>,
 }
@@ -66,14 +66,6 @@ impl OperationError {
             details: None,
         }
     }
-}
-
-fn serialize_diagnostics<S: Serializer>(diagnostics: &[bts_lang::Diag], serializer: S) -> Result<S::Ok, S::Error> {
-    diagnostics
-        .iter()
-        .map(WebDiagnostic)
-        .collect::<Vec<_>>()
-        .serialize(serializer)
 }
 
 fn serialize(value: &impl Serialize) -> Result<JsValue, JsValue> {
@@ -140,18 +132,74 @@ fn options<T: serde::de::DeserializeOwned>(value: JsValue) -> Result<T, Operatio
     serde_wasm_bindgen::from_value(value).map_err(|error| OperationError::new("options", error))
 }
 
-// invalid source, reported with the location of each mistake
-fn invalid(diagnostics: bts_lang::Diags) -> OperationError {
-    OperationError {
-        stage: "compile",
-        message: "source is invalid".to_owned(),
-        diagnostics,
-        details: None,
-    }
+struct Module {
+    files: Vec<(String, String)>,
+    named: bool,
 }
 
-fn compile_source(source: &str) -> Result<bts_core::mocking::Model, OperationError> {
-    PROVIDER.compile_module(source, false).map_err(invalid)
+impl Module {
+    fn from_js(value: JsValue) -> Result<Self, JsValue> {
+        if let Some(text) = value.as_string() {
+            return Ok(Self::single(&text));
+        }
+        if !value.is_object() || js_sys::Array::is_array(&value) {
+            return Err(JsValue::from_str(
+                "expected source text or an object mapping filenames to source text",
+            ));
+        }
+        let object = js_sys::Object::from(value);
+        let mut files = Vec::new();
+        for key in js_sys::Object::keys(&object).iter() {
+            let name = key.as_string().expect("object keys are strings");
+            let text = js_sys::Reflect::get(&object, &key)?
+                .as_string()
+                .ok_or_else(|| JsValue::from_str(&format!("expected source text for {name}")))?;
+            files.push((name, text));
+        }
+        if files.is_empty() {
+            return Err(JsValue::from_str("a module needs at least one source file"));
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(Self { files, named: true })
+    }
+
+    fn single(text: &str) -> Self {
+        Self {
+            files: vec![("input.bt".into(), text.into())],
+            named: false,
+        }
+    }
+
+    fn compile(&self) -> Result<bts_core::mocking::Model, bts_lang::Diags> {
+        let files: Vec<_> = self
+            .files
+            .iter()
+            .map(|(name, text)| bts_lang::semantics::Source { name, text })
+            .collect();
+        PROVIDER.compile_files(&files, false)
+    }
+
+    fn diagnostic(&self, diag: bts_lang::Diag) -> WebDiagnostic {
+        let index = diag.r#where.source;
+        let file = if let Some((name, _)) = self.files.get(index) {
+            self.named.then(|| name.clone())
+        } else {
+            PROVIDER
+                .schema()
+                .module_definition(self.files.len(), index)
+                .map(|source| source.name.to_owned())
+        };
+        WebDiagnostic { diag, file }
+    }
+
+    fn invalid(&self, diagnostics: bts_lang::Diags) -> OperationError {
+        OperationError {
+            stage: "compile",
+            message: "source is invalid".to_owned(),
+            diagnostics: diagnostics.into_iter().map(|d| self.diagnostic(d)).collect(),
+            details: None,
+        }
+    }
 }
 
 /// Returns the shared language reference, including rules, examples, and versions.
@@ -166,7 +214,7 @@ pub fn skill() -> String {
     let mut text = bts_core::skill::render(&bts_lang::spec::SPEC, &PROVIDER);
     text.push_str("\n## Browser workflow\n\n\
 The host application provides the agent and maps these JavaScript functions to its tools. \
-Use the tool names supplied by that application. Source is a string, and files are supplied by the host.\n\n\
+Use the tool names supplied by that application. Pass source as a string for one file or an object mapping filenames to source strings for a module.\n\n\
 1. Use spec() for language rules and examples.\n\
 2. Author source from the user's requested population, then call validate(source). Fix diagnostics before continuing.\n\
 3. Call generate(source, options) to preview Braintrust trace data. Supply a decimal-string seed, either count or rate_per_second, and either over_ms or start_ms. until_ms defaults to the current time. All time options use milliseconds since the epoch or durations in milliseconds.\n\
@@ -221,12 +269,12 @@ fn milliseconds(value: f64, name: &str) -> Result<std::time::Duration, Operation
     Ok(std::time::Duration::from_millis(value as u64))
 }
 
-fn generate_batch(source: &str, options: GenerateOptions) -> Result<Generated, OperationError> {
+fn generate_batch(source: &Module, options: GenerateOptions) -> Result<Generated, OperationError> {
     use bts_core::mocking::data::request::{Volume, Window};
     use bts_core::mocking::data::{self, Format};
     use bts_core::providers::braintrust::mocking::data::Format as BraintrustFormat;
     use std::time::UNIX_EPOCH;
-    let model = compile_source(source)?;
+    let model = source.compile().map_err(|errors| source.invalid(errors))?;
     let seed = options
         .seed
         .parse::<u64>()
@@ -282,7 +330,7 @@ fn generate_batch(source: &str, options: GenerateOptions) -> Result<Generated, O
         .map_err(|error| {
             let mut result = OperationError::new("generate", &error);
             if let data::Error::Plan(error) = error {
-                result.diagnostics.push(error.into());
+                result.diagnostics.push(source.diagnostic(error.into()));
             }
             result
         })?;
@@ -319,33 +367,42 @@ fn generate_batch(source: &str, options: GenerateOptions) -> Result<Generated, O
 ///
 /// Inputs use milliseconds and a decimal-string seed. No files are read and no requests are made.
 /// Authored attachment paths are returned for the host to resolve.
-#[wasm_bindgen(unchecked_return_type = "GenerateResult")]
-pub fn generate(
-    source: &str,
+pub fn generate(source: &str, value: JsValue) -> Result<JsValue, JsValue> {
+    generate_module(&Module::single(source), value)
+}
+
+#[wasm_bindgen(js_name = generate, unchecked_return_type = "GenerateResult")]
+pub fn generate_files(
+    #[wasm_bindgen(unchecked_param_type = "ModuleSource")] source: JsValue,
     #[wasm_bindgen(unchecked_param_type = "GenerateOptions")] value: JsValue,
 ) -> Result<JsValue, JsValue> {
+    generate_module(&Module::from_js(source)?, value)
+}
+
+fn generate_module(source: &Module, value: JsValue) -> Result<JsValue, JsValue> {
     operation(options(value).and_then(|options| generate_batch(source, options)))
 }
 
 #[derive(Serialize)]
-struct ValidationResult<'a> {
+struct ValidationResult {
     valid: bool,
-    diagnostics: Vec<WebDiagnostic<'a>>,
+    diagnostics: Vec<WebDiagnostic>,
 }
 
-struct WebDiagnostic<'a>(&'a bts_lang::Diag);
+struct WebDiagnostic {
+    diag: bts_lang::Diag,
+    file: Option<String>,
+}
 
-impl Serialize for WebDiagnostic<'_> {
+impl Serialize for WebDiagnostic {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // a source index past zero is one of the provider's definition sources
-        let definition = PROVIDER.schema().definition(self.0.r#where.source);
-        let mut diagnostic = serializer.serialize_struct("Diagnostic", if definition.is_some() { 4 } else { 3 })?;
-        diagnostic.serialize_field("phase", &self.0.when.to_string())?;
-        diagnostic.serialize_field("message", &self.0.what)?;
-        if let Some(definition) = definition {
-            diagnostic.serialize_field("source", definition.name)?;
+        let mut diagnostic = serializer.serialize_struct("Diagnostic", if self.file.is_some() { 4 } else { 3 })?;
+        diagnostic.serialize_field("phase", &self.diag.when.to_string())?;
+        diagnostic.serialize_field("message", &self.diag.what)?;
+        if let Some(name) = &self.file {
+            diagnostic.serialize_field("source", name)?;
         }
-        diagnostic.serialize_field("range", &WebRange(&self.0.r#where))?;
+        diagnostic.serialize_field("range", &WebRange(&self.diag.r#where))?;
         diagnostic.end()
     }
 }
@@ -365,12 +422,20 @@ impl Serialize for WebRange<'_> {
 ///
 /// Invalid source returns data. Only serialization failures throw.
 /// Diagnostic ranges use UTF-8 byte offsets into the original source.
-#[wasm_bindgen(unchecked_return_type = "ValidationResult")]
 pub fn validate(source: &str) -> Result<JsValue, JsValue> {
-    let diagnostics = PROVIDER.compile_module(source, false).err().unwrap_or_default();
+    validate_module(&Module::single(source))
+}
+
+#[wasm_bindgen(js_name = validate, unchecked_return_type = "ValidationResult")]
+pub fn validate_files(#[wasm_bindgen(unchecked_param_type = "ModuleSource")] source: JsValue) -> Result<JsValue, JsValue> {
+    validate_module(&Module::from_js(source)?)
+}
+
+fn validate_module(source: &Module) -> Result<JsValue, JsValue> {
+    let diagnostics = source.compile().err().unwrap_or_default();
     serde_wasm_bindgen::to_value(&ValidationResult {
         valid: diagnostics.is_empty(),
-        diagnostics: diagnostics.iter().map(WebDiagnostic).collect(),
+        diagnostics: diagnostics.into_iter().map(|diag| source.diagnostic(diag)).collect(),
     })
     .map_err(|error| JsValue::from_str(&error.to_string()))
 }
@@ -478,11 +543,19 @@ impl serde::Serialize for BuildFile<'_> {
 /// another decimal-string seed is supplied. Existing files are text keyed by relative
 /// path. The root defaults to `bts-scorers` and only supplies the generated package name.
 /// Save planned files and remove obsolete files only when their contents match `expected`.
-#[wasm_bindgen(unchecked_return_type = "BuildResult")]
-pub fn build(
-    source: &str,
+pub fn build(source: &str, build_options: JsValue) -> Result<JsValue, JsValue> {
+    build_module(&Module::single(source), build_options)
+}
+
+#[wasm_bindgen(js_name = build, unchecked_return_type = "BuildResult")]
+pub fn build_files(
+    #[wasm_bindgen(unchecked_param_type = "ModuleSource")] source: JsValue,
     #[wasm_bindgen(unchecked_param_type = "BuildOptions")] build_options: JsValue,
 ) -> Result<JsValue, JsValue> {
+    build_module(&Module::from_js(source)?, build_options)
+}
+
+fn build_module(source: &Module, build_options: JsValue) -> Result<JsValue, JsValue> {
     use bts_core::mocking::code::{self, AgentTarget};
     operation((|| {
         let parsed = crate::options::<BuildOptions>(build_options.clone())?;
@@ -526,7 +599,7 @@ pub fn build(
                 ));
             }
         }
-        let model = compile_source(source)?;
+        let model = source.compile().map_err(|errors| source.invalid(errors))?;
         let language = build_options.lang.map(|language| match language {
             BuildLanguage::Python => bts_core::mocking::ScorerLang::Python,
             BuildLanguage::Typescript => bts_core::mocking::ScorerLang::Typescript,
@@ -547,7 +620,7 @@ pub fn build(
                 let assembly = code::assemble(&model, &model.scorers, language, &PROVIDER.emitter(), &target).map_err(
                     |error| match error {
                         // a function scorer code cannot run is a mistake in the source
-                        code::AssemblyError::Unsupported(diagnostics) => invalid(diagnostics),
+                        code::AssemblyError::Unsupported(diagnostics) => source.invalid(diagnostics),
                         error => OperationError::new("build", error),
                     },
                 )?;
@@ -568,7 +641,7 @@ pub fn build(
                 let language = language.unwrap_or(bts_core::mocking::ScorerLang::Python);
                 let assembly = code::assemble_agents(&model, language, &target).map_err(|error| match error {
                     // a function the agent cannot run is a mistake in the source
-                    code::AgentError::Unsupported(diagnostics) => invalid(diagnostics),
+                    code::AgentError::Unsupported(diagnostics) => source.invalid(diagnostics),
                     error => OperationError::new("build", error),
                 })?;
                 let assembly = target
@@ -804,12 +877,30 @@ impl bts_core::providers::braintrust::mocking::data::traces::Transport for Brows
 /// Rejections may set `retryable: true` for connection failures or timeouts.
 /// Keep credentials out of error messages. Failures include acknowledged row IDs
 /// in `error.details`. Interrupted requests may have written additional rows.
-#[wasm_bindgen(unchecked_return_type = "WriteResult")]
 pub async fn write(
     source: &str,
+    generation_options: JsValue,
+    write_options: JsValue,
+    transport: js_sys::Function,
+) -> Result<JsValue, JsValue> {
+    write_module(&Module::single(source), generation_options, write_options, transport).await
+}
+
+#[wasm_bindgen(js_name = write, unchecked_return_type = "WriteResult")]
+pub async fn write_files(
+    #[wasm_bindgen(unchecked_param_type = "ModuleSource")] source: JsValue,
     #[wasm_bindgen(unchecked_param_type = "GenerateOptions")] generation_options: JsValue,
     #[wasm_bindgen(unchecked_param_type = "WriteOptions")] write_options: JsValue,
     #[wasm_bindgen(unchecked_param_type = "HttpTransport")] transport: js_sys::Function,
+) -> Result<JsValue, JsValue> {
+    write_module(&Module::from_js(source)?, generation_options, write_options, transport).await
+}
+
+async fn write_module(
+    source: &Module,
+    generation_options: JsValue,
+    write_options: JsValue,
+    transport: js_sys::Function,
 ) -> Result<JsValue, JsValue> {
     use bts_core::providers::braintrust::mocking::data::traces;
     let result = async {

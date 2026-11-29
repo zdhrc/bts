@@ -447,18 +447,18 @@ fn failed(graph: &bts_lang::Model, plan: &Walk, failure: &Failure) -> Error {
     };
     // a failure inside a definition is reported where the author wrote the element, since the definition is not theirs to change
     let mut range = failure.range;
-    if range.source != 0 {
+    if range.source >= graph.user_sources {
         let step = (plan.steps().into_iter())
             .find(|step| step.address == failure.at)
             .map(|step| step.element);
         let written = (failure.owner.into_iter().chain(step).chain([plan.root.holder]))
             .map(|element| match element {
                 ElementId::Node(node) => graph.nodes[node.0].range,
-                ElementId::Edge(edge) => graph.edges[edge.0].range,
+                ElementId::Connection(edge, _) | ElementId::Edge(edge) => graph.edges[edge.0].range,
                 ElementId::Split(split) => graph.splits[split.0].range,
                 ElementId::Join(join) => graph.joins[join.0].range,
             })
-            .find(|written| written.source == 0);
+            .find(|written| written.source < graph.user_sources);
         if let Some(written) = written {
             range = written;
         }

@@ -3,11 +3,11 @@ use crate::diag::SourceDiags;
 use crate::selection;
 use bts_core::providers::DataProvider;
 use bts_core::providers::Provider as _;
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// The bts module containing datasets and their source traces.
+    /// The bts file or module directory containing datasets and their source traces.
     #[arg(long, value_name = "PATH")]
     from: PathBuf,
     /// Show the planned changes without writing to Braintrust.
@@ -19,10 +19,10 @@ pub struct Args {
 }
 impl Args {
     pub fn run(self) -> Result<(), Error> {
-        let source = fs::read_to_string(&self.from).map_err(Error::Read)?;
+        let source = crate::source::Module::read(&self.from).map_err(Error::Read)?;
         let model = crate::providers::SELECTED
-            .compile_module(&source, true)
-            .map_err(|diags| Error::Invalid(SourceDiags::new(&self.from.display().to_string(), &source, diags)))?;
+            .compile_files(&source.files(), true)
+            .map_err(|diags| Error::Invalid(SourceDiags::module(&source, diags)))?;
         let client = crate::providers::SELECTED
             .client(&crate::providers::braintrust::config(&Settings::load()?)?)
             .map_err(Error::Client)?;

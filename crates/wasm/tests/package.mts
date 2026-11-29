@@ -18,9 +18,18 @@ function assert(condition: unknown, message: string): asserts condition {
 export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     await init({ module_or_path: bytes });
 
-    const source = '(a:agent) {input: null, output: run.output}; (a)-|:next|->(run:task) {input: a.input, output: "hello"};';
+    const source = '(a:agent) {input: null, output: run.output}; (a)-|:control|->(run:task) {input: a.input, output: "hello"};';
     const validation = validate(source);
     assert(validation.valid && validation.diagnostics.length === 0, "valid source was rejected");
+    const module = {
+        "agent.bt": "(dispatch:agent) {input: null, output: request.output}; (dispatch)-|:control|->(request);",
+        "request.bt": '(request:task) {input: dispatch.input, output: "ready"};',
+    };
+    assert(validate(module).valid, "cross-file reference failed");
+    const duplicate = "\n(request:task);";
+    const diagnostics = validate({ ...module, "z.bt": duplicate }).diagnostics;
+    assert(diagnostics.some(d => d.source === "z.bt" && duplicate.slice(d.range.start, d.range.end) === "request"),
+        "duplicate name lost its file or range");
     const invalid = validate('(a:agent) {input: null, output: missing.output};');
     assert(!invalid.valid && invalid.diagnostics[0]?.phase === "validation", "missing semantic diagnostic");
     assert(typeof spec() === "object" && spec() !== null, "missing language reference");
@@ -61,7 +70,7 @@ export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     };
     const agentSource = `
 (hello:agent) {input: {name: "Ada"}, output: request.output};
-(hello)-|:next|->(request:task) {input: hello.input, output: "Hello \${self.input.name}"};
+(hello)-|:control|->(request:task) {input: hello.input, output: "Hello \${self.input.name}"};
 `;
     const agent = build(agentSource, agentOptions);
     if (!agent.ok) throw new Error(`${agent.error.stage}: ${agent.error.message}`);

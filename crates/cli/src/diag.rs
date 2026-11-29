@@ -5,16 +5,22 @@ use std::fmt;
 // keep the original source and locations until the cli renders the failure
 #[derive(Debug)]
 pub struct SourceDiags {
-    pub source_name: String,
-    pub source: String,
+    pub module: crate::source::Module,
     pub diags: Diags,
 }
 
 impl SourceDiags {
+    #[cfg(test)]
     pub fn new(source_name: &str, source: &str, diags: Diags) -> Self {
         Self {
-            source_name: source_name.to_owned(),
-            source: source.to_owned(),
+            module: crate::source::Module::single(source_name.to_owned(), source.to_owned()),
+            diags,
+        }
+    }
+
+    pub fn module(module: &crate::source::Module, diags: Diags) -> Self {
+        Self {
+            module: module.clone(),
             diags,
         }
     }
@@ -26,10 +32,16 @@ impl fmt::Display for SourceDiags {
             if index > 0 {
                 formatter.write_str("\n")?;
             }
-            // a source index past zero is one of the provider's definition sources
-            let (name, source) = match crate::providers::SELECTED.schema().definition(diag.r#where.source) {
-                Some(definition) => (definition.name, definition.text),
-                None => (self.source_name.as_str(), self.source.as_str()),
+            let index = diag.r#where.source;
+            let (name, source) = if let Some((name, text)) = self.module.0.get(index) {
+                (name.as_str(), text.as_str())
+            } else if let Some(file) = crate::providers::SELECTED
+                .schema()
+                .module_definition(self.module.0.len(), index)
+            {
+                (file.name, file.text)
+            } else {
+                ("<source>", "")
             };
             formatter.write_str(&diag.render(name, source))?;
         }
@@ -74,7 +86,7 @@ mod tests {
             .join("\n");
         let report = SourceDiags::new("shape.bt", source, diags.clone());
         assert_eq!(report.diags, diags);
-        assert_eq!(report.source, source);
+        assert_eq!(report.module.0[0].1, source);
         assert_eq!(report.to_string(), expected);
     }
 

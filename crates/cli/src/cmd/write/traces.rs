@@ -8,7 +8,7 @@ use bts_core::mocking::data::Format as _;
 use bts_core::providers::DataProvider;
 use bts_core::providers::Provider as _;
 use std::{
-    env, fmt, fs,
+    env, fmt,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
@@ -19,7 +19,7 @@ use std::{
 #[command(group = clap::ArgGroup::new("window").required(true).args(["over", "start"]))]
 #[command(group = clap::ArgGroup::new("volume").required(true).args(["count", "rate"]))]
 pub struct Args {
-    /// The bts shape file to generate from.
+    /// The bts file or module directory to generate from.
     #[arg(long, value_name = "PATH")]
     from: PathBuf,
 
@@ -125,15 +125,14 @@ impl Args {
             data::request::Error::NoTracesAtRate => TraceError::NoTracesAtRate,
             data::request::Error::InvalidRate => TraceError::Request(error),
         })?;
-        let source = fs::read_to_string(&self.from).map_err(|source| TraceError::ReadShape {
+        let source = crate::source::Module::read(&self.from).map_err(|source| TraceError::ReadShape {
             path: self.from.clone(),
             source,
         })?;
-        let source_name = self.from.display().to_string();
         let model = tracing::info_span!("compile")
-            .in_scope(|| crate::providers::SELECTED.compile_module(&source, false))
+            .in_scope(|| crate::providers::SELECTED.compile_files(&source.files(), false))
             .map_err(|diags| TraceError::InvalidShape {
-                details: SourceDiags::new(&source_name, &source, diags),
+                details: SourceDiags::module(&source, diags),
             })?;
         let seed = match self.seed {
             Some(seed) => seed,
@@ -159,7 +158,7 @@ impl Args {
         };
         let prepare_error = |error| match error {
             data::PrepareError::Generate(data::Error::Plan(plan_error)) => TraceError::FailedGeneration {
-                details: SourceDiags::new(&source_name, &source, vec![plan_error.into()]),
+                details: SourceDiags::module(&source, vec![plan_error.into()]),
             },
             data::PrepareError::Generate(error) => TraceError::Generate(error),
             data::PrepareError::Attachments(source) => TraceError::ResolveAttachmentPaths {

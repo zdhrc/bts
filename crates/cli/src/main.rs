@@ -3,6 +3,7 @@ mod cmd;
 mod diag;
 mod logging;
 mod providers;
+mod source;
 mod spec;
 
 use bts_core::{

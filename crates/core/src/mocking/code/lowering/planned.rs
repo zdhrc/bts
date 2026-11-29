@@ -589,7 +589,7 @@ fn label(walked: &Walked, held: Held, logged: bool) -> Option<String> {
             let stem = split.name.clone().unwrap_or_else(|| node(split.source.node_end()));
             Some(format!("{stem}_{}", binding.path[0]))
         }
-        ElementId::Join(_) => None,
+        ElementId::Connection(_, _) | ElementId::Join(_) => None,
     }
 }
 
@@ -622,7 +622,7 @@ fn reached_from(graph: &graph::Model, node: graph::NodeId) -> Option<graph::Node
         at = (graph.edges.iter())
             .find(|edge| edge.target.node() == Some(at) && edge.def.control().is_some())?
             .source
-            .node_end();
+            .node()?;
     }
 }
 

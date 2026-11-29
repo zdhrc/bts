@@ -4033,3 +4033,25 @@ fn a_join_inside_a_weighted_branch_is_decided_by_the_pick() {
         assert_eq!(names, data);
     }
 }
+
+#[test]
+fn structural_edge_sources_can_share_a_module_with_an_agent() {
+    let source = r#"
+        (test:agent) {input: null, output: request.output};
+        (test)-|:control|->(request:task) {input: test.input, output: "done"};
+        (policy:node)-|rule:link|->|route:control|->(review:node);
+        |route|-|:data|->(audit:node);
+        [(audit)-|ready:control|->]=|gate:multimerge|=>|send:data|->(review);
+    "#;
+    let (data, code) = span_names(source, "test");
+    assert_eq!(data, ["request"]);
+    for spans in code {
+        assert_eq!(spans, data);
+    }
+    let message = lower(&source.replace(
+        "(test)-|:control|->(request:task)",
+        "(test)-|:control|->|entry|; (other:node)-|entry:control|->(request:task)",
+    ))
+    .unwrap_err();
+    assert!(message.contains("reach a span directly"), "{message}");
+}

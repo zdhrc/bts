@@ -89,7 +89,11 @@ impl EventBatch {
         }
 
         let shape_file = std::path::absolute(shape_file)?;
-        let shape_dir = shape_file.parent().expect("an absolute shape path has a parent");
+        let shape_dir = if shape_file.is_dir() {
+            shape_file.as_path()
+        } else {
+            shape_file.parent().expect("an absolute shape path has a parent")
+        };
         let mut uploads: HashMap<(PathBuf, String), String> = HashMap::new();
         let mut resolved = HashMap::new();
         let mut distinct = Vec::new();

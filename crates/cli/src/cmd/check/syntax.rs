@@ -1,14 +1,13 @@
 use crate::diag::SourceDiags;
 use bts_core::providers::Provider;
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, clap::Args)]
 #[command(about = "check bts source for valid syntax and semantic definitions")]
 pub struct Args {
-    /// The source file to check. Use `-` to read standard input.
+    /// The source file or module directory to check. Use `-` to read standard input.
     #[arg(value_name = "PATH")]
     path: PathBuf,
 }
@@ -17,22 +16,22 @@ impl Args {
     pub fn run(self) -> Result<(), Error> {
         let (source_name, src) = if self.path == Path::new("-") {
             let src = io::read_to_string(io::stdin()).map_err(Error::ReadStdin)?;
-            ("<stdin>".to_owned(), src)
+            ("<stdin>".to_owned(), crate::source::Module::single("<stdin>".to_owned(), src))
         } else {
-            let src = fs::read_to_string(&self.path).map_err(|source| Error::Read {
+            let src = crate::source::Module::read(&self.path).map_err(|source| Error::Read {
                 path: self.path.clone(),
                 source,
             })?;
             (self.path.display().to_string(), src)
         };
 
-        match crate::providers::SELECTED.compile_module(&src, false) {
+        match crate::providers::SELECTED.compile_files(&src.files(), false) {
             Ok(_) => {
                 println!("{source_name}: valid");
                 Ok(())
             }
             Err(diags) => Err(Error::Invalid {
-                details: SourceDiags::new(&source_name, &src, diags),
+                details: SourceDiags::module(&src, diags),
             }),
         }
     }

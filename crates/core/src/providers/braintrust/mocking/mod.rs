@@ -71,17 +71,17 @@ pub fn elements(model: &graph::Model) -> Vec<graph::ElementId> {
         elements.extend(members.iter().map(|member| graph::ElementId::Node(*member)));
         elements.extend(
             (model.edges.iter().enumerate())
-                .filter(|(_, edge)| walked(&edge.source.node_end()))
+                .filter(|(_, edge)| edge.source.node().as_ref().is_some_and(walked))
                 .map(|(edge, _)| graph::ElementId::Edge(graph::EdgeId(edge))),
         );
         elements.extend(
             (model.splits.iter().enumerate())
-                .filter(|(_, split)| walked(&split.source.node_end()))
+                .filter(|(_, split)| split.source.node().as_ref().is_some_and(walked))
                 .map(|(split, _)| graph::ElementId::Split(graph::SplitId(split))),
         );
         elements.extend(
             (model.joins.iter().enumerate())
-                .filter(|(_, join)| members.contains(&join.target.node_end()))
+                .filter(|(_, join)| join.target.node().is_some_and(|node| members.contains(&node)))
                 .map(|(join, _)| graph::ElementId::Join(graph::JoinId(join))),
         );
     }
@@ -838,7 +838,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         Some(name) => format!("`{name}`"),
         None => "this step".to_owned(),
     };
-    for edge in graph.edges.iter().filter(|edge| edge.source.node_end() == agent) {
+    for edge in graph.edges.iter().filter(|edge| edge.source == graph::ElementId::Node(agent)) {
         if edge.def.detail::<graph::Membership>() == Some(&graph::Membership::Contains) {
             return Err(located(
                 edge.range,
@@ -852,10 +852,23 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
             ));
         }
     }
+    let check_delivery = |edge: &graph::Edge| {
+        if edge.def.control().is_some() && matches!(edge.target, graph::ElementId::Edge(_) | graph::ElementId::Connection(_, _))
+        {
+            return Err(located(
+                edge.range,
+                "mocking requires a control edge to reach a span directly",
+            ));
+        }
+        Ok(())
+    };
+    for edge in graph.edges.iter().filter(|edge| edge.source == graph::ElementId::Node(agent)) {
+        check_delivery(edge)?;
+    }
     let entries: Vec<_> = graph
         .edges
         .iter()
-        .filter(|edge| edge.source.node_end() == agent && edge.def.control().is_some())
+        .filter(|edge| edge.source == graph::ElementId::Node(agent) && edge.def.control().is_some())
         .filter_map(|edge| edge.target.node())
         .collect();
     // members are the nodes the entry leads to along control edges and through joins
@@ -865,16 +878,26 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         if !members.insert(node) {
             continue;
         }
-        pending.extend(
-            (graph.edges.iter())
-                .filter(|edge| edge.source.node_end() == node && edge.def.control().is_some())
-                .filter_map(|edge| edge.target.node()),
-        );
-        pending.extend(
-            (graph.joins.iter())
-                .filter(|join| join.inputs.iter().any(|input| graph.edges[input.0].source.node_end() == node))
-                .map(|join| join.target.node_end()),
-        );
+        for edge in graph
+            .edges
+            .iter()
+            .filter(|edge| edge.source == graph::ElementId::Node(node) && edge.def.control().is_some())
+        {
+            check_delivery(edge)?;
+            pending.extend(edge.target.node());
+        }
+        for join in graph.joins.iter().filter(|join| {
+            join.inputs
+                .iter()
+                .any(|input| graph.edges[input.0].source == graph::ElementId::Node(node))
+        }) {
+            pending.push(
+                join.target
+                    .node()
+                    .ok_or("mocking requires a join to deliver directly to a span")
+                    .at(join.range)?,
+            );
+        }
     }
     // a member's parent is the source of the calls edge that supplies its parent key
     let mut parents = HashMap::new();
@@ -888,7 +911,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
             .filter(|supply| supply.key == "parent")
             .flat_map(|supply| &supply.suppliers)
             .filter_map(|supplier| match supplier {
-                graph::ElementId::Edge(edge) => Some(graph.edges[edge.0].source.node_end()),
+                graph::ElementId::Edge(edge) => graph.edges[edge.0].source.node(),
                 _ => None,
             })
             .filter(|source| members.contains(source))
@@ -900,7 +923,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
                 parents.insert(node, *parent);
             }
             [first, second, ..] => {
-                if let Some(join) = graph.joins.iter().find(|join| join.target.node_end() == node) {
+                if let Some(join) = graph.joins.iter().find(|join| join.target == graph::ElementId::Node(node)) {
                     let inputs: Option<Vec<_>> = (join.inputs.iter())
                         .map(|input| graph.edges[input.0].name.as_ref().map(|name| format!("`{name}`")))
                         .collect();
@@ -931,7 +954,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     if let [entry] = entries.as_slice() {
         let missing = |node: &graph::NodeId| node != entry && !parents.contains_key(node);
         if let Some(edge) = (graph.edges.iter()).find(|edge| {
-            edge.source.node_end() == *entry
+            edge.source == graph::ElementId::Node(*entry)
                 && edge.def.control().is_some()
                 && edge.target.node().is_some_and(|node| missing(&node))
         }) {
@@ -1181,10 +1204,13 @@ impl<'a> AgentCheck<'a> {
         }
         let iterates = |split: &graph::Split| split.instances(graph).is_some();
         for split in &graph.splits {
-            if split.source.node_end() != agent && !members.contains(&split.source.node_end()) {
+            if split.source != graph::ElementId::Node(agent) && !split.source.node().is_some_and(|node| members.contains(&node))
+            {
                 continue;
             }
-            if split.source.node_end() == agent && matches!(split.routing(graph), graph::walking::Routing::OneOf(_)) {
+            if split.source == graph::ElementId::Node(agent)
+                && matches!(split.routing(graph), graph::walking::Routing::OneOf(_))
+            {
                 return Err(located(
                     split.range,
                     "agent entry must be unconditional, not a weighted selection",
@@ -1209,19 +1235,19 @@ impl<'a> AgentCheck<'a> {
         let mut carried = HashMap::new();
         let mut loops: HashMap<graph::NodeId, LoopBack> = HashMap::new();
         for (index, edge) in graph.edges.iter().enumerate() {
-            if edge.source.node_end() != agent && !members.contains(&edge.source.node_end()) {
+            if edge.source != graph::ElementId::Node(agent) && !edge.source.node().is_some_and(|node| members.contains(&node)) {
                 continue;
             }
             if edge.direction != graph::Direction::Directed {
                 return Err(located(edge.range, "mocking requires directed paths"));
             }
             if let graph::ElementId::Join(id) = edge.target {
-                if !members.contains(&graph.joins[id.0].target.node_end()) {
+                if !graph.joins[id.0].target.node().is_some_and(|node| members.contains(&node)) {
                     return Err(located(edge.range, "join input must belong to the same agent"));
                 }
                 continue;
             }
-            if !members.contains(&edge.target.node_end()) {
+            if !edge.target.node().is_some_and(|target| members.contains(&target)) {
                 return Err(located(edge.range, "agent edges must target a member of the same agent"));
             }
             if edge.def.control().is_some() {
@@ -1289,7 +1315,7 @@ impl<'a> AgentCheck<'a> {
         }
         let mut joined = HashSet::new();
         for join in &graph.joins {
-            if !members.contains(&join.target.node_end()) {
+            if !join.target.node().is_some_and(|node| members.contains(&node)) {
                 continue;
             }
             if !joined.insert(join.target.node_end()) {
@@ -1301,7 +1327,7 @@ impl<'a> AgentCheck<'a> {
             if join
                 .inputs
                 .iter()
-                .any(|input| !members.contains(&graph.edges[input.0].source.node_end()))
+                .any(|input| !graph.edges[input.0].source.node().is_some_and(|node| members.contains(&node)))
             {
                 return Err(located(join.range, "join group must belong to the same agent"));
             }
@@ -1389,7 +1415,7 @@ impl<'a> AgentCheck<'a> {
         walk(graph, root, vec![], &next, &mut order, &mut guards, &mut ranges)?;
         for edge in &graph.edges {
             if edge.target.node().is_some()
-                && members.contains(&edge.source.node_end())
+                && edge.source.node().is_some_and(|node| members.contains(&node))
                 && edge.def.data().is_some()
                 && !edge.cycle
             {
@@ -1570,7 +1596,11 @@ impl<'a> AgentCheck<'a> {
             }
         }
         for edge in &self.graph.edges {
-            if !self.order.contains(&edge.source.node_end()) || self.enclosing(edge.source.node_end()).is_some() {
+            if !edge
+                .source
+                .node()
+                .is_some_and(|node| self.order.contains(&node) && self.enclosing(node).is_none())
+            {
                 continue;
             }
             for id in &edge.props {
@@ -1590,7 +1620,7 @@ impl<'a> AgentCheck<'a> {
                     .splits
                     .iter()
                     .filter(|split| {
-                        self.order.contains(&split.source.node_end())
+                        split.source.node().is_some_and(|node| self.order.contains(&node))
                             && matches!(split.routing(self.graph), graph::walking::Routing::OneOf(_))
                     })
                     .flat_map(|split| split.branches.iter().flatten())
@@ -1662,7 +1692,10 @@ impl<'a> AgentCheck<'a> {
     }
 
     fn join_index(&self, node: graph::NodeId) -> Option<usize> {
-        self.graph.joins.iter().position(|join| join.target.node_end() == node)
+        self.graph
+            .joins
+            .iter()
+            .position(|join| join.target == graph::ElementId::Node(node))
     }
 
     fn join_kind(&self, join: &graph::Join) -> EmissionKind {
@@ -1726,12 +1759,13 @@ impl<'a> AgentCheck<'a> {
         }
         let Some(first) = self.building.first() else { return vec![] };
         let node = match self.graph.bindings[first.0].owner {
-            graph::ElementId::Node(node) => node,
-            graph::ElementId::Edge(edge) => self.graph.edges[edge.0].source.node_end(),
-            graph::ElementId::Split(split) => self.graph.splits[split.0].source.node_end(),
-            graph::ElementId::Join(join) => self.graph.joins[join.0].target.node_end(),
+            graph::ElementId::Connection(_, _) => return vec![],
+            graph::ElementId::Node(node) => Some(node),
+            graph::ElementId::Edge(edge) => self.graph.edges[edge.0].source.node(),
+            graph::ElementId::Split(split) => self.graph.splits[split.0].source.node(),
+            graph::ElementId::Join(join) => self.graph.joins[join.0].target.node(),
         };
-        self.all_groups(node)
+        node.map(|node| self.all_groups(node)).unwrap_or_default()
     }
 
     fn each_ancestor(&self, mut node: graph::NodeId) -> Option<(usize, &graph::Split)> {
@@ -1777,7 +1811,7 @@ impl<'a> AgentCheck<'a> {
             .graph
             .splits
             .iter()
-            .filter(|split| split.source.node_end() == node)
+            .filter(|split| split.source == graph::ElementId::Node(node))
             .flat_map(|split| split.props.iter().copied())
             .filter(|id| matches!(self.graph.bindings[id.0].path[0].as_str(), "count" | "items"))
             .collect();
@@ -1859,7 +1893,7 @@ impl<'a> AgentCheck<'a> {
 
     fn check_weights(&mut self, owner: Scope) -> Result<(), Error> {
         for split in &self.graph.splits {
-            if !self.order.contains(&split.source.node_end())
+            if !split.source.node().is_some_and(|node| self.order.contains(&node))
                 || !matches!(split.routing(self.graph), graph::walking::Routing::OneOf(_))
                 || self.weighted_owner(split) != owner
             {
@@ -1909,7 +1943,10 @@ impl<'a> AgentCheck<'a> {
                 graph::ElementId::Edge(edge) => {
                     binding.path == ["when"]
                         && !self.weighted_guard(graph::BindingId(id))
-                        && self.within(self.graph.edges[edge.0].source.node_end(), group)
+                        && self.graph.edges[edge.0]
+                            .source
+                            .node()
+                            .is_some_and(|node| self.within(node, group))
                 }
                 _ => false,
             };
@@ -1922,7 +1959,9 @@ impl<'a> AgentCheck<'a> {
             // a correlation key is read in the round whose arrivals it groups
             for index in 0..self.graph.joins.len() {
                 let join = &self.graph.joins[index];
-                if !self.order.contains(&join.target.node_end()) || join.split.map(|split| split.0) != Some(split) {
+                if !join.target.node().is_some_and(|node| self.order.contains(&node))
+                    || join.split.map(|split| split.0) != Some(split)
+                {
                     continue;
                 }
                 if let Some(id) = self.join_prop(join, "correlate") {
@@ -1952,7 +1991,9 @@ impl<'a> AgentCheck<'a> {
 
     fn check_joins(&mut self, scope: Scope) -> Result<(), Error> {
         for index in 0..self.graph.joins.len() {
-            let target = self.graph.joins[index].target.node_end();
+            let Some(target) = self.graph.joins[index].target.node() else {
+                continue;
+            };
             if !self.order.contains(&target) || !self.emits(index) || self.emission_scope(index) != scope {
                 continue;
             }
@@ -2386,7 +2427,13 @@ impl<'a> AgentCheck<'a> {
             match binding.owner {
                 graph::ElementId::Split(_) if matches!(binding.path[0].as_str(), "items" | "count") => {}
                 graph::ElementId::Edge(edge) if matches!(binding.path.as_slice(),[key] if key == "when" || key == "value") => {
-                    return self.scoped(self.graph.edges[edge.0].source.node_end());
+                    let edge = &self.graph.edges[edge.0];
+                    return self.scoped(
+                        edge.source
+                            .node()
+                            .ok_or("mocking needs a span source for this property")
+                            .at(edge.range)?,
+                    );
                 }
                 _ => return self.binding_value(id),
             }

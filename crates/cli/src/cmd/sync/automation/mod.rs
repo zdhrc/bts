@@ -3,7 +3,7 @@ mod topics;
 
 use crate::{diag::SourceDiags, selection};
 use bts_core::providers::Provider as _;
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug, clap::Args)]
 #[command(about = "sync scorer or Topics automations from a bts shape")]
@@ -31,7 +31,7 @@ impl Args {
 
 #[derive(Debug, clap::Args)]
 struct Options {
-    /// The bts shape containing automations and their scorers or facets.
+    /// The bts file or module directory containing automations and their scorers or facets.
     #[arg(long, value_name = "PATH")]
     from: PathBuf,
     /// Show the changes without writing to Braintrust.
@@ -44,14 +44,14 @@ struct Options {
 
 impl Options {
     fn compile(&self) -> Result<bts_core::mocking::Model, Error> {
-        let source = fs::read_to_string(&self.from).map_err(|source| Error::ReadShape {
+        let source = crate::source::Module::read(&self.from).map_err(|source| Error::ReadShape {
             path: self.from.clone(),
             source,
         })?;
         crate::providers::SELECTED
-            .compile_module(&source, true)
+            .compile_files(&source.files(), true)
             .map_err(|diags| Error::InvalidShape {
-                details: SourceDiags::new(&self.from.display().to_string(), &source, diags),
+                details: SourceDiags::module(&source, diags),
             })
     }
 }

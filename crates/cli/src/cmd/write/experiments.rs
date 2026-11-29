@@ -6,10 +6,10 @@ use bts_core::providers::DataProvider;
 use bts_core::providers::Provider as _;
 
 use serde_json::json;
-use std::{fmt, fs, path::PathBuf, time::SystemTime};
+use std::{fmt, path::PathBuf, time::SystemTime};
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// The bts module containing experiments, datasets, tasks, and scorers.
+    /// The bts file or module directory containing experiments, datasets, tasks, and scorers.
     #[arg(long, value_name = "PATH")]
     from: PathBuf,
     /// Select an experiment. Repeat to select more, including any referenced baseline.
@@ -44,10 +44,10 @@ impl Args {
     }
 
     fn execute(self, settings: &Settings) -> Result<(), Error> {
-        let source = fs::read_to_string(&self.from).map_err(Error::Read)?;
+        let source = crate::source::Module::read(&self.from).map_err(Error::Read)?;
         let model = crate::providers::SELECTED
-            .compile_module(&source, false)
-            .map_err(|errors| Error::Invalid(SourceDiags::new(&self.from.display().to_string(), &source, errors)))?;
+            .compile_files(&source.files(), false)
+            .map_err(|errors| Error::Invalid(SourceDiags::module(&source, errors)))?;
         bts_core::providers::braintrust::features::experiments::validate_selection(&model, &self.select)?;
         let seed = self.seed.unwrap_or_else(rand::random);
         eprintln!("seed: {seed}");

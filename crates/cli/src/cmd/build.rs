@@ -6,7 +6,7 @@ use crate::{code, selection};
 use bts_core::providers::CodeProvider;
 use bts_core::providers::Provider as _;
 use code::AgentTarget as _;
-use std::{env, fmt, fs, path::PathBuf};
+use std::{env, fmt, path::PathBuf};
 
 #[derive(Debug, clap::Args)]
 #[command(about = "build scorer files or a callable mock agent")]
@@ -15,7 +15,7 @@ pub struct Args {
     #[arg(value_enum, default_value = "scorers")]
     target: Artifact,
 
-    /// The bts shape file to build.
+    /// The bts file or module directory to build.
     #[arg(long, value_name = "PATH")]
     from: PathBuf,
 
@@ -147,20 +147,20 @@ impl Args {
     }
 
     // the source is returned with the model so a later stage can show a mistake where it was written
-    fn compile<A: CodeAdapter>(&self) -> Result<(bts_core::mocking::Model, String), ExecutionError<A>> {
-        let source = fs::read_to_string(&self.from).map_err(|source| BuildError::ReadShape {
+    fn compile<A: CodeAdapter>(&self) -> Result<(bts_core::mocking::Model, crate::source::Module), ExecutionError<A>> {
+        let source = crate::source::Module::read(&self.from).map_err(|source| BuildError::ReadShape {
             path: self.from.clone(),
             source,
         })?;
         let model = tracing::info_span!("compile")
-            .in_scope(|| crate::providers::SELECTED.compile_module(&source, false))
+            .in_scope(|| crate::providers::SELECTED.compile_files(&source.files(), false))
             .map_err(|diags| self.invalid(&source, diags))?;
         Ok((model, source))
     }
 
-    fn invalid<A, E, T>(&self, source: &str, diags: crate::dsl::Diags) -> BuildError<A, E, T> {
+    fn invalid<A, E, T>(&self, source: &crate::source::Module, diags: crate::dsl::Diags) -> BuildError<A, E, T> {
         BuildError::InvalidShape {
-            details: SourceDiags::new(&self.from.display().to_string(), source, diags),
+            details: SourceDiags::module(source, diags),
         }
     }
 
@@ -286,6 +286,7 @@ impl<A, E, T> From<crate::config::Error> for BuildError<A, E, T> {
 mod tests {
     use super::*;
     use clap::Parser as _;
+    use std::fs;
 
     #[derive(Debug, clap::Parser)]
     struct TestCli {

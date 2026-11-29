@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use std::{fmt, fs, io};
+use std::{fmt, io};
 use tracing::span;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
@@ -19,7 +19,7 @@ use tracing_subscriber::registry::LookupSpan;
 #[derive(Debug, clap::Args)]
 #[command(about = "run the generation pipeline without writing and report phase timings")]
 pub struct Args {
-    /// The source file to check. Use `-` to read standard input.
+    /// The source file or module directory to check. Use `-` to read standard input.
     #[arg(value_name = "PATH")]
     path: PathBuf,
 
@@ -46,15 +46,16 @@ pub struct Args {
 
 impl Args {
     pub fn run(self) -> Result<(), Error> {
-        let (source_name, source) = if self.path == Path::new("-") {
-            let source = io::read_to_string(io::stdin()).map_err(Error::ReadStdin)?;
-            ("<stdin>".to_owned(), source)
+        let source = if self.path == Path::new("-") {
+            crate::source::Module::single(
+                "<stdin>".to_owned(),
+                io::read_to_string(io::stdin()).map_err(Error::ReadStdin)?,
+            )
         } else {
-            let source = fs::read_to_string(&self.path).map_err(|source| Error::Read {
+            crate::source::Module::read(&self.path).map_err(|source| Error::Read {
                 path: self.path.clone(),
                 source,
-            })?;
-            (self.path.display().to_string(), source)
+            })?
         };
         let seed = match self.seed {
             Some(seed) => seed,
@@ -75,9 +76,9 @@ impl Args {
             for _ in 0..self.iterations.get() {
                 let started = Instant::now();
                 let model = tracing::info_span!("compile")
-                    .in_scope(|| crate::providers::SELECTED.compile_module(&source, false))
+                    .in_scope(|| crate::providers::SELECTED.compile_files(&source.files(), false))
                     .map_err(|diags| Error::Invalid {
-                        details: SourceDiags::new(&source_name, &source, diags),
+                        details: SourceDiags::module(&source, diags),
                     })?;
                 let events = data::generate(
                     model,
@@ -91,7 +92,7 @@ impl Args {
                 .map_err(|error| match error {
                     // show expression errors with their line and column
                     data::Error::Plan(plan_error) => Error::FailedGeneration {
-                        details: SourceDiags::new(&source_name, &source, vec![plan_error.into()]),
+                        details: SourceDiags::module(&source, vec![plan_error.into()]),
                     },
                     other => Error::Generate(other),
                 })?;
