@@ -40,6 +40,33 @@ const RESOLVED: u8 = 2;
 // the failure was already reported, dependents fail with no diagnostics of their own
 const FAILED: u8 = 3;
 
+type IndexValues = Vec<(String, i64)>;
+type FamilyKey = (Option<NodeId>, String);
+
+struct Family {
+    vertex: bool,
+    dimensions: usize,
+    members: BTreeMap<Vec<i64>, ElementId>,
+}
+
+impl Family {
+    fn elements(&self, prefix: &[i64]) -> Vec<ElementId> {
+        self.members
+            .range(prefix.to_vec()..)
+            .take_while(|(tuple, _)| tuple.starts_with(prefix))
+            .map(|(_, id)| *id)
+            .collect()
+    }
+}
+
+fn indices(node: &ast::GraphNode) -> &[ast::IndexBinding] {
+    match node {
+        ast::GraphNode::Declaration(node) => &node.header.indices,
+        ast::GraphNode::Iteration(indices, _) => indices,
+        _ => &[],
+    }
+}
+
 #[derive(Clone)]
 enum Anchor {
     Join(JoinId),
@@ -101,6 +128,7 @@ struct Slot {
 }
 #[derive(Clone)]
 enum Cursor {
+    Family(FamilyKey, Vec<i64>),
     Element(ElementId),
     Properties(ElementId),
     Slot(Slot),
@@ -156,6 +184,12 @@ impl Modeler {
     fn new(functions: &[FunctionDesc]) -> Self {
         Self {
             functions: functions.into(),
+            remaining_iterations: 100_000,
+            graph_templates: HashMap::new(),
+            expanding: Vec::new(),
+            families: HashMap::new(),
+            indices: Vec::new(),
+            element_indices: HashMap::new(),
             model: Model::default(),
             declarations: HashMap::new(),
             fields: HashMap::new(),
@@ -466,7 +500,115 @@ impl Modeler {
 
     fn name(&mut self, name: &Option<String>, id: ElementId, range: SrcRange) {
         if let Some(name) = name {
+    fn declare_family(&mut self, header: &ast::GraphHeader, vertex: bool) {
+        if header.indices.is_empty() {
+            return;
+        }
+        let name = header.name.as_ref().unwrap();
+        let key = (self.container, name.clone());
+        let range = header.name_range.unwrap();
+        if reserved_name(name) {
+            self.errors.extend(error(range, format!("reserved graph name `{name}`")));
+        }
+        if let Some(previous) = self.declarations.get(&key) {
+            if *previous != range || !self.families.contains_key(&key) {
+                self.errors.extend(error(range, format!("duplicate graph name `{name}`")));
+                self.errors
+                    .extend(error(*previous, format!("previous declaration of `{name}`")));
+            }
+        } else {
+            self.declarations.insert(key.clone(), range);
+            self.families.insert(
+                key,
+                Family {
+                    vertex,
+                    dimensions: header.indices.len(),
+                    members: BTreeMap::new(),
+                },
+            );
+        }
+    }
+
+    fn instance_name(&mut self, header: &ast::GraphHeader, id: ElementId) -> Option<String> {
+        if header.indices.is_empty() {
+            self.name(&header.name, id, header.name_range.unwrap_or(header.range));
+            return header.name.clone();
+        }
+        self.name(&None, id, header.range);
+        let base = header.name.as_ref()?;
+        let family = self.families.get_mut(&(self.container, base.clone()))?;
+        let mut name = base.clone();
+        let mut tuple = Vec::new();
+        for binding in &header.indices {
+            let value = self
+                .indices
+                .iter()
+                .rev()
+                .find(|(variable, _)| variable == &binding.variable)?
+                .1;
+            name.push_str(&format!("[{value}]"));
+            tuple.push(value);
+        }
+        if family.members.insert(tuple, id).is_some() {
+            self.errors
+                .extend(error(header.range, format!("duplicate family member `{name}`")));
+        }
+        Some(name)
+    }
+
+    fn each_index(&mut self, indices: &[&ast::IndexBinding], run: &mut impl FnMut(&mut Self)) {
+        let Some(first) = indices.first() else {
+            run(self);
+            return;
+        };
+        let mut names = HashSet::new();
+        for index in indices {
+            if !names.insert(&index.variable) || self.indices.iter().any(|(name, _)| name == &index.variable) {
+                self.errors.extend(error(index.range, "duplicate index variable"));
+                return;
+            }
+        }
+        if indices.iter().any(|index| index.bounds.1 < index.bounds.0) {
+            return;
+        }
+        let count = indices.iter().try_fold(1usize, |count, index| {
+            let width = i128::from(index.bounds.1) - i128::from(index.bounds.0) + 1;
+            count.checked_mul(usize::try_from(width).ok()?)
+        });
+        let Some(remaining) = count.and_then(|count| self.remaining_iterations.checked_sub(count)) else {
+            self.errors
+                .extend(error(first.range, "a module can expand at most 100000 index iterations"));
+            return;
+        };
+        self.remaining_iterations = remaining;
+        self.expand_indices(indices, run);
+    }
+
+    fn expand_indices(&mut self, indices: &[&ast::IndexBinding], run: &mut impl FnMut(&mut Self)) {
+        let Some((index, rest)) = indices.split_first() else {
+            run(self);
+            return;
+        };
+        for value in index.bounds.0..=index.bounds.1 {
+            self.indices.push((index.variable.clone(), value));
+            self.expand_indices(rest, run);
+            self.indices.pop();
+        }
+    }
+
             if matches!(
+        if !self.indices.is_empty() {
+            self.element_indices.insert(id, self.indices.clone());
+        }
+        if let Some(container) = self.container {
+            self.model.containers.insert(id, container);
+            let members = &mut self.model.nodes[container.0].members;
+            match id {
+                ElementId::Node(id) => members.nodes.push(id),
+                ElementId::Edge(id) => members.edges.push(id),
+                _ => {}
+            }
+        }
                 name.as_str(),
                 "self" | "source" | "target" | "left" | "right" | "context" | "true" | "false" | "null"
             ) {
@@ -694,11 +836,7 @@ impl Modeler {
                     fields: Vec::new(),
                     range: node.range,
                 });
-                self.name(
-                    &node.header.name,
-                    element,
-                    node.header.name_range.unwrap_or(node.header.range),
-                );
+                self.model.nodes[id.0].name = self.instance_name(&node.header, element);
                 self.kind(element, node.header.kind_range);
                 if !node.members.is_empty() {
                     self.memberships.push((id, node.members.clone()));
@@ -765,7 +903,7 @@ impl Modeler {
                     target: target.clone(),
                 });
                 self.edge_state.push(0);
-                self.name(&header.name, element, header.name_range.unwrap_or(header.range));
+                self.model.edges[id.0].name = self.instance_name(header, element);
                 self.kind(element, header.kind_range);
                 self.fields(element, true, header.props.as_deref().unwrap_or(&[]));
                 id
@@ -794,12 +932,16 @@ impl Modeler {
             match input {
                 ast::GraphJoinInput::Reference(expr) => inputs.push(RawInput::Reference(expr.clone())),
                 ast::GraphJoinInput::Arc { source, edges } => {
-                    let source = self.node(source, split.map(ElementId::Split));
-                    inputs.extend(
-                        self.connect(edges, source, Anchor::Join(id), false, Direction::Directed, None)
-                            .into_iter()
-                            .map(RawInput::Arc),
-                    );
+                    let mut bindings: Vec<_> = self.node_indices(source).iter().collect();
+                    bindings.extend(self.header_indices(edges.iter()));
+                    self.each_index(&bindings, &mut |this| {
+                        let source = this.node(source, split.map(ElementId::Split));
+                        inputs.extend(
+                            this.connect(edges, source, Anchor::Join(id), false, Direction::Directed, None)
+                                .into_iter()
+                                .map(RawInput::Arc),
+                        );
+                    });
                 }
             }
         }
@@ -892,11 +1034,46 @@ impl Modeler {
 
     fn steps(&mut self, authored: &[ast::GraphStep], mut current: Anchor) -> Vec<PathStep> {
         let mut steps = Vec::new();
-        for step in authored {
+        for (position, step) in authored.iter().enumerate() {
             match step {
                 ast::GraphStep::Edge(step) => {
-                    let edges = self.edge(step, current.clone(), None);
-                    current = self.raw_edges[edges[0].0].target.clone();
+                    let bindings = self.edge_indices(step);
+                    if !bindings.is_empty() {
+                        let mut arms = Vec::new();
+                        self.each_index(&bindings, &mut |this| {
+                            let (edges, end) = this.edge(step, current.clone(), None);
+                            let mut arm = vec![PathStep::Edges(edges)];
+                            arm.extend(this.steps(&authored[position + 1..], end));
+                            arms.push(arm);
+                        });
+                        steps.push(PathStep::Arms(arms));
+                        break;
+                    }
+                    let (edges, end) = self.edge(step, current, None);
+                    current = end;
+    fn node_indices<'a>(&mut self, node: &'a ast::GraphNode) -> &'a [ast::IndexBinding] {
+        if let ast::GraphNode::Declaration(declaration) = node {
+            self.declare_family(&declaration.header, true);
+        }
+        indices(node)
+    }
+
+    fn header_indices<'a>(&mut self, headers: impl Iterator<Item = &'a ast::GraphHeader>) -> Vec<&'a ast::IndexBinding> {
+        let mut bindings = Vec::new();
+        for header in headers {
+            self.declare_family(header, false);
+            bindings.extend(&header.indices);
+        }
+        bindings
+    }
+
+    fn edge_indices<'a>(&mut self, step: &'a ast::GraphEdgeStep) -> Vec<&'a ast::IndexBinding> {
+        let headers = step.edges.iter().chain(step.series.iter().flat_map(|(headers, _)| headers));
+        let mut bindings = self.header_indices(headers);
+        bindings.extend(self.node_indices(&step.target));
+        bindings
+    }
+
                     steps.push(PathStep::Edges(edges));
                 }
                 ast::GraphStep::Split(split) => {
@@ -924,13 +1101,19 @@ impl Modeler {
                     );
                     self.kind(element, split.header.kind_range);
                     self.fields(element, true, split.header.props.as_deref().unwrap_or(&[]));
-                    let branches = split
-                        .entries
-                        .iter()
-                        .map(|entry| self.edge(entry, current.clone(), Some(id)))
-                        .collect();
+                    let mut branches = Vec::new();
+                    for entry in &split.entries {
+                        let bindings = self.edge_indices(entry);
+                        self.each_index(&bindings, &mut |this| {
+                            branches.push(this.edge(entry, current.clone(), Some(id)).0)
+                        });
+                    }
                     self.model.splits[id.0].branches = branches;
-                    let paths = split.continuations.iter().map(|path| self.path(path, Some(id))).collect();
+                    let paths = split
+                        .continuations
+                        .iter()
+                        .flat_map(|path| self.paths(path, Some(id)))
+                        .collect();
                     self.continuations[id.0] = paths;
                     steps.push(PathStep::Split(id));
                 }
@@ -1393,6 +1576,14 @@ impl Modeler {
                     });
                 }
                 self.finish(Cursor::Slot(child), expr.range)
+            Cursor::Family(key, prefix) => {
+                let members = self.families[&key].elements(&prefix);
+                let elem = members
+                    .into_iter()
+                    .map(|id| ArrayElem::Item(self.graph_value(id, range).value))
+                    .collect();
+                Ok(self.reference_value(Value::Array(Array { elem })))
+            }
             });
         }
         expr::lower(expr, &self.functions.clone(), &mut |expr| {
@@ -1465,6 +1656,8 @@ impl Modeler {
 
     fn member(&mut self, cursor: Cursor, name: &str, range: SrcRange) -> Result<Cursor> {
         match cursor {
+            Cursor::Family(_, _) if name == "members" => self.finish(cursor, range).map(Cursor::Value),
+            Cursor::Family(_, _) => Err(error(range, "a family has a members array")),
             Cursor::Element(element) if name == "props" => Ok(Cursor::Properties(element)),
             Cursor::Element(ElementId::Node(node)) => Ok(Cursor::Slot(Slot {
                 owner: ElementId::Node(node),
@@ -1560,18 +1753,27 @@ impl Modeler {
                         self.member(Cursor::Element(element), name, expr.range)?
                     }
                     _ if self.computing.is_some() => {
+        let variables = owner
+            .and_then(|id| self.element_indices.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        self.cursor_in(expr, owner, &variables)
+    }
+
+    fn cursor_in(&mut self, expr: &ast::Expr, owner: Option<ElementId>, variables: &IndexValues) -> Result<Cursor> {
                         return Err(error(
                             expr.range,
                             format!("a computed field reads self and context, `{name}` is not available to a kind"),
                         ));
                     }
-                    _ => Cursor::Element(
-                        *self
-                            .model
-                            .names
-                            .get(name)
-                            .ok_or_else(|| error(expr.range, format!("unresolved graph name `{name}`")))?,
-                    ),
+                    _ => {
+                        if let Some((_, value)) = variables.iter().rev().find(|(v, _)| v == name) {
+                            Cursor::Value(self.reference_value(Value::Num(Number::Int(*value))))
+                        } else {
+                            self.named_cursor(name, owner)
+                                .ok_or_else(|| error(expr.range, format!("unresolved graph name `{name}`")))?
+                        }
+                    }
                 };
                 for name in path.iter().skip(1) {
                     cursor = self.member(cursor, name, expr.range)?
@@ -1593,7 +1795,13 @@ impl Modeler {
                 Ok(Cursor::Element(element))
             }
             ast::ExprKind::GraphMember { target, name } => {
-                let cursor = self.cursor(target, owner)?;
+                let cursor = self.cursor_in(target, owner, variables)?;
+                if let Cursor::Family(ref key, _) = cursor {
+                    if self.families[key].vertex != (*kind == ast::GraphReferenceKind::Node) {
+                        return Err(error(expr.range, "reference boundary does not match the family"));
+                    }
+                    return Ok(cursor);
+                }
                 let owner = self.element(cursor, expr.range)?;
                 if let ElementId::Node(id) = owner
                     && let Some(graph) = self.model.graphs.get(&id)
@@ -1679,9 +1887,26 @@ impl Modeler {
                 let end = end
                     .as_ref()
                     .map(|expr| {
+                if let (Cursor::Family(key, prefix), Value::Num(Number::Int(n))) = (&cursor, &index) {
+                    let mut tuple = prefix.clone();
+                    tuple.push(*n);
+                    let family = &self.families[key];
+                    if tuple.len() < family.dimensions && family.members.keys().any(|k| k.starts_with(&tuple)) {
+                        return Ok(Cursor::Family(key.clone(), tuple));
+                    }
+                    return family
+                        .members
+                        .get(&tuple)
+                        .copied()
+                        .map(Cursor::Element)
+                        .ok_or_else(|| error(expr.range, format!("unknown member of family `{}` at {tuple:?}", key.1)));
+                }
                         expr::lower((**expr).clone(), &self.functions.clone(), &mut |expr| {
                             self.resolve_value(expr, owner)
                         })
+                if matches!(cursor, Cursor::Family(_, _)) {
+                    return Err(error(expr.range, "a family index must be a compile-time integer"));
+                }
                     })
                     .transpose()?;
                 let mut value = value;
@@ -1721,6 +1946,14 @@ impl Modeler {
         owner: Option<ElementId>,
     ) -> Result<bool> {
         let kind = match element {
+        let variables = owner
+            .and_then(|id| self.element_indices.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        self.resolve_in(expr, owner, &variables)
+    }
+
+    fn resolve_in(&mut self, expr: ast::Expr, owner: Option<ElementId>, variables: &IndexValues) -> Result<ReferenceValue> {
             ElementId::Node(id) => &self.model.nodes[id.0].kind,
             ElementId::Edge(id) => &self.model.edges[id.0].kind,
             _ => return Ok(false),
@@ -1828,11 +2061,26 @@ impl Modeler {
         let cursor = self.cursor(expr, owner)?;
         self.element(cursor, expr.range).map(|element| vec![element])
     }
+        if let Cursor::Family(key, prefix) = cursor {
+            return Ok(self.families[&key].elements(&prefix));
+        }
 
     fn pattern_elements(&mut self, pattern: &ast::GraphPattern, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
         use ast::PatternPosition::{Edge, Vertex};
         if self.computing.is_some() {
             return Err(error(
+        let nodes = std::iter::once(&pattern.start).chain(pattern.steps.iter().map(|step| &step.target));
+        let node_counts = nodes.filter_map(|node| match node {
+            ast::GraphPatternNode::Constraint(constraint) => constraint.count,
+            _ => None,
+        });
+        let edge_counts = pattern
+            .steps
+            .iter()
+            .flat_map(|step| step.edges.iter().filter_map(|edge| edge.count));
+        if let Some(count) = pattern.count.into_iter().chain(node_counts).chain(edge_counts).next() {
+            return Err(error(count.range, "repeated pattern matching is not supported yet"));
+        }
                 pattern.range,
                 "a computed field reads self and context, a graph pattern is not available to a kind",
             ));
@@ -2169,7 +2417,7 @@ impl Modeler {
                         continue;
                     }
                     let header = if let Some(name) = &source.wire {
-                        let Some(ElementId::Edge(edge)) = self.model.names.get(name) else {
+                        let Some(ElementId::Edge(edge)) = self.model.lookup(name, Some(ElementId::Node(*target))) else {
                             self.errors.extend(error(*range, format!("unknown wire `{name}`")));
                             continue;
                         };
@@ -2177,6 +2425,7 @@ impl Modeler {
                             name: Some(name.clone()),
                             name_range: Some(*range),
                             kind: self.model.edges[edge.0].kind.clone(),
+                            indices: Vec::new(),
                             kind_range: *range,
                             range: *range,
                             props: None,
@@ -2236,6 +2485,7 @@ impl Modeler {
                 name: None,
                 name_range: None,
                 kind: "data".to_owned(),
+                indices: Vec::new(),
                 kind_range: range,
                 props: None,
                 range,

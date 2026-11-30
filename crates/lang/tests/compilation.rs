@@ -4051,3 +4051,151 @@ fn primitives_match_the_language_reference() {
         assert!(bts_lang::spec::SPEC.primitive(construct.name(), kind.name()).is_some());
     }
 }
+
+#[test]
+fn vertex_families_generate_and_resolve_in_scope() {
+    use bts_lang::semantics::{Source, compile_files};
+    let paths = Source {
+        name: "paths.bt",
+        text: "(step[i in 0..2])-|:control|->(step[i + 1]);",
+    };
+    let declarations = Source {
+        name: "steps.bt",
+        text: r#"(step[i in 0..3]:node {tier: i}) {label: "Worker ${i}"};
+        (g:graph (step[i in 0..1]:node), (step[0])-|local:link|->(step[1]));"#,
+    };
+    let model = compile_files(&[paths, declarations], &PROVIDER, false).unwrap();
+    for i in 0..4 {
+        let step = &model.nodes[i];
+        assert_eq!(step.name, Some(format!("step[{i}]")));
+        assert!(
+            matches!(&model.bindings[step.props[0].0].value, bts_lang::Value::Num(bts_lang::Number::Int(n)) if *n == i as i64)
+        );
+        assert!(matches!(&model.bindings[step.fields[0].0].value, bts_lang::Value::Str(s) if s == &format!("Worker {i}")));
+    }
+    assert_eq!(
+        model
+            .edges
+            .iter()
+            .map(|e| (e.source.node_end().0, e.target.node_end().0))
+            .collect::<Vec<_>>(),
+        [(0, 1), (1, 2), (2, 3), (5, 6)]
+    );
+    for (text, at, message) in [
+        ("(step[4]);", "step[4]", "unknown member"),
+        ("(step:node);", "step", "duplicate graph name"),
+    ] {
+        let bad = Source { name: "bad.bt", text };
+        let errors = compile_files(&[declarations, bad], &PROVIDER, false).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.r#where.source == 1 && &text[d.r#where.start..d.r#where.end] == at && d.what.contains(message)),
+            "{errors:?}"
+        );
+    }
+}
+#[test]
+fn indexed_edges_and_grids_keep_their_identities() {
+    use bts_lang::{ArrayElem, ElementId, Value};
+    let model = compiled(
+        r#"
+        (worker[i in 0..2]:node);
+        (hub:node)-|spoke[i in 0..2]:link|->(worker[i]);
+        (cell[r in 0..2][c in 0..2]:node);
+        (cell[r in 0..2][c in 0..1])-|:link|-(cell[r][c + 1]);
+        (hub)-|:link|->|outer[i in 0..2]:link, :link|->|spoke[i]|;
+        (catalog:node) {spokes: |spoke|.members, cells: (cell).members, workers: (worker), item: [7,8][1]};
+    "#,
+    );
+    let fields = &model.nodes[model.names["catalog"].node_end().0].fields;
+    let members = |field: usize| {
+        let Value::Array(list) = &model.bindings[fields[field].0].value else {
+            panic!()
+        };
+        list.elem
+            .iter()
+            .map(|item| {
+                let ArrayElem::Item(Value::GraphRef { ref_id, .. }) = item else {
+                    panic!()
+                };
+                model.refs[ref_id.0].target
+            })
+            .collect::<Vec<_>>()
+    };
+    let spokes = members(0);
+    let cells = members(1);
+    let workers = members(2);
+    assert_eq!((spokes.len(), cells.len(), workers.len()), (3, 9, 3));
+    assert_eq!(model.nodes.len(), 14);
+    assert_eq!(model.edges.len(), 18);
+    for (i, id) in spokes.iter().enumerate() {
+        let ElementId::Edge(id) = id else { panic!() };
+        let edge = &model.edges[id.0];
+        assert_eq!(edge.name, Some(format!("spoke[{i}]")));
+        assert_eq!((edge.source, edge.target), (model.names["hub"], workers[i]));
+        let outer = &model.edges[9 + 3 * i];
+        assert!(
+            matches!(outer.target,ElementId::Connection(a,b) if b.0==a.0+1 && model.edges[a.0].target==spokes[i] && model.edges[b.0].target==spokes[i])
+        );
+    }
+    for (i, cell) in cells.iter().enumerate() {
+        assert_eq!(
+            model.nodes[cell.node_end().0].name,
+            Some(format!("cell[{}][{}]", i / 3, i % 3))
+        );
+    }
+    let pairs: Vec<_> = model.edges[3..9].iter().map(|e| (e.source, e.target)).collect();
+    assert_eq!(pairs, [0, 1, 3, 4, 6, 7].map(|i| (cells[i], cells[i + 1])));
+    assert!(matches!(
+        model.bindings[fields[3].0].value,
+        Value::Num(bts_lang::Number::Int(8))
+    ));
+}
+#[test]
+fn counts_on_kinds_are_reserved_for_matching() {
+    for (count, min, max) in [
+        ("2..4", 2, Some(4)),
+        ("1..", 1, None),
+        ("0..", 0, None),
+        ("..3", 0, Some(3)),
+        ("3", 3, Some(3)),
+    ] {
+        let pattern = format!("/:all (n)-|:control[{count}]|->(next:node)/.(next)");
+        let ExprKind::PatternRef(parsed) = bts_lang::syntax::parse_expression(&pattern).unwrap().kind else {
+            panic!()
+        };
+        let bounds = parsed.steps[0].edges[0].count.unwrap();
+        assert_eq!((bounds.min, bounds.max), (min, max));
+        let source = format!("(n:node) {{held: {pattern}}};");
+        let errors = compile(&source).unwrap_err();
+        assert!(
+            errors.iter().any(|d| d.what.contains("repeated pattern matching")
+                && source[d.r#where.start..d.r#where.end] == format!("[{count}]"))
+        );
+    }
+    for count in ["", "..", "4..2", "-1", "0.5"] {
+        assert!(bts_lang::syntax::parse_expression(&format!("/:all[{count}] (:node)/")).is_err());
+    }
+}
+#[test]
+fn family_bounds_and_vertex_sets() {
+    assert!(compiled("(empty[i in 3..2]:node);").nodes.is_empty());
+    let model =
+        compiled(r#"("team lead"[i in -1..1]:node); (staff:set ("team lead")); ("team lead"[-1])-|:link|->("team lead"[1]);"#);
+    assert_eq!(model.nodes[3].members.nodes.len(), 3);
+    assert_eq!(model.edges[0].source.node_end().0, 0);
+    assert_eq!(model.edges[0].target.node_end().0, 2);
+    let edges = compiled("(root:node)-|wire[i in 0..2]:link|->(:node); |wire[i in 1..2]|-|:link|->(root);");
+    assert_eq!(edges.edges.len(), 5);
+    assert_eq!(edges.edges[3].source, bts_lang::ElementId::Edge(bts_lang::EdgeId(1)));
+    assert_eq!(edges.edges[4].source, bts_lang::ElementId::Edge(bts_lang::EdgeId(2)));
+    for source in ["(n[i in 0..999999999999999999]:node);", "(n[i in 0..500][j in 0..500]:node);"] {
+        assert!(
+            compile(source)
+                .unwrap_err()
+                .iter()
+                .any(|d| d.what.contains("index iterations"))
+        );
+    }
+}
