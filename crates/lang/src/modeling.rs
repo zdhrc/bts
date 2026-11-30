@@ -69,6 +69,8 @@ fn indices(node: &ast::GraphNode) -> &[ast::IndexBinding] {
 
 #[derive(Clone)]
 enum Anchor {
+    MissingBoundary,
+    Inline(ElementId),
     Join(JoinId),
     Node(NodeId),
     Reference(ast::Expr, Option<ElementId>, IndexValues),
@@ -96,8 +98,6 @@ struct RawSplit {
 #[derive(Clone)]
 enum RawInput {
     Reference(ast::Expr),
-    MissingBoundary,
-    Inline(ElementId),
     Arc(EdgeId),
 }
 #[derive(Clone)]
@@ -137,6 +137,12 @@ enum Cursor {
 }
 
 struct Modeler {
+    remaining_iterations: usize,
+    graph_templates: HashMap<String, Rc<[ast::GraphPath]>>,
+    expanding: Vec<String>,
+    families: HashMap<FamilyKey, Family>,
+    indices: IndexValues,
+    element_indices: HashMap<ElementId, IndexValues>,
     model: Model,
     declarations: HashMap<(Option<NodeId>, String), SrcRange>,
     container: Option<NodeId>,
@@ -153,6 +159,7 @@ struct Modeler {
     join_state: Vec<u8>,
     slots: HashMap<Slot, BindingId>,
     visiting: HashSet<Slot>,
+    source_reads: HashSet<ElementId>,
     defaults: HashMap<Slot, Value>,
     // elements whose kind or properties could not be established, checks that read them are skipped
     unchecked: HashSet<ElementId>,
@@ -168,12 +175,6 @@ struct Modeler {
     // the computed field being lowered, whose expression reads self and context only
     computing: Option<String>,
     // the same expressions for each element that supplies them, by element and key
-    remaining_iterations: usize,
-    graph_templates: HashMap<String, Rc<[ast::GraphPath]>>,
-    expanding: Vec<String>,
-    families: HashMap<FamilyKey, Family>,
-    indices: IndexValues,
-    element_indices: HashMap<ElementId, IndexValues>,
     supplied: HashMap<(ElementId, String), ast::Expr>,
     // the functions a provider contributes to expressions
     functions: Rc<[FunctionDesc]>,
@@ -183,15 +184,18 @@ struct Modeler {
 impl Modeler {
     fn new(functions: &[FunctionDesc]) -> Self {
         Self {
-            functions: functions.into(),
             remaining_iterations: 100_000,
             graph_templates: HashMap::new(),
             expanding: Vec::new(),
             families: HashMap::new(),
             indices: Vec::new(),
             element_indices: HashMap::new(),
+            functions: functions.into(),
             model: Model::default(),
             declarations: HashMap::new(),
+            container: None,
+            inner_paths: Vec::new(),
+            sets: BTreeMap::new(),
             fields: HashMap::new(),
             memberships: Vec::new(),
             raw_edges: Vec::new(),
@@ -202,8 +206,8 @@ impl Modeler {
             split_state: Vec::new(),
             join_state: Vec::new(),
             slots: HashMap::new(),
-    source_reads: HashSet<ElementId>,
             visiting: HashSet::new(),
+            source_reads: HashSet::new(),
             defaults: HashMap::new(),
             unchecked: HashSet::new(),
             defined: HashSet::new(),
@@ -233,9 +237,6 @@ impl Modeler {
             let source_id = source_count + index;
             let expression = crate::lexing::lex(source.text).and_then(|mut tokens| {
                 for token in &mut tokens {
-            container: None,
-            inner_paths: Vec::new(),
-            sets: BTreeMap::new(),
                     token.range.source = source_id;
                 }
                 crate::parsing::parse_expression(tokens, source.text)
@@ -318,6 +319,7 @@ impl Modeler {
                 .find(|c| c.root_name() == header.kind)
             {
                 Some(construct) => Defined::Kind(construct),
+                None if matches!(header.kind.as_str(), "graph" | "subgraph") => Defined::Kind(Construct::Vertex),
                 None if header.kind == "schema" => Defined::Schema,
                 None => {
                     self.errors.extend(error(
@@ -352,8 +354,11 @@ impl Modeler {
             } else if resolver.names.contains_key(name) || resolver.registered.contains_key(name) {
                 self.errors.extend(error(range, "duplicate kind or schema name"));
             } else {
+                if header.kind == "graph" {
+                    self.graph_templates
+                        .insert(name.to_owned(), definition.head.paths.clone().into());
+                }
                 resolver.add(name, defined, &definition.head, relationships, definition.range, broken);
-                None if matches!(header.kind.as_str(), "graph" | "subgraph") => Defined::Kind(Construct::Vertex),
             }
         }
         for kind in &mut self.model.kinds {
@@ -388,10 +393,6 @@ impl Modeler {
                 if let Some((items, _)) = merged(base, written) {
                     let mut value = written.clone();
                     value.kind = ast::ExprKind::Object(items);
-                if header.kind == "graph" {
-                    self.graph_templates
-                        .insert(name.to_owned(), definition.head.paths.clone().into());
-                }
                     self.values.insert(at(stated), value);
                 }
             }
@@ -448,6 +449,7 @@ impl Modeler {
     fn element_kind(&self, owner: ElementId) -> (&str, Construct) {
         match owner {
             ElementId::Node(id) => (&self.model.nodes[id.0].kind, Construct::Vertex),
+            ElementId::Connection(_, _) => ("edge", Construct::Edge),
             ElementId::Edge(id) => (&self.model.edges[id.0].kind, Construct::Edge),
             ElementId::Split(id) => (&self.model.splits[id.0].kind, Construct::Split),
             ElementId::Join(id) => (&self.model.joins[id.0].kind, Construct::Join),
@@ -498,8 +500,6 @@ impl Modeler {
             })
     }
 
-    fn name(&mut self, name: &Option<String>, id: ElementId, range: SrcRange) {
-        if let Some(name) = name {
     fn declare_family(&mut self, header: &ast::GraphHeader, vertex: bool) {
         if header.indices.is_empty() {
             return;
@@ -596,7 +596,7 @@ impl Modeler {
         }
     }
 
-            if matches!(
+    fn name(&mut self, name: &Option<String>, id: ElementId, range: SrcRange) {
         if !self.indices.is_empty() {
             self.element_indices.insert(id, self.indices.clone());
         }
@@ -609,10 +609,11 @@ impl Modeler {
                 _ => {}
             }
         }
+        if let Some(name) = name {
+            if matches!(
                 name.as_str(),
                 "self" | "source" | "target" | "left" | "right" | "context" | "true" | "false" | "null"
             ) {
-            ElementId::Connection(_, _) => ("edge", Construct::Edge),
                 self.errors.extend(error(range, format!("reserved graph name `{name}`")));
                 return;
             }
@@ -843,6 +844,41 @@ impl Modeler {
                 }
                 self.fields(element, true, node.header.props.as_deref().unwrap_or(&[]));
                 self.fields(element, false, node.body.as_deref().unwrap_or(&[]));
+                if node.header.kind == "set" {
+                    let mut vertices = Vec::new();
+                    for vertex in &node.vertices {
+                        let bindings = self.node_indices(vertex).iter().collect::<Vec<_>>();
+                        self.each_index(&bindings, &mut |this| vertices.push(this.node(vertex, Some(element))));
+                    }
+                    self.sets.insert(id, vertices);
+                }
+                if self.model.nodes[id.0].def.derives(kinds::Graph) {
+                    self.model.graphs.insert(id, GraphBody::default());
+                    let outer = self.container.replace(id);
+                    let mut templates = Vec::new();
+                    let mut kind = node.header.kind.as_str();
+                    while let Some(kind_id) = self.model.kind_names.get(kind) {
+                        if let Some(paths) = self.graph_templates.get(kind) {
+                            templates.push((kind.to_owned(), paths.clone()));
+                        }
+                        kind = &self.model.kinds[kind_id.0].base;
+                    }
+                    for (name, paths) in templates.into_iter().rev() {
+                        if self.expanding.contains(&name) {
+                            self.errors
+                                .extend(error(node.header.kind_range, format!("recursive graph instance of `{name}`")));
+                            break;
+                        }
+                        self.expanding.push(name);
+                        // index variables in the calling statement are local to that statement
+                        let outer_indices = std::mem::take(&mut self.indices);
+                        self.graph_paths(id, &paths);
+                        self.indices = outer_indices;
+                        self.expanding.pop();
+                    }
+                    self.graph_paths(id, &node.paths);
+                    self.container = outer;
+                }
                 Anchor::Node(id)
             }
         }
@@ -913,6 +949,12 @@ impl Modeler {
 
     fn join(&mut self, join: &ast::GraphJoin, split: Option<SplitId>) -> (JoinId, Anchor) {
         let target = self.node(&join.target, split.map(ElementId::Split));
+        let id = JoinId(self.model.joins.len());
+        self.raw_joins.push(RawJoin {
+            inputs: Vec::new(),
+            target: target.clone(),
+        });
+        self.join_state.push(0);
         self.model.joins.push(Join {
             name: join.name.clone(),
             id,
@@ -993,64 +1035,10 @@ impl Modeler {
         RawPath {
             origin,
             steps: self.steps(&path.steps, current),
-                if node.header.kind == "set" {
-                    let mut vertices = Vec::new();
-                    for vertex in &node.vertices {
-                        let bindings = self.node_indices(vertex).iter().collect::<Vec<_>>();
-                        self.each_index(&bindings, &mut |this| vertices.push(this.node(vertex, Some(element))));
-                    }
-                    self.sets.insert(id, vertices);
-                }
-                if self.model.nodes[id.0].def.derives(kinds::Graph) {
-                    self.model.graphs.insert(id, GraphBody::default());
-                    let outer = self.container.replace(id);
-                    let mut templates = Vec::new();
-                    let mut kind = node.header.kind.as_str();
-                    while let Some(kind_id) = self.model.kind_names.get(kind) {
-                        if let Some(paths) = self.graph_templates.get(kind) {
-                            templates.push((kind.to_owned(), paths.clone()));
-                        }
-                        kind = &self.model.kinds[kind_id.0].base;
-                    }
-                    for (name, paths) in templates.into_iter().rev() {
-                        if self.expanding.contains(&name) {
-                            self.errors
-                                .extend(error(node.header.kind_range, format!("recursive graph instance of `{name}`")));
-                            break;
-                        }
-                        self.expanding.push(name);
-                        // index variables in the calling statement are local to that statement
-                        let outer_indices = std::mem::take(&mut self.indices);
-                        self.graph_paths(id, &paths);
-                        self.indices = outer_indices;
-                        self.expanding.pop();
-                    }
-                    self.graph_paths(id, &node.paths);
-                    self.container = outer;
-                }
             range: path.range,
         }
     }
 
-    fn steps(&mut self, authored: &[ast::GraphStep], mut current: Anchor) -> Vec<PathStep> {
-        let mut steps = Vec::new();
-        for (position, step) in authored.iter().enumerate() {
-            match step {
-                ast::GraphStep::Edge(step) => {
-                    let bindings = self.edge_indices(step);
-                    if !bindings.is_empty() {
-                        let mut arms = Vec::new();
-                        self.each_index(&bindings, &mut |this| {
-                            let (edges, end) = this.edge(step, current.clone(), None);
-                            let mut arm = vec![PathStep::Edges(edges)];
-                            arm.extend(this.steps(&authored[position + 1..], end));
-                            arms.push(arm);
-                        });
-                        steps.push(PathStep::Arms(arms));
-                        break;
-                    }
-                    let (edges, end) = self.edge(step, current, None);
-                    current = end;
     fn node_indices<'a>(&mut self, node: &'a ast::GraphNode) -> &'a [ast::IndexBinding] {
         if let ast::GraphNode::Declaration(declaration) = node {
             self.declare_family(&declaration.header, true);
@@ -1074,6 +1062,25 @@ impl Modeler {
         bindings
     }
 
+    fn steps(&mut self, authored: &[ast::GraphStep], mut current: Anchor) -> Vec<PathStep> {
+        let mut steps = Vec::new();
+        for (position, step) in authored.iter().enumerate() {
+            match step {
+                ast::GraphStep::Edge(step) => {
+                    let bindings = self.edge_indices(step);
+                    if !bindings.is_empty() {
+                        let mut arms = Vec::new();
+                        self.each_index(&bindings, &mut |this| {
+                            let (edges, end) = this.edge(step, current.clone(), None);
+                            let mut arm = vec![PathStep::Edges(edges)];
+                            arm.extend(this.steps(&authored[position + 1..], end));
+                            arms.push(arm);
+                        });
+                        steps.push(PathStep::Arms(arms));
+                        break;
+                    }
+                    let (edges, end) = self.edge(step, current, None);
+                    current = end;
                     steps.push(PathStep::Edges(edges));
                 }
                 ast::GraphStep::Split(split) => {
@@ -1139,6 +1146,20 @@ impl Modeler {
                 for i in first.0..=last.0 {
                     self.resolve_edge(EdgeId(i))?;
                 }
+                Ok(*element)
+            }
+            Anchor::Node(node) => Ok((*node).into()),
+            Anchor::Join(join) => Ok(ElementId::Join(*join)),
+            Anchor::Reference(expr, owner, variables) => {
+                let cursor = self.cursor_in(expr, *owner, variables)?;
+                let element = self.element(cursor, expr.range)?;
+                if let ElementId::Edge(edge) = element {
+                    if self.edge_state[edge.0] == RESOLVING {
+                        return Err(error(expr.range, "circular static endpoint dependency"));
+                    }
+                    self.resolve_edge(edge)?;
+                }
+                Ok(element)
             }
         }
     }
@@ -1267,12 +1288,6 @@ impl Modeler {
             inputs.push(edge);
         }
         Ok(inputs)
-        let id = JoinId(self.model.joins.len());
-        self.raw_joins.push(RawJoin {
-            inputs: Vec::new(),
-            target: target.clone(),
-        });
-        self.join_state.push(0);
     }
 
     fn resolve_join(&mut self, id: JoinId) -> Result<()> {
@@ -1305,16 +1320,6 @@ impl Modeler {
             Err(more) => {
                 failed = true;
                 diags.extend(more);
-            }
-        }
-        for edge in &inputs {
-            let edge = &self.model.edges[edge.0];
-            if edge.target == ElementId::Join(id)
-                && edge.def.data().is_some()
-                && !self.model.joins[id.0].def.accepts(Flow::Data)
-            {
-                failed = true;
-                diags.extend(error(edge.range, "this join cannot receive a data edge directly"));
             }
         }
         if failed {
@@ -1438,20 +1443,6 @@ impl Modeler {
         if rest < slot.path.len()
             && let ast::ExprKind::Port(port) = &expr.kind
             && let ast::PortDirection::Give(value) = &port.direction
-                Ok(*element)
-            }
-            Anchor::Node(node) => Ok((*node).into()),
-            Anchor::Join(join) => Ok(ElementId::Join(*join)),
-            Anchor::Reference(expr, owner, variables) => {
-                let cursor = self.cursor_in(expr, *owner, variables)?;
-                let element = self.element(cursor, expr.range)?;
-                if let ElementId::Edge(edge) = element {
-                    if self.edge_state[edge.0] == RESOLVING {
-                        return Err(error(expr.range, "circular static endpoint dependency"));
-                    }
-                    self.resolve_edge(edge)?;
-                }
-                Ok(element)
         {
             expr = value.clone();
         }
@@ -1576,14 +1567,6 @@ impl Modeler {
                     });
                 }
                 self.finish(Cursor::Slot(child), expr.range)
-            Cursor::Family(key, prefix) => {
-                let members = self.families[&key].elements(&prefix);
-                let elem = members
-                    .into_iter()
-                    .map(|id| ArrayElem::Item(self.graph_value(id, range).value))
-                    .collect();
-                Ok(self.reference_value(Value::Array(Array { elem })))
-            }
             });
         }
         expr::lower(expr, &self.functions.clone(), &mut |expr| {
@@ -1593,6 +1576,14 @@ impl Modeler {
 
     fn finish(&mut self, cursor: Cursor, range: SrcRange) -> Result<ReferenceValue> {
         match cursor {
+            Cursor::Family(key, prefix) => {
+                let members = self.families[&key].elements(&prefix);
+                let elem = members
+                    .into_iter()
+                    .map(|id| ArrayElem::Item(self.graph_value(id, range).value))
+                    .collect();
+                Ok(self.reference_value(Value::Array(Array { elem })))
+            }
             Cursor::Element(element) => Ok(self.graph_value(element, range)),
             Cursor::Slot(slot) => {
                 let input = self.input_role(slot.owner, slot.property, &slot.path);
@@ -1654,6 +1645,15 @@ impl Modeler {
         }
     }
 
+    fn source_read(&mut self, owner: ElementId, source: &Anchor, range: SrcRange) -> Result<Cursor> {
+        if !self.source_reads.insert(owner) {
+            return Err(error(range, "circular static endpoint dependency"));
+        }
+        let result = self.endpoint(source).map(Cursor::Element);
+        self.source_reads.remove(&owner);
+        result
+    }
+
     fn member(&mut self, cursor: Cursor, name: &str, range: SrcRange) -> Result<Cursor> {
         match cursor {
             Cursor::Family(_, _) if name == "members" => self.finish(cursor, range).map(Cursor::Value),
@@ -1674,9 +1674,10 @@ impl Modeler {
                 Ok(Cursor::Context(owner, path))
             }
             Cursor::Element(ElementId::Edge(edge)) => match name {
+                "tail" | "head" | "vertices" => self.hyperedge_members(edge, name, range),
                 "source" | "left" if (name == "source") == (self.model.edges[edge.0].direction == Direction::Directed) => {
                     let source = self.raw_edges[edge.0].source.clone();
-                    self.source_read(ElementId::Split(split), &source, range)
+                    self.source_read(ElementId::Edge(edge), &source, range)
                 }
                 "target" | "right" if (name == "target") == (self.model.edges[edge.0].direction == Direction::Directed) => {
                     self.resolve_edge(edge)?;
@@ -1688,7 +1689,7 @@ impl Modeler {
             Cursor::Element(ElementId::Split(split)) => match name {
                 "source" => {
                     let source = self.raw_splits[split.0].source.clone();
-                    self.source_read(ElementId::Edge(edge), &source, range)
+                    self.source_read(ElementId::Split(split), &source, range)
                 }
                 "paths" => {
                     self.resolve_split(split)?;
@@ -1727,11 +1728,39 @@ impl Modeler {
                     Ok(Cursor::Value(expr::index(value, Value::Str(name.to_owned()), range)?))
                 }
             }
+            Cursor::Element(ElementId::Connection(_, _)) => Err(error(range, "select a named facet to read its properties")),
             Cursor::Element(ElementId::Join(_)) => Err(error(range, "joins have no value accessors")),
         }
     }
 
+    fn named_cursor(&self, name: &str, owner: Option<ElementId>) -> Option<Cursor> {
+        let mut scope = owner.and_then(|id| {
+            id.node()
+                .filter(|n| self.model.graphs.contains_key(n))
+                .or_else(|| self.model.containers.get(&id).copied())
+        });
+        loop {
+            let key = (scope, name.to_owned());
+            if self.families.contains_key(&key) {
+                return Some(Cursor::Family(key, Vec::new()));
+            }
+            let names = scope.map(|id| &self.model.graphs[&id].names).unwrap_or(&self.model.names);
+            if let Some(id) = names.get(name) {
+                return Some(Cursor::Element(*id));
+            }
+            scope = self.model.containers.get(&ElementId::Node(scope?)).copied();
+        }
+    }
+
     fn cursor(&mut self, expr: &ast::Expr, owner: Option<ElementId>) -> Result<Cursor> {
+        let variables = owner
+            .and_then(|id| self.element_indices.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        self.cursor_in(expr, owner, &variables)
+    }
+
+    fn cursor_in(&mut self, expr: &ast::Expr, owner: Option<ElementId>, variables: &IndexValues) -> Result<Cursor> {
         match &expr.kind {
             ast::ExprKind::Ref { path } => {
                 let name = path.first().ok_or_else(|| error(expr.range, "empty reference"))?;
@@ -1753,14 +1782,6 @@ impl Modeler {
                         self.member(Cursor::Element(element), name, expr.range)?
                     }
                     _ if self.computing.is_some() => {
-        let variables = owner
-            .and_then(|id| self.element_indices.get(&id))
-            .cloned()
-            .unwrap_or_default();
-        self.cursor_in(expr, owner, &variables)
-    }
-
-    fn cursor_in(&mut self, expr: &ast::Expr, owner: Option<ElementId>, variables: &IndexValues) -> Result<Cursor> {
                         return Err(error(
                             expr.range,
                             format!("a computed field reads self and context, `{name}` is not available to a kind"),
@@ -1781,7 +1802,13 @@ impl Modeler {
                 Ok(cursor)
             }
             ast::ExprKind::GraphRef { kind, target } => {
-                let cursor = self.cursor(target, owner)?;
+                let cursor = self.cursor_in(target, owner, variables)?;
+                if let Cursor::Family(ref key, _) = cursor {
+                    if self.families[key].vertex != (*kind == ast::GraphReferenceKind::Node) {
+                        return Err(error(expr.range, "reference boundary does not match the family"));
+                    }
+                    return Ok(cursor);
+                }
                 let element = self.element(cursor, expr.range)?;
                 let valid = match kind {
                     ast::GraphReferenceKind::Node => matches!(element, ElementId::Node(_)),
@@ -1794,14 +1821,8 @@ impl Modeler {
                 }
                 Ok(Cursor::Element(element))
             }
-            ast::ExprKind::GraphMember { target, name } => {
+            ast::ExprKind::GraphMember { target, name, kind } => {
                 let cursor = self.cursor_in(target, owner, variables)?;
-                if let Cursor::Family(ref key, _) = cursor {
-                    if self.families[key].vertex != (*kind == ast::GraphReferenceKind::Node) {
-                        return Err(error(expr.range, "reference boundary does not match the family"));
-                    }
-                    return Ok(cursor);
-                }
                 let owner = self.element(cursor, expr.range)?;
                 if let ElementId::Node(id) = owner
                     && let Some(graph) = self.model.graphs.get(&id)
@@ -1862,31 +1883,10 @@ impl Modeler {
                 }
             }
             ast::ExprKind::Index { target, index } => {
-                let cursor = self.cursor(target, owner)?;
+                let cursor = self.cursor_in(target, owner, variables)?;
                 let index = expr::lower((**index).clone(), &self.functions.clone(), &mut |expr| {
-                    self.resolve_value(expr, owner)
+                    self.resolve_in(expr, owner, variables)
                 })?;
-                if let Value::Str(name) = &index {
-                    return self.member(cursor, name, expr.range);
-                }
-                let mut value = self.finish(cursor, expr.range)?;
-                value.bindings.extend(self.reference_value(index.clone()).bindings);
-                Ok(Cursor::Value(expr::index(value, index, expr.range)?))
-            }
-            ast::ExprKind::Slice { target, start, end } => {
-                let cursor = self.cursor(target, owner)?;
-                let value = self.finish(cursor, expr.range)?;
-                let start = start
-                    .as_ref()
-                    .map(|expr| {
-                        expr::lower((**expr).clone(), &self.functions.clone(), &mut |expr| {
-                            self.resolve_value(expr, owner)
-                        })
-                    })
-                    .transpose()?;
-                let end = end
-                    .as_ref()
-                    .map(|expr| {
                 if let (Cursor::Family(key, prefix), Value::Num(Number::Int(n))) = (&cursor, &index) {
                     let mut tuple = prefix.clone();
                     tuple.push(*n);
@@ -1901,12 +1901,33 @@ impl Modeler {
                         .map(Cursor::Element)
                         .ok_or_else(|| error(expr.range, format!("unknown member of family `{}` at {tuple:?}", key.1)));
                 }
-                        expr::lower((**expr).clone(), &self.functions.clone(), &mut |expr| {
-                            self.resolve_value(expr, owner)
-                        })
+                if let Value::Str(name) = &index {
+                    return self.member(cursor, name, expr.range);
+                }
                 if matches!(cursor, Cursor::Family(_, _)) {
                     return Err(error(expr.range, "a family index must be a compile-time integer"));
                 }
+                let mut value = self.finish(cursor, expr.range)?;
+                value.bindings.extend(self.reference_value(index.clone()).bindings);
+                Ok(Cursor::Value(expr::index(value, index, expr.range)?))
+            }
+            ast::ExprKind::Slice { target, start, end } => {
+                let cursor = self.cursor_in(target, owner, variables)?;
+                let value = self.finish(cursor, expr.range)?;
+                let start = start
+                    .as_ref()
+                    .map(|expr| {
+                        expr::lower((**expr).clone(), &self.functions.clone(), &mut |expr| {
+                            self.resolve_in(expr, owner, variables)
+                        })
+                    })
+                    .transpose()?;
+                let end = end
+                    .as_ref()
+                    .map(|expr| {
+                        expr::lower((**expr).clone(), &self.functions.clone(), &mut |expr| {
+                            self.resolve_in(expr, owner, variables)
+                        })
                     })
                     .transpose()?;
                 let mut value = value;
@@ -1917,7 +1938,7 @@ impl Modeler {
             }
             _ => {
                 let value = expr::lower(expr.clone(), &self.functions.clone(), &mut |expr| {
-                    self.resolve_value(expr, owner)
+                    self.resolve_in(expr, owner, variables)
                 })?;
                 Ok(Cursor::Value(self.reference_value(value)))
             }
@@ -1925,6 +1946,14 @@ impl Modeler {
     }
 
     fn resolve_value(&mut self, expr: ast::Expr, owner: Option<ElementId>) -> Result<ReferenceValue> {
+        let variables = owner
+            .and_then(|id| self.element_indices.get(&id))
+            .cloned()
+            .unwrap_or_default();
+        self.resolve_in(expr, owner, &variables)
+    }
+
+    fn resolve_in(&mut self, expr: ast::Expr, owner: Option<ElementId>, variables: &IndexValues) -> Result<ReferenceValue> {
         if let ast::ExprKind::Spread(operand) = &expr.kind
             && let ast::ExprKind::PatternRef(pattern) = &operand.kind
         {
@@ -1935,7 +1964,7 @@ impl Modeler {
                 .collect();
             return Ok(self.reference_value(Value::Array(Array { elem })));
         }
-        let cursor = self.cursor(&expr, owner)?;
+        let cursor = self.cursor_in(&expr, owner, variables)?;
         self.finish(cursor, expr.range)
     }
 
@@ -1945,15 +1974,16 @@ impl Modeler {
         constraint: &ast::GraphPatternConstraint,
         owner: Option<ElementId>,
     ) -> Result<bool> {
+        if let Some(&home) = self.model.containers.get(&element) {
+            let mut reader = owner;
+            while reader != Some(ElementId::Node(home)) {
+                let Some(parent) = reader.and_then(|r| self.model.containers.get(&r)).copied() else {
+                    return Ok(false);
+                };
+                reader = Some(ElementId::Node(parent));
+            }
+        }
         let kind = match element {
-        let variables = owner
-            .and_then(|id| self.element_indices.get(&id))
-            .cloned()
-            .unwrap_or_default();
-        self.resolve_in(expr, owner, &variables)
-    }
-
-    fn resolve_in(&mut self, expr: ast::Expr, owner: Option<ElementId>, variables: &IndexValues) -> Result<ReferenceValue> {
             ElementId::Node(id) => &self.model.nodes[id.0].kind,
             ElementId::Edge(id) => &self.model.edges[id.0].kind,
             _ => return Ok(false),
@@ -1989,25 +2019,6 @@ impl Modeler {
             if !expr::constant(&actual) || !expr::constant(&expected) {
                 return Err(error(
                     prop.range,
-    fn named_cursor(&self, name: &str, owner: Option<ElementId>) -> Option<Cursor> {
-        let mut scope = owner.and_then(|id| {
-            id.node()
-                .filter(|n| self.model.graphs.contains_key(n))
-                .or_else(|| self.model.containers.get(&id).copied())
-        });
-        loop {
-            let key = (scope, name.to_owned());
-            if self.families.contains_key(&key) {
-                return Some(Cursor::Family(key, Vec::new()));
-            }
-            let names = scope.map(|id| &self.model.graphs[&id].names).unwrap_or(&self.model.names);
-            if let Some(id) = names.get(name) {
-                return Some(Cursor::Element(*id));
-            }
-            scope = self.model.containers.get(&ElementId::Node(scope?)).copied();
-        }
-    }
-
                     "pattern property constraints must be statically comparable",
                 ));
             }
@@ -2043,15 +2054,6 @@ impl Modeler {
                     && bind_match(names, constraint.name.as_deref(), element))
             }
         }
-    fn source_read(&mut self, owner: ElementId, source: &Anchor, range: SrcRange) -> Result<Cursor> {
-        if !self.source_reads.insert(owner) {
-            return Err(error(range, "circular static endpoint dependency"));
-        }
-        let result = self.endpoint(source).map(Cursor::Element);
-        self.source_reads.remove(&owner);
-        result
-    }
-
     }
 
     fn matched_elements(&mut self, expr: &ast::Expr, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
@@ -2059,16 +2061,14 @@ impl Modeler {
             return self.pattern_elements(pattern, owner);
         }
         let cursor = self.cursor(expr, owner)?;
-        self.element(cursor, expr.range).map(|element| vec![element])
-    }
         if let Cursor::Family(key, prefix) = cursor {
             return Ok(self.families[&key].elements(&prefix));
         }
+        self.element(cursor, expr.range).map(|element| vec![element])
+    }
 
     fn pattern_elements(&mut self, pattern: &ast::GraphPattern, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
         use ast::PatternPosition::{Edge, Vertex};
-        if self.computing.is_some() {
-            return Err(error(
         let nodes = std::iter::once(&pattern.start).chain(pattern.steps.iter().map(|step| &step.target));
         let node_counts = nodes.filter_map(|node| match node {
             ast::GraphPatternNode::Constraint(constraint) => constraint.count,
@@ -2081,13 +2081,14 @@ impl Modeler {
         if let Some(count) = pattern.count.into_iter().chain(node_counts).chain(edge_counts).next() {
             return Err(error(count.range, "repeated pattern matching is not supported yet"));
         }
+        if self.computing.is_some() {
+            return Err(error(
                 pattern.range,
                 "a computed field reads self and context, a graph pattern is not available to a kind",
             ));
         }
         let mut positions = Vec::new();
         if let Some(position) = pattern.access {
-                "tail" | "head" | "vertices" => self.hyperedge_members(edge, name, range),
             positions.push(position);
         } else {
             positions.push(Vertex(0));
@@ -2115,6 +2116,18 @@ impl Modeler {
         position: ast::PatternPosition,
     ) -> Result<BTreeSet<ElementId>> {
         use ast::PatternPosition::{Edge, Vertex};
+        let mut short = BTreeSet::new();
+        if pattern.steps.is_empty()
+            && let ast::GraphPatternNode::Constraint(constraint) = &pattern.start
+            && constraint.kind == "hyperedge"
+        {
+            for index in 0..self.model.edges.len() {
+                let element = ElementId::Edge(EdgeId(index));
+                if self.matches_constraint(element, constraint, owner)? {
+                    short.insert(element);
+                }
+            }
+        }
         let mut paths = Vec::new();
         for i in 0..self.model.nodes.len() {
             let node = NodeId(i);
@@ -2143,7 +2156,6 @@ impl Modeler {
                     if left == source {
                         self.resolve_edge(EdgeId(i))?;
                         targets.extend(self.model.edges[i].target.node());
-            Cursor::Element(ElementId::Connection(_, _)) => Err(error(range, "select a named facet to read its properties")),
                     } else if step.direction == Direction::Undirected {
                         self.resolve_edge(EdgeId(i))?;
                         if self.model.edges[i].target == ElementId::Node(source) {
@@ -2222,15 +2234,6 @@ impl Modeler {
                                     next.insert((target, Some(ElementId::Edge(*edge)), names.clone()));
                                 }
                             }
-        if let Some(&home) = self.model.containers.get(&element) {
-            let mut reader = owner;
-            while reader != Some(ElementId::Node(home)) {
-                let Some(parent) = reader.and_then(|r| self.model.containers.get(&r)).copied() else {
-                    return Ok(false);
-                };
-                reader = Some(ElementId::Node(parent));
-            }
-        }
                         } else if distinct_edge_assignment(&candidates, None) {
                             next.insert((target, selected, names));
                         }
@@ -2422,10 +2425,10 @@ impl Modeler {
                             continue;
                         };
                         Some(ast::GraphHeader {
+                            indices: Vec::new(),
                             name: Some(name.clone()),
                             name_range: Some(*range),
                             kind: self.model.edges[edge.0].kind.clone(),
-                            indices: Vec::new(),
                             kind_range: *range,
                             range: *range,
                             props: None,
@@ -2482,10 +2485,10 @@ impl Modeler {
         {
             let configured = header.is_some();
             let header = header.unwrap_or_else(|| ast::GraphHeader {
+                indices: Vec::new(),
                 name: None,
                 name_range: None,
                 kind: "data".to_owned(),
-                indices: Vec::new(),
                 kind_range: range,
                 props: None,
                 range,
@@ -2546,6 +2549,8 @@ impl Modeler {
                     id
                 }
                 None => {
+                    let home = self.model.containers.get(&ElementId::Node(target)).copied();
+                    self.container = home.filter(|id| self.model.containers.get(&ElementId::Node(source)) == Some(id));
                     let id = self.connect(
                         std::slice::from_ref(&header),
                         Anchor::Node(source),
@@ -2554,6 +2559,7 @@ impl Modeler {
                         Direction::Directed,
                         None,
                     )[0];
+                    self.container = None;
                     if let Err(errors) = self.resolve_edge(id) {
                         self.errors.extend(errors);
                         continue;
@@ -2610,19 +2616,7 @@ impl Modeler {
         let mut sources = BTreeMap::<_, Vec<_>>::new();
         for (index, edge) in self.model.edges.iter().enumerate() {
             if edge.target == ElementId::Node(target) && edge.def.control().is_some() && self.edge_state[index] == RESOLVED {
-        let mut short = BTreeSet::new();
-        if pattern.steps.is_empty()
-            && let ast::GraphPatternNode::Constraint(constraint) = &pattern.start
-            && constraint.kind == "hyperedge"
-        {
-            for index in 0..self.model.edges.len() {
-                let element = ElementId::Edge(EdgeId(index));
-                if self.matches_constraint(element, constraint, owner)? {
-                    short.insert(element);
-                }
-            }
-        }
-                let giver = edge.source.node_end();
+                let Some(giver) = edge.source.node() else { continue };
                 if explicit.is_none_or(|node| node == giver) {
                     sources.entry((giver, edge.cycle)).or_default().push(EdgeId(index));
                 }
@@ -2642,7 +2636,7 @@ impl Modeler {
             }
             for input in &join.inputs {
                 let edge = &self.model.edges[input.0];
-                let giver = edge.source.node_end();
+                let Some(giver) = edge.source.node() else { continue };
                 if explicit.is_none_or(|node| node == giver) {
                     sources.entry((giver, edge.cycle)).or_default().push(*input);
                 }
@@ -2799,8 +2793,6 @@ impl Modeler {
         // what an edge hands on, which is also what a join receives from it
         let carried = |reach: &BTreeMap<ElementId, Keys>, index: usize| {
             let mut keys = seen(reach, index);
-                    let home = self.model.containers.get(&ElementId::Node(target)).copied();
-                    self.container = home.filter(|id| self.model.containers.get(&ElementId::Node(source)) == Some(id));
             provide(&mut keys, ElementId::Edge(EdgeId(index)));
             keys
         };
@@ -2809,7 +2801,6 @@ impl Modeler {
             for (index, edge) in model.edges.iter().enumerate() {
                 // keys that reach a node travel along edges of the control flow graph only
                 let mut keys = if model.kind_of(ElementId::Edge(EdgeId(index))).control().is_some() {
-                    self.container = None;
                     seen(&reach, index)
                 } else {
                     reach.get(&ElementId::Edge(EdgeId(index))).cloned().unwrap_or_default()
@@ -3664,6 +3655,7 @@ impl<'a> Definitions<'a> {
         };
         let mut origins = HashMap::new();
         let mut kind = match base {
+            None if matches!(head.header.kind.as_str(), "graph" | "subgraph") => root(&head.header.kind, range),
             None => root(construct.root_name(), range),
             Some(relationship) => {
                 let target = relationship.target.as_str();
@@ -3706,6 +3698,14 @@ impl<'a> Definitions<'a> {
                 }
             }
         };
+        if matches!(head.header.kind.as_str(), "graph" | "subgraph")
+            && !kind.def.derives(kinds::named(construct, &head.header.kind).unwrap())
+        {
+            return Err(error(
+                head.header.kind_range,
+                format!("a {} definition requires a {} base", head.header.kind, head.header.kind),
+            ));
+        }
         kind.name = name.to_owned();
         kind.range = range;
         self.attach(&mut kind, has.into_iter().map(|r| (r.target.as_str(), r.range)), &mut origins)?;
@@ -3852,6 +3852,7 @@ impl Model {
     pub fn kind_of(&self, element: ElementId) -> KindDef {
         match element {
             ElementId::Node(id) => self.nodes[id.0].def.clone(),
+            ElementId::Connection(_, _) => kinds::root(Construct::Edge),
             ElementId::Edge(id) => self.edges[id.0].def.clone(),
             ElementId::Split(id) => self.splits[id.0].def.clone(),
             ElementId::Join(id) => self.joins[id.0].def.clone(),
@@ -3905,7 +3906,6 @@ fn relationship(step: &ast::GraphEdgeStep) -> Result<Relationship> {
     let [header] = step.edges.as_slice() else {
         return Err(error(step.range, "a relationship edge holds one relationship"));
     };
-            None if matches!(head.header.kind.as_str(), "graph" | "subgraph") => root(&head.header.kind, range),
     let relation = match header.kind.as_str() {
         "extends" => Relation::Extends,
         "has" => Relation::Has,
@@ -3948,14 +3948,6 @@ fn relationship(step: &ast::GraphEdgeStep) -> Result<Relationship> {
         _ => None,
     };
     let Some(target) = target else {
-        if matches!(head.header.kind.as_str(), "graph" | "subgraph")
-            && !kind.def.derives(kinds::named(construct, &head.header.kind).unwrap())
-        {
-            return Err(error(
-                head.header.kind_range,
-                format!("a {} definition requires a {} base", head.header.kind, head.header.kind),
-            ));
-        }
         return Err(error(step.range, "a relationship target references a definition by name"));
     };
     let keys = header.props.clone().unwrap_or_default();
@@ -4252,6 +4244,16 @@ pub(super) fn model(
         resolved.extend(modeler.lower_path(path));
     }
     modeler.model.paths = resolved;
+    for (container, raw) in std::mem::take(&mut modeler.inner_paths) {
+        if let Some(path) = modeler.lower_path(raw) {
+            modeler.model.graphs.get_mut(&container).unwrap().paths.push(path);
+        }
+    }
+    for id in modeler.sets.keys().copied().collect::<Vec<_>>() {
+        if let Err(errors) = modeler.resolve_set(id) {
+            modeler.errors.extend(errors);
+        }
+    }
     modeler.lower_ports();
     modeler.lower_fields();
     modeler.lower_memberships();
@@ -4285,7 +4287,6 @@ pub(super) fn model(
 ///
 /// A kind's [`Element::check`](crate::traits::Element::check) receives one for each
 /// element of the kind whose properties fit their schema. A check reads the element,
-            ElementId::Connection(_, _) => kinds::root(Construct::Edge),
 /// its properties and its neighbors, and reports what the kind rejects. It changes nothing.
 pub struct Check<'a> {
     model: &'a Model,
@@ -4494,16 +4495,6 @@ impl<'a> Check<'a> {
             return self.error(format!("{name} minimum exceeds maximum"));
         }
         Ok(bounds)
-    for (container, raw) in std::mem::take(&mut modeler.inner_paths) {
-        if let Some(path) = modeler.lower_path(raw) {
-            modeler.model.graphs.get_mut(&container).unwrap().paths.push(path);
-        }
-    }
-    for id in modeler.sets.keys().copied().collect::<Vec<_>>() {
-        if let Err(errors) = modeler.resolve_set(id) {
-            modeler.errors.extend(errors);
-        }
-    }
     }
 
     /// Whether a value can have a type, as far as that is known before evaluation.
@@ -4588,6 +4579,7 @@ impl<'a> Check<'a> {
 fn properties(model: &Model, owner: ElementId) -> &[BindingId] {
     match owner {
         ElementId::Node(id) => &model.nodes[id.0].props,
+        ElementId::Connection(_, _) => &[],
         ElementId::Edge(id) => &model.edges[id.0].props,
         ElementId::Split(id) => &model.splits[id.0].props,
         ElementId::Join(id) => &model.joins[id.0].props,
@@ -4740,6 +4732,31 @@ pub mod kinds {
             parts.join = Some(Arc::new(Join));
             JoinKind::new(parts)
         }
+    );
+
+    built_in!(
+        /// A vertex containing a graph with its own names and paths.
+        Graph: Endpoint => VertexKind,
+        vertex("graph").extends(Node)
+            .summary("A vertex containing locally named paths and exposing fields in its body.")
+            .property("validate", FieldType::String)
+            .property("acyclic", FieldType::String)
+            .property("connected", FieldType::String)
+            .property("self_loops", FieldType::Boolean)
+            .property("max_parallel", FieldType::Number)
+            .property("incoming", FieldType::Object)
+            .property("outgoing", FieldType::Object)
+            .property("degree", FieldType::Object)
+            .container(Graph)
+            .element(Graph)
+            .build()
+    );
+
+    built_in!(
+        /// A nonempty vertex set at the end of a hyperedge.
+        Set: Element => VertexKind,
+        vertex("set").extends(Node).endpoint(Set).rejects(Flow::Data).selection(Set)
+            .summary("A set of distinct vertices. Control reaches each member.").build()
     );
 
     built_in!(
@@ -4911,6 +4928,17 @@ pub mod kinds {
     );
 
     built_in!(
+        /// Carries control from a graph boundary to an internal vertex.
+        Entry: Element, Endpoint, Connector => EdgeKind,
+        edge("entry").extends(Control).summary("Start an internal path when control enters its graph.").build()
+    );
+    built_in!(
+        /// Carries control from an internal vertex back to its graph boundary.
+        Exit: Element, Endpoint, Connector => EdgeKind,
+        edge("exit").extends(Control).summary("Mark the containing graph as having reached an exit.").build()
+    );
+
+    built_in!(
         /// An edge that makes its source depend on its target.
         Requires: Element, Endpoint, Connector => EdgeKind,
         edge("requires")
@@ -4984,31 +5012,6 @@ pub mod kinds {
         .build()
     );
 
-    built_in!(
-        /// A vertex containing a graph with its own names and paths.
-        Graph: Endpoint => VertexKind,
-        vertex("graph").extends(Node)
-            .summary("A vertex containing locally named paths and exposing fields in its body.")
-            .property("validate", FieldType::String)
-            .property("acyclic", FieldType::String)
-            .property("connected", FieldType::String)
-            .property("self_loops", FieldType::Boolean)
-            .property("max_parallel", FieldType::Number)
-            .property("incoming", FieldType::Object)
-            .property("outgoing", FieldType::Object)
-            .property("degree", FieldType::Object)
-            .container(Graph)
-            .element(Graph)
-            .build()
-    );
-
-    built_in!(
-        /// A nonempty vertex set at the end of a hyperedge.
-        Set: Element => VertexKind,
-        vertex("set").extends(Node).endpoint(Set).rejects(Flow::Data).selection(Set)
-            .summary("A set of distinct vertices. Control reaches each member.").build()
-    );
-
     impl traits::Split for Parallel {
         fn route(&self, _: &Site<'_>) -> Routing {
             Routing::All
@@ -5043,7 +5046,6 @@ pub mod kinds {
                         when: branch.iter().filter_map(|edge| property(edge, "when")).collect(),
                     })
                     .collect(),
-        ElementId::Connection(_, _) => &[],
             )
         }
     }
@@ -5177,17 +5179,6 @@ pub mod kinds {
                 if hyperedge == id {
                     entries.push((participant, role));
                 }
-    built_in!(
-        /// Carries control from a graph boundary to an internal vertex.
-        Entry: Element, Endpoint, Connector => EdgeKind,
-        edge("entry").extends(Control).summary("Start an internal path when control enters its graph.").build()
-    );
-    built_in!(
-        /// Carries control from an internal vertex back to its graph boundary.
-        Exit: Element, Endpoint, Connector => EdgeKind,
-        edge("exit").extends(Control).summary("Mark the containing graph as having reached an exit.").build()
-    );
-
             }
             let inputs = entries.iter().filter(|(_, role)| *role == "input").count();
             let outputs = entries.iter().filter(|(_, role)| *role == "output").count();
@@ -5215,10 +5206,87 @@ pub mod kinds {
         }
     }
 
+    impl traits::Container for Graph {
+        fn entries(&self, site: &Site<'_>) -> Vec<EdgeId> {
+            site.model()
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.source == site.element() && e.def.derives(Entry))
+                .map(|(i, _)| EdgeId(i))
+                .collect()
+        }
+        fn exits(&self, site: &Site<'_>) -> Vec<EdgeId> {
+            site.model()
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.target == site.element() && e.def.derives(Exit))
+                .map(|(i, _)| EdgeId(i))
+                .collect()
+        }
+    }
+
+    impl traits::Element for Graph {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let ElementId::Node(id) = cx.element() else { return Ok(()) };
+            let site = crate::walking::Site::new(cx.model(), cx.element());
+            let container = cx.kind();
+            let container = container.container().unwrap();
+            if let Some(join) = cx.model().joins.iter().find(|join| join.target == cx.element())
+                && container.entries(&site).is_empty()
+            {
+                return cx.error_at(join.range, "a graph receiving control needs an entry");
+            }
+            for edge in &cx.model().edges {
+                if edge.def.control().is_none()
+                    || (edge.source == cx.element() && edge.def.derives(Entry))
+                    || (edge.target == cx.element() && edge.def.derives(Exit))
+                {
+                    continue;
+                }
+                if edge.target == cx.element() && container.entries(&site).is_empty() {
+                    return cx.error_at(edge.range, "a graph receiving control needs an entry");
+                }
+                if edge.source == cx.element() && container.exits(&site).is_empty() {
+                    return cx.error_at(edge.range, "a graph sending control needs an exit");
+                }
+            }
+            if [
+                "validate",
+                "acyclic",
+                "connected",
+                "self_loops",
+                "max_parallel",
+                "incoming",
+                "outgoing",
+                "degree",
+            ]
+            .iter()
+            .any(|key| cx.property(key).is_some())
+            {
+                subgraph(cx, id)?;
+            }
+            Ok(())
+        }
+    }
+
     impl traits::Element for Subgraph {
         fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
             let ElementId::Node(id) = cx.element() else { return Ok(()) };
             subgraph(cx, id).map(drop)
+        }
+    }
+
+    impl traits::Endpoint for Set {
+        fn arrive(&self, _: &Site<'_>) -> crate::walking::Arrival {
+            crate::walking::Arrival::Members
+        }
+    }
+
+    impl traits::Selection for Set {
+        fn members(&self, cx: &Check<'_>) -> Result<Members, Diags> {
+            members(cx)
         }
     }
 
@@ -5462,71 +5530,6 @@ pub mod kinds {
                 || !edge.target.node().is_some_and(|node| members.contains(&node))
             {
                 return cx.error("both endpoints of a selected edge must be subgraph members");
-    impl traits::Container for Graph {
-        fn entries(&self, site: &Site<'_>) -> Vec<EdgeId> {
-            site.model()
-                .edges
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.source == site.element() && e.def.derives(Entry))
-                .map(|(i, _)| EdgeId(i))
-                .collect()
-        }
-        fn exits(&self, site: &Site<'_>) -> Vec<EdgeId> {
-            site.model()
-                .edges
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.target == site.element() && e.def.derives(Exit))
-                .map(|(i, _)| EdgeId(i))
-                .collect()
-        }
-    }
-
-    impl traits::Element for Graph {
-        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
-            let ElementId::Node(id) = cx.element() else { return Ok(()) };
-            let site = crate::walking::Site::new(cx.model(), cx.element());
-            let container = cx.kind();
-            let container = container.container().unwrap();
-            if let Some(join) = cx.model().joins.iter().find(|join| join.target == cx.element())
-                && container.entries(&site).is_empty()
-            {
-                return cx.error_at(join.range, "a graph receiving control needs an entry");
-            }
-            for edge in &cx.model().edges {
-                if edge.def.control().is_none()
-                    || (edge.source == cx.element() && edge.def.derives(Entry))
-                    || (edge.target == cx.element() && edge.def.derives(Exit))
-                {
-                    continue;
-                }
-                if edge.target == cx.element() && container.entries(&site).is_empty() {
-                    return cx.error_at(edge.range, "a graph receiving control needs an entry");
-                }
-                if edge.source == cx.element() && container.exits(&site).is_empty() {
-                    return cx.error_at(edge.range, "a graph sending control needs an exit");
-                }
-            }
-            if [
-                "validate",
-                "acyclic",
-                "connected",
-                "self_loops",
-                "max_parallel",
-                "incoming",
-                "outgoing",
-                "degree",
-            ]
-            .iter()
-            .any(|key| cx.property(key).is_some())
-            {
-                subgraph(cx, id)?;
-            }
-            Ok(())
-        }
-    }
-
             }
         }
         let subgraph = crate::Subgraph {
@@ -5534,18 +5537,6 @@ pub mod kinds {
             nodes,
             edges,
             validate: match cx.choice("validate", "definition", &["definition", "materialized", "both"])? {
-    impl traits::Endpoint for Set {
-        fn arrive(&self, _: &Site<'_>) -> crate::walking::Arrival {
-            crate::walking::Arrival::Members
-        }
-    }
-
-    impl traits::Selection for Set {
-        fn members(&self, cx: &Check<'_>) -> Result<Members, Diags> {
-            members(cx)
-        }
-    }
-
                 "definition" => ValidationStage::Definition,
                 "materialized" => ValidationStage::Materialized,
                 _ => ValidationStage::Both,
@@ -5696,6 +5687,8 @@ pub mod kinds {
             Edge.into(),
             Split.into(),
             Join.into(),
+            Graph.into(),
+            Set.into(),
             Subgraph.into(),
             Hyperedge.into(),
             Incidence.into(),
@@ -5707,6 +5700,8 @@ pub mod kinds {
             Quorum.into(),
             Link.into(),
             Control.into(),
+            Entry.into(),
+            Exit.into(),
             Requires.into(),
             Contains.into(),
             Data.into(),
@@ -5852,7 +5847,3 @@ mod tests {
         );
     }
 }
-            Graph.into(),
-            Set.into(),
-            Entry.into(),
-            Exit.into(),

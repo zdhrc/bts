@@ -40,7 +40,7 @@
     metadata: {request_id: settings.request_id},
     tags: ["hospital", "intake"],
 }
-    -|:entry|->(collect:llm {model: settings.model}) {
+    -|:start_link|->(collect:llm {model: settings.model}) {
         input: intake.input,
         output: {patient_id: intake.input.patient_id},
         # self refers to this node in its properties and body expressions
@@ -392,7 +392,7 @@
 
 # every instance kind is a built-in or a definition, so the fixture defines its own edge kinds
 # max_attempts is illustrative, the language does not execute retries
-+(entry:edge)-|:extends|->(link);
++(start_link:edge)-|:extends|->(link);
 +(retry:edge {max_attempts: {type: "number"}})-|:extends|->(link);
 +(attempted:edge {max_attempts: {type: "number"}})-|:extends|->(control);
 
@@ -583,3 +583,22 @@
 };
 (standard_course:prescription) {dose_mg: 250, doses_per_day: 3};
 (tapered_course:prescription) {dose_mg: 250, doses_per_day: 3, daily_mg: 500};
+
+(draft:node)-|review_handoff:control|->(review:node);
+(policy:node)-|:link|->|review_handoff|-|:data|->(audit:node);
+(draft)-|review_policy:link|-|review_route:control, review_data:data|->(review);
+[(review)-|reviewed:control|->]=|review_done:multimerge|=>|deliver_review:data|->(audit);
+(kitchen:graph (prep:node)-|recipe:link|->(cook:node) {dish: "soup"}) {plated: (cook).dish};
+(kitchen).(cook)-|:link|->(audit);
+(draft)-|:control|->(packing:graph -|:entry|->(pack:node)-|:exit|->,)-|:control|->(review);
+(:set (draft), (review))-|audit_pair:link|-(:set (audit));
+
+(worker[i in 0..2]:node {tier: i}) {label: "Worker ${i}"};
+
++(review_flow:graph (draft:node)-|review:link|->(approved:node));
+(legal:review_flow);
+(finance:review_flow);
+(legal).(draft)-|:link|->(finance).(approved);
+
++(review_selection:subgraph) {label: {type: "string"}};
+(legal_selection:review_selection (legal).(draft), (legal).(approved), (legal).|review|) {label: "legal"};

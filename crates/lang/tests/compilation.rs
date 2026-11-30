@@ -1152,7 +1152,7 @@ fn preserves_split_contracts_without_enforcing_runtime_policies() {
 #[test]
 fn parses_compilation_fixture() {
     let graph = parse(COMPILATION_SOURCE).unwrap();
-    assert_eq!(graph.paths.len(), 65);
+    assert_eq!(graph.paths.len(), 78);
     let intake = &graph.paths[2];
     assert_eq!(intake.steps.len(), 3);
     let outer = split(&intake.steps[2]);
@@ -1324,7 +1324,7 @@ fn handles_truncated_pattern_references_without_panicking() {
 #[test]
 fn lowers_the_compilation_fixture_to_a_domain_neutral_graph() {
     let model = compile_fixture();
-    assert_eq!(model.paths.len(), 65);
+    assert_eq!(model.paths.len(), 80);
     // the fixture's handoff edge supplies its key to both steps downstream
     let supplied = |node: &str| {
         let bts_lang::ElementId::Node(id) = model.names[node] else {
@@ -2074,7 +2074,7 @@ fn validates_builtin_join_configuration() {
 fn fixture_lowers_kind_schemas_upstream_inputs_and_destinations() {
     use bts_lang::{ElementId, FieldType};
     let ast = parse(COMPILATION_SOURCE).unwrap();
-    assert_eq!(ast.definitions.len(), 20);
+    assert_eq!(ast.definitions.len(), 22);
     assert_eq!(ast.definitions[0].head.header.kind, "schema");
     assert_eq!(ast.definitions[3].head.header.kind, "node");
     assert_eq!(ast.definitions[4].head.header.kind, "edge");
@@ -2616,7 +2616,7 @@ fn weighted_each_and_reduce_validate_configuration_without_executing() {
 #[test]
 fn fixture_covers_subgraphs_hyperedges_and_runtime_kind_contracts() {
     let model = compile_fixture();
-    assert_eq!(model.subgraphs.len(), 2);
+    assert_eq!(model.subgraphs.len(), 3);
     assert_eq!(model.subgraphs[0].acyclic, bts_lang::Acyclic::Underlying);
     assert_eq!(model.subgraphs[1].validate, bts_lang::ValidationStage::Materialized);
     assert!(
@@ -3341,7 +3341,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
         +(regional:schema)
             -|:extends|->(tenant_scoped)
             -|:provides {region: {type: "string"}}|->(context);
-        +(entry:node {name: {type: "any"}})
+        +(intake_kind:node {name: {type: "any"}})
             -|:has|->(regional)
             -|:provides {request_id: {type: "string"}}|->(context);
         +(batch:split)-|:extends|->(each);
@@ -3351,7 +3351,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
         +(handoff:edge)-|:extends|->(control);
 
         # a kind reads what it requires, its edges, splits and joins read what it provides
-        (a:entry {name: context.caller})
+        (a:intake_kind {name: context.caller})
             -|first:handoff {when: context.tenant == "acme"}|->(b:node) {tenant: context.tenant, region: context.region}
                 -|:control|->(c:node) {records: [1, 2], id: context.request_id, earlier: context.history.b};
         # split keys reach branch destinations and what follows them along control edges
@@ -3379,14 +3379,14 @@ fn context_reads_name_declared_keys_that_reach_them() {
     );
     assert_eq!(keys(&regional.requires), [key("caller", FieldType::Any)]);
     assert_eq!(
-        keys(&kind("entry").provides),
+        keys(&kind("intake_kind").provides),
         [
             key("tenant", FieldType::String),
             key("region", FieldType::String),
             key("request_id", FieldType::String)
         ]
     );
-    assert_eq!(keys(&kind("entry").requires), [key("caller", FieldType::Any)]);
+    assert_eq!(keys(&kind("intake_kind").requires), [key("caller", FieldType::Any)]);
     // built-in kinds declare their context in the language reference and derived kinds inherit it
     assert_eq!(
         keys(&kind("batch").provides),
@@ -3690,7 +3690,7 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
         +(tenant_scoped:schema {tenant: {type: "string", required: true}})
             -|:on|->(vertex)
             -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context);
-        +(entry:node)-|:has|->(tenant_scoped);
+        +(intake_kind:node)-|:has|->(tenant_scoped);
         +(billed:node) {
             account: {type: "string", value: context.tenant},
             jitter: {type: "number", value: range(0, 1)},
@@ -3709,8 +3709,8 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
         (g:flat) {{price: 2, quantity: 5}};
         (h:counted) {{price: 2}};
         (i:coded {{code: "A1"}}) {{price: 1}};
-        (start:entry {{tenant: "acme"}})-|:control|->(j:billed);
-        (other:entry {{tenant: "globex"}})-|:control|->(k:billed);
+        (start:intake_kind {{tenant: "acme"}})-|:control|->(j:billed);
+        (other:intake_kind {{tenant: "globex"}})-|:control|->(k:billed);
         "#
     ));
     let total = |node: &str| binding(&model, node, "total").value.clone();
@@ -3980,17 +3980,17 @@ fn provided_context_keys_carry_values_lowered_for_each_element() {
         +(tenant_scoped:schema {tenant: {type: "string", required: true}})
             -|:on|->(vertex)
             -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context);
-        +(entry:node {open: true})-|:has|->(tenant_scoped);
+        +(intake_kind:node {open: true})-|:has|->(tenant_scoped);
         +(stamped:edge {direction: "directed"})
             -|:extends|->(control)
             -|:provides {stamp: {type: "object", value: {from: source.label}}}|->(context);
         +(narrowed:node {open: true})
-            -|:extends|->(entry)
+            -|:extends|->(intake_kind)
             -|:provides {tenant: {type: "string"}}|->(context);
     "#;
     let model = compiled(&format!(
         r#"{definitions}
-        (a:entry {{tenant: "acme"}}) {{label: "first"}};
+        (a:intake_kind {{tenant: "acme"}}) {{label: "first"}};
         (a)-|e:stamped|->(b:node) {{tenant: context.tenant, stamp: context.stamp}};
         (c:narrowed {{tenant: "globex"}})-|:control|->(d:node) {{tenant: context.tenant}};
         "#
@@ -4053,6 +4053,123 @@ fn primitives_match_the_language_reference() {
 }
 
 #[test]
+fn graph_members_resolve_in_their_lexical_scope() {
+    let source = r#"
+        (prep:node) {name: "outer"};
+        (kitchen:graph
+            (prep)-|route:link|->(cook:node) {name: prep.name},
+            (prep:node) {name: "local"},
+        ) {plated: (cook).name};
+        (other:graph (prep:node) {name: "sibling"});
+        (kitchen).(cook)-|cross:link|->(other).(prep);
+        (policy:node)-|rule:link|->(kitchen).|route|;
+    "#;
+    let model = compiled(source);
+    let kitchen = &model.graphs[&model.names["kitchen"].node_end()];
+    let other = &model.graphs[&model.names["other"].node_end()];
+    assert_ne!(kitchen.names["prep"], other.names["prep"]);
+    assert_ne!(kitchen.names["prep"], model.names["prep"]);
+    assert!(!model.names.contains_key("cook"));
+    let bts_lang::ElementId::Edge(cross) = model.names["cross"] else {
+        panic!()
+    };
+    assert_eq!(model.edges[cross.0].source, kitchen.names["cook"]);
+    assert_eq!(model.edges[cross.0].target, other.names["prep"]);
+    assert_eq!(kitchen.paths.len(), 2);
+    for invalid in [
+        "(outside:node)-|:control|->(g:graph (inner:node));",
+        "(g:graph (inner:node))-|:control|->(outside:node);",
+        "(g:graph {self_loops: false} (n:node)-|:link|->(n));",
+        "(outside:node); (g:graph (inner:node)-|:link|->(outside));",
+        "(g:graph (local:node)); (local);",
+        "(g:graph (local:node), (local:node));",
+        "(g:graph (local:node)); (g).|local|;",
+    ] {
+        assert!(compile(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn short_hyperedges_keep_one_identity_and_their_vertex_sets() {
+    let model = compiled(
+        r#"
+        (flour:node);
+        (:set (flour), (eggs:node))-|bake:control|->(:set (cake:node), (smell:node));
+        (:set (flour), (eggs))-|pair:link|-(:set (eggs), (cake));
+        (record:vars) {tail: |bake|.tail, head: |bake|.head, vertices: |pair|.vertices};
+    "#,
+    );
+    let both = compiled(
+        "(:set (a:node))-|h:link|-(:set (b:node)); (long:hyperedge); (view:vars) {found: [.../:all (item:hyperedge)/.(item)]};",
+    );
+    let hits = &both.nodes[both.names["view"].node_end().0].fields;
+    let bts_lang::Value::Array(hits) = &both.bindings[hits[0].0].value else {
+        panic!()
+    };
+    assert_eq!(hits.elem.len(), 2);
+    assert_eq!(model.edges.len(), 2);
+    let record = &model.nodes[model.names["record"].node_end().0];
+    for (id, wanted) in record
+        .fields
+        .iter()
+        .zip([vec!["flour", "eggs"], vec!["cake", "smell"], vec!["flour", "eggs", "cake"]])
+    {
+        let bts_lang::Value::Array(list) = &model.bindings[id.0].value else {
+            panic!()
+        };
+        let actual: Vec<_> = list
+            .elem
+            .iter()
+            .map(|item| {
+                let bts_lang::ArrayElem::Item(bts_lang::Value::GraphRef { ref_id, .. }) = item else {
+                    panic!()
+                };
+                model.refs[ref_id.0].target
+            })
+            .collect();
+        assert_eq!(actual, wanted.iter().map(|name| model.names[*name]).collect::<Vec<_>>());
+    }
+    for source in ["(:set);", "(a:node); (:set (a), (a));", "(a:node)-|:data|->(:set (b:node));"] {
+        assert!(compile(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn files_share_names_and_keep_file_local_ranges() {
+    use bts_lang::semantics::{Source, compile_files};
+    let provider = ProviderSchema {
+        definitions: &[],
+        kinds: braintrust_kinds::KINDS,
+        ..PROVIDER
+    };
+    let agent = Source {
+        name: "agent.bt",
+        text: include_str!("fixtures/module/agent.bt"),
+    };
+    let request = Source {
+        name: "request.bt",
+        text: include_str!("fixtures/module/request.bt"),
+    };
+    for files in [[agent, request], [request, agent]] {
+        let model = compile_files(&files, &provider, false).unwrap();
+        assert_eq!(model.user_sources, 2);
+        assert_eq!(model.edges[0].target, model.names["request"]);
+        assert_eq!(
+            model.sources[model.nodes[model.names["request"].node_end().0].range.source],
+            "request.bt"
+        );
+    }
+    let duplicate = Source {
+        name: "duplicate.bt",
+        text: "\n(request:node);",
+    };
+    let errors = compile_files(&[agent, request, duplicate], &provider, false).unwrap_err();
+    assert!(errors.iter().any(|d| d.r#where.source == 2
+        && &duplicate.text[d.r#where.start..d.r#where.end] == "request"
+        && d.what.contains("duplicate graph name")));
+}
+
+#[test]
 fn vertex_families_generate_and_resolve_in_scope() {
     use bts_lang::semantics::{Source, compile_files};
     let paths = Source {
@@ -4095,6 +4212,7 @@ fn vertex_families_generate_and_resolve_in_scope() {
         );
     }
 }
+
 #[test]
 fn indexed_edges_and_grids_keep_their_identities() {
     use bts_lang::{ArrayElem, ElementId, Value};
@@ -4152,6 +4270,7 @@ fn indexed_edges_and_grids_keep_their_identities() {
         Value::Num(bts_lang::Number::Int(8))
     ));
 }
+
 #[test]
 fn counts_on_kinds_are_reserved_for_matching() {
     for (count, min, max) in [
@@ -4178,6 +4297,84 @@ fn counts_on_kinds_are_reserved_for_matching() {
         assert!(bts_lang::syntax::parse_expression(&format!("/:all[{count}] (:node)/")).is_err());
     }
 }
+
+#[test]
+fn graph_definitions_copy_their_local_paths_into_each_instance() {
+    use bts_lang::semantics::{Source, compile_files};
+    let instances = Source {
+        name: "audit.bt",
+        text: r#"
+        (intake:node)-|:control|->(legal:review_flow)-|:control|->(finance:review_flow);
+        (auditor:node)-|cross:link|->(legal).(check);
+        (auditor)-|evidence:link|->(finance).|approved|;
+        (auditor)-|copy:link|->(finance).(copy[1]);
+    "#,
+    };
+    let definition = Source {
+        name: "flows.bt",
+        text: r#"+(review_flow:graph
+        -|:entry|->(draft:node)-|:control|->(check:node)-|approved:control|->(approve:node)-|:exit|->,
+        (copy[i in 0..1]:node),
+    );"#,
+    };
+    for files in [[instances, definition], [definition, instances]] {
+        let model = compile_files(&files, &PROVIDER, false).unwrap();
+        let graph = |name: &str| &model.graphs[&model.names[name].node_end()];
+        let legal = graph("legal");
+        let finance = graph("finance");
+        for name in ["draft", "check", "approve", "approved"] {
+            assert_ne!(legal.names[name], finance.names[name]);
+            assert!(!model.names.contains_key(name));
+        }
+        let edge = |name: &str| match model.names[name] {
+            bts_lang::ElementId::Edge(e) => &model.edges[e.0],
+            _ => panic!(),
+        };
+        assert_eq!(edge("cross").target, legal.names["check"]);
+        assert_eq!(edge("evidence").target, finance.names["approved"]);
+        assert_eq!(model.containers[&edge("copy").target], model.names["finance"].node_end());
+        assert_eq!(model.nodes.len(), 14);
+        assert_eq!(model.edges.len(), 13);
+    }
+    for source in [
+        "+(a:graph (b:b)); +(b:graph (a:a)); (use:a);",
+        "+(a:graph (inner:node)); (use:a); (inner);",
+        "+(a:graph (inner:node)); (input:node)-|:control|->(use:a);",
+    ] {
+        assert!(compile(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn subgraph_definitions_select_members_at_each_instance() {
+    let source = r#"
+        +(review:subgraph {team: {type: "string", required: true}}) {label: {type: "string", value: self.props.team}};
+        (a:node)-|e:link|->(b:node); (c:node);
+        (legal:review {team: "legal"} (a), (b), |e|);
+        (finance:review {team: "finance"} (c));
+    "#;
+    let model = compiled(source);
+    assert_eq!(model.subgraphs.len(), 2);
+    assert_eq!(
+        model.subgraphs[0].nodes,
+        [model.names["a"].node_end(), model.names["b"].node_end()]
+    );
+    assert_eq!(model.subgraphs[0].edges.len(), 1);
+    assert_eq!(model.subgraphs[1].nodes, [model.names["c"].node_end()]);
+    assert!(model.subgraphs[1].edges.is_empty());
+    for name in ["legal", "finance"] {
+        let node = &model.nodes[model.names[name].node_end().0];
+        assert!(matches!(&model.bindings[node.fields[0].0].value,Value::Str(text) if text==name));
+    }
+    for bad in [
+        "+(view:subgraph (a)); (a:node);",
+        "+(view:subgraph); (a:node)-|e:link|->(b:node); (v:view (a), |e|);",
+        "+(view:subgraph); (a:node); (v:view (a),(a));",
+    ] {
+        assert!(compile(bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn family_bounds_and_vertex_sets() {
     assert!(compiled("(empty[i in 3..2]:node);").nodes.is_empty());
