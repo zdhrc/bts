@@ -1,34 +1,19 @@
 use bts_lang::semantics::{Source, compile_module_with_provider};
 use bts_lang::walking::{Address, Enabling, Instancing, Observe, Part, Plan, Routing, Site, unfold};
-use bts_lang::{ElementId, KindDef, Model, ProviderSchema, ext, kinds, traits};
+use bts_lang::{ElementId, KindDef, Model, ProviderSchema, ext, kinds};
 use std::sync::LazyLock;
-
-// an edge of the call graph, which only a kind built in Rust can be
-#[derive(Debug)]
-struct Calls;
-impl traits::Element for Calls {}
-impl traits::Connector for Calls {}
-impl traits::Call for Calls {}
-
-fn calls() -> KindDef {
-    static CALLS: LazyLock<KindDef> = LazyLock::new(|| ext::edge("calls").extends(kinds::Control).call(Calls).build().into());
-    CALLS.clone()
-}
 
 const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     id: "test",
     name: "Test",
-    definitions: &[Source {
-        name: "test.bt",
-        text: r#"+(calls:edge {direction: "directed"})-|:extends|->(control);"#,
-    }],
+    definitions: &[],
     nodes: &[],
     edges: &[],
     splits: &[],
     joins: &[],
     context: &[],
     functions: &[],
-    kinds: &[calls],
+    kinds: &[],
 };
 
 fn compile(text: &str) -> Model {

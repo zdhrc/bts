@@ -3,20 +3,7 @@ use bts_lang::spec::{FuncDesc, Id};
 use bts_lang::walking::{
     Answer, Datum, Draw, Environment, FailureKind, Foreign, Occurred, Outcome, Position, Resolved, resolve, run, unfold,
 };
-use bts_lang::{ElementId, FieldType, FunctionDesc, KindDef, Model, ParamDesc, ProviderSchema, Value, ext, kinds, traits};
-use std::sync::LazyLock;
-
-#[derive(Debug)]
-struct Calls;
-impl traits::Element for Calls {}
-impl traits::Connector for Calls {}
-impl traits::Call for Calls {}
-
-fn calls() -> KindDef {
-    static CALLS: LazyLock<KindDef> = LazyLock::new(|| ext::edge("calls").extends(kinds::Control).call(Calls).build().into());
-    CALLS.clone()
-}
-
+use bts_lang::{ElementId, FieldType, FunctionDesc, Model, ParamDesc, ProviderSchema, Value};
 // a function the environment runs
 const FUNCTIONS: &[FunctionDesc] = &[FunctionDesc {
     doc: FuncDesc {
@@ -47,7 +34,6 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     definitions: &[Source {
         name: "test.bt",
         text: r#"
-+(calls:edge {direction: "directed"})-|:extends|->(control);
 +(task:node {open: true}) {
     input: {type: "any", role: "input"},
     output: {type: "any", role: "output"},
@@ -62,7 +48,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     joins: &[],
     context: &[],
     functions: FUNCTIONS,
-    kinds: &[calls],
+    kinds: &[],
 };
 
 // the element a supplied expression reads its context on, which no key here depends on

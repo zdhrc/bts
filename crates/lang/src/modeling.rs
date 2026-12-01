@@ -5786,6 +5786,16 @@ pub mod kinds {
     );
 
     built_in!(
+        /// A directed call whose target runs inside the source.
+        Calls: Element, Connector, Call => EdgeKind,
+        edge("calls").extends(Control)
+            .summary("The target runs inside its source and receives the calling parent in context.")
+            .provides("parent", FieldType::Object)
+            .call(Calls)
+            .build()
+    );
+
+    built_in!(
         /// Carries control from a graph boundary to an internal vertex.
         Entry: Element, Endpoint, Connector => EdgeKind,
         edge("entry").extends(Control).summary("Start an internal path when control enters its graph.").build()
@@ -6652,6 +6662,7 @@ pub mod kinds {
             Quorum.into(),
             Link.into(),
             Control.into(),
+            Calls.into(),
             Entry.into(),
             Exit.into(),
             Requires.into(),
@@ -6734,7 +6745,7 @@ mod tests {
             assert_eq!(kind.join().is_some(), construct == Construct::Join, "{name}");
             assert_eq!(kind.control().is_some(), kind.derives(kinds::Control), "{name}");
             assert_eq!(kind.data().is_some(), kind.derives(kinds::Data), "{name}");
-            assert!(kind.call().is_none(), "{name}");
+            assert_eq!(kind.call().is_some(), kind.derives(kinds::Calls), "{name}");
         }
     }
 

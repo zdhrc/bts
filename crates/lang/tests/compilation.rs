@@ -102,6 +102,7 @@ fn braintrust_agent_keeps_entry_and_dataflow_separate() {
 
 #[test]
 fn braintrust_calls_supplies_parents_and_keeps_its_direction() {
+    assert_eq!(braintrust_kinds::calls(), kinds::Calls.into());
     let model = compile_braintrust(BRAINTRUST_FIXTURE).unwrap();
     // each step's parent is the source of the calls edge that supplies its parent key
     let parent = |child: &str| -> Vec<&str> {
@@ -4566,4 +4567,17 @@ fn graph_classes_constrain_the_selected_members_together() {
     let deferred = compiled(r#"(a:node); (b:node); (selection:subgraph {class:["tree"], validate:"materialized"} (a),(b));"#);
     assert_eq!(deferred.subgraphs[0].classes, ["tree"]);
     assert_eq!(deferred.subgraphs[0].validate, bts_lang::ValidationStage::Materialized);
+}
+
+#[test]
+fn a_call_cannot_wait_for_its_parent_to_finish() {
+    let prefix = "+(nested:edge)-|:extends|->(calls);";
+    for kind in ["calls", "nested"] {
+        let source = format!("{prefix} (parent:node)-|:{kind} {{after:0}}|->(child:node);");
+        let errors = compile(&source).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.what.contains("a call runs inside its source")),
+            "{errors:?}"
+        );
+    }
 }

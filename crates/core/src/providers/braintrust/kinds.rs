@@ -1,5 +1,5 @@
 //! The kinds Braintrust contributes to the language.
-use bts_lang::{FieldType as T, KindDef, Value, VertexKind, ext, kinds, traits};
+use bts_lang::{FieldType as T, KindDef, Value, VertexKind, ext, kinds};
 use std::sync::LazyLock;
 
 /// The role assigned to an ordinary span.
@@ -137,24 +137,9 @@ static LLM: LazyLock<VertexKind> = LazyLock::new(|| {
         .build()
 });
 
-#[derive(Debug)]
-struct Calls;
-impl traits::Element for Calls {}
-impl traits::Connector for Calls {}
-impl traits::Call for Calls {}
-
-/// The target of a calls edge runs inside its source.
+/// The language call edge used by Braintrust spans.
 pub fn calls() -> KindDef {
-    static CALLS: LazyLock<KindDef> = LazyLock::new(|| {
-        ext::edge("calls")
-            .extends(kinds::Control)
-            .directed()
-            .provides("parent", T::Object)
-            .call(Calls)
-            .build()
-            .into()
-    });
-    CALLS.clone()
+    kinds::Calls.into()
 }
 
 static SCORER: LazyLock<VertexKind> = LazyLock::new(|| {
@@ -240,7 +225,6 @@ pub(crate) const KINDS: &[fn() -> KindDef] = &[
     || TASK.clone().into(),
     || LLM.clone().into(),
     || FUNCTION.clone().into(),
-    calls,
     || SCORER.clone().into(),
     || DATASET.clone().into(),
     || CASE.clone().into(),
