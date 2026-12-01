@@ -2679,15 +2679,22 @@ impl<'a> AgentCheck<'a> {
                 self.round_value(split, &path[0], false)?;
                 Written::Computed
             }
-            G::Context {
-                owner: graph::ElementId::Node(node),
-                path,
-            } if path
-                .first()
-                .is_some_and(|key| key == "item" || key == "index" || key == "count") =>
+            G::Context { owner, path }
+                if matches!(owner, graph::ElementId::Node(_) | graph::ElementId::Edge(_))
+                    && path
+                        .first()
+                        .is_some_and(|key| key == "item" || key == "index" || key == "count") =>
             {
-                let (split, _) = self.each_ancestor(*node).ok_or("item and index require an each occurrence")?;
-                let innermost = self.enclosing(*node).is_some_and(|(group, _)| group == Group::Round(split));
+                let node = match *owner {
+                    graph::ElementId::Edge(edge) => self.graph.edges[edge.0]
+                        .source
+                        .node()
+                        .ok_or("item and index require an each occurrence")?,
+                    graph::ElementId::Node(node) => node,
+                    _ => unreachable!(),
+                };
+                let (split, _) = self.each_ancestor(node).ok_or("item and index require an each occurrence")?;
+                let innermost = self.enclosing(node).is_some_and(|(group, _)| group == Group::Round(split));
                 self.round_value(split, &path[0], innermost)?;
                 Written::Computed
             }

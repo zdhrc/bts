@@ -3022,26 +3022,51 @@ fn a_step_that_reads_a_later_step_runs_in_the_deferred_form() {
         assert_eq!(details["output"], json!(2), "{details}");
         assert_eq!(step(&details, "first")["input"], json!(2), "{details}");
     }
-    // steps that run in rounds have no deferred form, so the same read inside a round is refused
     let rounds = r#"(a:agent) {input: "hi", output: t.output};
 (a)-|:control|->(t:task) {input: a.input, output: "ok"};
-(t)
-    =|:each {items: 0..1}|=>[
-        -|:calls|->(first:tool) {input: second.output, output: context.index},
-    ];
-(first)-|:control|->(second:tool) {output: 2};
+(t)=|:each {items: [0,1,2]}|=>[-|:calls|->(first:tool) {input: [second.output, second.output], output: context.index}];
+(first)-|:control {when: context.index != 1}|->(second:tool) {output: context.index + 7};
 "#;
-    let model = lower(rounds).unwrap();
+    for (items, expected) in [
+        ("[0,1,2]", vec![json!([7, 7]), json!([null, null]), json!([9, 9])]),
+        ("[]", vec![]),
+    ] {
+        let source = rounds.replace("[0,1,2]", items);
+        let model = lower(&source).unwrap();
+        let batch = one_trace(&source);
+        let names: Vec<_> = batch.events.iter().map(|event| event.name.as_str()).collect();
+        let inputs: Vec<_> = batch
+            .events
+            .iter()
+            .filter(|e| e.name == "first")
+            .map(|e| e.input.as_ref().unwrap().project(&()).unwrap())
+            .collect();
+        assert_eq!(inputs, expected);
+        if expected.is_empty() {
+            assert_eq!(names, ["t"]);
+        } else {
+            assert_eq!(names, ["t", "first", "second", "first", "first", "second"]);
+        }
+        for details in generated_runs(&model, "a") {
+            let spans = details["spans"].as_array().unwrap();
+            assert_eq!(spans.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), names);
+            assert_eq!(
+                spans
+                    .iter()
+                    .filter(|s| s["name"] == "first")
+                    .map(|s| s["input"].clone())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+    let effect = rounds.replace("context.index + 7", "range(1, 10)");
+    let model = lower(&effect).unwrap();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
-        let Err(error) = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")) else {
-            panic!("a read of a later step inside a round has no order to generate");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("steps that run in rounds cannot be generated in that order"),
-            "{error}"
-        );
+        let error = code::assemble_agents(&model, lang, &CodeTarget::new("local-test"))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("effect before control reaches"), "{error}");
     }
 }
 

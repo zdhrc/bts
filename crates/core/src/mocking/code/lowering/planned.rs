@@ -150,7 +150,8 @@ struct Emitter<'a> {
     // the steps whose earlier rounds are read
     histories: Vec<History>,
     // the loops of the plan, each with the name its rounds are counted under
-    cycles: Vec<(Address, String)>,
+    cycles: Vec<Cycle>,
+    forward: Vec<graph::walking::Read>,
     // the values carried round a loop
     carried: Vec<Carried>,
     unsupported: &'a Unsupported,
@@ -288,6 +289,26 @@ pub(super) fn body(
             });
         }
     }
+    let forward = graph::walking::resolve(graph, plan)
+        .into_iter()
+        .filter(|read| {
+            let field = &graph.bindings[read.binding.0];
+            read.reach.how == Resolved::Round
+                && !field.property
+                && field.owner.node().is_some()
+                && field.path.first().is_some_and(|key| PAYLOAD.contains(&key.as_str()))
+                && read.reach.target.as_ref().is_some_and(|target| {
+                    target > &read.reader
+                        && !target.within(&read.reader)
+                        && rounds
+                            .iter()
+                            .map(|(part, _)| &part.address)
+                            .chain(cycles.iter().map(|cycle| &cycle.address))
+                            .chain(firings.iter().map(|(address, _)| address))
+                            .any(|address| read.reach.from.within(address))
+                })
+        })
+        .collect();
     let mut emitter = Emitter {
         model,
         graph,
@@ -304,6 +325,7 @@ pub(super) fn body(
         logs,
         histories,
         cycles,
+        forward,
         carried,
         unsupported,
         trace_index: told.then(|| {
@@ -420,6 +442,11 @@ pub(super) fn body(
             }]
         }
         // statements that cannot be put in one order are emitted lazily instead
+        Err(error) if !emitter.forward.is_empty() => {
+            return Err(format!(
+                "a same-round forward read requires a later step or effect before control reaches it: {error}"
+            ));
+        }
         Err(_) => {
             let mut work = emitter.scope(0, &declared, &[], &at(false), true)?;
             work.push(returned(&at(false))?);
@@ -767,7 +794,7 @@ impl Emitter<'_> {
                 && steps.contains(&node)
                 && !binding.property
                 && !matches!(resolved(graph, &binding.value), Value::GraphRef { .. })
-                && self.own(id)
+                && (self.own(id) || self.forward.iter().any(|r| r.binding == id))
             {
                 declared.push(id);
             }
@@ -1059,6 +1086,40 @@ impl Emitter<'_> {
                             }
                         }
                     }
+                }
+            }
+        }
+        for read in &self.forward {
+            let binding = &self.graph.bindings[read.binding.0];
+            let check = |id: BindingId| {
+                if self.early_effect(&self.graph.bindings[id.0].value, &read.reader, &mut BTreeSet::new()) {
+                    let name = binding
+                        .owner
+                        .node()
+                        .and_then(|node| self.graph.nodes[node.0].name.as_deref())
+                        .unwrap_or("producer");
+                    return Err(format!(
+                        "reading `{name}.{}` in this round would require an effect before control reaches the producer",
+                        binding.path.join(".")
+                    ));
+                }
+                Ok(())
+            };
+            check(read.binding)?;
+            let field = Held::Value(read.binding);
+            parts.push((field, read.reader.clone()));
+            for (split, index) in self.forward_branches(read) {
+                match &split.routing {
+                    Routing::Where { conditions, .. } => {
+                        for &id in &conditions[split.routing_index(index)] {
+                            check(id)?;
+                            values.push((self.stands_for(id.into()), field));
+                        }
+                    }
+                    Routing::OneOf(_) => {
+                        return Err("a forward read would require making a weighted choice before control reaches it".into());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1438,8 +1499,80 @@ impl Emitter<'_> {
         Ok(result)
     }
 
+    // A draw consumes the generated agent's random source and provider calls may have effects.
+    // Follow aliases evaluated early, stopping at fields control has already reached.
+    fn early_effect(&self, value: &Value, reader: &Address, seen: &mut BTreeSet<BindingId>) -> bool {
+        use graph::Func::*;
+        let binding_effect = |id: BindingId, seen: &mut BTreeSet<BindingId>| {
+            let site = self.site(id);
+            site >= *reader && seen.insert(id) && self.early_effect(&self.graph.bindings[id.0].value, reader, seen)
+        };
+        match value {
+            Value::Func {
+                func:
+                    Call { .. }
+                    | Choice(_)
+                    | Range(_)
+                    | Weighted(_)
+                    | Normal { .. }
+                    | Lognormal { .. }
+                    | Exponential { .. }
+                    | Pareto { .. }
+                    | Beta { .. }
+                    | Poisson { .. }
+                    | Chance { .. }
+                    | Sample { .. }
+                    | Uuid
+                    | Hex { .. }
+                    | Alphanum { .. },
+                ..
+            } => true,
+            Value::BindingRef(id, _) => binding_effect(*id, seen),
+            Value::Template(template)
+                if template
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, graph::Part::BindingRef(id) if binding_effect(*id, seen))) =>
+            {
+                true
+            }
+            _ => value.operands().into_iter().any(|part| self.early_effect(part, reader, seen)),
+        }
+    }
+
+    fn forward_branches(&self, read: &graph::walking::Read) -> Vec<(&Split, usize)> {
+        let target = read.reach.target.as_ref().expect("forward read has a target");
+        splits(&self.plan.root.parts)
+            .into_iter()
+            .filter_map(|split| {
+                split
+                    .branches
+                    .iter()
+                    .position(|branch| target.within(&branch.address) && !read.reader.within(&branch.address))
+                    .map(|index| (split, index))
+            })
+            .collect()
+    }
+
     // a read of a binding, from wherever it is written
     fn read(&self, id: BindingId, at: &At, building: &mut Building) -> Result<Expr, String> {
+        if let Some(read) = self
+            .forward
+            .iter()
+            .find(|read| read.binding == id && read.reader == at.reader)
+        {
+            let mut result = self.held(id, at)?;
+            for (split, index) in self.forward_branches(read).into_iter().rev() {
+                if let Some(condition) = self.taken(split, index, at)? {
+                    result = Expr::Conditional {
+                        condition: Box::new(condition),
+                        yes: Box::new(result),
+                        no: Box::new(Expr::Null),
+                    };
+                }
+            }
+            return Ok(result);
+        }
         match self.sort(id) {
             Read::Held => self.held(id, at),
             Read::Written => self.value(&self.graph.bindings[id.0].value, at, building),
@@ -1580,6 +1713,9 @@ impl Emitter<'_> {
                 Expr::call("_slice", vec![self.value(target, at, building)?, start, end])
             }
             Value::Func { func, range } => self.function(func, *range, at, building)?,
+            Value::BindingRef(id, _) if self.part_of(*id, building) && self.forward.iter().any(|r| r.binding == *id) => {
+                self.held(*id, at)?
+            }
             Value::BindingRef(id, _) if self.part_of(*id, building) => self.binding(*id, at, building)?,
             Value::BindingRef(id, _) => self.read(*id, at, building)?,
             Value::Input { binding, ty } => {
@@ -1909,6 +2045,7 @@ impl Emitter<'_> {
                 (_, None) => continue,
                 ("tags", Some(id)) => self.tags(id, at)?,
                 ("duration", Some(id)) => Expr::call("_duration", vec![self.held(id, at)?]),
+                (_, Some(id)) if self.forward.iter().any(|r| r.binding == id) => self.held(id, at)?,
                 (_, Some(id)) => self.binding(id, at, &mut Vec::new())?,
             };
             if root && key == "input" {
