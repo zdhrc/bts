@@ -5548,6 +5548,9 @@ pub mod kinds {
         Edge: Endpoint, Connector => EdgeKind,
         {
             let mut parts = KindParts::root(Construct::Edge);
+            parts.property("order", FieldType::Number);
+            parts.property("event", FieldType::String);
+            parts.property("after", FieldType::Number);
             parts.property("when", FieldType::Boolean);
             parts.property("weight", FieldType::Number);
             parts.property("max_traversals", FieldType::Number);
@@ -5978,7 +5981,21 @@ pub mod kinds {
                 }),
                 None => Ok(()),
             };
-            every([guard, limit])
+            let order = match cx.property("order") {
+                None | Some(Value::Num(Number::Int(_))) => Ok(()),
+                Some(_) => cx.error("edge order requires a constant integer"),
+            };
+            let delay = match cx.property("after") {
+                Some(_) if cx.kind().call().is_some() => {
+                    cx.error("after waits for source completion, but a call runs inside its source")
+                }
+                Some(Value::Num(Number::Int(seconds))) if *seconds < 0 => cx.error("after requires nonnegative seconds"),
+                Some(Value::Num(Number::Float(seconds))) if !seconds.is_finite() || *seconds < 0.0 => {
+                    cx.error("after requires finite nonnegative seconds")
+                }
+                _ => Ok(()),
+            };
+            every([guard, limit, order, delay])
         }
     }
 

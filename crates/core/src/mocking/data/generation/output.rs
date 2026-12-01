@@ -298,9 +298,22 @@ impl Reader<'_> {
         Ok(fields)
     }
 
-    // emission stays strictly pre-order: the materializer's timing and
-    // last-descendant scans depend on parents preceding children
-    fn emit(&mut self, occurrence: usize, parent: Option<EventRef>) -> Result<(), Error> {
+    // Occurrences are appended as they run. A split can resume after a sibling.
+    fn emit(&mut self, start: usize) -> Result<(), Error> {
+        let mut parents = vec![None; self.outcome.occurrences.len()];
+        parents[start] = Some(None);
+        for index in start..parents.len() {
+            let Some(parent) = parents[index] else { continue };
+            if let Some(parent) = self.emit_one(index, parent)? {
+                for child in &self.outcome.occurrences[index].children {
+                    parents[*child] = Some(parent);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_one(&mut self, occurrence: usize, parent: Option<EventRef>) -> Result<Option<Option<EventRef>>, Error> {
         let outcome = self.outcome;
         let happened = &outcome.occurrences[occurrence];
         let named = |node: NodeId, role: &str| {
@@ -317,7 +330,7 @@ impl Reader<'_> {
                 match emits(self.graph, node) {
                     Emits::Nothing => {
                         if !self.filter.matches("step", self.graph.nodes[node.0].name.as_deref()) {
-                            return Ok(());
+                            return Ok(None);
                         }
                         parent
                     }
@@ -329,7 +342,7 @@ impl Reader<'_> {
                             Emits::Nothing => unreachable!("handled above"),
                         };
                         if !self.filter.matches(part_kind, Some(&name)) {
-                            return Ok(());
+                            return Ok(None);
                         }
                         // a field of the span that could not be computed fails the trace, any other field is not read
                         let read: &[&str] = match kind {
@@ -397,16 +410,13 @@ impl Reader<'_> {
                     _ => unreachable!("a structural occurrence has a plan part"),
                 };
                 if !self.filter.matches(kind, name.as_deref()) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 parent
             }
             _ => parent,
         };
-        for child in &happened.children {
-            self.emit(*child, parent)?;
-        }
-        Ok(())
+        Ok(Some(parent))
     }
 }
 
@@ -526,7 +536,7 @@ pub(super) fn plan_with_filter(
                 events: &mut events,
                 attachments: &mut attachments,
             };
-            reader.emit(0, None)?;
+            reader.emit(0)?;
         }
         traces.push(start..events.len());
     }
@@ -587,7 +597,7 @@ pub(super) fn plan_experiment(
             events: &mut events,
             attachments: &mut attachments,
         };
-        reader.emit(from, None)?;
+        reader.emit(from)?;
     }
     let traces = std::iter::once(0..events.len()).collect::<Vec<_>>();
     Ok(Plan {

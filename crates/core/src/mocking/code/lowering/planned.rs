@@ -2309,6 +2309,7 @@ impl Emitter<'_> {
 
     // whether a split takes one of its branches, which is nothing to test when the branch is always taken
     fn taken(&self, split: &Split, index: usize, at: &At) -> Result<Option<Expr>, String> {
+        let index = split.routing_index(index);
         Ok(match &split.routing {
             Routing::All => None,
             Routing::Where { conditions, .. } => {

@@ -4055,3 +4055,30 @@ fn structural_edge_sources_can_share_a_module_with_an_agent() {
     .unwrap_err();
     assert!(message.contains("reach a span directly"), "{message}");
 }
+
+#[test]
+fn edge_order_interleaves_a_split_and_its_sibling() {
+    let source = r#"
+(ordering:agent) {input: true, output: "done"};
+(ordering)-|:control|->(root:task) {input: ordering.input};
+(root)=|:parallel|=>[
+    -|:calls {order: 2}|->(last:tool) {output: 2},
+    -|:calls {order: 0}|->(first:tool) {output: 0},
+];
+(root)-|:calls {order: 1}|->(middle:tool) {output: 1};
+"#;
+    let weighted = source
+        .replace(":parallel", ":exclusive")
+        .replace("order: 2", "order: 2, weight: 1")
+        .replace("order: 0", "order: 0, weight: 0");
+    for (source, expected) in [
+        (source, vec!["root", "first", "middle", "last"]),
+        (&weighted, vec!["root", "middle", "last"]),
+    ] {
+        let (native, generated) = span_names(source, "ordering");
+        assert_eq!(native, expected);
+        for names in generated {
+            assert_eq!(names, native);
+        }
+    }
+}

@@ -1048,3 +1048,32 @@ fn control_visits_each_graph_instances_own_steps() {
         model.graphs[&model.names["finance"].node_end()].names["draft"]
     );
 }
+
+#[test]
+fn explicit_edge_order_is_preserved_in_each_split_instance() {
+    let (model, outcome) =
+        ran("(root:task)=|:each {items: [0,1]}|=>[-|:control {order: 2}|->(late:task), -|:control {order: 0}|->(early:task)];");
+    assert_eq!(outcome.failures, []);
+    assert_eq!(names(&model, &outcome), ["early", "late", "early", "late"]);
+}
+#[test]
+fn ranked_siblings_interleave_with_parallel_branches() {
+    let (model, outcome) = ran(
+        "(root:task)=|:parallel|=>[-|:control {order: 2}|->(last:task), -|:control {order: 0}|->(first:task)]; (root)-|:control {order: 1}|->(middle:task);",
+    );
+    assert_eq!(outcome.failures, []);
+    assert_eq!(names(&model, &outcome), ["first", "middle", "last"]);
+    let branches: Vec<_> = outcome
+        .occurrences
+        .iter()
+        .filter(|o| matches!(o.what, Occurred::Branch { .. }))
+        .collect();
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[0].parent, branches[1].parent);
+    let middle = outcome
+        .steps()
+        .find(|(_, o)| matches!(o.what, Occurred::Step {element, ..} if element == model.names["middle"]))
+        .unwrap()
+        .1;
+    assert_ne!(middle.parent, branches[0].parent);
+}

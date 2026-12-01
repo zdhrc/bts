@@ -488,10 +488,28 @@ pub struct Split {
     pub address: Address,
     /// The split, or the step when the split is over an edge the step states by itself.
     pub by: ElementId,
+    /// The first routing index and total branch count when siblings interrupt this split.
+    pub segment: Option<SplitSegment>,
     /// Which branches are taken.
     pub routing: Routing,
     /// The branches, in the order written.
     pub branches: Vec<Branch>,
+}
+
+/// The part of a split scheduled before the next sibling edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitSegment {
+    /// Routing index of this segment's first branch.
+    pub first: usize,
+    /// Number of branches covered by the shared routing decision.
+    pub total: usize,
+}
+
+impl Split {
+    /// The branch's position in the routing decision for this departure.
+    pub fn routing_index(&self, branch: usize) -> usize {
+        self.segment.map_or(branch, |segment| segment.first + branch)
+    }
 }
 
 /// One branch of a split.
@@ -899,6 +917,16 @@ enum Way {
     Split(SplitId),
 }
 
+enum Departure {
+    Path(Vec<Part>),
+    Branch {
+        slot: usize,
+        index: usize,
+        total: usize,
+        branch: Branch,
+    },
+}
+
 struct Unfolder<'a> {
     boundary: &'a dyn Fn(NodeId) -> bool,
     model: &'a Model,
@@ -957,6 +985,7 @@ impl Unfolder<'_> {
             };
             return Ok((
                 vec![Part::Split(Split {
+                    segment: None,
                     address: Address::root(),
                     by: to,
                     routing: Routing::Where {
@@ -1062,6 +1091,13 @@ impl Unfolder<'_> {
         Ok(())
     }
 
+    fn edge_rank(&self, edge: EdgeId) -> (bool, i64) {
+        match self.site(ElementId::Edge(edge)).value("order") {
+            Some(Value::Num(Number::Int(rank))) => (false, *rank),
+            _ => (true, 0),
+        }
+    }
+
     // everything that leaves a step, in the order written
     fn leave(&mut self, node: NodeId) -> Result<Left, Diags> {
         let from = ElementId::Node(node);
@@ -1082,15 +1118,96 @@ impl Unfolder<'_> {
                 ways.push((first.unwrap_or(usize::MAX), Way::Split(SplitId(index))));
             }
         }
-        ways.sort_by_key(|(position, _)| *position);
         let mut left = Left::default();
-        for (_, way) in ways {
-            match way {
-                Way::Edge(edge) => self.edge(from, edge, &mut left)?,
-                Way::Split(split) => self.split(split, &mut left)?,
+        // Rank whole edge paths and individual split branches at this departure.
+        // The parts below an edge keep their own departure order.
+        let mut paths = Vec::new();
+        let mut splits = Vec::new();
+        for (position, way) in ways {
+            let mut outgoing = Left::default();
+            let rank = match way {
+                Way::Edge(edge) => {
+                    self.edge(from, edge, &mut outgoing)?;
+                    self.edge_rank(edge)
+                }
+                Way::Split(split) => {
+                    self.split(split, &mut outgoing)?;
+                    self.model.splits[split.0]
+                        .branches
+                        .iter()
+                        .flatten()
+                        .map(|edge| self.edge_rank(*edge))
+                        .min()
+                        .unwrap_or((true, 0))
+                }
+            };
+            for (inside, mut parts) in [(true, outgoing.inside), (false, outgoing.after)] {
+                if parts.is_empty() {
+                    continue;
+                }
+                if matches!(way, Way::Split(_))
+                    && matches!(parts.as_slice(), [Part::Split(split)] if !split.branches.is_empty())
+                {
+                    let Some(Part::Split(mut split)) = parts.pop() else {
+                        unreachable!()
+                    };
+                    let branches = std::mem::take(&mut split.branches);
+                    let total = branches.len();
+                    let slot = splits.len();
+                    splits.push(split);
+                    for (index, branch) in branches.into_iter().enumerate() {
+                        let key = branch.edges.first().map_or((rank, position), |e| (self.edge_rank(*e), e.0));
+                        paths.push((
+                            key,
+                            inside,
+                            Departure::Branch {
+                                slot,
+                                index,
+                                total,
+                                branch,
+                            },
+                        ));
+                    }
+                } else {
+                    paths.push(((rank, position), inside, Departure::Path(parts)));
+                }
+            }
+            left.reached.extend(outgoing.reached);
+        }
+        paths.sort_by_key(|(key, _, _)| *key);
+        for (_, inside, path) in paths {
+            let dest = if inside { &mut left.inside } else { &mut left.after };
+            match path {
+                Departure::Path(parts) => dest.extend(parts),
+                Departure::Branch {
+                    slot,
+                    index,
+                    total,
+                    branch,
+                } => {
+                    let template = &splits[slot];
+                    if let Some(Part::Split(previous)) = dest.last_mut()
+                        && previous.by == template.by
+                        && previous
+                            .segment
+                            .is_some_and(|segment| segment.first + previous.branches.len() == index)
+                    {
+                        previous.branches.push(branch);
+                        if previous.branches.len() == total {
+                            previous.segment = None;
+                        }
+                    } else {
+                        dest.push(Part::Split(Split {
+                            branches: vec![branch],
+                            segment: (total > 1).then_some(SplitSegment { first: index, total }),
+                            ..template.clone()
+                        }));
+                    }
+                }
             }
         }
-        if let Some(entries) = entries {
+        if let Some(mut entries) = entries {
+            entries.sort_by_key(|e| self.edge_rank(*e));
             let mut inner = Left::default();
             for entry in entries {
                 self.edge(from, entry, &mut inner)?;
@@ -1102,6 +1219,7 @@ impl Unfolder<'_> {
             left.inside = inner.inside;
             if !onward.is_empty() {
                 left.after.push(Part::Split(Split {
+                    segment: None,
                     address: Address::root(),
                     by: from,
                     routing: Routing::Exited,
@@ -1145,6 +1263,7 @@ impl Unfolder<'_> {
     fn follow(&mut self, from: ElementId, edge: EdgeId, traversal: Traversal, left: &mut Left) -> Result<(), Diags> {
         let guarded = |when: Option<BindingId>, parts: Vec<Part>| {
             Part::Split(Split {
+                segment: None,
                 address: Address::root(),
                 by: from,
                 routing: match when {
@@ -1202,17 +1321,40 @@ impl Unfolder<'_> {
     fn split(&mut self, split: SplitId, left: &mut Left) -> Result<(), Diags> {
         let element = ElementId::Split(split);
         let kind = self.model.kind_of(element);
-        let (routing, instancing) = match kind.split() {
+        let (mut routing, instancing) = match kind.split() {
             Some(join) => (join.route(&self.site(element)), join.instances(&self.site(element))),
             None => (route(&self.site(element)), None),
         };
         let mut branches = Vec::new();
         let (mut inside, mut after) = (false, false);
-        for edges in self.model.splits[split.0].branches.clone() {
+        let authored = &self.model.splits[split.0].branches;
+        let mut order: Vec<_> = (0..authored.len()).collect();
+        order.sort_by_key(|i| authored[*i].iter().map(|e| self.edge_rank(*e)).min());
+        if order.iter().copied().ne(0..order.len()) {
+            match &mut routing {
+                Routing::Where { conditions, .. } if conditions.len() == order.len() => {
+                    *conditions = order.iter().map(|i| conditions[*i].clone()).collect();
+                }
+                Routing::OneOf(weights) if weights.len() == order.len() => {
+                    *weights = order.iter().map(|i| weights[*i].clone()).collect();
+                }
+                Routing::Where { .. } | Routing::OneOf(_) => {
+                    return Err(fail(
+                        self.model.splits[split.0].range,
+                        "split routing must supply one entry per ordered branch",
+                    ));
+                }
+                _ => (),
+            }
+        }
+        for index in order {
+            let mut edges = authored[index].clone();
+            edges.sort_by_key(|e| self.edge_rank(*e));
             let mut parts = Vec::new();
             let mut targets = Vec::new();
             for edge in &edges {
                 match self.traversal(*edge) {
+                    Some(_) if self.model.edges[edge.0].def.cancel().is_some() => after = true,
                     Some(Traversal::Forward { to, .. }) => {
                         if self.nests(*edge) {
                             inside = true;
@@ -1244,6 +1386,7 @@ impl Unfolder<'_> {
             ));
         }
         let mut part = Part::Split(Split {
+            segment: None,
             address: Address::root(),
             by: element,
             routing,
@@ -1276,7 +1419,14 @@ impl Unfolder<'_> {
             None => enabled(&self.site(element)),
         };
         left.reached.joins.insert(id);
-        let (parts, reached) = self.arrive(target, None)?;
+        let (parts, reached) = if let ElementId::Split(split) = target {
+            let mut outgoing = Left::default();
+            self.split(split, &mut outgoing)?;
+            outgoing.inside.extend(outgoing.after);
+            (outgoing.inside, outgoing.reached)
+        } else {
+            self.arrive(target, None)?
+        };
         left.reached.extend(reached);
         // the join sits where its inputs are traversed: inside the step when they all are
         let within = !left.inside.is_empty() && inputs.iter().all(|input| traversed(&left.inside, *input).is_some());

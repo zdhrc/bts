@@ -1085,7 +1085,7 @@ impl Layout {
                             within.guards.extend(conditions);
                         }
                         if let (Routing::OneOf(_), graph::ElementId::Split(split)) = (&choice.routing, choice.by) {
-                            within.picks.push((split.0, index));
+                            within.picks.push((split.0, choice.routing_index(index)));
                         }
                         self.parts(graph, plan, &branch.parts, &within);
                     }
@@ -1254,6 +1254,7 @@ impl<'a> AgentCheck<'a> {
                 let mut guards = Vec::new();
                 for id in &edge.props {
                     match graph.bindings[id.0].path[0].as_str() {
+                        "order" => {}
                         "when" => guards.push(*id),
                         "max_traversals" if edge.cycle => {}
                         "weight" if weighted(edge) => {}
