@@ -1,7 +1,7 @@
 use crate::ast::{Attr, BinOp, Expr, ExprKind, ObjectItem, TemplatePart, UnaryOp};
 use crate::ast::{
-    GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphNode, GraphNodeDecl, GraphOrigin, GraphPath, GraphReferenceKind,
-    GraphSplit, GraphStep,
+    GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphJoinTarget, GraphNode, GraphNodeDecl, GraphOrigin, GraphPath,
+    GraphReferenceKind, GraphSplit, GraphStep,
 };
 use crate::ast::{GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep};
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
@@ -310,6 +310,10 @@ impl<'src> Parser<'src> {
         self.plain_header(&header)?;
         self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
         self.expect(token!(FatArrow), ErrorKind::UnexpectedToken)?;
+        self.parse_split_outputs(start, indent, header)
+    }
+
+    fn parse_split_outputs(&mut self, start: usize, indent: usize, header: GraphHeader) -> Option<GraphSplit> {
         self.expect(token!(LBrack), ErrorKind::UnexpectedToken)?;
         let mut entries = Vec::new();
         loop {
@@ -387,6 +391,7 @@ impl<'src> Parser<'src> {
 
     fn parse_join(&mut self) -> Option<GraphJoin> {
         let start = self.peek().range.start;
+        let indent = self.graph_indent()?;
         if self.check(token!(Gt)) {
             self.errors.push(Error::new(ErrorKind::OldJoin, self.peek().range));
             return None;
@@ -425,7 +430,11 @@ impl<'src> Parser<'src> {
         } else {
             None
         };
-        let target = self.parse_graph_endpoint()?;
+        let target = if delivery.is_none() && self.check(token!(LBrack)) {
+            GraphJoinTarget::Branches(Box::new(self.parse_split_outputs(start, indent, header.clone())?))
+        } else {
+            GraphJoinTarget::Endpoint(Box::new(self.parse_graph_endpoint()?))
+        };
         let end = self.tokens[self.index - 1].range.end;
         Some(GraphJoin {
             name: header.name,

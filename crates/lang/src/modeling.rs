@@ -3,6 +3,7 @@ use crate::{
     expr::{self, ReferenceValue},
     model::*,
 };
+use ast::{GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep, PatternPart, PatternPath};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -69,6 +70,7 @@ fn indices(node: &ast::GraphNode) -> &[ast::IndexBinding] {
 
 #[derive(Clone)]
 enum Anchor {
+    Resolved(ElementId),
     MissingBoundary,
     Inline(ElementId),
     Join(JoinId),
@@ -952,7 +954,60 @@ impl Modeler {
     }
 
     fn join(&mut self, join: &ast::GraphJoin, split: Option<SplitId>) -> (JoinId, Anchor) {
-        let target = self.node(&join.target, split.map(ElementId::Split));
+        let mut kind = join.kind.clone();
+        let mut props = join.props.clone().unwrap_or_default();
+        let mut outputs = None;
+        let target = match &join.target {
+            ast::GraphJoinTarget::Endpoint(node) => {
+                if kind == "transition" {
+                    self.errors
+                        .extend(error(join.kind_range, "a transition requires bracketed inputs and outputs"));
+                }
+                self.node(node, split.map(ElementId::Split))
+            }
+            ast::GraphJoinTarget::Branches(branches) => {
+                if kind != "transition" {
+                    self.errors
+                        .extend(error(join.kind_range, "brackets on both sides require transition"));
+                }
+                let mut output = (**branches).clone();
+                kind = "synchronize".into();
+                output.header.kind = "parallel".into();
+                output.header.name = None;
+                let mut seen = BTreeSet::new();
+                props.retain(|attr| {
+                    if !seen.insert(attr.key.clone()) {
+                        self.errors
+                            .extend(error(attr.range, format!("duplicate transition property `{}`", attr.key)));
+                    }
+                    let destination = match attr.key.as_str() {
+                        "join" => &mut kind,
+                        "split" => &mut output.header.kind,
+                        _ => return true,
+                    };
+                    if let ast::ExprKind::Str(name) = &attr.value.kind {
+                        *destination = name.clone();
+                    } else {
+                        self.errors
+                            .extend(error(attr.range, "transition routing requires a constant kind name"));
+                    }
+                    false
+                });
+                let incoming = self.model.definition(Construct::Join, &kind);
+                if kind == "transition" {
+                    self.errors.extend(error(
+                        join.kind_range,
+                        "a transition input policy must name a join with one output",
+                    ));
+                }
+                let outgoing = self.model.definition(Construct::Split, &output.header.kind);
+                let accepts = |kind: &KindDef, key: &str| kind.description().properties.iter().any(|p| p.name == key);
+                output.header.props = Some(props.iter().filter(|p| accepts(&outgoing, &p.key)).cloned().collect());
+                props.retain(|p| accepts(&incoming, &p.key) || !accepts(&outgoing, &p.key));
+                outputs = Some(output);
+                Anchor::Resolved(ElementId::Split(SplitId(self.model.splits.len())))
+            }
+        };
         let id = JoinId(self.model.joins.len());
         self.raw_joins.push(RawJoin {
             inputs: Vec::new(),
@@ -962,8 +1017,8 @@ impl Modeler {
         self.model.joins.push(Join {
             name: join.name.clone(),
             id,
-            def: self.model.definition(Construct::Join, &join.kind),
-            kind: join.kind.clone(),
+            def: self.model.definition(Construct::Join, &kind),
+            kind,
             inputs: Vec::new(),
             props: Vec::new(),
             target: NodeId(usize::MAX).into(),
@@ -972,7 +1027,16 @@ impl Modeler {
         });
         self.name(&join.name, ElementId::Join(id), join.name_range.unwrap_or(join.range));
         self.kind(ElementId::Join(id), join.kind_range);
-        self.fields(ElementId::Join(id), true, join.props.as_deref().unwrap_or(&[]));
+        self.fields(ElementId::Join(id), true, &props);
+        if outputs.is_some() {
+            // Keep the written header available through the named transition.
+            let fields = self.fields.entry((ElementId::Join(id), true)).or_default();
+            for attr in join.props.iter().flatten() {
+                if !fields.iter().any(|field| field.key == attr.key) {
+                    fields.push(attr.clone());
+                }
+            }
+        }
         let mut inputs = Vec::new();
         for input in &join.inputs {
             match input {
@@ -991,6 +1055,11 @@ impl Modeler {
                 }
             }
         }
+        let target = if let Some(output) = outputs {
+            Anchor::Resolved(ElementId::Split(self.split(&output, Anchor::Join(id))))
+        } else {
+            target
+        };
         let delivery = match &join.delivery {
             Some((headers, direction)) => {
                 let facets = self.connect(headers, Anchor::Join(id), target.clone(), false, *direction, None);
@@ -1011,7 +1080,9 @@ impl Modeler {
             ast::GraphOrigin::Node(node) => self.node_indices(node).iter().collect(),
             ast::GraphOrigin::Join(join) => {
                 let mut bindings = self.header_indices(join.delivery.iter().flat_map(|(headers, _)| headers));
-                bindings.extend(self.node_indices(&join.target));
+                if let ast::GraphJoinTarget::Endpoint(node) = &join.target {
+                    bindings.extend(self.node_indices(node));
+                }
                 bindings
             }
             _ => Vec::new(),
@@ -1036,9 +1107,16 @@ impl Modeler {
                 (RawOrigin::Join(id), end)
             }
         };
+        let mut steps = Vec::new();
+        if let (ast::GraphOrigin::Join(join), Anchor::Resolved(ElementId::Split(split))) = (&path.start, &current)
+            && matches!(join.target, ast::GraphJoinTarget::Branches(_))
+        {
+            steps.push(PathStep::Split(*split));
+        }
+        steps.extend(self.steps(&path.steps, current));
         RawPath {
             origin,
-            steps: self.steps(&path.steps, current),
+            steps,
             range: path.range,
         }
     }
@@ -1066,6 +1144,48 @@ impl Modeler {
         bindings
     }
 
+    fn split(&mut self, split: &ast::GraphSplit, current: Anchor) -> SplitId {
+        let id = SplitId(self.model.splits.len());
+        let element = ElementId::Split(id);
+        self.model.splits.push(Split {
+            name: split.header.name.clone(),
+
+            id,
+            def: self.model.definition(Construct::Split, &split.header.kind),
+            kind: split.header.kind.clone(),
+            source: NodeId(usize::MAX).into(),
+            props: Vec::new(),
+            branches: Vec::new(),
+            continuations: Vec::new(),
+            range: split.range,
+        });
+        self.raw_splits.push(RawSplit { source: current.clone() });
+        self.split_state.push(0);
+        self.continuations.push(Vec::new());
+        self.name(
+            &split.header.name,
+            element,
+            split.header.name_range.unwrap_or(split.header.range),
+        );
+        self.kind(element, split.header.kind_range);
+        self.fields(element, true, split.header.props.as_deref().unwrap_or(&[]));
+        let mut branches = Vec::new();
+        for entry in &split.entries {
+            let bindings = self.edge_indices(entry);
+            self.each_index(&bindings, &mut |this| {
+                branches.push(this.edge(entry, current.clone(), Some(id)).0)
+            });
+        }
+        self.model.splits[id.0].branches = branches;
+        let paths = split
+            .continuations
+            .iter()
+            .flat_map(|path| self.paths(path, Some(id)))
+            .collect();
+        self.continuations[id.0] = paths;
+        id
+    }
+
     fn steps(&mut self, authored: &[ast::GraphStep], mut current: Anchor) -> Vec<PathStep> {
         let mut steps = Vec::new();
         for (position, step) in authored.iter().enumerate() {
@@ -1088,44 +1208,7 @@ impl Modeler {
                     steps.push(PathStep::Edges(edges));
                 }
                 ast::GraphStep::Split(split) => {
-                    let id = SplitId(self.model.splits.len());
-                    let element = ElementId::Split(id);
-                    self.model.splits.push(Split {
-                        name: split.header.name.clone(),
-
-                        id,
-                        def: self.model.definition(Construct::Split, &split.header.kind),
-                        kind: split.header.kind.clone(),
-                        source: NodeId(usize::MAX).into(),
-                        props: Vec::new(),
-                        branches: Vec::new(),
-                        continuations: Vec::new(),
-                        range: split.range,
-                    });
-                    self.raw_splits.push(RawSplit { source: current.clone() });
-                    self.split_state.push(0);
-                    self.continuations.push(Vec::new());
-                    self.name(
-                        &split.header.name,
-                        element,
-                        split.header.name_range.unwrap_or(split.header.range),
-                    );
-                    self.kind(element, split.header.kind_range);
-                    self.fields(element, true, split.header.props.as_deref().unwrap_or(&[]));
-                    let mut branches = Vec::new();
-                    for entry in &split.entries {
-                        let bindings = self.edge_indices(entry);
-                        self.each_index(&bindings, &mut |this| {
-                            branches.push(this.edge(entry, current.clone(), Some(id)).0)
-                        });
-                    }
-                    self.model.splits[id.0].branches = branches;
-                    let paths = split
-                        .continuations
-                        .iter()
-                        .flat_map(|path| self.paths(path, Some(id)))
-                        .collect();
-                    self.continuations[id.0] = paths;
+                    let id = self.split(split, current.clone());
                     steps.push(PathStep::Split(id));
                 }
                 // every arm starts from the node reached before the fan-out
@@ -1140,6 +1223,7 @@ impl Modeler {
 
     fn endpoint(&mut self, anchor: &Anchor) -> Result<ElementId> {
         match anchor {
+            Anchor::Resolved(id) => Ok(*id),
             Anchor::MissingBoundary => Err(error(SrcRange::new(0, 0), "an open end belongs to a graph")),
             Anchor::Inline(element) => {
                 let (first, last) = match *element {
@@ -3075,6 +3159,9 @@ impl Modeler {
                     }
                 }
                 provide(&mut keys, ElementId::Join(JoinId(index)));
+                if matches!(join.target, ElementId::Split(_)) {
+                    arriving.push((ElementId::Join(join.id), keys.clone()));
+                }
                 arriving.push((join.target, keys));
             }
             let mut changed = false;
@@ -5477,8 +5564,12 @@ fn check_kinds(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved: &H
             Err(diags) => errors.extend(diags),
             // the record of a selection that the providers still read
             Ok(()) => {
-                if let (true, ElementId::Node(node)) = (kind.derives(kinds::Subgraph), *owner)
-                    && let Ok(Some(subgraph)) = kinds::subgraph(&cx, node)
+                if let (true, ElementId::Node(node)) = (
+                    kind.derives(kinds::Subgraph)
+                        || (kind.container().is_some()
+                            && (cx.property("partition").is_some() || cx.property("class").is_some())),
+                    *owner,
+                ) && let Ok(Some(subgraph)) = kinds::subgraph(&cx, node)
                 {
                     subgraphs.push(subgraph);
                 }
@@ -5703,6 +5794,16 @@ pub mod kinds {
         .element(Reduce)
         .join(Reduce)
         .build()
+    );
+
+    built_in!(
+        /// A junction with independently selected input and output policies.
+        Transition: Element, Endpoint, Connector, Join => JoinKind,
+        join("transition").extends(Join)
+            .property("join", FieldType::String)
+            .property("split", FieldType::String)
+            .summary("Bracketed inputs enable a firing and bracketed outputs route each firing. The default policies are synchronize and parallel.")
+            .build()
     );
 
     built_in!(

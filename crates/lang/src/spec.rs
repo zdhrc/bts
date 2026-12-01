@@ -938,6 +938,11 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     },
     RuleDesc {
         tags: &[],
+        id: Id::new("graph.rewrite"),
+        summary: "A rule matches a shape during compilation and applies its right side once for each complete match. The right side may add a path, set properties on a matched vertex or add body fields. A field already present cannot be added again. A port take in an added field creates an ordinary data edge. All rule patterns match the same graph before any replacements. Multiple rewrite assignments to one property are an error. A right side beginning with ! removes a captured vertex, edge or named path. An edge disappears when it loses an endpoint. A join loses removed inputs and disappears when its destination or all inputs disappear. Isolated vertices survive. A set inside a pattern selects each unordered combination of distinct vertices once. Separate paths can bind ordered pairs. A created edge retains its when property.",
+    },
+    RuleDesc {
+        tags: &[],
         id: Id::new("graph.calls"),
         summary: "A directed calls edge places its target inside its source on every traversal. Kinds derived from calls inherit this behavior. The edge provides the parent context key to the target.",
     },
@@ -948,8 +953,18 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     },
     RuleDesc {
         tags: &[],
+        id: Id::new("graph.transition"),
+        summary: "A transition has bracketed inputs and outputs. Its join property names a join kind and defaults to synchronize. Its split property names a split kind and defaults to parallel. Their configuration properties share the connector header. Each join firing activates the outgoing split.",
+    },
+    RuleDesc {
+        tags: &[],
         id: Id::new("graph.timed-control"),
         summary: "A control edge can wait for a named external event, a delay in seconds after its source finishes, or both. The event property takes a string. The after property takes a finite nonnegative number. A when condition also has to hold. A call runs inside its source, so after is invalid on calls and kinds derived from it.",
+    },
+    RuleDesc {
+        tags: &[],
+        id: Id::new("graph.order_and_partition"),
+        summary: "An edge order is a constant integer. Smaller ranks come first across eligible edges from the same source, including edges in different splits. Equal ranks retain source order. A partition on a graph or subgraph lists vertex kinds. Every member must derive from exactly one listed kind and every selected edge must connect two different groups. The class property lists graph checks. A tree is connected and has no underlying cycles. A forest has no underlying cycles. A dag has only directed edges and no directed cycles. A simple graph forbids self-loops and parallel edges. A complete graph joins every pair of distinct vertices.",
     },
     RuleDesc {
         tags: &[],
@@ -1103,14 +1118,21 @@ fn primitives() -> &'static [PrimitiveDesc] {
             .collect::<Vec<_>>()
             .leak()
     }
+    // The paired junction has its own bracket form and composes two ordinary kinds.
+    let transition = crate::KindDef::from(crate::kinds::Transition);
     // a construct root has no contract of its own to describe
     (crate::kinds::all().iter())
         .filter(|kind| kind.base().is_some())
+        .chain(std::iter::once(&transition))
         .map(|kind| {
             let description = kind.description();
             PrimitiveDesc {
                 name: description.name.clone().leak(),
-                construct: description.construct.name(),
+                construct: if kind == &transition {
+                    "transition"
+                } else {
+                    description.construct.name()
+                },
                 summary: description.summary.clone().leak(),
                 provides: keys(&description.provides),
                 requires: keys(&description.requires),
@@ -1158,6 +1180,94 @@ const EXPRESSIONS: &[ExprDesc] = &[
     },
 ];
 const EXAMPLES: &[Example] = &[
+    Example {
+        tags: &[],
+        id: Id::new("example.transition"),
+        summary: "Publish after both reviews",
+        note: "Each firing starts both outgoing branches.",
+        source: "[(legal:node)-|:control|->,(finance:node)-|:control|->]=|:transition|=>[-|:control|->(publish:node),-|:control|->(archive:node)];",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.cancellation"),
+        summary: "Cancel a pending delivery",
+        note: "The timeout cancels the delivery if it is still waiting for approval.",
+        source: r#"(start:node)-|delivery:control {event:"approved"}|->(sent:node); (start)-|:control {after:60}|->(timeout:node)-|:cancels|->|delivery|;"#,
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.calls"),
+        summary: "Run a nested step",
+        note: "The lookup runs inside the request.",
+        source: "(request:node)-|:calls|->(lookup:node);",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.partition"),
+        summary: "Check a two-part graph",
+        note: "The two kinds identify the ends of each interior edge.",
+        source: "+(place:node); +(action:node); (net:graph {class:[\"tree\"], partition:[\"place\",\"action\"]} (ready:place)-|:control {order:1}|->(start:action),);",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.pairs"),
+        summary: "Connect each unordered pair",
+        note: "Three distinct vertices produce three links.",
+        source: "(a:node); (b:node); (c:node); /:all (:set (u:node), (v:node))/ => (u)-|:link|-(v);",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.remove-link"),
+        summary: "Remove obsolete links",
+        note: "Both endpoints remain available after the link is removed.",
+        source: "(a:node)-|:link|->(b:node); /:all (a)-|e:link|->(b)/ => !|e|;",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.rewrite-property"),
+        summary: "Mark every matching vertex",
+        note: "The rule applies once to each node in the path.",
+        source: "(a:node)-|:link|->(b:node); /:all (n:node)/ => (n {marked: true});",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.shortest-trail"),
+        summary: "Select every edge on a shortest trail",
+        note: "The direct connection takes one hop.",
+        source: "(a:node)-|:link|->(b:node)-|:link|->(c:node); (a)-|direct:link|->(c); (v:vars) {edge: /:all {shortest: true} (a)-|e:link[1..]|->(c)/.|e|};",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.backward-step"),
+        summary: "Find the other source of an incoming edge",
+        note: "The selected edge retains its declared orientation.",
+        source: "(a:node)-|:link|->(b:node); (c:node)-|:control|->(b); (v:vars) {source_node: /:all (a)-|:link|->(b)<-|:control|-(n:node)/.(n)};",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.terminal-vertices"),
+        summary: "Select vertices with no outgoing control edge",
+        note: "The inner pattern checks the vertex bound by the outer path.",
+        source: "(a:node)-|:control|->(b:node); (ends:subgraph /:all (n:node), /:none (n)-|:control|->(:node)/ /.(n));",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.counted-trail"),
+        summary: "Select the two edges on a route",
+        note: "The destination constraint applies after both hops.",
+        source: "(a:node)-|:link|->(b:node)-|:link|->(c:node); (route:subgraph (a), (b), (c), /:all (a)-|e:link[2]|->(c)/.|e|);",
+        valid: true,
+    },
     Example {
         tags: &[],
         id: Id::new("example.short-hyperedge"),
@@ -1491,6 +1601,7 @@ cycle = "~|", headers, "|~>", {inline_connection}, endpoint
 split = "=|", header, "|=>[", (edge | cycle), {",", (edge | cycle)}, [","], "]", {attached_path}
 selector = "->(", reference_expression, ")"
 join = "[", join_input, {",", join_input}, [","], "]=|", header, "|=>", [inline_connection], endpoint
+transition = "[", join_input, {",", join_input}, [","], "]=|", [name], ":transition", [fields], "|=>[", (edge | cycle), {",", (edge | cycle)}, [","], "]", {attached_path}
 join_input = edge_reference | pattern | node, "-|", headers, "|->"
 fields = "{", [field, {",", field}, [","]], "}"
 field = identifier, ":", (expression | port)

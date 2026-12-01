@@ -1042,6 +1042,7 @@ fn explicit_edge_order_is_preserved_in_each_split_instance() {
     assert_eq!(outcome.failures, []);
     assert_eq!(names(&model, &outcome), ["early", "late", "early", "late"]);
 }
+
 #[test]
 fn ranked_siblings_interleave_with_parallel_branches() {
     let (model, outcome) = ran(
@@ -1097,6 +1098,7 @@ fn timed_edges_run_when_ready_in_each_occurrence() {
         ["start", "immediate", "paid", "late", "start", "immediate", "late"]
     );
 }
+
 #[test]
 fn cancellation_preserves_completed_work_and_other_instances() {
     let (model, out) = ran(r#"(root:task)=|:each {items:[0,1]}|=>[-|:control|->(begin:task)];
@@ -1107,6 +1109,7 @@ fn cancellation_preserves_completed_work_and_other_instances() {
     assert_eq!(out.failures, []);
     assert_eq!(names(&model, &out), ["begin", "done", "stop", "begin", "done", "work"]);
 }
+
 #[test]
 fn cancelling_joins_stop_the_inputs_that_are_still_waiting() {
     for (kind, winners) in [
@@ -1122,6 +1125,34 @@ fn cancelling_joins_stop_the_inputs_that_are_still_waiting() {
         assert_eq!(names(&model, &out), winners);
     }
 }
+
+#[test]
+fn transition_composes_a_join_and_split_for_each_firing() {
+    let source = r#"
+        (root:task)=|:parallel|=>[-|a:control|->(one:task),-|b:control|->(two:task)];
+        [|a|,|b|]=|gate:transition|=>[-|:control|->(publish:task),-|:control|->(archive:task)];
+    "#;
+    let (model, outcome) = ran(source);
+    assert_eq!(outcome.failures, []);
+    assert_eq!(names(&model, &outcome), ["one", "two", "publish", "archive"]);
+    let chosen = source
+        .replace(
+            "gate:transition",
+            r#"gate:transition {join:"quorum",count:2,split:"exclusive"}"#,
+        )
+        .replace(":control|->(publish", ":control {weight:0}|->(publish")
+        .replace(":control|->(archive", ":control {weight:1}|->(archive");
+    let (model, outcome) = ran(&chosen);
+    assert_eq!(outcome.failures, []);
+    assert_eq!(names(&model, &outcome), ["one", "two", "archive"]);
+    let (model, outcome) = ran(&source.replace("gate:transition", r#"gate:transition {join:"multimerge"}"#));
+    assert_eq!(outcome.failures, []);
+    assert_eq!(
+        names(&model, &outcome),
+        ["one", "two", "publish", "archive", "publish", "archive"]
+    );
+}
+
 #[test]
 fn a_timeout_cancels_only_the_selected_graph_instance() {
     let (model, out) = ran(r#"
@@ -1151,6 +1182,7 @@ fn a_timeout_cancels_only_the_selected_graph_instance() {
         assert!(!completed.contains(&cancelled))
     }
 }
+
 #[test]
 fn discriminator_continues_before_a_later_timer_finishes() {
     let (model, out) = ran(r#"

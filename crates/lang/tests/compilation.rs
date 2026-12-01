@@ -610,7 +610,10 @@ fn parses_nested_splits_and_joins_in_the_fixture() {
         panic!("expected join")
     };
     assert_eq!(join.inputs.len(), 2);
-    assert!(matches!(join.target, GraphNode::Reference(_)));
+    assert!(matches!(
+        &join.target,
+        bts_lang::syntax::GraphJoinTarget::Endpoint(node) if matches!(node.as_ref(), GraphNode::Reference(_))
+    ));
     assert!(checks.continuations[0].steps.is_empty());
 }
 
@@ -938,7 +941,16 @@ fn parses_root_joins_with_qualified_inputs_and_following_edges() {
     assert!(
         matches!(&join.inputs[0], bts_lang::syntax::GraphJoinInput::Reference(expr) if matches!(expr.kind, ExprKind::GraphMember { .. }))
     );
-    assert_eq!(node_declaration(&join.target).header.name.as_deref(), Some("ready"));
+    assert_eq!(
+        node_declaration(match &join.target {
+            bts_lang::syntax::GraphJoinTarget::Endpoint(node) => node,
+            _ => panic!("expected an endpoint"),
+        })
+        .header
+        .name
+        .as_deref(),
+        Some("ready")
+    );
     assert_eq!(graph.paths[0].steps.len(), 1);
 }
 
@@ -1153,7 +1165,7 @@ fn preserves_split_contracts_without_enforcing_runtime_policies() {
 #[test]
 fn parses_compilation_fixture() {
     let graph = parse(COMPILATION_SOURCE).unwrap();
-    assert_eq!(graph.paths.len(), 78);
+    assert_eq!(graph.paths.len(), 82);
     let intake = &graph.paths[2];
     assert_eq!(intake.steps.len(), 3);
     let outer = split(&intake.steps[2]);
@@ -1332,7 +1344,7 @@ fn handles_truncated_pattern_references_without_panicking() {
 #[test]
 fn lowers_the_compilation_fixture_to_a_domain_neutral_graph() {
     let model = compile_fixture();
-    assert_eq!(model.paths.len(), 80);
+    assert_eq!(model.paths.len(), 84);
     // the fixture's handoff edge supplies its key to both steps downstream
     let supplied = |node: &str| {
         let bts_lang::ElementId::Node(id) = model.names[node] else {
@@ -2082,7 +2094,7 @@ fn validates_builtin_join_configuration() {
 fn fixture_lowers_kind_schemas_upstream_inputs_and_destinations() {
     use bts_lang::{ElementId, FieldType};
     let ast = parse(COMPILATION_SOURCE).unwrap();
-    assert_eq!(ast.definitions.len(), 22);
+    assert_eq!(ast.definitions.len(), 24);
     assert_eq!(ast.definitions[0].head.header.kind, "schema");
     assert_eq!(ast.definitions[3].head.header.kind, "node");
     assert_eq!(ast.definitions[4].head.header.kind, "edge");
@@ -2624,7 +2636,13 @@ fn weighted_each_and_reduce_validate_configuration_without_executing() {
 #[test]
 fn fixture_covers_subgraphs_hyperedges_and_runtime_kind_contracts() {
     let model = compile_fixture();
-    assert_eq!(model.subgraphs.len(), 3);
+    assert_eq!(model.subgraphs.len(), 4);
+    assert!(
+        model
+            .subgraphs
+            .iter()
+            .any(|g| g.partition == ["partition_place", "partition_action"])
+    );
     assert_eq!(model.subgraphs[0].acyclic, bts_lang::Acyclic::Underlying);
     assert_eq!(model.subgraphs[1].validate, bts_lang::ValidationStage::Materialized);
     assert!(
@@ -4053,7 +4071,8 @@ fn provided_context_keys_carry_values_lowered_for_each_element() {
 #[test]
 fn primitives_match_the_language_reference() {
     let descriptions: Vec<_> = kinds::all().into_iter().filter(|kind| kind.base().is_some()).collect();
-    assert_eq!(descriptions.len(), bts_lang::spec::SPEC.primitives.len());
+    assert_eq!(descriptions.len() + 1, bts_lang::spec::SPEC.primitives.len());
+    assert!(bts_lang::spec::SPEC.primitive("transition", "transition").is_some());
     for kind in descriptions {
         let construct = kind.description().construct;
         assert!(bts_lang::spec::SPEC.primitive(construct.name(), kind.name()).is_some());
@@ -4280,6 +4299,279 @@ fn indexed_edges_and_grids_keep_their_identities() {
 }
 
 #[test]
+fn partition_checks_each_graph_instance_and_inherited_members() {
+    let source = r#"+(place:node); +(initial:node)-|:extends|->(place); +(work:node);
+        +(flow:graph (start:initial)-|:control|->(step:work),);
+        (first:flow {partition:["place","work"]}); (second:flow {partition:["place","work"]});"#;
+    compiled(source);
+    assert!(compile(&source.replace("step:work", "step:place")).is_err());
+    assert!(
+        compile(&source.replace(
+            r#"second:flow {partition:["place","work"]}"#,
+            r#"second:flow {partition:["initial","place","work"]}"#
+        ))
+        .is_err()
+    );
+    assert!(compile("(a:node)-|:control {order:0.5}|->(b:node);").is_err());
+}
+
+#[test]
+fn rules_over_sets_match_each_unordered_pair_once() {
+    let cities = r#"+(city:node {region: {type:"string"}})-|:extends|->(node);
+        (oslo:city {region:"north"}); (bergen:city {region:"north"}); (rome:city {region:"south"});"#;
+    let model = compiled(&format!(
+        "{cities} /:all (:set (a:city), (b:city))/ => (a)-|:link {{when: a.props.region == b.props.region}}|-(b);"
+    ));
+    assert_eq!(model.edges.len(), 3);
+    let mut pairs = std::collections::BTreeSet::new();
+    let mut active = 0;
+    for edge in &model.edges {
+        assert_ne!(edge.source, edge.target);
+        assert!(pairs.insert((edge.source.min(edge.target), edge.source.max(edge.target))));
+        let guard = edge
+            .props
+            .iter()
+            .map(|id| &model.bindings[id.0])
+            .find(|b| b.path == ["when"])
+            .unwrap();
+        if matches!(guard.value, Value::Bool(true)) {
+            active += 1
+        }
+    }
+    assert_eq!(active, 1);
+    let model = compiled(&format!("{cities} /:all (a:city), (b:city)/ => (a)-|:link|->(b);"));
+    assert_eq!(model.edges.len(), 6);
+}
+
+#[test]
+fn removal_rules_cascade_and_keep_surviving_join_inputs() {
+    let graph = "(a:node {obsolete:true})-|ab:control|->(b:node); (c:node)-|cb:control|->(b);
+        [|ab|,|cb|]=|both:synchronize|=>(d:node); [|ab|]=|just_a:synchronize|=>(d);
+        (d)-|audit:link|->|ab|; (e:node)-|audit_again:link|->|audit|;
+        /:all (n:node {obsolete:true})/ => !(n);";
+    let model = compiled(graph);
+    assert_eq!(model.nodes.len(), 4);
+    assert_eq!(model.edges.len(), 1);
+    assert_eq!(model.joins.len(), 1);
+    assert_eq!(model.joins[0].inputs, [bts_lang::EdgeId(0)]);
+    assert_eq!(model.edges[0].source, model.names["c"]);
+    assert_eq!(model.edges[0].target, model.names["b"]);
+    assert_eq!(model.joins[0].target, model.names["d"]);
+    for name in ["ab", "audit", "audit_again", "just_a", "a"] {
+        assert!(!model.names.contains_key(name));
+    }
+    let model = compiled("(a:node)-|one:link,two:link|->(b:node); /:all (a)-|old:link|->(b)/ => !|old|;");
+    assert!(model.edges.is_empty());
+    assert_eq!(model.nodes.len(), 2);
+    let model = compiled(
+        "(a:node)-|:link|->(b:node)-|:link|->(c:node); (alone:node);
+        /:all (a) /route:all[2] -|:link|->(:node)/ / => !/route/;",
+    );
+    assert_eq!(model.nodes.len(), 1);
+    assert!(model.names.contains_key("alone"));
+    let model = compiled(
+        "(a:node) {id: -{1}->}-|:control|->(b:node) {value: <-{id}-};
+        /:all (a)-|wire:data|->(b)/ => !|wire|;",
+    );
+    assert_eq!(model.edges.len(), 1);
+    assert!(model.nodes[1].fields.is_empty());
+    assert_eq!(model.nodes[0].fields.len(), 1);
+    assert!(compile("(a:node); /:all (a)/ => !|missing|;").is_err());
+}
+
+#[test]
+fn rewrite_patterns_share_one_snapshot_across_files() {
+    use bts_lang::semantics::{Source, compile_files};
+    let nodes = Source {
+        name: "nodes.bt",
+        text: "(a:node);",
+    };
+    let mark = Source {
+        name: "mark.bt",
+        text: "/:all (n:node)/ => (n {marked:true});",
+    };
+    let read = Source {
+        name: "read.bt",
+        text: "/:all (n:node {marked:true})/ => (n) {extra:1};",
+    };
+    for files in [[nodes, mark, read], [nodes, read, mark]] {
+        let model = compile_files(&files, &PROVIDER, false).unwrap();
+        let node = &model.nodes[model.names["a"].node_end().0];
+        assert!(node.fields.is_empty());
+        assert!(node.props.iter().any(|id| model.bindings[id.0].path == ["marked"]));
+    }
+    let conflicting = Source {
+        name: "other.bt",
+        text: "/:all (n:node)/ => (n {marked:false});",
+    };
+    for files in [[nodes, mark, conflicting], [nodes, conflicting, mark]] {
+        let errors = compile_files(&files, &PROVIDER, false).unwrap_err();
+        assert!(errors.iter().any(|e| e.what.contains("multiple rewrite assignments")));
+    }
+}
+
+#[test]
+fn additive_rules_apply_each_match_with_its_own_bindings() {
+    let model = compiled(
+        r#"
+        (one:node {origin:true}) {out: -{"first"}->}-|:control|->(:node);
+        (two:node {origin:true}) {out: -{"second"}->}-|:control|->(:node);
+        /:all (a:node)-|:control|->(b:node)/ => (b) {input: <-{(a).out}-};
+        /:all (a:node)-|:control|->(b:node)/ => (a)-|:link|->(b);
+        /:all (a:node {origin:true})/ => (a {marked:true});
+        /:all (a:node {origin:true})/ => (a) {result: a.props.origin};
+    "#,
+    );
+    assert_eq!(model.edges.iter().filter(|e| e.wire.is_some()).count(), 2);
+    for edge in model.edges.iter().filter(|e| e.wire.is_some()) {
+        let wire = edge.wire.as_ref().unwrap();
+        assert_eq!(model.bindings[wire.give.0].owner, edge.source);
+        assert_eq!(model.bindings[wire.take.0].owner, edge.target);
+    }
+    assert_eq!(model.edges.iter().filter(|e| e.kind == "link").count(), 2);
+    assert!(matches!(binding(&model, "one", "result").value, Value::Bool(true)));
+    let error = compile("(a:node){held:1}; /:all (t:node)/ => (t){held:2};").unwrap_err();
+    assert!(error.iter().any(|d| d.what.contains("cannot overwrite field")));
+    let files = [
+        bts_lang::semantics::Source {
+            name: "rules.bt",
+            text: "/:all (t:node)/ => (t) {added:true};",
+        },
+        bts_lang::semantics::Source {
+            name: "nodes.bt",
+            text: "(a:node);",
+        },
+    ];
+    let model = bts_lang::semantics::compile_files(&files, &PROVIDER, false).unwrap();
+    assert!(matches!(binding(&model, "a", "added").value, Value::Bool(true)));
+}
+
+#[test]
+fn shortest_pattern_keeps_all_ties_and_checks_every_matched_cost() {
+    let graph = r#"+(road:edge {minutes: {type:"number"}})-|:extends|->(link);
+        (a:node)-|first:road {minutes:1}|->(b:node)-|last:road {minutes:2}|->(c:node);
+        (a)-|direct:road {minutes:5}, other:road {minutes:5}|->(c);"#;
+    for (measure, expected) in [("true", vec!["direct", "other"]), (r#""minutes""#, vec!["first", "last"])] {
+        let model = compiled(&format!(
+            "{graph} (v:vars) {{found: [.../:all {{shortest: {measure}}} (a)-|e:road[1..]|->(c)/.|e|]}};"
+        ));
+        let Value::Array(a) = &binding(&model, "v", "found").value else {
+            panic!()
+        };
+        let ids = a
+            .elem
+            .iter()
+            .map(|v| match v {
+                bts_lang::ArrayElem::Item(Value::GraphRef { ref_id, .. }) => model.refs[ref_id.0].target,
+                _ => panic!(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected.iter().map(|n| model.names[*n]).collect::<Vec<_>>());
+    }
+    for property in ["missing", "dynamic", "text"] {
+        let source = format!(
+            r#"(a:node)-|:link {{dynamic: range(1,5), text:"slow"}}|->(b:node); (v:vars) {{x: [.../:all {{shortest:"{property}"}} (a)-|e:link|->(b)/.|e|]}};"#
+        );
+        assert!(compile(&source).is_err());
+    }
+}
+
+#[test]
+fn pattern_shapes_match_shared_vertices_and_backward_trails() {
+    let model = compiled(
+        "(a:node)-|ab:link|->(b:node)-|bc:link|->(c:node); (a)-|ac:control|->(c);
+        (v:vars) {
+            first: /:all (c)<-|:link[2]|-(n:node)/.(n),
+            incoming: /:all (c)<-|e:control|-(a)/.|e|,
+            shared: /:all (x:node)-|:link|->(y:node), (y)-|:link|->(z:node), (x)-|:control|->(z)/.(y),
+            reuse: [.../:all (x:node)-|:link|->(y:node), (y)<-|:link|-(x)/.(x)],
+        };",
+    );
+    for (key, expected) in [("first", "a"), ("shared", "b"), ("incoming", "ac")] {
+        assert!(
+            matches!(binding(&model,"v",key).value, Value::GraphRef { ref_id, .. } if model.refs[ref_id.0].target == model.names[expected])
+        );
+    }
+    assert!(matches!(&binding(&model,"v","reuse").value, Value::Array(a) if a.elem.is_empty()));
+    assert!(compile("(a:node)<-|:link|-(b:node);").is_err());
+}
+
+#[test]
+fn pattern_union_and_absence_share_the_outer_bindings() {
+    let graph = "(a:node)-|ab:control|->(b:node)-|bc:link|->(c:node);";
+    let model = compiled(&format!(
+        "{graph} (v:vars) {{
+        leaves: [.../:all (n:node), /:none (n)-|:control|->(:node)/ /.(n)],
+        union: [.../:any (a)-|:control|->(n:node), (b)-|:link|->(n:node), /.(n)],
+        route: [.../:all (a) /:any[2] -|e:control|->(:node), -|e:link|->(:node), / /.|e|],
+        absent: [.../:all (n:node)-|:control|->(m:node), /:none (n)-|:control|->(m)/ /.(n)],
+    }};"
+    ));
+    for (key, count) in [("leaves", 2), ("union", 2), ("route", 2), ("absent", 0)] {
+        assert!(
+            matches!(&binding(&model, "v", key).value, Value::Array(a) if a.elem.len() == count),
+            "{key}"
+        );
+    }
+    let errors = compile("(v:vars) {found: [.../:none (fresh:node)/]};").unwrap_err();
+    assert!(errors.iter().any(|e| e.what.contains("cannot introduce a name")));
+}
+
+#[test]
+fn pattern_trails_count_edges_and_constrain_each_group_repetition() {
+    assert!(bts_lang::syntax::parse_expression("/:all (a) /:all[2] -|:link|->(:node)//").is_err());
+    assert!(bts_lang::syntax::parse_expression("/:all (a) /:all[2] -|:link|->(:node)/ /").is_ok());
+    let graph = "(a:node)-|ab:link, other:link|->(b:vars)-|ba:link|->(a);";
+    for (pattern, edges) in [
+        ("(a)-|e:link[2]|->(a)", vec![0, 1, 2]),
+        ("(a)-|e:link[0]|->(a)", vec![]),
+        ("(a)-|e:link[2..3]|->(b)", vec![0, 1, 2]),
+        ("(a)-|e:link[4..]|->(a)", vec![]),
+        ("(a)-|e:link[..1]|->(b)", vec![0, 1]),
+        ("(a) /:all[2] -|e:link|->(:node)/", vec![]),
+        ("(a) /:all[2] -|e:link|->(:vars)-|:link|->(:node)/", vec![]),
+        ("(a) /:all[1] -|e:link|->(:vars)-|:link|->(:node)/", vec![0, 1]),
+        ("(a)-|e:link|->(b)-|:link|->(a)-|:link|->(b)-|:link|->(a)", vec![]),
+    ] {
+        let model = compiled(&format!("{graph} (v:vars) {{found: [.../:all {pattern} /.|e|]}};"));
+        let Value::Array(array) = &binding(&model, "v", "found").value else {
+            panic!()
+        };
+        let found: Vec<_> = array
+            .elem
+            .iter()
+            .map(|item| {
+                let bts_lang::ArrayElem::Item(Value::GraphRef { ref_id, .. }) = item else {
+                    panic!()
+                };
+                let bts_lang::ElementId::Edge(edge) = model.refs[ref_id.0].target else {
+                    panic!()
+                };
+                edge.0
+            })
+            .collect();
+        assert_eq!(found, edges, "{pattern}");
+    }
+    let model = compiled(
+        "(a:node)-|:link|->(b:node)-|:link|->(c:node); (v:vars) {found: [.../:all (a) /route:all[2] -|:link|->(n:node)/ /.(n)]};",
+    );
+    assert!(matches!(&binding(&model, "v", "found").value, Value::Array(a) if a.elem.len() == 2));
+    compiled("(a:node); (v:vars) {found: /:all[1000000000000] (n:node)/.(n)};");
+    let model = compiled("(a:node); (v:vars) {found: /:all (a)-|:link[0..]|->(n:node)/.(n)};");
+    assert!(
+        matches!(&binding(&model, "v", "found").value, Value::GraphRef {ref_id, ..} if model.refs[ref_id.0].target == model.names["a"])
+    );
+}
+
+#[test]
+fn exact_two_edge_pattern_returns_both_edges_in_source_order() {
+    let model = compiled(
+        "(b:node)-|second:control|->(c:node); (a:node)-|first:control|->(b); (route:subgraph (a), (b), (c), /:all (a)-|e:control[2]|->(c)/.|e|);",
+    );
+    assert_eq!(model.subgraphs[0].edges, [bts_lang::EdgeId(0), bts_lang::EdgeId(1)]);
+}
+
+#[test]
 fn counts_on_kinds_are_reserved_for_matching() {
     for (count, min, max) in [
         ("2..4", 2, Some(4)),
@@ -4402,150 +4694,6 @@ fn family_bounds_and_vertex_sets() {
 }
 
 #[test]
-fn rules_over_sets_match_each_unordered_pair_once() {
-    let cities = r#"+(city:node {region: {type:"string"}})-|:extends|->(node);
-        (oslo:city {region:"north"}); (bergen:city {region:"north"}); (rome:city {region:"south"});"#;
-    let model = compiled(&format!(
-        "{cities} /:all (:set (a:city), (b:city))/ => (a)-|:link {{when: a.props.region == b.props.region}}|-(b);"
-    ));
-    assert_eq!(model.edges.len(), 3);
-    let mut pairs = std::collections::BTreeSet::new();
-    let mut active = 0;
-    for edge in &model.edges {
-        assert_ne!(edge.source, edge.target);
-        assert!(pairs.insert((edge.source.min(edge.target), edge.source.max(edge.target))));
-        let guard = edge
-            .props
-            .iter()
-            .map(|id| &model.bindings[id.0])
-            .find(|b| b.path == ["when"])
-            .unwrap();
-        if matches!(guard.value, Value::Bool(true)) {
-            active += 1
-        }
-    }
-    assert_eq!(active, 1);
-    let model = compiled(&format!("{cities} /:all (a:city), (b:city)/ => (a)-|:link|->(b);"));
-    assert_eq!(model.edges.len(), 6);
-}
-#[test]
-fn removal_rules_cascade_and_keep_surviving_join_inputs() {
-    let graph = "(a:node {obsolete:true})-|ab:control|->(b:node); (c:node)-|cb:control|->(b);
-        [|ab|,|cb|]=|both:synchronize|=>(d:node); [|ab|]=|just_a:synchronize|=>(d);
-        (d)-|audit:link|->|ab|; (e:node)-|audit_again:link|->|audit|;
-        /:all (n:node {obsolete:true})/ => !(n);";
-    let model = compiled(graph);
-    assert_eq!(model.nodes.len(), 4);
-    assert_eq!(model.edges.len(), 1);
-    assert_eq!(model.joins.len(), 1);
-    assert_eq!(model.joins[0].inputs, [bts_lang::EdgeId(0)]);
-    assert_eq!(model.edges[0].source, model.names["c"]);
-    assert_eq!(model.edges[0].target, model.names["b"]);
-    assert_eq!(model.joins[0].target, model.names["d"]);
-    for name in ["ab", "audit", "audit_again", "just_a", "a"] {
-        assert!(!model.names.contains_key(name));
-    }
-    let model = compiled("(a:node)-|one:link,two:link|->(b:node); /:all (a)-|old:link|->(b)/ => !|old|;");
-    assert!(model.edges.is_empty());
-    assert_eq!(model.nodes.len(), 2);
-    let model = compiled(
-        "(a:node)-|:link|->(b:node)-|:link|->(c:node); (alone:node);
-        /:all (a) /route:all[2] -|:link|->(:node)/ / => !/route/;",
-    );
-    assert_eq!(model.nodes.len(), 1);
-    assert!(model.names.contains_key("alone"));
-    let model = compiled(
-        "(a:node) {id: -{1}->}-|:control|->(b:node) {value: <-{id}-};
-        /:all (a)-|wire:data|->(b)/ => !|wire|;",
-    );
-    assert_eq!(model.edges.len(), 1);
-    assert!(model.nodes[1].fields.is_empty());
-    assert_eq!(model.nodes[0].fields.len(), 1);
-    assert!(compile("(a:node); /:all (a)/ => !|missing|;").is_err());
-}
-#[test]
-fn rewrite_patterns_share_one_snapshot_across_files() {
-    use bts_lang::semantics::{Source, compile_files};
-    let nodes = Source {
-        name: "nodes.bt",
-        text: "(a:node);",
-    };
-    let mark = Source {
-        name: "mark.bt",
-        text: "/:all (n:node)/ => (n {marked:true});",
-    };
-    let read = Source {
-        name: "read.bt",
-        text: "/:all (n:node {marked:true})/ => (n) {extra:1};",
-    };
-    for files in [[nodes, mark, read], [nodes, read, mark]] {
-        let model = compile_files(&files, &PROVIDER, false).unwrap();
-        let node = &model.nodes[model.names["a"].node_end().0];
-        assert!(node.fields.is_empty());
-        assert!(node.props.iter().any(|id| model.bindings[id.0].path == ["marked"]));
-    }
-    let conflicting = Source {
-        name: "other.bt",
-        text: "/:all (n:node)/ => (n {marked:false});",
-    };
-    for files in [[nodes, mark, conflicting], [nodes, conflicting, mark]] {
-        let errors = compile_files(&files, &PROVIDER, false).unwrap_err();
-        assert!(errors.iter().any(|e| e.what.contains("multiple rewrite assignments")));
-    }
-}
-#[test]
-fn additive_rules_apply_each_match_with_its_own_bindings() {
-    let model = compiled(
-        r#"
-        (one:node {origin:true}) {out: -{"first"}->}-|:control|->(:node);
-        (two:node {origin:true}) {out: -{"second"}->}-|:control|->(:node);
-        /:all (a:node)-|:control|->(b:node)/ => (b) {input: <-{(a).out}-};
-        /:all (a:node)-|:control|->(b:node)/ => (a)-|:link|->(b);
-        /:all (a:node {origin:true})/ => (a {marked:true});
-        /:all (a:node {origin:true})/ => (a) {result: a.props.origin};
-    "#,
-    );
-    assert_eq!(model.edges.iter().filter(|e| e.wire.is_some()).count(), 2);
-    for edge in model.edges.iter().filter(|e| e.wire.is_some()) {
-        let wire = edge.wire.as_ref().unwrap();
-        assert_eq!(model.bindings[wire.give.0].owner, edge.source);
-        assert_eq!(model.bindings[wire.take.0].owner, edge.target);
-    }
-    assert_eq!(model.edges.iter().filter(|e| e.kind == "link").count(), 2);
-    assert!(matches!(binding(&model, "one", "result").value, Value::Bool(true)));
-    let error = compile("(a:node){held:1}; /:all (t:node)/ => (t){held:2};").unwrap_err();
-    assert!(error.iter().any(|d| d.what.contains("cannot overwrite field")));
-    let files = [
-        bts_lang::semantics::Source {
-            name: "rules.bt",
-            text: "/:all (t:node)/ => (t) {added:true};",
-        },
-        bts_lang::semantics::Source {
-            name: "nodes.bt",
-            text: "(a:node);",
-        },
-    ];
-    let model = bts_lang::semantics::compile_files(&files, &PROVIDER, false).unwrap();
-    assert!(matches!(binding(&model, "a", "added").value, Value::Bool(true)));
-}
-
-#[test]
-fn partition_checks_each_graph_instance_and_inherited_members() {
-    let source = r#"+(place:node); +(initial:node)-|:extends|->(place); +(work:node);
-        +(flow:graph (start:initial)-|:control|->(step:work),);
-        (first:flow {partition:["place","work"]}); (second:flow {partition:["place","work"]});"#;
-    compiled(source);
-    assert!(compile(&source.replace("step:work", "step:place")).is_err());
-    assert!(
-        compile(&source.replace(
-            r#"second:flow {partition:["place","work"]}"#,
-            r#"second:flow {partition:["initial","place","work"]}"#
-        ))
-        .is_err()
-    );
-    assert!(compile("(a:node)-|:control {order:0.5}|->(b:node);").is_err());
-}
-#[test]
 fn graph_classes_constrain_the_selected_members_together() {
     let source = r#"+(flow:graph (a:node)-|:control|->(b:node),);
         (pipeline:flow {class:["tree","forest","dag","simple","complete"]});"#;
@@ -4592,5 +4740,20 @@ fn a_call_cannot_wait_for_its_parent_to_finish() {
             errors.iter().any(|e| e.what.contains("a call runs inside its source")),
             "{errors:?}"
         );
+    }
+}
+
+#[test]
+fn a_named_transition_exposes_its_policies_and_requires_both_sides() {
+    let source = r#"[(a:node)-|:control|->]=|gate:transition {join:"quorum",count:1,split:"parallel"}|=>[-|:control|->(done:node)];
+        (settings:vars) {policy: |gate|.props.join};"#;
+    let model = compiled(&format!("+(transition:node); {source}"));
+    assert!(matches!(binding(&model,"settings","policy").value,Value::Str(ref p) if p == "quorum"));
+    for bad in [
+        source.replace("gate:transition", "gate:quorum"),
+        source.replace("[-|:control|->(done:node)]", "(done:node)"),
+        source.replace("split:\"parallel\"", "split:\"quorum\""),
+    ] {
+        assert!(compile(&bad).is_err(), "{bad}");
     }
 }

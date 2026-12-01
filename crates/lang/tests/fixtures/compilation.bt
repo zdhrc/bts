@@ -606,3 +606,19 @@
 
 +(review_selection:subgraph) {label: {type: "string"}};
 (legal_selection:review_selection (legal).(draft), (legal).(approved), (legal).|review|) {label: "legal"};
+
+/:all (n:node {phase_five_fixture: true})/ => (n {marked: true});
+
+/:all (obsolete:node {retired_fixture: true})/ => !(obsolete);
+
+/:all (:set (left_member:node {pair_fixture: true}), (right_member:node {pair_fixture: true}))/
+    => (left_member)-|:link|-(right_member);
+
++(partition_place:node);
++(partition_action:node);
+(partition_fixture:graph {class: ["tree", "simple"], partition: ["partition_place", "partition_action"]}
+    (source_place:partition_place)-|:calls {order: 1}|->(action_vertex:partition_action),
+);
+(draft)-|:control {event: "published", after: 1.5}|->(audit);
+[(audit)-|:control|->,(review)-|:control|->]=|:transition|=>[-|:control|->(filed:node),-|:control|->(notified:node)];
+(notified)-|:cancels|->(review);

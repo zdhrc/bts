@@ -117,12 +117,21 @@ pub struct GraphJoin {
     pub inputs: Vec<GraphJoinInput>,
     /// Configuration properties separate from the destination node.
     pub props: Option<Vec<Attr>>,
-    /// The destination declaration or reference.
-    pub target: GraphNode,
+    /// The destination or outgoing branches of the firing.
+    pub target: GraphJoinTarget,
     /// A typed delivery from this join to its destination.
     pub delivery: Option<(Vec<GraphHeader>, crate::model::Direction)>,
     /// The join range, including its destination.
     pub range: SrcRange,
+}
+
+/// Where a firing sends its output.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GraphJoinTarget {
+    /// A single destination.
+    Endpoint(Box<GraphNode>),
+    /// The output side of a transition.
+    Branches(Box<GraphSplit>),
 }
 
 /// A node declaration or a reference to an existing graph element.
@@ -343,6 +352,8 @@ pub struct GraphPatternConstraint {
 /// An ordinary or cycle connection within a reference pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphPatternStep {
+    /// Traverse a directed edge from its target to its source.
+    pub backward: bool,
     /// Edge constraints sharing the same endpoints.
     pub edges: Vec<GraphPatternConstraint>,
     /// Whether the connection is directed or undirected.
