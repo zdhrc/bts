@@ -297,6 +297,10 @@ impl DegreeBounds {
 /// A subgraph node's resolved selection and enforcement contract.
 #[derive(Debug, Clone)]
 pub struct Subgraph {
+    /// The vertex kinds that form independent sets.
+    pub partition: Vec<String>,
+    /// The graph classes this selection must satisfy.
+    pub classes: Vec<String>,
     /// The node carrying this configuration.
     pub node: NodeId,
     /// Explicit participating nodes, including isolated nodes.

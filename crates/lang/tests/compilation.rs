@@ -4527,3 +4527,43 @@ fn additive_rules_apply_each_match_with_its_own_bindings() {
     let model = bts_lang::semantics::compile_files(&files, &PROVIDER, false).unwrap();
     assert!(matches!(binding(&model, "a", "added").value, Value::Bool(true)));
 }
+
+#[test]
+fn partition_checks_each_graph_instance_and_inherited_members() {
+    let source = r#"+(place:node); +(initial:node)-|:extends|->(place); +(work:node);
+        +(flow:graph (start:initial)-|:control|->(step:work),);
+        (first:flow {partition:["place","work"]}); (second:flow {partition:["place","work"]});"#;
+    compiled(source);
+    assert!(compile(&source.replace("step:work", "step:place")).is_err());
+    assert!(
+        compile(&source.replace(
+            r#"second:flow {partition:["place","work"]}"#,
+            r#"second:flow {partition:["initial","place","work"]}"#
+        ))
+        .is_err()
+    );
+    assert!(compile("(a:node)-|:control {order:0.5}|->(b:node);").is_err());
+}
+#[test]
+fn graph_classes_constrain_the_selected_members_together() {
+    let source = r#"+(flow:graph (a:node)-|:control|->(b:node),);
+        (pipeline:flow {class:["tree","forest","dag","simple","complete"]});"#;
+    let model = compiled(source);
+    assert_eq!(model.subgraphs[0].classes, ["tree", "forest", "dag", "simple", "complete"]);
+    for (change, failure) in [
+        ("(c:node),", "complete graph"),
+        ("(b)-|:control|->(a),", "cycle"),
+        ("(a)-|:control|->(a),", "self-connections"),
+        ("(a)-|:control|->(b),", "max_parallel"),
+    ] {
+        let invalid = source.replace("(b:node),", &format!("(b:node), {change}"));
+        assert!(
+            compile(&invalid).unwrap_err().iter().any(|d| d.what.contains(failure)),
+            "{invalid}"
+        );
+    }
+    assert!(compile(&source.replace("forest", "regular")).is_err());
+    let deferred = compiled(r#"(a:node); (b:node); (selection:subgraph {class:["tree"], validate:"materialized"} (a),(b));"#);
+    assert_eq!(deferred.subgraphs[0].classes, ["tree"]);
+    assert_eq!(deferred.subgraphs[0].validate, bts_lang::ValidationStage::Materialized);
+}
