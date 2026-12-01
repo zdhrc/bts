@@ -1199,6 +1199,11 @@ impl<'a> AgentCheck<'a> {
         result: &'a mut execution::Model,
     ) -> Result<Self, Error> {
         let Structure { members, parents } = structure(graph, agent)?;
+        let plan =
+            graph::walking::unfold(graph, graph::ElementId::Node(agent)).map_err(|diags| match diags.into_iter().next() {
+                Some(diag) => located(diag.r#where, diag.what),
+                None => "this agent cannot be laid out as a plan".into(),
+            })?;
         if members.is_empty() {
             return Err("agent needs one next entry edge".into());
         }
@@ -1256,7 +1261,7 @@ impl<'a> AgentCheck<'a> {
                     match graph.bindings[id.0].path[0].as_str() {
                         "order" => {}
                         "when" => guards.push(*id),
-                        "max_traversals" if edge.cycle => {}
+                        "max_traversals" if plan.is_back(graph, graph::EdgeId(index)) => {}
                         "weight" if weighted(edge) => {}
                         _ => {
                             return Err(located(
@@ -1266,7 +1271,7 @@ impl<'a> AgentCheck<'a> {
                         }
                     }
                 }
-                if edge.cycle {
+                if plan.is_back(graph, graph::EdgeId(index)) {
                     // a loop-back is not walked, it repeats the steps its target leads to
                     if edge.split.is_some_and(|split| iterates(&graph.splits[split.0])) {
                         return Err(located(edge.range, "a loop-back cannot be a branch of an each split"));
@@ -1296,7 +1301,7 @@ impl<'a> AgentCheck<'a> {
                     let binding = &graph.bindings[id.0];
                     match binding.path.first().map(String::as_str) {
                         // a loop-back carries its value whenever it is traversed
-                        Some("when") if edge.cycle => {}
+                        Some("when") if plan.is_back(graph, graph::EdgeId(index)) => {}
                         Some("weight" | "when") if weighted(edge) => {}
                         _ => {
                             return Err(located(
@@ -1307,7 +1312,11 @@ impl<'a> AgentCheck<'a> {
                     }
                 }
                 if let Some(wire) = &edge.wire {
-                    let supplied = if edge.cycle { &mut carried } else { &mut inputs };
+                    let supplied = if plan.is_back(graph, graph::EdgeId(index)) {
+                        &mut carried
+                    } else {
+                        &mut inputs
+                    };
                     supplied.insert(wire.take, wire.give);
                 }
             } else {
@@ -1414,11 +1423,11 @@ impl<'a> AgentCheck<'a> {
             Ok(())
         }
         walk(graph, root, vec![], &next, &mut order, &mut guards, &mut ranges)?;
-        for edge in &graph.edges {
+        for (index, edge) in graph.edges.iter().enumerate() {
             if edge.target.node().is_some()
                 && edge.source.node().is_some_and(|node| members.contains(&node))
                 && edge.def.data().is_some()
-                && !edge.cycle
+                && !plan.is_back(graph, graph::EdgeId(index))
             {
                 let source = order.iter().position(|node| *node == edge.source.node_end());
                 let target = order.iter().position(|node| *node == edge.target.node_end());
@@ -1512,11 +1521,6 @@ impl<'a> AgentCheck<'a> {
             }
         }
         // where each step sits and what decides it comes from the plan the language unfolds
-        let plan =
-            graph::walking::unfold(graph, graph::ElementId::Node(agent)).map_err(|diags| match diags.into_iter().next() {
-                Some(diag) => located(diag.r#where, diag.what),
-                None => "this agent cannot be laid out as a plan".into(),
-            })?;
         let layout = Layout::of(graph, &plan);
         let parents = layout.parents.clone();
         let (order, guards) = (layout.order.clone(), layout.guards.clone());

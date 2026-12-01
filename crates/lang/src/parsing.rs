@@ -197,7 +197,7 @@ impl<'src> Parser<'src> {
                 .push(Error::new(ErrorKind::UnattachedContinuation, self.peek().range));
             return None;
         }
-        if matches!(self.peek().kind, TokenKind::Minus | TokenKind::Tilde | TokenKind::Equals) {
+        if matches!(self.peek().kind, TokenKind::Minus | TokenKind::Upstream | TokenKind::Equals) {
             let kind = if ends_in_split(&steps) {
                 ErrorKind::SplitNeedsSelection
             } else {
@@ -278,7 +278,7 @@ impl<'src> Parser<'src> {
     }
 
     fn at_graph_step(&self) -> bool {
-        matches!(self.peek().kind, TokenKind::Minus | TokenKind::Tilde | TokenKind::Equals)
+        matches!(self.peek().kind, TokenKind::Minus | TokenKind::Upstream | TokenKind::Equals)
     }
 
     fn starts_line(&self) -> bool {
@@ -317,7 +317,7 @@ impl<'src> Parser<'src> {
         self.expect(token!(LBrack), ErrorKind::UnexpectedToken)?;
         let mut entries = Vec::new();
         loop {
-            if !matches!(self.peek().kind, TokenKind::Minus | TokenKind::Tilde) {
+            if !matches!(self.peek().kind, TokenKind::Minus) {
                 self.errors.push(Error::new(ErrorKind::ExpectedSplitEntry, self.peek().range));
                 return None;
             }
@@ -590,7 +590,7 @@ impl<'src> Parser<'src> {
             None
         };
         let mut parts = Vec::new();
-        while self.pattern_opens() || matches!(self.peek().kind, TokenKind::Minus | TokenKind::Tilde | TokenKind::Upstream) {
+        while self.pattern_opens() || matches!(self.peek().kind, TokenKind::Minus | TokenKind::Upstream) {
             if self.pattern_opens() {
                 parts.push(crate::ast::PatternPart::Group(self.parse_pattern_group(true)?));
                 continue;
@@ -598,7 +598,6 @@ impl<'src> Parser<'src> {
             let step_start = self.peek().range.start;
             let connector = &self.next().kind;
             let backward = *connector == TokenKind::Upstream;
-            let cycle = *connector == TokenKind::Tilde;
             self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
             let mut edges = vec![self.parse_pattern_constraint()?];
             while self.consume(token!(Comma)).is_some() && !self.check(token!(Pipe)) {
@@ -609,14 +608,13 @@ impl<'src> Parser<'src> {
                 self.expect(token!(Minus), ErrorKind::UnexpectedToken)?;
                 crate::model::Direction::Directed
             } else {
-                self.parse_connection_direction(cycle)?
+                self.parse_connection_direction()?
             };
             let target = self.parse_pattern_node()?;
             parts.push(crate::ast::PatternPart::Step(GraphPatternStep {
                 backward,
                 edges,
                 direction,
-                cycle,
                 target,
                 range: self.range(step_start, self.tokens[self.index - 1].range.end),
             }));
@@ -873,6 +871,15 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_graph_header(&mut self) -> Option<GraphHeader> {
+        let mut header = self.parse_header_identity()?;
+        if self.check(token!(LBrace)) {
+            header.props = Some(self.parse_graph_fields()?);
+            header.range.end = self.tokens[self.index - 1].range.end;
+        }
+        Some(header)
+    }
+
+    fn parse_header_identity(&mut self) -> Option<GraphHeader> {
         let start = self.peek().range.start;
         let name_range = (!self.check(token!(Colon))).then_some(self.peek().range);
         let name = if name_range.is_some() {
@@ -888,11 +895,6 @@ impl<'src> Parser<'src> {
             self.errors.push(Error::new(ErrorKind::PatternCount, self.peek().range));
             return None;
         }
-        let props = if self.check(token!(LBrace)) {
-            Some(self.parse_graph_fields()?)
-        } else {
-            None
-        };
         let end = self.tokens[self.index - 1].range.end;
         Some(GraphHeader {
             indices,
@@ -900,7 +902,7 @@ impl<'src> Parser<'src> {
             name_range,
             kind,
             kind_range,
-            props,
+            props: None,
             range: self.range(start, end),
         })
     }
@@ -931,11 +933,8 @@ impl<'src> Parser<'src> {
         Some(fields)
     }
 
-    fn parse_connection_direction(&mut self, cycle: bool) -> Option<crate::model::Direction> {
-        if cycle {
-            self.expect(token!(CycleArrow), ErrorKind::UnexpectedToken)?;
-            Some(crate::model::Direction::Directed)
-        } else if self.consume(token!(Minus)).is_some() {
+    fn parse_connection_direction(&mut self) -> Option<crate::model::Direction> {
+        if self.consume(token!(Minus)).is_some() {
             Some(crate::model::Direction::Undirected)
         } else {
             self.expect(token!(Arrow), ErrorKind::UnexpectedToken)?;
@@ -960,20 +959,27 @@ impl<'src> Parser<'src> {
         self.check(token!(Pipe)) && self.typed_header(self.index + 1)
     }
 
-    fn parse_edge_headers(&mut self, cycle: bool) -> Option<(Vec<GraphHeader>, crate::model::Direction)> {
+    fn parse_edge_headers(&mut self, backward: bool) -> Option<(Vec<GraphHeader>, crate::model::Direction)> {
         self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
         let mut edges = vec![self.parse_graph_header()?];
         while self.consume(token!(Comma)).is_some() && !self.check(token!(Pipe)) {
             edges.push(self.parse_graph_header()?);
         }
         self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
-        Some((edges, self.parse_connection_direction(cycle)?))
+        let direction = if backward {
+            self.expect(token!(Minus), ErrorKind::UnexpectedToken)?;
+            crate::model::Direction::Directed
+        } else {
+            self.parse_connection_direction()?
+        };
+        Some((edges, direction))
     }
 
     fn parse_graph_edge(&mut self) -> Option<GraphEdgeStep> {
         let start = self.peek().range.start;
-        let cycle = self.next().kind == TokenKind::Tilde;
-        let (edges, direction) = self.parse_edge_headers(cycle)?;
+        let connector = &self.next().kind;
+        let backward = *connector == TokenKind::Upstream;
+        let (edges, direction) = self.parse_edge_headers(backward)?;
         let mut series = Vec::new();
         while self.inline_connection() {
             series.push(self.parse_edge_headers(false)?);
@@ -987,10 +993,10 @@ impl<'src> Parser<'src> {
         };
         let end = self.tokens[self.index - 1].range.end;
         Some(GraphEdgeStep {
+            backward,
             series,
             edges,
             direction,
-            cycle,
             target,
             range: self.range(start, end),
         })
@@ -1027,12 +1033,10 @@ impl<'src> Parser<'src> {
 
     fn parse_attr(&mut self, key: String, range: SrcRange) -> Option<Attr> {
         self.expect(token!(Colon), ErrorKind::UnexpectedToken)?;
-        let value =
-            if self.check(token!(Upstream)) || (self.check(token!(Minus)) && self.peek_ahead().kind == TokenKind::LBrace) {
-                self.parse_port(&key)?
-            } else {
-                self.parse_expr()?
-            };
+        let value = match self.peek().kind {
+            TokenKind::GiveOpen | TokenKind::TakeOpen | TokenKind::Upstream => self.parse_port(&key)?,
+            _ => self.parse_expr()?,
+        };
         let range = self.range(range.start, value.range.end);
 
         Some(Attr { key, value, range })
@@ -1042,13 +1046,13 @@ impl<'src> Parser<'src> {
         use crate::ast::{Port, PortDirection, PortSource};
         let first = self.next().clone();
         let start = first.range.start;
-        let takes = first.kind == TokenKind::Upstream;
+        let takes = first.kind != TokenKind::GiveOpen;
         let source = PortSource {
             wire: None,
             vertex: None,
             field: field.to_owned(),
         };
-        if takes && !self.check(token!(LBrace)) {
+        if first.kind == TokenKind::Upstream {
             return Some(Expr::new(
                 ExprKind::Port(Box::new(Port {
                     header: None,
@@ -1057,36 +1061,29 @@ impl<'src> Parser<'src> {
                 first.range,
             ));
         }
-        self.expect(token!(LBrace), ErrorKind::UnexpectedToken)?;
         let header_start = self.peek().range;
-        let named = matches!(self.peek().kind, TokenKind::Ident(_) | TokenKind::String(_))
-            && self.peek_ahead().kind == TokenKind::Colon;
-        let mut header = if !takes && (named || self.check(token!(Colon))) {
-            let name = if named { Some(self.parse_graph_name()?) } else { None };
-            self.expect(token!(Colon), ErrorKind::ExpectedGraphKind)?;
-            let kind_range = self.peek().range;
-            let kind = self.expect(token!(Ident(value)), ErrorKind::ExpectedGraphKind)?;
-            if self.check(token!(LBrack)) {
-                self.errors.push(Error::new(ErrorKind::PatternCount, self.peek().range));
-                return None;
-            }
-            Some(GraphHeader {
-                indices: Vec::new(),
-                name,
-                name_range: named.then_some(header_start),
-                kind,
-                kind_range,
-                props: None,
-                range: self.range(header_start.start, kind_range.end),
-            })
+        let lists_inputs = |parser: &Self| {
+            matches!(&parser.peek().kind, TokenKind::Ident(key) if key == "inputs")
+                && parser.peek_ahead().kind == TokenKind::Colon
+                && parser
+                    .tokens
+                    .get(parser.index + 2)
+                    .is_some_and(|t| t.kind == TokenKind::LBrack)
+        };
+        let mut header = if self.typed_header(self.index) && !(takes && lists_inputs(self)) {
+            let header = self.parse_header_identity()?;
+            self.plain_header(&header)?;
+            Some(header)
         } else {
             None
         };
         let mut given = None;
-        if !takes && self.check(token!(LBrace)) {
+        if self.check(token!(LBrace)) {
             // An object expression can be the value itself or the properties before it.
             let checkpoint = (self.index, self.errors.len());
-            given = self.parse_expr().filter(|_| self.check(token!(RBrace)));
+            if !takes {
+                given = self.parse_expr().filter(|_| self.check(token!(GiveClose)));
+            }
             if given.is_none() {
                 self.index = checkpoint.0;
                 self.errors.truncate(checkpoint.1);
@@ -1106,28 +1103,24 @@ impl<'src> Parser<'src> {
             }
         }
         let direction = if takes {
-            let inputs = if matches!(&self.peek().kind, TokenKind::Ident(key) if key == "inputs")
-                && self.peek_ahead().kind == TokenKind::Colon
-            {
+            let inputs = if lists_inputs(self) {
                 self.next();
                 self.next();
                 self.parse_port_inputs()?
-            } else if self.check(token!(RBrace)) {
+            } else if matches!(self.peek().kind, TokenKind::TakeClose | TokenKind::GiveClose) {
                 vec![source]
             } else {
                 vec![self.parse_port_source()?]
             };
-            self.expect(token!(RBrace), ErrorKind::UnexpectedToken)?;
-            if self.consume(token!(Arrow)).is_some() {
+            if self.consume(token!(GiveClose)).is_some() {
                 PortDirection::Relay(inputs)
             } else {
-                self.expect(token!(Minus), ErrorKind::UnexpectedToken)?;
+                self.expect(token!(TakeClose), ErrorKind::UnexpectedToken)?;
                 PortDirection::Take(inputs)
             }
         } else {
             let value = given.or_else(|| self.parse_expr())?;
-            self.expect(token!(RBrace), ErrorKind::UnexpectedToken)?;
-            self.expect(token!(Arrow), ErrorKind::UnexpectedToken)?;
+            self.expect(token!(GiveClose), ErrorKind::UnexpectedToken)?;
             PortDirection::Give(value)
         };
         Some(Expr::new(

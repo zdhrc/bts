@@ -8,7 +8,7 @@
 };
 
 (intake)-|:control|->(request:intake_request) {
-    patient_id: -{self.input.patient_id}->,
+    patient_id: ~|self.input.patient_id|~>,
     input: intake.input,
     output: reply.output,
     metadata: {workflow: "hospital-intake"},

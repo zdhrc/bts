@@ -1,7 +1,8 @@
 //! Emit an agent from its plan, reading values as the language holds them.
 //!
 //! The emitter walks the parts of a plan and prints each as what it is: a step as a
-//! function and its call, a split as branches, instances and a loop as a `for`, a join
+//! function and its call, a split as branches, instances as a counted loop, a cycle
+//! as a post-tested loop and a join
 //! as what it leads to under its rule.
 
 use super::code::{self, Dependency, Expr, Statement, Variable};
@@ -127,6 +128,26 @@ struct Carried {
     back: Vec<(graph::EdgeId, BindingId)>,
 }
 
+struct Cycle {
+    address: Address,
+    again: String,
+    backs: Vec<ReturnEdge>,
+}
+
+struct ReturnEdge {
+    edge: graph::EdgeId,
+    taken: String,
+    count: String,
+    captured: bool,
+}
+
+impl ReturnEdge {
+    fn flag(&self) -> Expr {
+        let flag = Expr::Name(self.taken.clone());
+        if self.captured { flag.index(Expr::number(0)) } else { flag }
+    }
+}
+
 struct Emitter<'a> {
     model: &'a Model,
     graph: &'a graph::Model,
@@ -230,22 +251,52 @@ pub(super) fn body(
         let header = (frames.iter().skip(1))
             .find(|frame| ElementId::Node(frame.node) == part.header)
             .map_or_else(|| "loop".to_owned(), |frame| frame.function.clone());
-        cycles.push((part.address.clone(), allocate(&header, "round", lang, &mut used)));
+        cycles.push(Cycle {
+            address: part.address.clone(),
+            again: allocate(&header, "again", lang, &mut used),
+            backs: part
+                .back
+                .iter()
+                .map(|back| {
+                    let edge = graph.edges[back.edge.0].name.as_deref().unwrap_or(&header);
+                    let captured = frames.iter().any(|frame| {
+                        frame.address.within(&part.address)
+                            && splits(frame.parts)
+                                .iter()
+                                .any(|split| split.branches.iter().any(|branch| branch.edges.contains(&back.edge)))
+                    });
+                    ReturnEdge {
+                        edge: back.edge,
+                        taken: allocate(edge, "taken", lang, &mut used),
+                        count: allocate(edge, "traversals", lang, &mut used),
+                        captured,
+                    }
+                })
+                .collect(),
+        });
         // what a back edge feeds a field of the header is carried round the loop
-        for edge in &graph.edges {
-            if !edge.cycle || edge.target != part.header || !edge.def.data().is_some() {
+        for (index, edge) in graph.edges.iter().enumerate() {
+            if !plan.is_back(graph, graph::EdgeId(index)) || edge.target != part.header || !edge.def.data().is_some() {
                 continue;
             }
             let Some(wire) = &edge.wire else { continue };
             let (into, value) = (wire.take, wire.give);
-            if let Some(known) = carried.iter_mut().find(|known| known.into == into) {
-                known.back.extend(wire.arrivals.iter().map(|edge| (*edge, value)));
+            if let Some(known) = carried
+                .iter_mut()
+                .find(|known| known.into == into && known.rounds == part.address)
+            {
+                known
+                    .back
+                    .extend(plan.wire_returns(graph, graph::EdgeId(index)).map(|edge| (edge, value)));
                 continue;
             }
             // the first round takes what an edge that is not a back edge feeds the field
-            let entry = (graph.edges.iter())
-                .filter(|other| !other.cycle && other.def.data().is_some())
-                .filter_map(|edge| edge.wire.as_ref())
+            let entry = graph
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(index, other)| !plan.is_back(graph, graph::EdgeId(*index)) && other.def.data().is_some())
+                .filter_map(|(_, edge)| edge.wire.as_ref())
                 .find(|wire| wire.take == into)
                 .map(|wire| wire.give);
             let Some(entry) = entry else {
@@ -257,7 +308,10 @@ pub(super) fn body(
                 into,
                 name: allocate(&format!("{header}_{field}"), "", lang, &mut used),
                 entry,
-                back: wire.arrivals.iter().map(|edge| (*edge, value)).collect(),
+                back: plan
+                    .wire_returns(graph, graph::EdgeId(index))
+                    .map(|edge| (edge, value))
+                    .collect(),
             });
         }
     }
@@ -1130,17 +1184,6 @@ impl Emitter<'_> {
         for part in loops(&self.plan.root.parts) {
             let mut read: Vec<BindingId> = Vec::new();
             for back in &part.back {
-                for (split, index) in self.through(part, back.edge) {
-                    match &split.routing {
-                        Routing::Where { conditions, .. } => read.extend(conditions.get(index).into_iter().flatten()),
-                        Routing::OneOf(_) => {
-                            if let ElementId::Split(split) = split.by {
-                                parts.push((Held::Pick(split), part.address.clone()));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
                 if let Some(bound) = back.bound {
                     let mut bounded = BTreeSet::new();
                     self.reads(&self.graph.bindings[bound.0].value, &mut vec![bound], &mut bounded);
@@ -1334,14 +1377,15 @@ impl Emitter<'_> {
         self.graph
             .edges
             .iter()
-            .filter(|edge| {
-                !edge.cycle
+            .enumerate()
+            .filter(|(index, edge)| {
+                !self.plan.is_back(self.graph, graph::EdgeId(*index))
                     && edge
                         .source
                         .node()
                         .is_some_and(|source| source == self.agent || steps.contains(&source))
             })
-            .filter_map(|edge| edge.wire.as_ref())
+            .filter_map(|(_, edge)| edge.wire.as_ref())
             .filter(|wire| wire.take == into)
             .collect()
     }
@@ -1761,7 +1805,7 @@ impl Emitter<'_> {
                 index(value, &path[1..])
             }
             Value::Context {
-                owner: ElementId::Node(_),
+                owner: ElementId::Node(_) | ElementId::Edge(_),
                 path,
             } if matches!(path.first().map(String::as_str), Some("item" | "index" | "count")) => {
                 // the round the reader runs in, of the innermost instances around it
@@ -2984,6 +3028,14 @@ impl Emitter<'_> {
             let arrived = self.arrive(None, &branch.address, at)?;
             reads.extend(code::references(&arrived));
             body.extend(arrived);
+            for cycle in self.cycles.iter().filter(|cycle| branch.address.within(&cycle.address)) {
+                for back in cycle.backs.iter().filter(|back| branch.edges.contains(&back.edge)) {
+                    body.push(Statement::Variable(Variable::Assign {
+                        name: back.flag(),
+                        value: Expr::Bool(true),
+                    }));
+                }
+            }
             match condition {
                 // a branch that leads to nothing here, such as one that loops back, has nothing to run
                 Some(_) if body.is_empty() => {}
@@ -3147,41 +3199,6 @@ impl Emitter<'_> {
         })
     }
 
-    // The branches of a loop's body that hold an edge and lie on the way to it, outermost first, each
-    // as its split and its place among the branches. The edge is traversed in a round that takes them all.
-    fn through<'p>(&self, part: &'p Loop, edge: graph::EdgeId) -> Vec<(&'p Split, usize)> {
-        let inside = splits(&part.parts);
-        let holds = (inside.iter())
-            .flat_map(|split| &split.branches)
-            .find(|branch| branch.edges.contains(&edge))
-            .map(|branch| branch.address.clone());
-        let Some(place) = holds else { return Vec::new() };
-        let mut found: Vec<(&Split, usize)> = Vec::new();
-        for split in inside {
-            for (index, branch) in split.branches.iter().enumerate() {
-                if place.within(&branch.address) {
-                    found.push((split, index));
-                }
-            }
-        }
-        found.sort_by_key(|(split, _)| split.address.indexes().len());
-        found
-    }
-
-    // whether a round traversed an edge, which is nothing to test when every round does
-    fn traversed(&self, part: &Loop, edge: graph::EdgeId, at: &At) -> Result<Option<Expr>, String> {
-        let mut all: Option<Expr> = None;
-        for (split, index) in self.through(part, edge) {
-            if let Some(taken) = self.taken(split, index, at)? {
-                all = Some(match all {
-                    Some(all) => all.binary(BinOp::And, taken),
-                    None => taken,
-                });
-            }
-        }
-        Ok(all)
-    }
-
     // A loop: the body runs, and runs again while a round traverses a back edge. A value carried
     // round the loop is one name, given what the entry edge carries before the loop and what a
     // back edge carries when a round goes on. Going on past the bound of a back edge is an error.
@@ -3189,9 +3206,10 @@ impl Emitter<'_> {
         if !at.direct {
             return Err(ROUNDS_UNORDERED.into());
         }
-        let index = (self.cycles.iter())
-            .find(|(address, _)| *address == part.address)
-            .map(|(_, index)| index.clone())
+        let cycle = self
+            .cycles
+            .iter()
+            .find(|cycle| cycle.address == part.address)
             .ok_or("a loop of the plan has no name")?;
         let mut own = at.clone();
         own.reader = part.address.clone();
@@ -3218,25 +3236,21 @@ impl Emitter<'_> {
         let kept = self.remember(&part.address, at)?;
         reads.extend(code::references(&kept));
         body.extend(kept);
-        // the loop stops after a round that traversed no back edge
-        let mut backs = Vec::new();
-        for back in &part.back {
-            backs.push((self.traversed(part, back.edge, &own)?, back));
-        }
-        if backs.iter().all(|(traversed, _)| traversed.is_some()) {
-            let again = (backs.iter())
-                .filter_map(|(traversed, _)| traversed.clone())
-                .reduce(|any, traversed| any.binary(BinOp::Or, traversed));
-            if let Some(again) = again {
-                reads.extend(again.references());
-                body.push(Statement::If {
-                    condition: again.not(),
-                    then_body: vec![Statement::Break],
-                    else_body: Vec::new(),
-                });
-            }
-        }
-        let alone = backs.len() == 1;
+        let mutable = |name: &str, value| {
+            Statement::Variable(Variable::Declare {
+                name: name.to_owned(),
+                value,
+                mutable: true,
+                annotation: None,
+            })
+        };
+        let assign = |name: &str, value| {
+            Statement::Variable(Variable::Assign {
+                name: Expr::Name(name.to_owned()),
+                value,
+            })
+        };
+        code.push(mutable(&cycle.again, Expr::Bool(false)));
         let failure = |message: &str| {
             Statement::Raise(Expr::New {
                 class: if self.lang == ScorerLang::Python {
@@ -3249,73 +3263,54 @@ impl Emitter<'_> {
             })
         };
         // a back edge may be traversed as often as its bound says, and one without a bound not for ever
-        for (traversed, back) in &backs {
-            let (over, message) = match back.bound {
-                Some(bound) => {
-                    let limit = Expr::call("_count", vec![self.binding(bound, &own, &mut Vec::new())?]);
-                    (
-                        Expr::Name(index.clone()).binary(BinOp::Ge, limit),
-                        "cycle max_traversals exceeded",
-                    )
-                }
-                None => (
-                    Expr::Name(index.clone()).binary(BinOp::Ge, Expr::number(9999)),
-                    "graph execution budget exceeded (10000 traversals)",
+        let mut continuation = None::<Expr>;
+        for (back, saved) in part.back.iter().zip(&cycle.backs) {
+            let count = &saved.count;
+            code.push(mutable(count, Expr::number(0)));
+            let initial = if saved.captured {
+                Expr::Array(vec![Expr::Bool(false)])
+            } else {
+                Expr::Bool(false)
+            };
+            body.insert(0, mutable(&saved.taken, initial));
+            let (limit, message) = match back.bound {
+                Some(bound) => (
+                    Expr::call("_count", vec![self.binding(bound, &own, &mut Vec::new())?]),
+                    "cycle max_traversals exceeded",
                 ),
+                None => (Expr::number(9999), "graph execution budget exceeded (10000 traversals)"),
             };
-            let condition = match traversed {
-                Some(traversed) if !alone => traversed.clone().binary(BinOp::And, over),
-                _ => over,
-            };
-            reads.extend(condition.references());
-            body.push(Statement::If {
-                condition,
+            reads.extend(limit.references());
+            let mut returned = vec![Statement::If {
+                condition: Expr::Name(count.clone()).binary(BinOp::Ge, limit),
                 then_body: vec![failure(message)],
                 else_body: Vec::new(),
+            }];
+            for carried in &carried {
+                for (_, value) in carried.back.iter().filter(|(edge, _)| *edge == back.edge) {
+                    let sent = self.read(*value, &own, &mut Vec::new())?;
+                    reads.extend(sent.references());
+                    returned.push(assign(&carried.name, sent));
+                }
+            }
+            returned.push(assign(count, Expr::Name(count.clone()).binary(BinOp::Add, Expr::number(1))));
+            let taken = saved.flag();
+            body.push(Statement::If {
+                condition: taken.clone(),
+                then_body: returned,
+                else_body: Vec::new(),
+            });
+            continuation = Some(match continuation {
+                Some(any) => any.binary(BinOp::Or, taken),
+                None => taken,
             });
         }
-        // what a back edge carries is what the next round is given
-        for carried in &carried {
-            for (edge, value) in &carried.back {
-                let sent = self.read(*value, &own, &mut Vec::new())?;
-                reads.extend(sent.references());
-                let give = Statement::Variable(Variable::Assign {
-                    name: Expr::Name(carried.name.clone()),
-                    value: sent,
-                });
-                match self.traversed(part, *edge, &own)? {
-                    Some(traversed) if !alone => {
-                        reads.extend(traversed.references());
-                        body.push(Statement::If {
-                            condition: traversed,
-                            then_body: vec![give],
-                            else_body: Vec::new(),
-                        });
-                    }
-                    _ => body.push(give),
-                }
-            }
-        }
-        // the loop is counted to one round past its bound, where going on is the error above
-        let count = match part.back.as_slice() {
-            [back] if back.bound.is_some() => {
-                let bound = self.binding(back.bound.expect("checked"), &own, &mut Vec::new())?;
-                match &bound {
-                    Expr::Number(text) if text.parse::<i128>().is_ok() => {
-                        Expr::number(text.parse::<i128>().expect("checked") + 1)
-                    }
-                    _ => Expr::call("_count", vec![bound]).binary(BinOp::Add, Expr::number(1)),
-                }
-            }
-            _ => Expr::number(10000),
-        };
-        reads.extend(count.references());
-        code.push(Statement::ForRange {
-            index: index.clone(),
-            count,
+        body.push(assign(&cycle.again, continuation.unwrap_or(Expr::Bool(false))));
+        code.push(Statement::Repeat {
+            condition: Expr::Name(cycle.again.clone()),
             body,
         });
-        reads.retain(|read| !provides.contains(read) && *read != Dependency::Variable(index.clone()));
+        reads.retain(|read| !provides.contains(read));
         Ok(Operation {
             // nothing reads a loop by name
             key: Dependency::Variable(format!("loop {}", part.address)),

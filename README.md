@@ -75,10 +75,10 @@ This graph models a support agent that looks up an article and uses it in a resp
 
 (request)-|:calls|->(search:tool) {
     input: {query: request.input.question},
-    output: -{{question: request.input.question, article: "Download invoices from Billing > Invoices."}}->,
+    output: ~|{question: request.input.question, article: "Download invoices from Billing > Invoices."}|~>,
 }
     -|:control|->(reply:llm) {
-        input: <-{output}-,
+        input: <~|handoff:data (search).output|~,
         output: self.input.article,
         duration: range(0.4, 0.8),
     };
@@ -94,7 +94,7 @@ This graph models a support agent that looks up an article and uses it in a resp
 | `calls` | Advances like `control` and goes down a level, so the target is a child span of its source |
 | `data` | Connects the giving field `search.output` to the receiving field `reply.input` |
 
-A receiving port can also identify a written wire. For example, `input: <-{inputs: [{from: (search).output, wire: |handoff|}]}->` receives the value through `handoff` and makes it available to the next step as `input`.
+`search.output` gives the object inside `~|…|~>`. On `reply.input`, the header `handoff:data` names the wire and `(search).output` selects the giving field. A take ends in `|~`. A relay, such as `input: <~|output|~>`, takes the upstream field and gives its value onward.
 
 The Braintrust provider interprets the `agent` `node` and every step its entry leads to as a behavior model. During trace generation, the agent does not emit a span itself. Its entry task becomes the trace root. Here `search` is a child of `request` because a `calls` edge reaches it, and `reply` follows `search` along `control`, so it is a child of `request` too.
 
@@ -131,7 +131,7 @@ The Braintrust provider interprets the `agent` `node` and every step its entry l
 
 `exclusive` chooses a qualifying branch. `discriminator` observes a selected branch's result and supplies it to `finish`. `Node` names identify definitions, while named `edges` such as `[known]` identify the `join`'s inputs. Indentation attaches continuations to the correct `split`.
 
-A `parallel` split activates every branch. An `exclusive` split with branch weights samples one alternative. An `each` split creates one instance per item, and `0..2` supplies three items. Joins such as `synchronize` and `reduce` combine results. Explicit cycle `edges` use `~|:control|~>` and can carry guards and traversal limits.
+A `parallel` split activates every branch. An `exclusive` split with branch weights samples one alternative. An `each` split creates one instance per item, and `0..2` supplies three items. Joins such as `synchronize` and `reduce` combine results. A control edge returning to a dominating loop header can carry a guard and a traversal limit. Write it as `(body)-|retry:control|->(head)` or `(head)<-|retry:control|-(body)`.
 
 See [parallel workers](examples/fanout_parallel_workers.bt), [tool loops](examples/agent_tool_loop.bt), [multi-turn conversations](examples/multi_turn_conversation.bt), and [supervisor delegation](examples/supervisor_and_subagents.bt). The generated skill documents the available kinds, their properties, and runtime constraints.
 

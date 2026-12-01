@@ -197,8 +197,8 @@ fn a_data_edge_feeds_the_field_that_takes_it() {
             r#"
 +(fed:node) {{given: {{type: "number"}}, output: {{type: "any", role: "output"}}}};
 (root:task);
-(root)-|:control|->(a:task) {{output: -{{{value}}}->}};
-(a)-|:control|->(b:fed) {{given: <-{{output}}-, output: self.given + 1}};
+(root)-|:control|->(a:task) {{output: ~|{value}|~>}};
+(a)-|:control|->(b:fed) {{given: <~|output|~, output: self.given + 1}};
 "#
         )
     };
@@ -360,14 +360,14 @@ fn a_step_outside_instances_cannot_read_one_of_them() {
 const LOOP: &str = r#"
 +(fed:node) {input: {type: "any", role: "input"}, output: {type: "any", role: "output"}};
 (root:task) {input: {attempt: 0}};
-(root)-|:control|->(entry:task) {input: -{root.input}->};
+(root)-|:control|->(entry:task) {input: ~|root.input|~>};
 (entry)-|:calls|->(lookup:fed) {
     input: <-,
     output: {attempt: self.input.attempt, earlier: len(context.history.lookup)},
 };
-(lookup)-|:control|->(check:task) {input: -{self.output.next}->, output: {retry: lookup.output.attempt < 2, next: {attempt: lookup.output.attempt + 1}}};
+(lookup)-|:control|->(check:task) {input: ~|self.output.next|~>, output: {retry: lookup.output.attempt < 2, next: {attempt: lookup.output.attempt + 1}}};
 (check) =|:exclusive|=>[
-    ~|:control {when: source.output.retry, max_traversals: 3}, :data {when: source.output.retry}|~>(lookup),
+    -|:control {when: source.output.retry, max_traversals: 3}, :data {when: source.output.retry}|->(lookup),
     -|:control {when: !source.output.retry}|->(finish:task) {output: lookup.output.attempt},
 ];
 (entry)-|:control|->(after:task) {output: lookup.output.attempt, seen: check.output.retry};
@@ -402,6 +402,21 @@ fn a_loop_goes_round_while_its_edge_loops_back_and_carries_a_value() {
         })
         .collect();
     assert_eq!(rounds, [(0, 1), (1, 2), (2, 3)]);
+}
+
+#[test]
+fn each_return_has_its_own_traversal_count() {
+    let (model, outcome) = ran(r#"
+(root:task)-|:control|->(visit:task) {output: len(context.history.visit)};
+(visit)-|first:control {when: source.output == 0, max_traversals: 1}|->(visit);
+(visit)-|second:control {when: source.output == 1, max_traversals: 1}|->(visit);
+(visit)-|:control {when: source.output == 2}|->(done:task) {output: visit.output};
+"#);
+    assert_eq!(outcome.failures, []);
+    assert_eq!(
+        pairs(&yields(&model, &outcome, "output")),
+        [("visit", int(0)), ("visit", int(1)), ("visit", int(2)), ("done", int(2))]
+    );
 }
 
 #[test]
@@ -923,9 +938,9 @@ fn control_arriving_at_an_edge_obeys_its_guard() {
 #[test]
 fn an_edge_sourced_data_connection_has_no_port_value() {
     let source = r#"
-        (root:task)-|:control|->(draft:task) {id: -{42}->}
+        (root:task)-|:control|->(draft:task) {id: ~|42|~>}
             -|handoff:control|->(review:task)-|:control|->(audit:task) {
-                output: <-{(draft).id}-,
+                output: <~|(draft).id|~,
             };
         |handoff|-|record:data|->(audit);
     "#;
@@ -948,7 +963,7 @@ fn an_edge_sourced_data_connection_has_no_port_value() {
     assert!(outcome.failures.is_empty());
     assert_eq!(yields(&model, &outcome, "output").last().unwrap().1, int(42));
 
-    let wrong_wire = source.replace("<-{(draft).id}-", "<-{inputs: [{from: (draft).id, wire: |record|}]}-");
+    let wrong_wire = source.replace("<~|(draft).id|~", "<~|inputs: [{from: (draft).id, wire: |record|}]|~");
     let errors = compile_module_with_provider(
         Source {
             name: "wire.bt",

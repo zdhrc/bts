@@ -394,10 +394,6 @@ pub(in crate::mocking::code) fn statements(
                 expression(value, lang),
                 if lang == ScorerLang::Python { "" } else { ";" }
             )),
-            Statement::Break => source.push_str(&format!(
-                "{indent}break{}\n",
-                if lang == ScorerLang::Python { "" } else { ";" }
-            )),
             Statement::If {
                 condition,
                 then_body,
@@ -426,6 +422,19 @@ pub(in crate::mocking::code) fn statements(
                         source.push_str(&format!("{indent}}}"));
                     }
                     source.push('\n');
+                }
+            }
+            Statement::Repeat { condition, body } => {
+                let condition = expression(condition, lang);
+                if lang == ScorerLang::Python {
+                    source.push_str(&format!("{indent}while True:\n"));
+                    source.push_str(&block(body, lang, width, indentation + width));
+                    let inner = " ".repeat(indentation + width);
+                    source.push_str(&format!("{inner}if not ({condition}):\n{inner}{}break\n", " ".repeat(width)));
+                } else {
+                    source.push_str(&format!("{indent}do {{\n"));
+                    source.push_str(&block(body, lang, width, indentation + width));
+                    source.push_str(&format!("{indent}}} while ({condition});\n"));
                 }
             }
             Statement::ForRange { index, count, body } => {
@@ -470,7 +479,7 @@ fn returns(body: &[Statement]) -> bool {
         Statement::If {
             then_body, else_body, ..
         } => returns(then_body) || returns(else_body),
-        Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => returns(body),
+        Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => returns(body),
         _ => false,
     })
 }

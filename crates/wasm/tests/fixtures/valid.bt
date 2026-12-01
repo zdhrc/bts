@@ -3,14 +3,14 @@
 
 # retries, a weighted route and two results reconciled into one payload
 (workflow:agent) {input: 2, output: finish.output};
-(workflow)-|:control|->(request:lookup_request) {next_attempt: -{0}->, input: workflow.input, output: finish.output};
+(workflow)-|:control|->(request:lookup_request) {next_attempt: ~|0|~>, input: workflow.input, output: finish.output};
 
 (request)-|:calls|->(attempt:lookup_tool {service: "patients"}) {
-    attempt: <-{next_attempt}-,
-    next_attempt: -{self.output}->,
+    attempt: <~|next_attempt|~,
+    next_attempt: ~|self.output|~>,
     output: self.attempt + 1,
 };
-(attempt)~|:control {when: source.output < request.input, max_traversals: 3}|~>(attempt);
+(attempt)-|:control {when: source.output < request.input, max_traversals: 3}|->(attempt);
 (attempt)-|:control {when: source.output >= request.input}|->(route:task) {output: "ready"};
 
 (route)

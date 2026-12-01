@@ -802,9 +802,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         if edge.direction != Direction::Directed {
             return Err(fail(edge.range, "a walk follows directed edges"));
         }
-        if edge.cycle {
-            return Err(fail(edge.range, "a walk cannot return to a step it has visited yet"));
-        }
+
         if edge.split.is_none()
             && let Some(id) = edge.props.first()
         {
@@ -895,6 +893,14 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
                 diag
             }
         })?;
+        if let Some((_, edge)) = model
+            .edges
+            .iter()
+            .enumerate()
+            .find(|(index, _)| plan.is_back(model, bts_lang::EdgeId(*index)))
+        {
+            return Err(fail(edge.range, "a walk cannot return to a step it has visited yet"));
+        }
         let plan = walking::unroll(model, plan, 64);
         let steps = walker.parts(&plan.root.parts)?;
         supplied.context.push(Supply {

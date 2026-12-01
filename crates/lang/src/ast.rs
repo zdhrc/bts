@@ -81,7 +81,7 @@ pub enum GraphOrigin {
 /// A connection or split from the current node.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphStep {
-    /// An ordinary or cycle connection.
+    /// An control, data or other connection.
     Edge(GraphEdgeStep),
     /// A typed split with structurally attached continuations.
     Split(GraphSplit),
@@ -211,14 +211,14 @@ pub struct GraphHeader {
 /// One connection step, possibly declaring multiple edges with the same endpoints.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphEdgeStep {
+    /// Whether the edge points toward the preceding endpoint.
+    pub backward: bool,
     /// Further connections sharing the source, from outermost to innermost.
     pub series: Vec<(Vec<GraphHeader>, crate::model::Direction)>,
     /// Authored edge headers in source order.
     pub edges: Vec<GraphHeader>,
     /// Whether the connection is directed or undirected.
     pub direction: crate::model::Direction,
-    /// Whether this step uses explicit cycle punctuation.
-    pub cycle: bool,
     /// The destination declaration or reference.
     pub target: GraphNode,
     /// The connector and destination range.
@@ -349,7 +349,7 @@ pub struct GraphPatternConstraint {
     pub range: SrcRange,
 }
 
-/// An ordinary or cycle connection within a reference pattern.
+/// An control, data or other connection within a reference pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphPatternStep {
     /// Traverse a directed edge from its target to its source.
@@ -358,8 +358,6 @@ pub struct GraphPatternStep {
     pub edges: Vec<GraphPatternConstraint>,
     /// Whether the connection is directed or undirected.
     pub direction: crate::model::Direction,
-    /// Whether this step uses explicit cycle punctuation.
-    pub cycle: bool,
     /// The destination reference or constraint.
     pub target: GraphPatternNode,
     /// The connection and destination range.

@@ -723,13 +723,11 @@ fn separates_declarations_references_properties_and_bodies() {
 
 #[test]
 fn preserves_edge_lists_cycles_and_complete_source_ranges() {
-    let source = "(a:node)-|advance:control {when: source.ready}, :data|->(b:node)~|retry:control|~>(a);";
+    let source = "(a:node)-|advance:control {when: source.ready}, :data|->(b:node)-|retry:control|->(a);";
     let graph = parse(source).unwrap();
     let path = &graph.paths[0];
     assert_eq!(path.range, SrcRange::new(0, source.len()));
     assert_eq!(path.steps.len(), 2);
-    assert!(!edge(&path.steps[0]).cycle);
-    assert!(edge(&path.steps[1]).cycle);
     assert_eq!(edge(&path.steps[0]).edges.len(), 2);
     assert_eq!(edge(&path.steps[0]).edges[0].name.as_deref(), Some("advance"));
     assert_eq!(edge(&path.steps[0]).edges[1].kind, "data");
@@ -738,7 +736,7 @@ fn preserves_edge_lists_cycles_and_complete_source_ranges() {
         Some("b")
     );
     let range = edge(&path.steps[1]).range;
-    assert_eq!(&source[range.start..range.end], "~|retry:control|~>(a)");
+    assert_eq!(&source[range.start..range.end], "-|retry:control|->(a)");
 }
 
 #[test]
@@ -956,11 +954,11 @@ fn parses_root_joins_with_qualified_inputs_and_following_edges() {
 
 #[test]
 fn preserves_mixed_sibling_continuations_and_cycle_selection() {
-    let source = "(a)\n  =|checks:parallel|=>[-|lookup:control|->(:node), -|note:control|->(b)]\n    ->(|lookup|.target)~|:again|~>(a)\n    [|lookup|, |note|]=|:synchronize|=>(done);";
+    let source = "(a)\n  =|checks:parallel|=>[-|lookup:control|->(:node), -|note:control|->(b)]\n    ->(|lookup|.target)-|:again|->(a)\n    [|lookup|, |note|]=|:synchronize|=>(done);";
     let graph = parse(source).unwrap();
     let split = split(&graph.paths[0].steps[0]);
     assert_eq!(split.continuations.len(), 2);
-    assert!(edge(&split.continuations[0].steps[0]).cycle);
+    assert_eq!(edge(&split.continuations[0].steps[0]).edges[0].kind, "again");
     assert!(matches!(split.continuations[1].start, GraphOrigin::Join(_)));
     assert!(matches!(split.entries[0].target, GraphNode::Declaration(_)));
 }
@@ -970,7 +968,7 @@ fn allows_one_inline_selector_or_join() {
     for source in [
         "(a)=|:parallel|=>[-|work:control|->(b)] ->(b)-|:control|->(c);",
         "(a)=|:parallel|=>[-|work:control|->(b)] [|work|]=|:synchronize|=>(c);",
-        "(a)=|:parallel|=>[-|work:control|->(b)] ->(b)~|:again|~>(a);",
+        "(a)=|:parallel|=>[-|work:control|->(b)] ->(b)-|:again|->(a);",
         "(a)=|:parallel|=>[-|work:control|->(b)] ->(b)=|:parallel|=>[-|:control|->(c)] ->(c)-|:control|->(d);",
     ] {
         assert!(parse(source).is_ok(), "{source}");
@@ -1056,12 +1054,11 @@ fn a_single_continuation_line_attaches_to_the_last_node_above() {
 
 #[test]
 fn mixes_fan_out_chains_bodies_and_loop_backs() {
-    let source = "(a:node)\n    -|:control|->(b:node)-|:control|->(c:node)\n        -|:control|->(d:node)\n        ~|:control|~>(a)\n    -|:control|->(e:node) {\n        note: 1,\n    }\n    -|:control|->(f:node);";
+    let source = "(a:node)\n    -|:control|->(b:node)-|:control|->(c:node)\n        -|:control|->(d:node)\n        -|:control|->(a)\n    -|:control|->(e:node) {\n        note: 1,\n    }\n    -|:control|->(f:node);";
     assert_eq!(
         endpoints(source),
         pairs(&[("a", "b"), ("b", "c"), ("c", "d"), ("c", "a"), ("a", "e"), ("a", "f")])
     );
-    assert!(compiled(source).edges[3].cycle);
     // a step after a body on its closing line chains, and the body sets no level
     let source = "(a:node) {\n        n: 1,\n}-|:control|->(b:node)\n    -|:control|->(c:node)\n    -|:control|->(d:node);";
     assert_eq!(endpoints(source), pairs(&[("a", "b"), ("b", "c"), ("b", "d")]));
@@ -1248,7 +1245,7 @@ fn pattern_references_select_nodes_or_edges_without_declarations() {
 #[test]
 fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
     use bts_lang::syntax::GraphPatternNode;
-    let source = "/:all (matched:node {name: \"start\"})-|:control {when: score > 1}, :data|->(:node {tags: [\"a\"]})~|:again|~>(start)/.(matched)";
+    let source = "/:all (matched:node {name: \"start\"})-|:control {when: score > 1}, :data|->(:node {tags: [\"a\"]})-|:data|->(start)/.(matched)";
     let expr = bts_lang::syntax::parse_expression(source).unwrap();
     let ExprKind::PatternRef(pattern) = expr.kind else {
         panic!("expected pattern")
@@ -1260,8 +1257,6 @@ fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
     assert_eq!(start.props.as_ref().unwrap()[0].key, "name");
     assert_eq!(pattern.paths[0].parts.len(), 2);
     assert_eq!(pattern_step(&pattern, 0).edges.len(), 2);
-    assert!(!pattern_step(&pattern, 0).cycle);
-    assert!(pattern_step(&pattern, 1).cycle);
 }
 
 #[test]
@@ -1460,9 +1455,7 @@ fn reports_semantic_errors_at_valid_source_ranges() {
 
 #[test]
 fn retains_explicit_cycles_and_independent_field_dependencies() {
-    let model = compiled("(a:node) {metrics: {base: 3, total: self.metrics.base + 2}} -|:control|->(b:node) ~|:control|~>(a);");
-    assert!(!model.edges[0].cycle);
-    assert!(model.edges[1].cycle);
+    let model = compiled("(a:node) {metrics: {base: 3, total: self.metrics.base + 2}} -|:control|->(b:node) -|:control|->(a);");
     assert_eq!(model.edges[1].target, model.edges[0].source);
     let Value::Object(object) = &binding(&model, "a", "metrics").value else {
         panic!()
@@ -1952,12 +1945,10 @@ fn cycle_edges_keep_independent_kinds_properties_and_references() {
         r#"+(attempted:edge {max_attempts: {type: "number"}})-|:extends|->(control);
         (settings:vars) {limit: 3};
         (a:node)-|advance:control|->(b:node)
-            ~|retry:attempted {max_attempts: settings.limit}, feedback:data|~>(a);
+            -|retry:attempted {max_attempts: settings.limit}, feedback:data|->(a);
         (refs:vars) {retry_edge: |retry|, limit: |retry|.props.max_attempts};"#,
     );
     assert_eq!(model.edges.len(), 3);
-    assert!(!model.edges[0].cycle);
-    assert!(model.edges[1].cycle && model.edges[2].cycle);
     assert_eq!(model.edges[1].kind, "attempted");
     assert_eq!(model.edges[2].kind, "data");
     assert_ne!(model.edges[1].props, model.edges[2].props);
@@ -2104,7 +2095,7 @@ fn fixture_lowers_kind_schemas_upstream_inputs_and_destinations() {
     assert!(matches!(&marker.kind, ExprKind::Port(port) if matches!(port.direction, bts_lang::syntax::PortDirection::Take(_))));
     assert_eq!(
         &COMPILATION_SOURCE[marker.range.start..marker.range.end],
-        "<-{(patient_request).patient_id}-"
+        "<~|(patient_request).patient_id|~"
     );
     let model = compile_fixture();
     assert_eq!(binding(&model, "patient_request", "patient_id").ty, FieldType::String);
@@ -2208,7 +2199,7 @@ fn keeps_properties_strict_and_fields_open_with_typed_defaults() {
 fn feeds_references_input_destinations_without_reading_them() {
     let schema = "+(receiver:node) {id: {type: \"string\", required: true}, upper: {type: \"string\"}};";
     let model = compiled(&format!(
-        "{schema} (a:node) {{id: -{{\"p-1\"}}->}} -|:control|->(b:receiver) {{id: <-, upper: upper(self.id)}};"
+        "{schema} (a:node) {{id: ~|\"p-1\"|~>}} -|:control|->(b:receiver) {{id: <-, upper: upper(self.id)}};"
     ));
     assert!(matches!(binding(&model, "b", "upper").value, Value::Func { .. }));
     for path in [
@@ -2230,8 +2221,8 @@ fn feeds_references_input_destinations_without_reading_them() {
 #[test]
 fn each_wire_connects_one_pair_of_ports() {
     let source = r#"
-(a:node) {id: -{7}->, total: -{42}->}
-    -|:control, handoff:data|->(b:node) {total: <-, id: <-{inputs: [{from: (a).id, wire: |handoff|}]}-};
+(a:node) {id: ~|7|~>, total: ~|42|~>}
+    -|:control, handoff:data|->(b:node) {total: <-, id: <~|inputs: [{from: (a).id, wire: |handoff|}]|~};
 (refs:vars) {wire: |handoff|};
 "#;
     let model = compiled(source);
@@ -2246,8 +2237,8 @@ fn each_wire_connects_one_pair_of_ports() {
         assert_eq!(model.bindings[wire.give.0].path, [field]);
         assert_eq!(model.bindings[wire.take.0].path, [field]);
     }
-    assert!(compile(&source.replace("<-{inputs: [{from: (a).id, wire: |handoff|}]}-", "<-")).is_err());
-    let single = compiled("(a:node) {id: -{1}->} -|:control, handoff:data|->(b:node) {id: <-};");
+    assert!(compile(&source.replace("<~|inputs: [{from: (a).id, wire: |handoff|}]|~", "<-")).is_err());
+    let single = compiled("(a:node) {id: ~|1|~>} -|:control, handoff:data|->(b:node) {id: <-};");
     assert_eq!(single.edges.len(), 2);
     assert!(single.edges[1].wire.is_some());
 }
@@ -2299,8 +2290,8 @@ fn upstream_requirements_suppress_defaults_and_allow_alternative_suppliers() {
     let model = compiled(
         r#"+(receiver:node {open: true}) {id: {type: "string", default: "fallback"}};
         (b:receiver) {id: <-, text: "Patient ${self.id}"};
-        (a:node) {id: -{"first"}->}-|:control|->(b);
-        (c:node) {id: -{"second"}->}-|:control|->(b);
+        (a:node) {id: ~|"first"|~>}-|:control|->(b);
+        (c:node) {id: ~|"second"|~>}-|:control|->(b);
         (d:receiver);"#,
     );
     assert!(matches!(&binding(&model, "d", "id").value, Value::Str(value) if value == "fallback"));
@@ -2334,7 +2325,7 @@ fn preserves_schema_types_through_context_and_aliases() {
     }
     let source = format!(
         r#"{schema} +(receiver:node) {{id: {{type: "number"}}}};
-        (a:record) {{id: -{{context.id}}->}} -|:control|->(b:receiver) {{id: <-}};"#
+        (a:record) {{id: ~|context.id|~>}} -|:control|->(b:receiver) {{id: <-}};"#
     );
     assert!(
         compile(&source)
@@ -2429,8 +2420,8 @@ fn undirected_edges_match_in_reverse_without_changing_endpoint_identity() {
         ))
         .is_err()
     );
-    compiled("(a:node)-|:link|-(a); (a)~|:link|~>(a);");
-    assert!(parse("(a:node)~|:link]~(a);").is_err());
+    compiled("(a:node)-|:link|-(a); (a)-|:link|->(a);");
+    assert!(parse("(a:node)-|:link]~(a);").is_err());
     assert!(compile("(a:node)-|:link {value: source} |-(b:node);").is_err());
     assert!(compile("(a:node)-|:link {value: left} |->(b:node);").is_err());
 }
@@ -2457,7 +2448,7 @@ fn inherits_and_narrows_edge_direction_allowances() {
         "+(bad:edge {direction: \"sideways\"})-|:extends|->(link);",
         "(a:node)-|:control|-(b:node);",
         "(a:node)-|:data|-(b:node);",
-        "+(friendship:edge {direction: \"undirected\"})-|:extends|->(link); (a:node)~|:friendship|~>(a);",
+        "+(friendship:edge {direction: \"undirected\"})-|:extends|->(link); (a:node)-|:friendship|->(a);",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -2522,7 +2513,7 @@ fn checks_subgraph_cycles_connectivity_and_multigraph_counts() {
             true,
         ),
         ("(a)-|ab:link|-(b); (b)-|bc:link|-(c);", "acyclic: \"directed\"", false),
-        ("(a)-|ab:link|->(b); (b)~|bc:link|~>(a);", "acyclic: \"directed\"", false),
+        ("(a)-|ab:link|->(b); (b)-|bc:link|->(a);", "acyclic: \"directed\"", false),
         ("(a)-|ab:link|->(b); (a)-|bc:link|->(b);", "acyclic: \"directed\"", true),
         ("(a)-|ab:link|->(b); (a)-|bc:link|->(b);", "acyclic: \"underlying\"", false),
         ("(a)-|ab:link|-(b); (b)-|bc:link|-(a);", "max_parallel: 1", false),
@@ -2546,7 +2537,7 @@ fn checks_subgraph_cycles_connectivity_and_multigraph_counts() {
         assert!(compile(&format!("(g:subgraph {{connected: \"{connected}\"}});")).is_err());
         compiled(&format!("(a:node); (g:subgraph {{connected: \"{connected}\"}} (a));"));
     }
-    compiled("(a:node)-|ab:contains|->(b:node)~|:control|~>(a); (g:subgraph {acyclic: \"directed\"} (a), (b), |ab|);");
+    compiled("(a:node)-|ab:contains|->(b:node)-|:control|->(a); (g:subgraph {acyclic: \"directed\"} (a), (b), |ab|);");
 }
 
 #[test]
@@ -2692,9 +2683,9 @@ fn supplied_kinds_cover_every_construct_and_cross_source_forward_inheritance() {
         name: "user.bt",
         text: r#"
         +(special:node)-|:extends|->(tool_span);
-        (a:special) {id: -{"p-1"}->}
+        (a:special) {id: ~|"p-1"|~>}
             =|branches:dispatch|=>[
-                -|one:delivery|->(b:tool_span) {id: <-{(a).id}-},
+                -|one:delivery|->(b:tool_span) {id: <~|(a).id|~},
                 -|two:control|->(c:span)
             ]
                 [|one|, |two|]=|:gather|=>(d:span);
@@ -2921,13 +2912,14 @@ fn each_intervals_require_integer_endpoints() {
 fn cycle_traversal_limits_belong_to_cycle_edges() {
     for limit in ["0", "3", "context.limit"] {
         compiled(&format!(
-            "(a:supplied)~|:control {{max_traversals: {limit}}}|~>(a); {SUPPLIED}"
+            "(a:supplied)-|:control {{max_traversals: {limit}}}|->(a); {SUPPLIED}"
         ));
     }
     for limit in ["-1", "1.5", "true", "\"three\""] {
-        assert!(compile(&format!("(a:node)~|:control {{max_traversals: {limit}}}|~>(a);")).is_err());
+        assert!(compile(&format!("(a:node)-|:control {{max_traversals: {limit}}}|->(a);")).is_err());
     }
-    assert!(compile("(a:node)-|:control {max_traversals: 3}|->(b:node);").is_err());
+    let model = compiled("(a:node)-|:control {max_traversals: 3}|->(b:node);");
+    assert!(bts_lang::walking::unfold(&model, model.names["a"]).is_err());
 }
 
 #[test]
@@ -2935,11 +2927,11 @@ fn split_branches_preserve_cycle_identity_and_bundle_configuration() {
     let model = compiled(
         &[
             r#"
-(a:supplied) {input: -{self.output.value}->, output: context.decision};
+(a:supplied) {input: ~|self.output.value|~>, output: context.decision};
 (b:node) {input: <-};
 (a) =|:exclusive|=>[
-    ~|retry:control {when: source.output.retry, max_traversals: 3},
-      carried:data {when: source.output.retry}|~>(b),
+    -|retry:control {when: source.output.retry, max_traversals: 3},
+      carried:data {when: source.output.retry}|->(b),
     -|done:control {when: !source.output.retry}|->(finish:node),
 ];
 "#,
@@ -2949,8 +2941,6 @@ fn split_branches_preserve_cycle_identity_and_bundle_configuration() {
     );
     let split = &model.splits[0];
     assert_eq!(split.branches[0].len(), 2);
-    assert!(split.branches[0].iter().all(|edge| model.edges[edge.0].cycle));
-    assert!(!model.edges[split.branches[1][0].0].cycle);
     assert_eq!(
         model.edges[split.branches[0][0].0].target,
         model.edges[split.branches[0][1].0].target
@@ -3393,7 +3383,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
         # a loop-back carries context, and a node reached by several paths reads what any of them carries
         (g:node) {tenant: context.tenant};
         (b)-|:control|->(g);
-        (g)~|:control|~>(g);
+        (g)-|:control|->(g);
         (plain:node)-|:control|->(g);
         "#,
     );
@@ -3599,7 +3589,7 @@ fn edge_kinds_provide_context_and_models_record_suppliers() {
         (a:node)-|e1:delegated|->(b:node) {{by: context.owner}};
         (b)-|:control|->(c:node) {{by: context.owner}};
         (c)-|e2:delegated|->(d:node) {{by: context.owner}};
-        (d)~|:control|~>(d);
+        (d)-|:control|->(d);
         (a)-|e3:gated|->(g:node) {{by: context.owner}};
         (c)-|:requires|->(h:node);
         (n:owning)-|:control|->(p:node) {{by: context.owner}};
@@ -3729,7 +3719,7 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
         (a:order) {{price: 4, quantity: 3}};
         (b:order) {{price: 4}};
         (c:order) {{price: 4, total: 10}};
-        (s:node) {{total: -{{4}}->}} -|:control|->(d:order) {{price: 4, total: <-}};
+        (s:node) {{total: ~|4|~>}} -|:control|->(d:order) {{price: 4, total: <-}};
         (e:kept) {{price: 2, quantity: 5}};
         (f:doubled) {{price: 2, quantity: 5}};
         (g:flat) {{price: 2, quantity: 5}};
@@ -4370,7 +4360,7 @@ fn removal_rules_cascade_and_keep_surviving_join_inputs() {
     assert_eq!(model.nodes.len(), 1);
     assert!(model.names.contains_key("alone"));
     let model = compiled(
-        "(a:node) {id: -{1}->}-|:control|->(b:node) {value: <-{id}-};
+        "(a:node) {id: ~|1|~>}-|:control|->(b:node) {value: <~|id|~};
         /:all (a)-|wire:data|->(b)/ => !|wire|;",
     );
     assert_eq!(model.edges.len(), 1);
@@ -4414,9 +4404,9 @@ fn rewrite_patterns_share_one_snapshot_across_files() {
 fn additive_rules_apply_each_match_with_its_own_bindings() {
     let model = compiled(
         r#"
-        (one:node {origin:true}) {out: -{"first"}->}-|:control|->(:node);
-        (two:node {origin:true}) {out: -{"second"}->}-|:control|->(:node);
-        /:all (a:node)-|:control|->(b:node)/ => (b) {input: <-{(a).out}-};
+        (one:node {origin:true}) {out: ~|"first"|~>}-|:control|->(:node);
+        (two:node {origin:true}) {out: ~|"second"|~>}-|:control|->(:node);
+        /:all (a:node)-|:control|->(b:node)/ => (b) {input: <~|(a).out|~};
         /:all (a:node)-|:control|->(b:node)/ => (a)-|:link|->(b);
         /:all (a:node {origin:true})/ => (a {marked:true});
         /:all (a:node {origin:true})/ => (a) {result: a.props.origin};
@@ -4493,7 +4483,9 @@ fn pattern_shapes_match_shared_vertices_and_backward_trails() {
         );
     }
     assert!(matches!(&binding(&model,"v","reuse").value, Value::Array(a) if a.elem.is_empty()));
-    assert!(compile("(a:node)<-|:link|-(b:node);").is_err());
+    let model = compiled("(a:node)<-|toward_a:link|-(b:node);");
+    assert_eq!(model.edges[0].source, model.names["b"]);
+    assert_eq!(model.edges[0].target, model.names["a"]);
 }
 
 #[test]
@@ -4756,4 +4748,44 @@ fn a_named_transition_exposes_its_policies_and_requires_both_sides() {
     ] {
         assert!(compile(&bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn wire_connectors_bind_ports_and_keep_their_header() {
+    let source = r#"
++(shipment:edge {batch: {type: "number"}})-|:extends|->(data);
+(a:node) {id: ~|17|~>} -|:control|->(b:node) {id: <~|receipt:shipment {batch: 3} (a).id|~};
+(refs:vars) {batch: |receipt|.props.batch, selected: /:all (a)-|w:shipment|->(b)/.|w|};
+"#;
+    let model = compiled(source);
+    let bts_lang::ElementId::Edge(id) = model.names["receipt"] else {
+        panic!()
+    };
+    let edge = &model.edges[id.0];
+    assert_eq!(edge.kind, "shipment");
+    let wire = edge.wire.as_ref().unwrap();
+    assert_eq!(model.bindings[wire.give.0].owner, model.names["a"]);
+    assert_eq!(model.bindings[wire.take.0].owner, model.names["b"]);
+    let relay = r#"
+(a:node) {id: ~|"first hop":data {answer: 17}|~>}
+    -|:control|->(b:node) {ticket: <~|"first hop":data id|~>}
+        -|:control|->(c:node) {ticket: <~|second:data|~};
+"#;
+    let model = compiled(relay);
+    for (name, giver, taker) in [("first hop", "a", "b"), ("second", "b", "c")] {
+        let bts_lang::ElementId::Edge(id) = model.names[name] else {
+            panic!()
+        };
+        let wire = model.edges[id.0].wire.as_ref().unwrap();
+        assert_eq!(model.bindings[wire.give.0].owner, model.names[giver]);
+        assert_eq!(model.bindings[wire.take.0].owner, model.names[taker]);
+    }
+    assert!(compile(&relay.replace(r#"<~|"first hop":data id"#, "<~|other:data id")).is_err());
+    assert!(compile(&relay.replace("second:data", "second:control")).is_err());
+    compiled("(a:node) {id: ~|true || false|~>}-|:control|->(b:node) {id: <~||~};");
+    assert!(parse(r#"(a:node) {id: ~|handoff:data|~> "outside"};"#).is_err());
+    assert!(parse("(a:node) {id: -{17}->};").is_err());
+    assert!(parse("(a:node) {id: <-{id}->};").is_err());
+    assert!(compile("(a:node)~|:data|~>(b:node);").is_err());
+    assert!(compile("(a:node)~|:control|~>(b:node);").is_err());
 }

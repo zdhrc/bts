@@ -899,10 +899,15 @@ impl Modeler {
 
     fn edge(&mut self, step: &ast::GraphEdgeStep, source: Anchor, split: Option<SplitId>) -> (Vec<EdgeId>, Anchor) {
         let target = self.node(&step.target, split.map(ElementId::Split));
-        let outer = self.connect(&step.edges, source.clone(), target.clone(), step.cycle, step.direction, split);
+        let (from, to) = if step.backward {
+            (&target, &source)
+        } else {
+            (&source, &target)
+        };
+        let outer = self.connect(&step.edges, from.clone(), to.clone(), step.direction, split);
         let mut previous = outer.clone();
         for (headers, direction) in &step.series {
-            let facets = self.connect(headers, source.clone(), target.clone(), false, *direction, split);
+            let facets = self.connect(headers, from.clone(), to.clone(), *direction, split);
             let connection = ElementId::facets(&facets);
             for edge in previous {
                 self.raw_edges[edge.0].target = Anchor::Inline(connection);
@@ -917,7 +922,6 @@ impl Modeler {
         headers: &[ast::GraphHeader],
         source: Anchor,
         target: Anchor,
-        cycle: bool,
         direction: Direction,
         split: Option<SplitId>,
     ) -> Vec<EdgeId> {
@@ -935,7 +939,6 @@ impl Modeler {
                     source: NodeId(usize::MAX).into(),
                     target: NodeId(usize::MAX).into(),
                     props: Vec::new(),
-                    cycle,
                     direction,
                     split,
                     range: header.range,
@@ -1047,7 +1050,7 @@ impl Modeler {
                     self.each_index(&bindings, &mut |this| {
                         let source = this.node(source, split.map(ElementId::Split));
                         inputs.extend(
-                            this.connect(edges, source, Anchor::Join(id), false, Direction::Directed, None)
+                            this.connect(edges, source, Anchor::Join(id), Direction::Directed, None)
                                 .into_iter()
                                 .map(RawInput::Arc),
                         );
@@ -1062,7 +1065,7 @@ impl Modeler {
         };
         let delivery = match &join.delivery {
             Some((headers, direction)) => {
-                let facets = self.connect(headers, Anchor::Join(id), target.clone(), false, *direction, None);
+                let facets = self.connect(headers, Anchor::Join(id), target.clone(), *direction, None);
                 Anchor::Inline(ElementId::facets(&facets))
             }
             None => target.clone(),
@@ -2517,11 +2520,7 @@ impl Modeler {
         for i in 0..self.model.edges.len() {
             let edge = &self.model.edges[i];
             let id = EdgeId(i);
-            if edge.cycle != step.cycle
-                || edge.direction != step.direction
-                || edge.kind != header.kind
-                || trail.edges.contains(&id)
-            {
+            if edge.direction != step.direction || edge.kind != header.kind || trail.edges.contains(&id) {
                 continue;
             }
             let raw = &self.raw_edges[i];
@@ -2678,7 +2677,6 @@ impl Modeler {
         struct PortPair {
             source: NodeId,
             target: NodeId,
-            cycle: bool,
             arrivals: Vec<EdgeId>,
             give: String,
             take: String,
@@ -2712,13 +2710,13 @@ impl Modeler {
                         continue;
                     }
                 };
-                for ((giver, cycle), mut arrivals) in sources {
+                for (giver, mut arrivals) in sources {
                     if inputs.len() > 1 && arrivals.is_empty() {
                         self.errors
                             .extend(error(*range, "each alternative input needs a control arrival from its giver"));
                         continue;
                     }
-                    if source.vertex.is_some() && inputs.len() == 1 && !cycle {
+                    if source.vertex.is_some() && inputs.len() == 1 {
                         arrivals.clear();
                     }
                     let Some((from, _)) = ports
@@ -2731,32 +2729,60 @@ impl Modeler {
                         ));
                         continue;
                     };
-                    if !routes.insert((giver, cycle)) {
+                    if !routes.insert(giver) {
                         self.errors
                             .extend(error(*range, "an arrival selects more than one input on this port"));
                         continue;
                     }
-                    let header = if let Some(name) = &source.wire {
+                    // A relay's header belongs to the wire it receives.
+                    let giving_header = if matches!(from.direction, Give(_)) {
+                        from.header.as_ref()
+                    } else {
+                        None
+                    };
+                    let mut header = port.header.clone().or_else(|| giving_header.cloned());
+                    if let (Some(give), Some(take)) = (giving_header, &mut header)
+                        && port.header.is_some()
+                    {
+                        if give.kind != take.kind || matches!((&give.name, &take.name), (Some(a), Some(b)) if a != b) {
+                            self.errors
+                                .extend(error(*range, "the giving and receiving headers must describe the same wire"));
+                            continue;
+                        }
+                        if take.name.is_none() {
+                            take.name.clone_from(&give.name);
+                            take.name_range = give.name_range;
+                        }
+                        if let Some(props) = &give.props {
+                            take.props.get_or_insert_with(Vec::new).extend(props.clone());
+                        }
+                    }
+                    if let Some(name) = &source.wire
+                        && header.as_ref().and_then(|h| h.name.as_ref()) != Some(name)
+                    {
                         let Some(ElementId::Edge(edge)) = self.model.lookup(name, Some(ElementId::Node(*target))) else {
                             self.errors.extend(error(*range, format!("unknown wire `{name}`")));
                             continue;
                         };
-                        Some(ast::GraphHeader {
+                        let selected = header.get_or_insert_with(|| ast::GraphHeader {
                             indices: Vec::new(),
-                            name: Some(name.clone()),
-                            name_range: Some(*range),
+                            name: None,
+                            name_range: None,
                             kind: self.model.edges[edge.0].kind.clone(),
                             kind_range: *range,
                             range: *range,
                             props: None,
-                        })
-                    } else {
-                        from.header.clone()
-                    };
+                        });
+                        if selected.name.as_ref().is_some_and(|other| other != name) {
+                            self.errors.extend(error(*range, "the input and header name different wires"));
+                            continue;
+                        }
+                        selected.name = Some(name.clone());
+                        selected.name_range = Some(*range);
+                    }
                     wires.push(PortPair {
                         source: giver,
                         target: *target,
-                        cycle,
                         arrivals,
                         give: source.field.clone(),
                         take: take.clone(),
@@ -2782,7 +2808,7 @@ impl Modeler {
         }
         let mut pairs = BTreeMap::new();
         for pair in &wires {
-            *pairs.entry((pair.source, pair.target, pair.cycle)).or_insert(0usize) += 1;
+            *pairs.entry((pair.source, pair.target)).or_insert(0usize) += 1;
         }
         // Named takes claim their edge first, so inference is independent of field order.
         wires.sort_by_key(|wire| wire.header.as_ref().and_then(|header| header.name.as_ref()).is_none());
@@ -2792,7 +2818,6 @@ impl Modeler {
         for PortPair {
             source,
             target,
-            cycle,
             arrivals,
             give,
             take,
@@ -2811,10 +2836,7 @@ impl Modeler {
                 range,
             });
             let matching = |edge: &Edge| {
-                edge.source == ElementId::Node(source)
-                    && edge.target == ElementId::Node(target)
-                    && edge.def.data().is_some()
-                    && edge.cycle == cycle
+                edge.source == ElementId::Node(source) && edge.target == ElementId::Node(target) && edge.def.data().is_some()
             };
             let candidates: Vec<_> = self.model.edges[..written]
                 .iter()
@@ -2847,7 +2869,7 @@ impl Modeler {
             } else {
                 match candidates.as_slice() {
                     [] => None,
-                    [edge] if self.model.edges[edge.0].wire.is_some() || pairs[&(source, target, cycle)] == 1 => Some(*edge),
+                    [edge] if self.model.edges[edge.0].wire.is_some() || pairs[&(source, target)] == 1 => Some(*edge),
                     _ => {
                         self.errors.extend(error(
                             range,
@@ -2881,7 +2903,6 @@ impl Modeler {
                         std::slice::from_ref(&header),
                         Anchor::Node(source),
                         Anchor::Node(target),
-                        cycle,
                         Direction::Directed,
                         None,
                     )[0];
@@ -2928,7 +2949,7 @@ impl Modeler {
         target: NodeId,
         source: &ast::PortSource,
         range: SrcRange,
-    ) -> Result<BTreeMap<(NodeId, bool), Vec<EdgeId>>> {
+    ) -> Result<BTreeMap<NodeId, Vec<EdgeId>>> {
         let explicit = if let Some(vertex) = &source.vertex {
             let cursor = self.cursor(vertex, Some(ElementId::Node(target)))?;
             Some(
@@ -2944,7 +2965,7 @@ impl Modeler {
             if edge.target == ElementId::Node(target) && edge.def.control().is_some() && self.edge_state[index] == RESOLVED {
                 let Some(giver) = edge.source.node() else { continue };
                 if explicit.is_none_or(|node| node == giver) {
-                    sources.entry((giver, edge.cycle)).or_default().push(EdgeId(index));
+                    sources.entry(giver).or_default().push(EdgeId(index));
                 }
             }
         }
@@ -2964,13 +2985,13 @@ impl Modeler {
                 let edge = &self.model.edges[input.0];
                 let Some(giver) = edge.source.node() else { continue };
                 if explicit.is_none_or(|node| node == giver) {
-                    sources.entry((giver, edge.cycle)).or_default().push(*input);
+                    sources.entry(giver).or_default().push(*input);
                 }
             }
         }
         if sources.is_empty() {
             if let Some(giver) = explicit {
-                sources.insert((giver, false), Vec::new());
+                sources.insert(giver, Vec::new());
             } else {
                 return Err(error(range, "a take by name needs a giving vertex one control hop upstream"));
             }
@@ -4259,7 +4280,7 @@ fn relationship(step: &ast::GraphEdgeStep) -> Result<Relationship> {
             },
         ));
     }
-    if !step.series.is_empty() || step.cycle || step.direction != Direction::Directed {
+    if !step.series.is_empty() || step.backward || step.direction != Direction::Directed {
         return Err(error(step.range, "a relationship edge is written -|:kind|->"));
     }
     let target = match &step.target {
@@ -6087,13 +6108,12 @@ pub mod kinds {
 
     impl traits::Element for Edge {
         fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
-            let ElementId::Edge(id) = cx.element() else { return Ok(()) };
             let guard = match cx.binding("when") {
                 Some(when) => cx.condition(when),
                 None => Ok(()),
             };
             let limit = match cx.property("max_traversals") {
-                Some(_) if !cx.model().edges[id.0].cycle => cx.error("max_traversals requires a cycle edge"),
+                Some(_) if cx.kind().control().is_none() => cx.error("max_traversals requires a control edge"),
                 Some(limit) => cx.typed(limit, FieldType::Number).and_then(|()| {
                     if cx.constant(limit) {
                         cx.count(limit, "max_traversals")?;

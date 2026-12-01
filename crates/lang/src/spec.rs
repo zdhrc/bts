@@ -738,7 +738,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("kind.relationships"),
-        summary: "A relationship is one unnamed directed edge from the definition head to a name: -|:extends|->(base), -|:has|->(schema) or -|:on|->(construct). extends, has and on take no properties. Targets are references resolved in the kind namespace, never declarations. One relationship may follow the head on its line. Two or more are aligned continuation lines, so each starts at the head. A relationship that continues from another relationship's target, an edge list, a split, a loop-back or an undirected edge is an error. Kinds accept extends and has. Schemas accept extends and on. provides and requires each take a brace list of context keys and target the reserved name context: -|:provides {key: {type: \"string\"}}|->(context). Each key takes a descriptor. A required key accepts type alone, any when omitted. A provided key accepts type and value, the expression its elements supply: -|:provides {key: {type: \"string\", value: self.props.name}}|->(context). Kinds and schemas on every construct accept both.",
+        summary: "A relationship is one unnamed directed edge from the definition head to a name: -|:extends|->(base), -|:has|->(schema) or -|:on|->(construct). extends, has and on take no properties. Targets are references resolved in the kind namespace, never declarations. One relationship may follow the head on its line. Two or more are aligned continuation lines, so each starts at the head. A relationship that continues from another relationship's target, an edge list, a split, a leftward edge or an undirected edge is an error. Kinds accept extends and has. Schemas accept extends and on. provides and requires each take a brace list of context keys and target the reserved name context: -|:provides {key: {type: \"string\"}}|->(context). Each key takes a descriptor. A required key accepts type alone, any when omitted. A provided key accepts type and value, the expression its elements supply: -|:provides {key: {type: \"string\", value: self.props.name}}|->(context). Kinds and schemas on every construct accept both.",
     },
     RuleDesc {
         tags: &[],
@@ -748,12 +748,12 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.inputs"),
-        summary: "A direct vertex field gives an expression with -{expression}->, takes a field with <-{field}-, or relays it with <-{field}->. Both <-{}- and <- take the field of the same name. Every immediate control predecessor must give the requested name. Each occurrence takes from its arriving predecessor. After a combining join use a vertex reference such as <-{(order).id}-. A reference can also take from a giver beyond the immediate predecessor. A receiving field keeps its schema type and suppresses its default.",
+        summary: "A direct vertex field gives an expression with ~|expression|~>, takes a field with <~|field|~, or relays it with <~|field|~>. Both <~||~ and <- take the field of the same name. Every immediate control predecessor must give the requested name. Each occurrence takes from its arriving predecessor. After a combining join use a vertex reference such as <~|(order).id|~. A reference can also take from a giver beyond the immediate predecessor. A receiving field keeps its schema type and suppresses its default.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.destinations"),
-        summary: "Each giving and receiving field pair connects through one directed data edge. A receiving port can list alternatives in inputs. Each entry has a from field and an optional wire reference to a written edge. A relay uses the selected input and gives its value onward. A single pair can reuse a written data edge with the same endpoints. When several pairs share the endpoints, name the written edge on its intended pair. Other pairs infer separate edges. Each bound wire carries the value of its giving field. A data edge whose source is itself an edge records a structural connection. Value delivery requires a giving port and a receiving port. Known payload types must fit the receiving field.",
+        summary: "Each giving and receiving field pair connects through one directed data edge. Inside the wire delimiters an optional graph header names and types the wire and may set properties. The remaining contents give the expression or select the incoming source. A relay header describes its incoming wire. A receiving port can list alternatives in inputs. Each entry has a from field and an optional wire reference to a written edge. A relay uses the selected input and gives its value onward. A single pair can reuse a written data edge with the same endpoints. When several pairs share the endpoints, name the written edge on its intended pair. Other pairs infer separate edges. Each bound wire carries the value of its giving field. A data edge whose source is itself an edge records a structural connection. Value delivery requires a giving port and a receiving port. Known payload types must fit the receiving field.",
     },
     RuleDesc {
         tags: &[],
@@ -778,7 +778,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.subgraph-counts"),
-        summary: "self_loops defaults to true. False rejects selected connections from a node to itself, including loop-back edges. max_parallel is an optional nonnegative integer bound. Directed connections count by ordered endpoint pair and undirected connections by unordered pair, in separate categories. Kind and loop marker do not divide these counts. incoming and outgoing contain optional nonnegative integer min and max bounds for every selected node, counting directed edges only. degree has the same shape and counts undirected edges only. Parallel edges count separately. Directed self-connections contribute one to incoming and outgoing. Undirected self-connections contribute two to degree. Bounds are inclusive and min cannot exceed max. Omitted bounds are unrestricted.",
+        summary: "self_loops defaults to true. False rejects selected connections from a node to itself, including loop-back edges. max_parallel is an optional nonnegative integer bound. Directed connections count by ordered endpoint pair and undirected connections by unordered pair, in separate categories. Kinds do not divide these counts. incoming and outgoing contain optional nonnegative integer min and max bounds for every selected node, counting directed edges only. degree has the same shape and counts undirected edges only. Parallel edges count separately. Directed self-connections contribute one to incoming and outgoing. Undirected self-connections contribute two to degree. Bounds are inclusive and min cannot exceed max. Omitted bounds are unrestricted.",
     },
     RuleDesc {
         tags: &[],
@@ -864,7 +864,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.cycles"),
-        summary: "Cycle punctuation explicitly marks directed loop-back behavior, independently of mathematical cycles. It always requires ~|headers|~> with an arrowhead. There is no undirected loop-back connector. Ordinary self-connections are allowed in either direction category. Compilation does not require a marked edge to close a topological cycle or require unmarked edges to form a DAG. Subgraph acyclicity checks inspect all selected connections regardless of loop markers. Graph cycles do not permit circular field dependencies. Each traversed loop-back creates a fresh target occurrence and evaluates its outgoing paths again. source denotes the current occurrence and target the new occurrence. An explicit data edge supplies values before target evaluation, with no implicit copying of prior fields. max_traversals is an optional nonnegative integer bound on traversals of that edge within its execution group. A qualifying traversal beyond the limit fails rather than silently terminating. Mocking also stops a loop-back that sets no max_traversals after 10000 traversals. Cycle edges can be split branches and do not implicitly suppress other outgoing edges. Exclusive splits express mutually exclusive retry and exit paths. context.history exposes completed earlier occurrences in the current execution or repetition batch and excludes in-flight occurrences. It is readable on every node. Its view is fixed when the reading occurrence starts, even when its fields are evaluated later.",
+        summary: "The planner follows control edges from the selected root. An edge returning to an active ancestor starts a new round when the target dominates the source. Either direction of drawing gives the same return. A reachable cycle with distinct entry nodes is valid as a graph and yields a planning diagnostic identifying the incoming control edges. Graph cycles do not permit circular field dependencies. Each traversed loop-back creates a fresh target occurrence and evaluates its outgoing paths again. source denotes the current occurrence and target the new occurrence. An explicit data edge supplies values before target evaluation, with no implicit copying of prior fields. max_traversals is an optional nonnegative integer bound on traversals of that edge within its execution group. A qualifying traversal beyond the limit fails rather than silently terminating. Mocking also stops a loop-back that sets no max_traversals after 10000 traversals. Cycle edges can be split branches and do not implicitly suppress other outgoing edges. Exclusive splits express mutually exclusive retry and exit paths. context.history exposes completed earlier occurrences in the current execution or repetition batch and excludes in-flight occurrences. It is readable on every node. Its view is fixed when the reading occurrence starts, even when its fields are evaluated later.",
     },
     RuleDesc {
         tags: &[],
@@ -874,7 +874,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.pattern_constraints"),
-        summary: "A slash-delimited pattern combines comma-separated paths. The all kind matches every path with shared bindings, any matches each alternative, and none requires that every alternative be absent. A none group introduces no names and contributes no elements. The shortest property keeps all matches tied for the least total cost across the paths in the group. Use true to count edges or a string to sum that constant numeric property on every matched edge. Bind a vertex or edge by writing a name before its kind. Select that vertex with .(name) or that edge with .|name| after the final slash. Without access, the selection includes every vertex and edge in the matched paths. Kinds and constant properties filter existing definitions. Runtime-dependent matching is rejected. Each edge constraint in a step matches a distinct edge with the same endpoints, respecting its direction and ordinary or loop-back connector. A backward step <-|:kind|- follows a directed edge from its target to its source. Paths in an all group may share vertices by name. Different names bind distinct elements. An undirected pattern matches either endpoint orientation while retaining the selected edge identity and authored left and right endpoints. Patterns do not declare graph elements.",
+        summary: "A slash-delimited pattern combines comma-separated paths. The all kind matches every path with shared bindings, any matches each alternative, and none requires that every alternative be absent. A none group introduces no names and contributes no elements. The shortest property keeps all matches tied for the least total cost across the paths in the group. Use true to count edges or a string to sum that constant numeric property on every matched edge. Bind a vertex or edge by writing a name before its kind. Select that vertex with .(name) or that edge with .|name| after the final slash. Without access, the selection includes every vertex and edge in the matched paths. Kinds and constant properties filter existing definitions. Runtime-dependent matching is rejected. Each edge constraint in a step matches a distinct edge with the same endpoints, respecting its direction. A backward step <-|:kind|- follows a directed edge from its target to its source. Paths in an all group may share vertices by name. Different names bind distinct elements. An undirected pattern matches either endpoint orientation while retaining the selected edge identity and authored left and right endpoints. Patterns do not declare graph elements.",
     },
     RuleDesc {
         tags: &[],
@@ -924,12 +924,12 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.attachment"),
-        summary: "Indentation attaches continuation lines. Aligned edge, cycle and split lines share an origin, the last node of the nearest shallower line. A line indented deeper continues from the last node of the line it sits under. Indentation also attaches selectors and joins to splits. Selectors must select the opposite endpoints of branches in their attached split. Split origin determines the branch destination even for undirected edges.",
+        summary: "Indentation attaches continuation lines. Aligned edge and split lines share an origin, the last node of the nearest shallower line. A line indented deeper continues from the last node of the line it sits under. Indentation also attaches selectors and joins to splits. Selectors must select the opposite endpoints of branches in their attached split. Split origin determines the branch destination even for undirected edges.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.dependencies"),
-        summary: "Circular field dependencies are errors, independently of explicitly marked graph cycles.",
+        summary: "Circular field dependencies are errors, independently of control-flow cycles.",
     },
     RuleDesc {
         tags: &[],
@@ -1247,9 +1247,9 @@ const EXAMPLES: &[Example] = &[
     Example {
         tags: &[],
         id: Id::new("example.backward-step"),
-        summary: "Find the other source of an incoming edge",
+        summary: "Declare and follow a left-directed edge",
         note: "The selected edge retains its declared orientation.",
-        source: "(a:node)-|:link|->(b:node); (c:node)-|:control|->(b); (v:vars) {source_node: /:all (a)-|:link|->(b)<-|:control|-(n:node)/.(n)};",
+        source: "(a:node)-|:link|->(b:node); (b)<-|:control|-(c:node); (v:vars) {source_node: /:all (a)-|:link|->(b)<-|:control|-(n:node)/.(n)};",
         valid: true,
     },
     Example {
@@ -1321,7 +1321,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.kind-input"),
         summary: "A typed input takes a value from its predecessor",
         note: "Compilation retains the input and destination identities without delivering data.",
-        source: r#"+(receiver:node) {id: {type: "string", required: true}}; (a:node) {id: -{"p-1"}->} -|:control|->(b:receiver) {id: <-};"#,
+        source: r#"+(receiver:node) {id: {type: "string", required: true}}; (a:node) {id: ~|"p-1"|~>} -|:control|->(b:receiver) {id: <-};"#,
         valid: true,
     },
     Example {
@@ -1584,9 +1584,9 @@ relationship = "-|:", ("extends" | "has" | "on"), "|->(", identifier, ")"
 root_path = (endpoint | join | transition), steps
 endpoint = (node | graph | set | edge_reference), {".", ("(", name, ")" | "|", name, "|")}
 attached_path = (selector | join), steps
-steps = {edge | cycle}, [split | arms]
+steps = {edge}, [split | arms]
 arms = arm, {arm}
-arm = (edge | cycle), steps | split
+arm = edge, steps | split
 node = "(", name, index_binding, {index_binding}, ")" | "(", header, [reference_expression, {",", reference_expression}, [","]], ")", [fields] | "(", reference_expression, ")"
 graph = "(", [name], ":graph", [fields], [graph_path, {",", graph_path}, [","]], ")", [fields]
 set = "(", [name], ":set", node, {",", node}, [","], ")"
@@ -1595,22 +1595,21 @@ graph_exit = "-|", [name], ":exit", [fields], "|->"
 header = [name, {index_binding}], ":", kind, [fields]
 index_binding = "[", identifier, "in", integer, "..", integer, "]"
 headers = header, {",", header}, [","]
-edge = "-|", headers, ("|->" | "|-"), {inline_connection}, endpoint
+edge = ("-|", headers, ("|->" | "|-") | "<-|", headers, "|-"), {inline_connection}, endpoint
 inline_connection = "|", headers, ("|->" | "|-")
-cycle = "~|", headers, "|~>", {inline_connection}, endpoint
-split = "=|", header, "|=>[", (edge | cycle), {",", (edge | cycle)}, [","], "]", {attached_path}
+split = "=|", header, "|=>[", edge, {",", edge}, [","], "]", {attached_path}
 selector = "->(", reference_expression, ")"
 join = "[", join_input, {",", join_input}, [","], "]=|", header, "|=>", [inline_connection], endpoint
-transition = "[", join_input, {",", join_input}, [","], "]=|", [name], ":transition", [fields], "|=>[", (edge | cycle), {",", (edge | cycle)}, [","], "]", {attached_path}
+transition = "[", join_input, {",", join_input}, [","], "]=|", [name], ":transition", [fields], "|=>[", edge, {",", edge}, [","], "]", {attached_path}
 join_input = edge_reference | pattern | node, "-|", headers, "|->"
 fields = "{", [field, {",", field}, [","]], "}"
 field = identifier, ":", (expression | port)
-port = "-{", [wire_header], [fields], expression, "}->"
-     | "<-{", [port_source | port_inputs], ("}-" | "}->")
+port = "~|", [wire_header], expression, "|~>"
+     | "<~|", [wire_header], [port_source | port_inputs], ("|~" | "|~>")
      | "<-"
 port_inputs = "inputs", ":", "[", port_input, {",", port_input}, [","], "]"
 port_input = "{", ("from", ":", port_source, [",", "wire", ":", edge_reference] | "wire", ":", edge_reference, ",", "from", ":", port_source), [","], "}"
-wire_header = [name], ":", identifier
+wire_header = [name], ":", kind, [fields] | fields
 port_source = identifier | "(", reference_expression, ")", ".", identifier
 name = identifier | plain_string
 kind = identifier
@@ -1619,7 +1618,7 @@ pattern = pattern_group, [".", ("(", name, ")" | "|", name, "|")]
 pattern_group = "/", [name], ":", ("all" | "any" | "none"), [count], [fields], pattern_path, {",", pattern_path}, [","], "/"
 pattern_path = (pattern_node | pattern_step | pattern_group), {pattern_step | pattern_group}
 pattern_node = "(:set", pattern_node, {",", pattern_node}, [","], ")" | "(", reference_expression, ")" | "(", pattern_header, ")"
-pattern_step = ("<-|", pattern_headers, "|-" | "-|", pattern_headers, ("|->" | "|-") | "~|", pattern_headers, "|~>"), pattern_node
+pattern_step = ("<-|", pattern_headers, "|-" | "-|", pattern_headers, ("|->" | "|-")), pattern_node
 pattern_headers = pattern_header, {",", pattern_header}, [","]
 count = "[", (unsigned_integer | [unsigned_integer], "..", [unsigned_integer]), "]"
 pattern_header = [name], ":", kind, [count], [fields]
@@ -1650,8 +1649,8 @@ reference_expression = expression
             "Spaces establish continuation levels, with no fixed width. A step that begins a line is a continuation line, and it is indented deeper than the line it attaches to. Aligned continuation lines are siblings. A dedent returns to an established level. Tabs are not indentation. Delimited values and strings do not create graph scope.",
             "Each arm begins a continuation line. Its origin is the last node of the nearest shallower line, so aligned arms share one origin and a deeper line continues the chain. Steps on one line chain, including a step that follows a node body on its closing line. A split may be an arm, and arms aligned with it after its attached paths share its origin.",
             "A definition's relationships follow the arm rules: one may sit on the head's line, and two or more each begin an aligned continuation line.",
-            "One selector or join may continue a split on the same line. Another sibling requires a new aligned line. Its attachment is to the enclosing split, never the preceding sibling's final node. Edge and cycle lines do not align with a split's selectors and joins.",
-            "The <- marker is legal only as the entire value of a direct instance node content field. It is not an expression and is forbidden in properties, nested objects, arrays and schema descriptors.",
+            "One selector or join may continue a split on the same line. Another sibling requires a new aligned line. Its attachment is to the enclosing split, never the preceding sibling's final node. Edge lines do not align with a split's selectors and joins.",
+            "A port is legal only as the entire value of a direct instance node content field. It is not an expression and is forbidden in properties, nested objects, arrays and schema descriptors.",
             "Node bodies contain only fields. Node declarations are legal at path origins and connection targets. No declarations occur in expression values or properties. Empty node parentheses are invalid.",
             "Split entries contain exactly one ordinary directed or undirected edge step. Edge lists share their endpoints but retain separate names, properties and identities. Split lists and join lists are nonempty.",
             "Root paths require semicolons. Internal entries require commas between entries on one line or multiple lines. A trailing comma is optional, including for a single entry. Array and object spreads use ...expression in an entry position.",

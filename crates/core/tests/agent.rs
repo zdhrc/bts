@@ -19,7 +19,7 @@ const SOURCE: &str = r#"# shared mock data and mock code case
 };
 
 (intake)-|:control|->(request:intake_request) {
-    patient_id: -{self.input.patient_id}->,
+    patient_id: ~|self.input.patient_id|~>,
     input: intake.input,
     output: lookup.output,
 };
@@ -255,7 +255,7 @@ fn execute_generated(model: &bts_core::mocking::Model, lang: ScorerLang, program
 
 #[test]
 fn graph_agent_rejects_invalid_parenting_and_unsupported_flow() {
-    let missing = SOURCE.replace("patient_id: -{self.input.patient_id}->", "patient_id: self.input.patient_id");
+    let missing = SOURCE.replace("patient_id: ~|self.input.patient_id|~>", "patient_id: self.input.patient_id");
     let errors = Bundle.compile_module(&missing, false).unwrap_err();
     assert!(errors.iter().any(|error| error.what.contains("must give the field")));
 
@@ -266,7 +266,7 @@ fn graph_agent_rejects_invalid_parenting_and_unsupported_flow() {
         ),
         (
             format!(
-                "{SOURCE}\n(request)-|:calls|->(other:intake_request) {{patient_id: -{{request.patient_id}}->, output: 1}}; (other)-|:calls|->(lookup);"
+                "{SOURCE}\n(request)-|:calls|->(other:intake_request) {{patient_id: ~|request.patient_id|~>, output: 1}}; (other)-|:calls|->(lookup);"
             ),
             "`lookup` is reached under different parent spans, `request` and `other`",
         ),
@@ -285,7 +285,7 @@ fn graph_agent_rejects_invalid_parenting_and_unsupported_flow() {
             SOURCE.replace("found: true}", "found: true, under: context.parent}"),
             "`context.parent` is supplied to the provider and cannot be read by a field",
         ),
-        (format!("{SOURCE}\n(lookup)~|:control|~>(request);"), "cycle edges"),
+        (format!("{SOURCE}\n(lookup)-|:control|->(request);"), "cycle edges"),
         (format!("{SOURCE}\n(request)-|:control|->(lookup);"), "multiple control"),
     ] {
         let error = lower(&source).unwrap_err();
@@ -981,14 +981,14 @@ fn weighted_splits_resample_in_each_repetition_scope() {
 
 const CYCLE_SOURCE: &str = r#"
 (retrying:agent) {input: {attempt: 0}, output: finish.output};
-(retrying)-|:control|->(root:task) {input: -{retrying.input}->, output: finish.output};
+(retrying)-|:control|->(root:task) {input: ~|retrying.input|~>, output: finish.output};
 (root)-|:calls|->(lookup:tool) {
     input: <-,
     output: {attempt: self.input.attempt, earlier: len(context.history.lookup)},
 };
-(lookup)-|:control|->(check:task) {input: -{self.output.next_input}->, output: {retry: lookup.output.attempt < 2, next_input: {attempt: lookup.output.attempt + 1}}};
+(lookup)-|:control|->(check:task) {input: ~|self.output.next_input|~>, output: {retry: lookup.output.attempt < 2, next_input: {attempt: lookup.output.attempt + 1}}};
 (check) =|:exclusive|=>[
-    ~|:control {when: source.output.retry, max_traversals: 3}, :data {when: source.output.retry}|~>(lookup),
+    -|:control {when: source.output.retry, max_traversals: 3}, :data {when: source.output.retry}|->(lookup),
     -|:control {when: !source.output.retry}|->(finish:task) {output: lookup.output},
 ];
 "#;
@@ -1061,7 +1061,13 @@ fn cycles_create_fresh_occurrences_carry_inputs_and_preserve_history() {
         let agent = (assembly.files.iter())
             .find(|file| file.name.contains("retrying_agent."))
             .unwrap();
-        assert!(agent.contents.contains("break"), "{}", agent.contents);
+        assert!(
+            agent
+                .contents
+                .contains(if lang == ScorerLang::Python { "while True:" } else { "do {" }),
+            "{}",
+            agent.contents
+        );
         assert!(agent.contents.contains("cycle max_traversals exceeded"), "{}", agent.contents);
         for helper in ["_loop(", "_lazy(", "_child(", "_iteration("] {
             assert!(!agent.contents.contains(helper), "{helper} in {}", agent.contents);
@@ -1079,6 +1085,91 @@ fn cycles_create_fresh_occurrences_carry_inputs_and_preserve_history() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("max_traversals"), "{error}");
+}
+
+#[test]
+fn drawing_the_return_in_either_direction_preserves_rounds_and_bounds() {
+    let (prefix, _) = CYCLE_SOURCE.split_once("(check) =|:exclusive").unwrap();
+    for back in [
+        "(check)-|retry:control {when: source.output.retry, max_traversals: 2}, :data|->(lookup);",
+        "(lookup)<-|retry:control {when: source.output.retry, max_traversals: 2}, :data|-(check);",
+    ] {
+        let text = format!(
+            "{prefix}{back} (check)-|:control {{when: !source.output.retry}}|->(finish:task) {{output: lookup.output}};"
+        );
+        let batch = one_trace(&text);
+        let expected: Vec<_> = batch
+            .events
+            .iter()
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.output.as_ref().map(|v| v.project(&()).unwrap()).unwrap_or(Value::Null),
+                )
+            })
+            .collect();
+        for details in generated_runs(&lower(&text).unwrap(), "retrying") {
+            let spans: Vec<_> = details["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| (s["name"].as_str().unwrap(), s["output"].clone()))
+                .collect();
+            assert_eq!(spans, expected);
+            assert_eq!(details["output"], json!({"attempt":2,"earlier":2}));
+        }
+        generated_failure(
+            &lower(&text.replace("max_traversals: 2", "max_traversals: 1")).unwrap(),
+            "retrying",
+            "max_traversals",
+        );
+    }
+}
+
+#[test]
+fn an_agent_reports_the_shared_multiple_entry_diagnostic() {
+    let text = r#"
+(agent_root:agent) {input: 0, output: 0};
+(agent_root)-|:control|->(root:task) {input: agent_root.input};
+(root)-|entry_a:calls|->(a:tool);
+(root)-|entry_b:calls|->(b:tool);
+(a)-|:control|->(b)-|:control|->(a);
+"#;
+    let error = lower(text).unwrap_err();
+    assert!(
+        error.contains("single entry node") && error.contains("entry_a") && error.contains("entry_b"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_loop_tests_each_guard_at_its_visit_and_allows_the_last_exit() {
+    let source = CYCLE_SOURCE.replace("max_traversals: 3", "max_traversals: 1");
+    for threshold in [0, 1] {
+        let source = source.replace(
+            "lookup.output.attempt < 2",
+            &format!("lookup.output.attempt < {threshold} && chance(1.0)"),
+        );
+        let batch = one_trace(&source);
+        let visits: Vec<_> = batch.events.iter().map(|e| e.name.as_str()).collect();
+        for (lang, program, file, runner) in [
+            (
+                ScorerLang::Python,
+                "python3",
+                "check.py",
+                "from retrying_agent import run_details\nimport json\ncalls=[]\ndef draw():\n    calls.append(1)\n    return 0.5\nr=run_details(random_source=draw)\nprint(json.dumps([[s['name'] for s in r['spans']], len(calls)]))",
+            ),
+            (
+                ScorerLang::Typescript,
+                "node",
+                "check.mts",
+                "import {runDetails} from './retrying_agent.mts'; let calls=0; const r=runDetails(undefined, () => { calls++; return 0.5; }); console.log(JSON.stringify([r.spans.map(s=>s.name),calls]));",
+            ),
+        ] {
+            let result = execute_generated(&lower(&source).unwrap(), lang, program, file, runner);
+            assert_eq!(result, json!([visits, threshold]));
+        }
+    }
 }
 
 #[test]
@@ -1118,12 +1209,11 @@ fn a_relay_gives_the_value_from_the_arriving_wire() {
     let source = r#"
 (joined:agent) {input: true, output: "done"};
 (joined)-|:control|->(root:task) {input: joined.input};
-(root)=|:parallel|=>[-|:calls|->(grill:tool) {output: -{"hot"}->}, -|:calls|->(salad:tool) {output: -{"cold"}->}];
+(root)=|:parallel|=>[-|:calls|->(grill:tool) {output: ~|dish:data "hot"|~>}, -|:calls|->(salad:tool) {output: ~|"cold"|~>}];
 [(salad)-|cold:control|->, (grill)-|hot:control|->]=|:discriminator|=>(plate:task) {
-    input: <-{inputs: [{from: (salad).output}, {from: (grill).output, wire: |dish|}]}->,
+    input: <~|inputs: [{from: (salad).output}, {from: (grill).output, wire: |dish|}]|~>,
 };
-(grill)-|dish:data|->(plate);
-(plate)-|:control|->(serve:task) {output: <-{input}-};
+(plate)-|:control|->(serve:task) {output: <~|input|~};
 "#;
     for (kind, expected) in [
         ("discriminator", vec![json!("hot")]),
@@ -1392,7 +1482,7 @@ fn cycle_groups_keep_limits_and_values_separate_inside_repetition() {
         .replace("output: finish.output", "output: \"done\"")
         .replace(
             "(root)-|:calls|->(lookup:tool)",
-            "(root) =|:each {items: 0..1}|=>[-|:calls|->(turn:task) {input: -{root.input}->}]; (turn)-|:calls|->(lookup:tool)",
+            "(root) =|:each {items: 0..1}|=>[-|:calls|->(turn:task) {input: ~|root.input|~>}]; (turn)-|:calls|->(lookup:tool)",
         )
         .replace("max_traversals: 3", "max_traversals: 2");
     let batch = one_trace(&source);
@@ -2027,7 +2117,7 @@ fn loops_rounds_and_keyed_joins_agree_in_data_and_code() {
 (looping)-|:control|->(root:task) {input: looping.input};
 (root)-|:calls|->(turn:task) {output: len(context.history.turn)}
     =|:each {items: 0..1}|=>[-|:calls|->(work:tool) {output: context.index + turn.output * 10}];
-(turn)~|:control {when: source.output < 2, max_traversals: 5}|~>(turn);
+(turn)-|:control {when: source.output < 2, max_traversals: 5}|->(turn);
 (turn)-|:control {when: source.output >= 2}|->(last:task) {output: turn.output};
 "#;
     // a correlated reduce closes one group for each key, in the order the keys first arrive
@@ -2106,17 +2196,17 @@ fn shapes_without_a_nested_form_are_refused_with_a_location() {
 "#;
     for (source, located, message) in [
         (
-            format!("{base}(root)-|:calls|->(other:tool) {{output: 3}};\n(other)~|:control {{when: false}}|~>(first);"),
-            ":control {when: false}",
-            "a loop-back must return to a step that leads to its source",
+            format!("{base}(root)-|:calls|->(other:tool) {{output: 3}};\n(other)-|:control {{when: false}}|->(first);"),
+            "(first:tool) {output: 1}",
+            "repeated arrivals require a join or an occurrence policy",
         ),
         (
-            format!("{base}(second)~|:control {{when: false}}|~>(first);\n(second)~|retry:control {{when: false}}|~>(first);"),
+            format!("{base}(second)-|:control {{when: false}}|->(first);\n(second)-|retry:control {{when: false}}|->(first);"),
             "retry:control {when: false}",
             "more than one loop-back to one step is not supported by mocking yet",
         ),
         (
-            format!("{base}(second)~|:control {{when: false}}|~>(root);"),
+            format!("{base}(second)-|:control {{when: false}}|->(root);"),
             ":control {when: false}",
             "cycle edges cannot target the trace entry span",
         ),
@@ -2966,8 +3056,8 @@ fn an_entry_that_reads_its_sibling_takes_a_name_no_value_has() {
     // name, so the entry is told apart by a number and the loop still prints in the order it runs
     let source = CYCLE_SOURCE
         .replace(
-            "input: -{retrying.input}->, output: finish.output};",
-            "input: -{retrying.input}->, output: finish.output, local: {metrics_prompt_tokens: 1}};",
+            "input: ~|retrying.input|~>, output: finish.output};",
+            "input: ~|retrying.input|~>, output: finish.output, local: {metrics_prompt_tokens: 1}};",
         )
         .replace(
             "earlier: len(context.history.lookup)},\n};",

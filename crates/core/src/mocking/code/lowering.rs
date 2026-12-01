@@ -326,7 +326,7 @@ pub(crate) mod code {
                     self::rewrite(then_body, rewrite);
                     self::rewrite(else_body, rewrite);
                 }
-                Statement::ForRange { count, body, .. } => {
+                Statement::Repeat { condition: count, body } | Statement::ForRange { count, body, .. } => {
                     rewrite_expr(count, rewrite);
                     self::rewrite(body, rewrite);
                 }
@@ -334,7 +334,6 @@ pub(crate) mod code {
                     rewrite_expr(scope, rewrite);
                     self::rewrite(body, rewrite);
                 }
-                Statement::Break => {}
             }
         }
     }
@@ -392,11 +391,10 @@ pub(crate) mod code {
                     captures.retain(|d| !bound(d, &HashSet::from([index.clone()])));
                     refs.extend(captures);
                 }
-                Statement::TraceScope { scope, body } => {
+                Statement::Repeat { condition: scope, body } | Statement::TraceScope { scope, body } => {
                     refs.extend(scope.references());
                     refs.extend(references(body));
                 }
-                Statement::Break => {}
             }
         }
         refs.retain(|d| !bound(d, &locals));
@@ -479,6 +477,10 @@ pub(crate) mod code {
             then_body: Vec<Statement>,
             else_body: Vec<Statement>,
         },
+        Repeat {
+            condition: Expr,
+            body: Vec<Statement>,
+        },
         ForRange {
             index: String,
             count: Expr,
@@ -489,7 +491,6 @@ pub(crate) mod code {
             body: Vec<Statement>,
         },
         Raise(Expr),
-        Break,
         Function(Function),
     }
 
@@ -1177,7 +1178,9 @@ mod native {
                         }
                         collect(&f.body, used, frames);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => collect(body, used, frames),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        collect(body, used, frames)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -1196,7 +1199,9 @@ mod native {
             for statement in body {
                 match statement {
                     Statement::Function(f) => localize(&mut f.body),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => localize(body),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        localize(body)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -1280,7 +1285,9 @@ mod native {
             for statement in body {
                 match statement {
                     Statement::Function(function) => unread(&mut function.body, read),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => unread(body, read),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        unread(body, read)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -1346,7 +1353,7 @@ mod native {
                         }
                         exported_fields(&function.body, &ancestors, exports, nested);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
                         exported_fields(body, ancestors, exports, nested)
                     }
                     Statement::If {
@@ -1740,7 +1747,7 @@ mod native {
                             *found = Some(annotation(kind, name, contracts, lang));
                         }
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
                         shaped(body, types, counts, contracts, lang)
                     }
                     Statement::If {
@@ -1824,7 +1831,9 @@ mod native {
                         written(then_body, names);
                         written(else_body, names);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => written(body, names),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        written(body, names)
+                    }
                     _ => {}
                 }
             }
@@ -1848,7 +1857,9 @@ mod native {
                         floats(then_body, found);
                         floats(else_body, found);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => floats(body, found),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        floats(body, found)
+                    }
                     _ => {}
                 }
             }
@@ -1905,7 +1916,9 @@ mod native {
                     Statement::If {
                         then_body, else_body, ..
                     } => statements(then_body, name, read) + statements(else_body, name, read),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => statements(body, name, read),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        statements(body, name, read)
+                    }
                     _ => 0,
                 })
                 .sum()
@@ -1922,7 +1935,9 @@ mod native {
                         run(then_body, name, read);
                         run(else_body, name, read);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => run(body, name, read),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        run(body, name, read)
+                    }
                     _ => {}
                 }
             }
@@ -1938,7 +1953,9 @@ mod native {
                 Statement::If {
                     then_body, else_body, ..
                 } => returns_nothing(then_body, found) && returns_nothing(else_body, found),
-                Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => returns_nothing(body, found),
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    returns_nothing(body, found)
+                }
                 _ => true,
             })
         }
@@ -1952,7 +1969,9 @@ mod native {
                         drop_returns(then_body);
                         drop_returns(else_body);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => drop_returns(body),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        drop_returns(body)
+                    }
                     _ => {}
                 }
             }
@@ -2022,7 +2041,9 @@ mod native {
                             **left = Expr::Name(name);
                         }
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => expand(body, used, lang),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        expand(body, used, lang)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -2092,7 +2113,7 @@ mod native {
                     }
                 }
                 match &mut statement {
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
                         simplify(body, &aliases, immutable, uses)
                     }
                     Statement::If {
@@ -2128,9 +2149,9 @@ mod native {
                         }) => {
                             mutable.insert(name.clone());
                         }
-                        Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
-                            collect(body, immutable, mutable)
-                        }
+                        Statement::Repeat { body, .. }
+                        | Statement::TraceScope { body, .. }
+                        | Statement::ForRange { body, .. } => collect(body, immutable, mutable),
                         Statement::If {
                             then_body, else_body, ..
                         } => {
@@ -2188,7 +2209,9 @@ mod native {
             for statement in body {
                 match statement {
                     Statement::Function(f) => visit(&mut f.body, env, lang),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => visit(body, env, lang),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        visit(body, env, lang)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -2346,7 +2369,9 @@ mod native {
                         found.insert(function.name.clone(), function.clone());
                         steps(&function.body, found);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => steps(body, found),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        steps(body, found)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -2445,11 +2470,13 @@ mod native {
         // whether a statement leaves its body early on some path
         fn leaves(statement: &Statement) -> bool {
             match statement {
-                Statement::Return(_) | Statement::Raise(_) | Statement::Break => true,
+                Statement::Return(_) | Statement::Raise(_) => true,
                 Statement::If {
                     then_body, else_body, ..
                 } => then_body.iter().chain(else_body).any(leaves),
-                Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => body.iter().any(leaves),
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    body.iter().any(leaves)
+                }
                 _ => false,
             }
         }
@@ -2473,8 +2500,9 @@ mod native {
                 Statement::TraceScope { scope, body } => {
                     sure_in(scope, name, table, seen) || body_sure(body, name, table, seen)
                 }
+                Statement::Repeat { body, .. } => body_sure(body, name, table, seen),
                 Statement::ForRange { count, .. } => sure_in(count, name, table, seen),
-                Statement::Function(_) | Statement::Break => false,
+                Statement::Function(_) => false,
             }
         }
         // whether running a body is sure to read the value before it can leave
@@ -2576,7 +2604,9 @@ mod native {
                     true
                 }
                 Statement::Function(function) => in_step(&mut function.body, step, run),
-                Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => in_step(body, step, run),
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    in_step(body, step, run)
+                }
                 Statement::If {
                     then_body, else_body, ..
                 } => in_step(then_body, step, run) || in_step(else_body, step, run),
@@ -2619,7 +2649,9 @@ mod native {
                 for statement in body.iter_mut() {
                     match statement {
                         Statement::Function(function) => self.body(&mut function.body),
-                        Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => self.body(body),
+                        Statement::Repeat { body, .. }
+                        | Statement::TraceScope { body, .. }
+                        | Statement::ForRange { body, .. } => self.body(body),
                         Statement::If {
                             then_body, else_body, ..
                         } => {
@@ -2766,7 +2798,7 @@ mod native {
                         Statement::If { condition, .. } => readers(condition, name, &table, &mut called),
                         Statement::TraceScope { scope, .. } => readers(scope, name, &table, &mut called),
                         // a loop may run its body many times
-                        Statement::ForRange { count, .. } => {
+                        Statement::Repeat { condition: count, .. } | Statement::ForRange { count, .. } => {
                             if !same {
                                 return false;
                             }
@@ -2832,7 +2864,7 @@ mod native {
                                 self.body(body);
                             }
                         }
-                        Statement::ForRange { count, body, .. } => {
+                        Statement::Repeat { condition: count, body } | Statement::ForRange { count, body, .. } => {
                             code::rewrite_expr(count, &mut read);
                             if body.iter().any(|statement| may(statement, name, &table)) {
                                 body.insert(0, declaration.clone());
@@ -2876,7 +2908,9 @@ mod native {
                         }
                     },
                     Statement::Function(function) => collect(&function.body, waiting, declared),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => collect(body, waiting, declared),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        collect(body, waiting, declared)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3063,7 +3097,9 @@ mod native {
                         }
                     }
                     Statement::Function(f) => convert(&mut f.body, &mut known.clone()),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => convert(body, known),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        convert(body, known)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3323,7 +3359,9 @@ mod native {
                             },
                         );
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => infer(body, env, lang),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        infer(body, env, lang)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3390,7 +3428,9 @@ mod native {
                             }
                         }
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => apply(body, env, contracts, lang),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        apply(body, env, contracts, lang)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3466,7 +3506,9 @@ mod native {
                         within(then_body);
                         within(else_body);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => within(body),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        within(body)
+                    }
                     _ => {}
                 }
             }
@@ -3532,7 +3574,9 @@ mod native {
                     Statement::Variable(Variable::Declare { name, .. }) => {
                         used.insert(name.clone());
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => collect(body, used),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        collect(body, used)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3591,7 +3635,9 @@ mod native {
                             }
                         }
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => expand(body, used, lang, env),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        expand(body, used, lang, env)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3635,7 +3681,9 @@ mod native {
                             *name = new.clone();
                         }
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => declarations(body, names),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        declarations(body, names)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3859,7 +3907,9 @@ mod native {
                 }
                 match statement {
                     Statement::Function(function) => convert(&mut function.body),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => convert(body),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        convert(body)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3918,7 +3968,9 @@ mod native {
                         extract(then_body, extracted);
                         extract(else_body, extracted);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => extract(body, extracted),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        extract(body, extracted)
+                    }
                     _ => {}
                 }
                 kept.push(statement);
@@ -3935,7 +3987,7 @@ mod native {
                         names.insert(index.clone());
                         locals(body, names);
                     }
-                    Statement::TraceScope { body, .. } => locals(body, names),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } => locals(body, names),
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -4442,7 +4494,6 @@ mod native {
                 }
                 Statement::Evaluate(value) => output.push(Statement::Evaluate(expression(value, env, lang).0)),
                 Statement::Raise(value) => output.push(Statement::Raise(expression(value, env, lang).0)),
-                Statement::Break => output.push(Statement::Break),
                 Statement::If {
                     condition,
                     then_body,
@@ -4478,12 +4529,17 @@ mod native {
                         else_body,
                     });
                 }
-                Statement::ForRange { index, count, body } => {
+                loop_statement @ (Statement::ForRange { .. } | Statement::Repeat { .. }) => {
+                    let (index, count, body) = match loop_statement {
+                        Statement::ForRange { index, count, body } => (Some(index), count, body),
+                        Statement::Repeat { condition, body } => (None, condition, body),
+                        _ => unreachable!(),
+                    };
                     let count = expression(count, env, lang).0;
                     let mut inside = env.clone();
                     let mut body = block(body, &mut inside, lang, return_frame);
                     // a loop that can stop is read afterwards for what ran in its last round
-                    if stops(&body) {
+                    if index.is_none() {
                         // only what something after the loop reads is kept past it
                         let later: Vec<Statement> = pending.iter().cloned().collect();
                         let mut before: HashSet<String> = env.steps.keys().cloned().collect();
@@ -4506,7 +4562,10 @@ mod native {
                             }
                         }
                     }
-                    output.push(Statement::ForRange { index, count, body });
+                    output.push(match index {
+                        Some(index) => Statement::ForRange { index, count, body },
+                        None => Statement::Repeat { condition: count, body },
+                    });
                 }
                 Statement::TraceScope { scope, body } => output.push(Statement::TraceScope {
                     scope,
@@ -4532,18 +4591,6 @@ mod native {
         inline_local_reads(&mut output);
         env.types.borrow_mut().extend(env.names.clone());
         output
-    }
-
-    // whether a loop can stop before its count runs out
-    fn stops(body: &[Statement]) -> bool {
-        body.iter().any(|statement| match statement {
-            Statement::Break => true,
-            Statement::If {
-                then_body, else_body, ..
-            } => stops(then_body) || stops(else_body),
-            Statement::TraceScope { body, .. } => stops(body),
-            _ => false,
-        })
     }
 
     // A step that ran inside a branch, or inside a loop that can stop, is there to read afterwards,
@@ -4638,7 +4685,9 @@ mod native {
             Statement::If {
                 then_body, else_body, ..
             } => within(then_body) || within(else_body),
-            Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => within(body),
+            Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                within(body)
+            }
             _ => false,
         }
     }

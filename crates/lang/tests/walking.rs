@@ -214,7 +214,7 @@ fn a_back_edge_marks_a_loop_at_its_header_and_is_not_unrolled() {
         r#"
 (root:node)-|:control|->(entry:node);
 (entry)-|:calls|->(before:node)-|:control|->(head:node) {again: true}-|:control|->(body:node);
-(body)~|:control {when: head.again, max_traversals: 3}|~>(head);
+(body)-|:control {when: head.again, max_traversals: 3}|->(head);
 (body)-|:control|->(after:node);
 "#,
     );
@@ -335,8 +335,8 @@ fn each_join_kind_describes_when_it_goes_on() {
 fn a_data_edge_is_recorded_on_the_step_that_takes_the_value() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:control|->(a:node) {out: -{1}->};
-(a)-|:control|->(b:node) {given: <-{out}-};
+(root:node)-|:control|->(a:node) {out: ~|1|~>};
+(a)-|:control|->(b:node) {given: <~|out|~};
 "#,
     );
     let steps = plan.steps();
@@ -368,20 +368,7 @@ scope root
 
 #[test]
 fn unfold_refuses_what_has_no_finite_plan() {
-    assert_eq!(
-        refused("(root:node)-|:control|->(a:node)-|:control|->(b:node)-|:control|->(a);"),
-        "this returns to a step it came through, which only a loop-back edge can do"
-    );
-    assert_eq!(
-        refused(
-            r#"
-(root:node)-|:control|->(a:node);
-(a)-|:control|->(b:node);
-(a)-|:control|->(c:node)~|:control|~>(b);
-"#
-        ),
-        "a loop-back returns to a step that leads to it"
-    );
+    assert!(outline("(root:node)-|:control|->(a:node)-|:control|->(b:node)-|:control|->(a);").contains("loop"));
     assert_eq!(
         refused(
             r#"
@@ -571,4 +558,47 @@ fn inline_series_preserve_topology_and_control_order() {
         ElementId::Connection(bts_lang::EdgeId(1), bts_lang::EdgeId(2))
     );
     assert_eq!(model.edges[3].target, model.names["b"]);
+}
+
+#[test]
+fn multiple_entry_regions_are_diagnosed_from_the_selected_root() {
+    let graph = "(root:node)-|:control|->(header:node); (a:node)-|ab:control|->(b:node)-|ba:control|->(a); (outside:node);";
+    let enter_a = "(header)-|via_a:control|->(a);";
+    let enter_b = "(header)-|via_b:control|->(b);";
+    for incoming in [format!("{enter_a}{enter_b}"), format!("{enter_b}{enter_a}")] {
+        for outer in ["", "(b)-|outer:control|->(header);"] {
+            let text = format!("{graph}{incoming}{outer}");
+            let model = compile(&text);
+            let errors = unfold(&model, model.names["root"]).unwrap_err();
+            assert_eq!(errors.len(), 2);
+            for diag in &errors {
+                assert!(
+                    diag.what.contains("single entry node") && diag.what.contains("via_a") && diag.what.contains("via_b"),
+                    "{diag:?}"
+                );
+            }
+            let mut edges: Vec<_> = errors.iter().map(|d| &text[d.r#where.start..d.r#where.end]).collect();
+            edges.sort();
+            assert_eq!(edges, ["via_a:control", "via_b:control"]);
+            assert!(unfold(&model, model.names["outside"]).is_ok());
+        }
+    }
+}
+
+#[test]
+fn multiple_incoming_edges_to_one_header_and_wires_into_the_body_are_reducible() {
+    let text = r#"
+(root:node)-|:control|->(via_one:node)-|:control|->(head:node);
+(root)-|:control|->(via_two:node)-|:control|->(head);
+(head)-|:control|->(body:node) {id: <~|wire:data (supply).id|~};
+(head)<-|retry:control|-(body);
+(head)-|:control|->(exit_a:node);
+(body)-|:control|->(exit_b:node);
+(supply:node) {id: ~|1|~>};
+"#;
+    let (model, plan) = plan(text);
+    let ElementId::Edge(back) = model.names["retry"] else {
+        panic!()
+    };
+    assert!(plan.is_back(&model, back));
 }

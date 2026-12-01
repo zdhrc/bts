@@ -312,7 +312,7 @@ pub(crate) fn carry(site: &Site<'_>) -> Carry {
     Carry {
         value: wire.map(|wire| wire.give),
         into: wire.map(|wire| wire.take),
-        back: edge.is_some_and(|edge| edge.cycle),
+        back: false,
     }
 }
 
@@ -323,15 +323,7 @@ pub(crate) fn traverse(site: &Site<'_>) -> Traversal {
     };
     let edge = &site.model().edges[id.0];
     let when = site.property("when");
-    if edge.cycle {
-        Traversal::Back {
-            to: edge.target,
-            when,
-            bound: site.property("max_traversals"),
-        }
-    } else {
-        Traversal::Forward { to: edge.target, when }
-    }
+    Traversal::Forward { to: edge.target, when }
 }
 
 // the conditions each branch of a split states
@@ -420,6 +412,7 @@ impl std::fmt::Display for Address {
 /// A model laid out from one root as a tree of parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
+    returns: BTreeSet<EdgeId>,
     /// What the root holds.
     pub root: Scope,
 }
@@ -641,6 +634,26 @@ impl Join {
 }
 
 impl Plan {
+    /// Whether control returns to a loop header here, or a wire carries that return's value.
+    pub fn is_back(&self, model: &Model, id: EdgeId) -> bool {
+        self.returns.contains(&id) || self.wire_returns(model, id).next().is_some()
+    }
+
+    /// The control returns that can carry this wire's value into the next round.
+    pub fn wire_returns<'a>(&'a self, model: &'a Model, id: EdgeId) -> impl Iterator<Item = EdgeId> + 'a {
+        let edge = &model.edges[id.0];
+        self.returns.iter().copied().filter(move |id| {
+            edge.wire.as_ref().is_some_and(|wire| {
+                if wire.arrivals.is_empty() {
+                    let back = &model.edges[id.0];
+                    back.source == edge.source && back.target == edge.target
+                } else {
+                    wire.arrivals.contains(id)
+                }
+            })
+        })
+    }
+
     /// Every step of the plan, in order.
     pub fn steps(&self) -> Vec<&Step> {
         fn gather<'p>(parts: &'p [Part], found: &mut Vec<&'p Step>) {
@@ -761,11 +774,180 @@ impl Plan {
 /// that control reaches by two routes with no join appears at two addresses.
 ///
 /// The model has passed compilation, so each kind's check has already run. A
-/// failure is a diagnostic at the element it concerns: a forward edge that returns
-/// to a step it came through, a loop-back to a step that does not lead to it, or a
-/// split whose branches go both inside their source and after it.
+/// failure identifies the incoming edges of a multiple-entry cycle or the element
+/// whose control flow cannot be laid out.
 pub fn unfold(model: &Model, root: ElementId) -> Result<Plan, Diags> {
     unfold_until(model, root, |_| false)
+}
+
+type ControlArc = (NodeId, Option<EdgeId>);
+
+fn reachable_control(
+    start: NodeId,
+    edges: &[Vec<ControlArc>],
+    skip: impl Fn(NodeId, Option<EdgeId>) -> bool,
+) -> BTreeSet<NodeId> {
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![start];
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        pending.extend(edges[node.0].iter().filter_map(|&(to, edge)| (!skip(to, edge)).then_some(to)));
+    }
+    seen
+}
+
+fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> bool) -> Result<BTreeSet<EdgeId>, Diags> {
+    let mut outgoing = vec![Vec::new(); model.nodes.len()];
+    for (i, edge) in model.edges.iter().enumerate() {
+        let Some(from) = edge.source.node() else { continue };
+        let Some(control) = edge.def.control() else { continue };
+        let id = EdgeId(i);
+        let site = Site::new(model, ElementId::Edge(id));
+        let to = match control.traverse(&site) {
+            Traversal::Forward { to, .. } | Traversal::Back { to, .. } => to,
+        };
+        let target = match to {
+            ElementId::Join(join) => model.joins[join.0].target.node(),
+            _ => to.node(),
+        };
+        let Some(target) = target else { continue };
+        // An exit completes the container occurrence that is already open.
+        if model
+            .kind_of(to)
+            .container()
+            .is_some_and(|c| c.exits(&Site::new(model, to)).contains(&id))
+        {
+            continue;
+        }
+        outgoing[from.0].push((target, Some(id)));
+    }
+    for (i, node) in model.nodes.iter().enumerate() {
+        let id = NodeId(i);
+        if id != root && boundary(id) {
+            outgoing[i].clear();
+        } else if node
+            .def
+            .endpoint()
+            .is_some_and(|e| e.arrive(&Site::new(model, id.into())) == Arrival::Members)
+        {
+            outgoing[i].extend(node.members.nodes.iter().map(|&member| (member, None)));
+        }
+    }
+
+    // Only a return to an active ancestor can be a natural-loop back edge.
+    let mut state = vec![0u8; outgoing.len()];
+    let mut stack = vec![(root, 0)];
+    state[root.0] = 1;
+    let mut candidates = std::collections::BTreeMap::<NodeId, Vec<(NodeId, EdgeId)>>::new();
+    while let Some((node, next)) = stack.last_mut() {
+        let Some(&(target, edge)) = outgoing[node.0].get(*next) else {
+            state[node.0] = 2;
+            stack.pop();
+            continue;
+        };
+        *next += 1;
+        match state[target.0] {
+            0 => {
+                state[target.0] = 1;
+                stack.push((target, 0));
+            }
+            1 => {
+                if let Some(id) = edge {
+                    candidates.entry(target).or_default().push((*node, id));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut backs = BTreeSet::new();
+    let mut irreducible = vec![];
+    for (header, edges) in candidates {
+        let bypass = if root == header {
+            BTreeSet::new()
+        } else {
+            reachable_control(root, &outgoing, |to, _| to == header)
+        };
+        for (source, edge) in edges {
+            if bypass.contains(&source) {
+                irreducible.push(source);
+            } else {
+                backs.insert(edge);
+            }
+        }
+    }
+    if irreducible.is_empty() {
+        for (_, edges) in outgoing.iter().enumerate().filter(|(i, _)| state[*i] != 0) {
+            for (_, edge) in edges {
+                if let Some(id) = edge
+                    && !backs.contains(id)
+                    && Site::new(model, ElementId::Edge(*id)).property("max_traversals").is_some()
+                {
+                    return Err(fail(
+                        model.edges[id.0].range,
+                        "max_traversals requires a return to a loop header",
+                    ));
+                }
+            }
+        }
+        return Ok(backs);
+    }
+
+    // Removing natural returns exposes irreducible regions inside reducible outer loops.
+    let mut incoming = vec![Vec::new(); outgoing.len()];
+    for (from, edges) in outgoing.iter().enumerate().filter(|(i, _)| state[*i] != 0) {
+        for &(to, edge) in edges {
+            incoming[to.0].push((NodeId(from), edge));
+        }
+    }
+    let removed = |_: NodeId, id: Option<EdgeId>| id.is_some_and(|id| backs.contains(&id));
+    let label = |node: NodeId| model.nodes[node.0].name.clone().unwrap_or_else(|| format!("node {}", node.0));
+    let mut diagnostics = Vec::new();
+    let mut reported = BTreeSet::new();
+    for node in irreducible {
+        if reported.contains(&node) {
+            continue;
+        }
+        let after = reachable_control(node, &outgoing, removed);
+        let before = reachable_control(node, &incoming, removed);
+        let region: BTreeSet<_> = after.intersection(&before).copied().collect();
+        reported.extend(region.iter().copied());
+        let mut entries = Vec::new();
+        for &entry in &region {
+            for &(source, edge) in &incoming[entry.0] {
+                if !region.contains(&source) && !removed(entry, edge) {
+                    entries.push((label(entry), label(source), edge));
+                }
+            }
+        }
+        entries.sort();
+        let names = entries
+            .iter()
+            .map(|(entry, _, _)| format!("`{entry}`"))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let routes = entries
+            .iter()
+            .map(|(entry, from, edge)| {
+                let name = edge.and_then(|id| model.edges[id.0].name.as_deref()).unwrap_or("control");
+                format!("{from} -|{name}|-> {entry}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let message = format!(
+            "Control can enter this cycle at {names}. Loop rounds require a single entry node. Incoming control edges: {routes}"
+        );
+        for (_, _, edge) in entries {
+            diagnostics.extend(fail(
+                edge.map_or(model.nodes[node.0].range, |id| model.edges[id.0].range),
+                &message,
+            ));
+        }
+    }
+    Err(diagnostics)
 }
 
 /// Lays out a plan in which arriving at a boundary node finishes that path.
@@ -773,7 +955,9 @@ pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) ->
     let Some(node) = root.node() else {
         return Err(fail(range(model, root), "a plan starts from a node"));
     };
+    let returns = control_returns(model, node, &boundary)?;
     let mut unfolder = Unfolder {
+        returns: &returns,
         model,
         boundary: &boundary,
         open: Vec::new(),
@@ -792,6 +976,7 @@ pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) ->
         })];
     }
     let mut plan = Plan {
+        returns,
         root: Scope {
             address: Address::root(),
             holder: root,
@@ -929,6 +1114,7 @@ enum Departure {
 }
 
 struct Unfolder<'a> {
+    returns: &'a BTreeSet<EdgeId>,
     boundary: &'a dyn Fn(NodeId) -> bool,
     model: &'a Model,
     open: Vec<Open>,
@@ -946,7 +1132,15 @@ impl Unfolder<'_> {
         if kind.cancel().is_some() {
             return Some(traverse(&self.site(element)));
         }
-        Some(kind.control()?.traverse(&self.site(element)))
+        let site = self.site(element);
+        match kind.control()?.traverse(&site) {
+            Traversal::Forward { to, when } if self.returns.contains(&edge) => Some(Traversal::Back {
+                to,
+                when,
+                bound: site.property("max_traversals"),
+            }),
+            traversal => Some(traversal),
+        }
     }
 
     fn nests(&self, edge: EdgeId) -> bool {
@@ -1014,7 +1208,7 @@ impl Unfolder<'_> {
         if self.open.iter().any(|open| open.node == node) {
             return Err(fail(
                 at,
-                "this returns to a step it came through, which only a loop-back edge can do",
+                "control returns to a step it came through without a recognized return to its loop header",
             ));
         }
         if self
@@ -1951,7 +2145,7 @@ impl Resolver<'_> {
             let (Some(value), true) = (data.value, data.into == Some(binding)) else {
                 continue;
             };
-            if !data.back {
+            if !(data.back || self.plan.is_back(self.model, edge)) {
                 self.read(at, value);
             } else if let Some(reach) = self.plan.carried(at, self.model.edges[edge.0].source) {
                 let next = match reach.how {
@@ -3287,6 +3481,7 @@ impl<'a> Runner<'a> {
 
     fn looped(&mut self, part: &'a Loop, frame: usize) {
         let occurrence = self.add(Some(frame), part.address.clone(), Occurred::Loop, Held::Nothing);
+        let mut traversals = HashMap::new();
         for index in 0.. {
             let ran = self.add(
                 Some(occurrence),
@@ -3303,6 +3498,7 @@ impl<'a> Runner<'a> {
             let mut over = None;
             for back in part.back.iter().filter(|back| traversed.contains(&back.edge)) {
                 let at = self.model.edges[back.edge.0].range;
+                let count = traversals.entry(back.edge).or_insert(0usize);
                 let checked = self.at(ran, at, |this| {
                     let bound = match back.bound {
                         Some(bound) => match this.read(ran, bound)? {
@@ -3312,8 +3508,8 @@ impl<'a> Runner<'a> {
                         None => None,
                     };
                     match bound {
-                        Some(bound) if index >= bound => Err(this.failure(FailureKind::LoopLimit, at)),
-                        None if index + 1 >= LOOP_BUDGET => Err(this.failure(FailureKind::LoopBudget, at)),
+                        Some(bound) if *count >= bound => Err(this.failure(FailureKind::LoopLimit, at)),
+                        None if *count + 1 >= LOOP_BUDGET => Err(this.failure(FailureKind::LoopBudget, at)),
                         _ => Ok(()),
                     }
                 });
@@ -3321,6 +3517,7 @@ impl<'a> Runner<'a> {
                     over = Some(failure);
                     break;
                 }
+                *count += 1;
             }
             if let Some(failure) = over {
                 self.record(failure);
@@ -3827,10 +4024,11 @@ impl<'a> Runner<'a> {
             else {
                 continue;
             };
+            let back_edge = data.back || self.plan.is_back(self.model, *edge);
             if data.into != Some(binding) {
                 continue;
             }
-            if !data.back
+            if !back_edge
                 && let Some(wire) = &self.model.edges[edge.0].wire
                 && !wire.arrivals.is_empty()
             {
@@ -3853,12 +4051,9 @@ impl<'a> Runner<'a> {
                     continue;
                 }
             }
-            if data.back
-                && let Some(wire) = &self.model.edges[edge.0].wire
-                && !wire.arrivals.is_empty()
-            {
-                let traversed = wire.arrivals.iter().any(|arrival| {
-                    let Some(round) = self.loop_round(site, *arrival) else {
+            if back_edge && self.plan.wire_returns(self.model, *edge).next().is_some() {
+                let traversed = self.plan.wire_returns(self.model, *edge).any(|arrival| {
+                    let Some(round) = self.loop_round(site, arrival) else {
                         return false;
                     };
                     let Occurred::Round { index, .. } = self.occurrences[round].what else {
@@ -3869,13 +4064,13 @@ impl<'a> Runner<'a> {
                         return false;
                     };
                     let previous = self.occurrences[parent].children[previous];
-                    self.again.get(&previous).is_some_and(|edges| edges.contains(arrival))
+                    self.again.get(&previous).is_some_and(|edges| edges.contains(&arrival))
                 });
                 if !traversed {
                     continue;
                 }
             }
-            match (data.back, data.value) {
+            match (back_edge, data.value) {
                 (false, Some(value)) => forward = forward.or(Some(value)),
                 (true, Some(value)) => back = back.or(Some((*edge, value))),
                 _ => {}

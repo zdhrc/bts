@@ -19,7 +19,7 @@ pub struct Model {
     pub schema_names: BTreeMap<String, SchemaId>,
     /// Node definitions in declaration order.
     pub nodes: Vec<Node>,
-    /// Directed and undirected connections, including explicit loop-back edges.
+    /// Directed and undirected connections.
     pub edges: Vec<Edge>,
     /// Split definitions and their attached continuations.
     pub splits: Vec<Split>,
@@ -1099,8 +1099,6 @@ pub struct Edge {
     pub target: ElementId,
     /// Configuration properties.
     pub props: Vec<BindingId>,
-    /// Explicit cycle marker, without an inferred retry policy.
-    pub cycle: bool,
     /// Owning split when declared in a split entry.
     pub split: Option<SplitId>,
     /// Source location of the edge header.

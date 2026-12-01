@@ -37,9 +37,11 @@ pub(super) enum TokenKind {
     Equals,
     FatArrow,
     Arrow,
-    CycleArrow,
+    GiveOpen,
+    TakeOpen,
+    GiveClose,
+    TakeClose,
     Upstream,
-    Tilde,
     At,
     Semicolon,
 
@@ -134,10 +136,22 @@ impl<'src> Lexer<'src> {
             ',' => tokens.push(Token::new(TokenKind::Comma, idx, idx + ch.len_utf8())),
             ';' => tokens.push(Token::new(TokenKind::Semicolon, idx, idx + 1)),
             '@' => tokens.push(Token::new(TokenKind::At, idx, idx + 1)),
-            '~' => match self.lex_trailing('>') {
-                Some(end) => tokens.push(Token::new(TokenKind::CycleArrow, idx, end)),
-                None => tokens.push(Token::new(TokenKind::Tilde, idx, idx + 1)),
-            },
+            '~' if self.lex_trailing('|').is_some() => {
+                tokens.push(Token::new(TokenKind::GiveOpen, idx, idx + 2));
+            }
+            '<' if self.src[idx..].starts_with("<~|") => {
+                self.next();
+                self.next();
+                tokens.push(Token::new(TokenKind::TakeOpen, idx, idx + 3));
+            }
+            '|' if self.lex_trailing('~').is_some() => {
+                if let Some(end) = self.lex_trailing('>') {
+                    tokens.push(Token::new(TokenKind::GiveClose, idx, end));
+                } else {
+                    tokens.push(Token::new(TokenKind::TakeClose, idx, idx + 2));
+                }
+            }
+            '|' if self.src[idx..].starts_with("||~") => tokens.push(Token::new(TokenKind::Pipe, idx, idx + 1)),
             '$' if matches!(self.peek(), Some((_, '{'))) => {
                 self.next();
                 self.lex_interpolation(idx, None, tokens, errors);
@@ -871,12 +885,14 @@ mod tests {
 
     #[test]
     fn lexes_graph_punctuation_with_exact_ranges() {
-        let source = "-> ~> ~ / @ ; [ ] => <-";
+        let source = "-> ~| <~| |~> |~ / @ ; [ ] => <-";
         let tokens = Lexer::new(source).lex().unwrap();
         let expected = [
             (TokenKind::Arrow, "->"),
-            (TokenKind::CycleArrow, "~>"),
-            (TokenKind::Tilde, "~"),
+            (TokenKind::GiveOpen, "~|"),
+            (TokenKind::TakeOpen, "<~|"),
+            (TokenKind::GiveClose, "|~>"),
+            (TokenKind::TakeClose, "|~"),
             (TokenKind::Slash, "/"),
             (TokenKind::At, "@"),
             (TokenKind::Semicolon, ";"),

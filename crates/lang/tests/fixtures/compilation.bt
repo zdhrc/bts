@@ -262,7 +262,7 @@
         -|:control|->(record_check:function),
     ]
         ->(inspect)
-            ~|:retry|~>(recheck);
+            -|:retry|->(recheck);
 
 # combined scopes remain separate, with no silent field merge
 # join kinds define combination behavior, properties configure it
@@ -282,27 +282,27 @@
     nodes: [review_interface.entry, review_interface.exit],
 };
 
-# edge lists, source/target access, and explicit cycles
+# edge lists, source/target access, and cycles
 (review_request:task) {
-    input: <-{output}-,
-    payload: -{self.output.payload}->,
+    input: <~|output|~,
+    payload: ~|self.output.payload|~>,
     output: {ready: true, payload: "visit details"},
 }
     -|
         advance:attempted {when: source.output.ready, max_attempts: settings.max_attempts},
         supply:data,
     |->(validate_request:tool) {
-        input: <-{(review_request).payload}-,
-        output: -{{valid: chance(0.9)}}->,
+        input: <~|(review_request).payload|~,
+        output: ~|{valid: chance(0.9)}|~>,
     }
-        ~|
+        -|
             retry:attempted {when: !source.output.valid, max_attempts: |review_interface.advance_edge|.props.max_attempts},
             feedback:data,
-        |~>(review_request);
+        |->(review_request);
 
 # cycle edges have their own kind, identity and configuration
 (poll_visit:tool)
-    ~|poll_again:retry {max_attempts: settings.max_attempts}|~>(poll_visit);
+    -|poll_again:retry {max_attempts: settings.max_attempts}|->(poll_visit);
 
 # endpoint access works with anonymous nodes too
 (:tool {name: "check_visit"}) {
@@ -402,12 +402,12 @@
 
 # an incoming field is a requirement, its destination reference does not read it
 (patient_request:span {name: "Patient request"}) {
-    patient_id: -{context.patient_id}->,
+    patient_id: ~|context.patient_id|~>,
     patient: {id: self.patient_id},
     description: "Patient ${self.patient_id}",
 }
     -|patient_delivery:patient_data|->(patient_step:patient_lookup {name: "Look up patient"}) {
-        patient_id: <-{(patient_request).patient_id}-,
+        patient_id: <~|(patient_request).patient_id|~,
         output: {id: self.patient_id},
         note: "a closed kind takes declared fields only",
     };
@@ -427,7 +427,7 @@
 (graph_c:node);
 (graph_a)-|undirected_ab:friendship {weight: min(left.affinity, right.affinity)}|-(graph_b)
     -|undirected_bc:friendship|-(graph_c);
-(graph_c)~|return_to_a:control|~>(graph_a);
+(graph_c)-|return_to_a:control|->(graph_a);
 (undirected_refs:vars) {
     connection: /:all (graph_b)-|matched:friendship|-(graph_a)/.|matched|,
     authored_left: |undirected_ab|.left,
@@ -502,12 +502,12 @@
 # a kind requires the context its own instances read, supplied by a consumer
 +(cycle_step:node {open: true})-|:requires {lookup_result: {type: "any"}, retry_decision: {type: "object"}}|->(context);
 (cycle_lookup:cycle_step) {input: <-, output: context.lookup_result};
-(cycle_check:cycle_step) {input: -{self.output.next_input}->, output: context.retry_decision};
+(cycle_check:cycle_step) {input: ~|self.output.next_input|~>, output: context.retry_decision};
 (cycle_finish:node);
 (cycle_lookup)-|:control|->(cycle_check)
     =|:exclusive|=>[
-        ~|:control {when: source.output.retry, max_traversals: 3},
-          :data {when: source.output.retry}|~>(cycle_lookup),
+        -|:control {when: source.output.retry, max_traversals: 3},
+          :data {when: source.output.retry}|->(cycle_lookup),
         -|:control {when: !source.output.retry}|->(cycle_finish),
     ];
 
@@ -539,7 +539,7 @@
         -|to_email:control|->(dispatch_email:tool),
     ]
         [|to_page|, |to_email|]=|:synchronize|=>(dispatch_done:task)
-    ~|:control {max_traversals: 1}|~>(dispatch);
+    -|:control {max_traversals: 1}|->(dispatch);
 
 # traits add properties and fields to the kinds that have them, without behavior of their own
 # a trait lists the constructs it applies to, and may extend one trait to narrow them
@@ -568,11 +568,11 @@
     -|:has|->(audited);
 
 (export_request:span {name: "Export request"}) {
-    patient_id: -{"p-500"}->,
+    patient_id: ~|"p-500"|~>,
 }
     -|:audited_data {auditor: "privacy"}|->
         (export_records:patient_export {name: "Export records", retention_days: 7}) {
-            patient_id: <-{(export_request).patient_id}-,
+            patient_id: <~|(export_request).patient_id|~,
             consent: true,
             kept_for: self.props.retention_days,
             checked_by: self.props.auditor,
