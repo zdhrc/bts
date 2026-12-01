@@ -2038,6 +2038,10 @@ impl Modeler {
     ) -> Result<bool> {
         let element = ElementId::Node(node);
         match pattern {
+            ast::GraphPatternNode::Set(_, range) => Err(error(
+                *range,
+                "a vertex set matches a group of vertices at the start of a path",
+            )),
             ast::GraphPatternNode::Reference(expr) => {
                 if let ast::ExprKind::GraphRef { target, .. } = &expr.kind
                     && let ast::ExprKind::Ref { path } = &target.kind
@@ -2056,50 +2060,39 @@ impl Modeler {
         }
     }
 
-    fn matched_elements(&mut self, expr: &ast::Expr, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
-        if let ast::ExprKind::PatternRef(pattern) = &expr.kind {
-            return self.pattern_elements(pattern, owner);
+    fn rule_matches(&mut self, pattern: &GraphPattern) -> Result<Vec<BTreeMap<String, Vec<ElementId>>>> {
+        validate_names(pattern, &mut BTreeSet::new(), false)?;
+        let mut matches = Vec::new();
+        let mut seen = BTreeSet::new();
+        for trail in self.pattern_group(pattern, Trail::default(), None)? {
+            let captures: BTreeMap<_, _> = trail
+                .captures
+                .into_iter()
+                .chain(trail.routes)
+                .map(|(n, v)| (n.to_owned(), v))
+                .collect();
+            if seen.insert((trail.elements, captures.clone())) {
+                matches.push(captures);
+            }
         }
-        let cursor = self.cursor(expr, owner)?;
-        if let Cursor::Family(key, prefix) = cursor {
-            return Ok(self.families[&key].elements(&prefix));
-        }
-        self.element(cursor, expr.range).map(|element| vec![element])
+        Ok(matches)
     }
 
-    fn pattern_elements(&mut self, pattern: &ast::GraphPattern, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
-        use ast::PatternPosition::{Edge, Vertex};
-        let nodes = std::iter::once(&pattern.start).chain(pattern.steps.iter().map(|step| &step.target));
-        let node_counts = nodes.filter_map(|node| match node {
-            ast::GraphPatternNode::Constraint(constraint) => constraint.count,
-            _ => None,
-        });
-        let edge_counts = pattern
-            .steps
-            .iter()
-            .flat_map(|step| step.edges.iter().filter_map(|edge| edge.count));
-        if let Some(count) = pattern.count.into_iter().chain(node_counts).chain(edge_counts).next() {
-            return Err(error(count.range, "repeated pattern matching is not supported yet"));
-        }
+    fn pattern_elements(&mut self, pattern: &GraphPattern, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
         if self.computing.is_some() {
             return Err(error(
                 pattern.range,
                 "a computed field reads self and context, a graph pattern is not available to a kind",
             ));
         }
-        let mut positions = Vec::new();
-        if let Some(position) = pattern.access {
-            positions.push(position);
-        } else {
-            positions.push(Vertex(0));
-            for (step, connection) in pattern.steps.iter().enumerate() {
-                positions.extend((0..connection.edges.len()).map(|header| Edge(step, header)));
-                positions.push(Vertex(step + 1));
-            }
-        }
+        validate_names(pattern, &mut BTreeSet::new(), false)?;
         let mut found = BTreeSet::new();
-        for position in positions {
-            found.extend(self.pattern_position(pattern, owner, position)?);
+        for trail in self.pattern_group(pattern, Trail::default(), owner)? {
+            if let Some(name) = &pattern.access {
+                found.extend(trail.captures.get(name.as_str()).into_iter().flatten().copied());
+            } else {
+                found.extend(trail.elements);
+            }
         }
         let mut found: Vec<_> = found.into_iter().collect();
         found.sort_by_key(|element| {
@@ -2109,141 +2102,375 @@ impl Modeler {
         Ok(found)
     }
 
-    fn pattern_position(
+    fn pattern_group<'p>(
         &mut self,
-        pattern: &ast::GraphPattern,
+        group: &'p GraphPattern,
+        seed: Trail<'p>,
         owner: Option<ElementId>,
-        position: ast::PatternPosition,
-    ) -> Result<BTreeSet<ElementId>> {
-        use ast::PatternPosition::{Edge, Vertex};
-        let mut short = BTreeSet::new();
-        if pattern.steps.is_empty()
-            && let ast::GraphPatternNode::Constraint(constraint) = &pattern.start
-            && constraint.kind == "hyperedge"
-        {
-            for index in 0..self.model.edges.len() {
-                let element = ElementId::Edge(EdgeId(index));
-                if self.matches_constraint(element, constraint, owner)? {
-                    short.insert(element);
+    ) -> Result<Vec<Trail<'p>>> {
+        let (min, max) = bounds(group.count);
+        let mut found = Vec::new();
+        let mut frontier = vec![(seed.clone(), false)];
+        let mut depth = 0;
+        while !frontier.is_empty() {
+            let mut next = Vec::new();
+            for (trail, padded) in frontier {
+                if depth >= min || padded {
+                    found.push(trail.clone());
+                }
+                if depth == max {
+                    continue;
+                }
+                for mut matched in self.pattern_paths(group, &trail, owner)? {
+                    if group.count.is_some() {
+                        matched.names = seed.names.clone();
+                    }
+                    // An empty repetition can fill any remaining lower bound.
+                    let stable = matched.end == trail.end
+                        && matched.edges.len() == trail.edges.len()
+                        && matched.elements[trail.elements.len()..]
+                            .iter()
+                            .all(|e| trail.elements.contains(e))
+                        && matched.captures.iter().all(|(name, values)| {
+                            trail
+                                .captures
+                                .get(name)
+                                .is_some_and(|before| values[before.len()..].iter().all(|v| before.contains(v)))
+                        });
+                    if !(stable && padded) {
+                        next.push((matched, padded || stable));
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            depth += 1;
+            frontier = next;
+        }
+        self.shortest_trails(group, &seed, &mut found)?;
+        if let Some(name) = group.name.as_deref() {
+            for trail in &mut found {
+                let route = trail.routes.entry(name).or_default();
+                route.extend(seed.end.map(ElementId::Node));
+                route.extend_from_slice(&trail.elements[seed.elements.len()..]);
+            }
+        }
+        Ok(found)
+    }
+
+    fn shortest_trails(&mut self, group: &GraphPattern, seed: &Trail<'_>, trails: &mut Vec<Trail<'_>>) -> Result<()> {
+        let Some(prop) = group.props.first() else { return Ok(()) };
+        if let Some(extra) = group.props.get(1) {
+            return Err(error(extra.range, "a pattern accepts only one shortest property"));
+        }
+        if prop.key != "shortest" {
+            return Err(error(prop.range, "unknown pattern property"));
+        }
+        let property = match &prop.value.kind {
+            ast::ExprKind::Bool(true) => None,
+            ast::ExprKind::Str(name) => Some(name),
+            _ => {
+                return Err(error(
+                    prop.range,
+                    "shortest requires true or the name of a numeric edge property",
+                ));
+            }
+        };
+        let mut costs = BTreeMap::new();
+        let mut scores = Vec::with_capacity(trails.len());
+        for trail in trails.iter() {
+            let mut score = TrailCost::Integer(0);
+            for id in trail.edges.difference(&seed.edges) {
+                let cost = if let Some(name) = property {
+                    if let std::collections::btree_map::Entry::Vacant(entry) = costs.entry(*id) {
+                        let slot = Slot {
+                            owner: ElementId::Edge(*id),
+                            property: true,
+                            path: vec![name.clone()],
+                        };
+                        let binding = self.binding(slot, prop.range)?;
+                        let cost = match self.model.bindings[binding.0].value {
+                            Value::Num(Number::Int(n)) => TrailCost::Integer(i128::from(n)),
+                            Value::Num(Number::Float(n)) => TrailCost::Float(n),
+                            _ => {
+                                return Err(error(
+                                    prop.range,
+                                    format!("shortest requires a constant numeric edge property `{name}`"),
+                                ));
+                            }
+                        };
+                        entry.insert(cost);
+                    }
+                    costs[id]
+                } else {
+                    TrailCost::Integer(1)
+                };
+                score = score.add(cost);
+            }
+            if !score.float().is_finite() {
+                return Err(error(prop.range, "shortest path cost exceeds the numeric range"));
+            }
+            scores.push(score);
+        }
+        if let Some(best) = scores.iter().copied().min_by(|a, b| a.compare(*b)) {
+            let mut scores = scores.into_iter();
+            trails.retain(|_| scores.next().unwrap().compare(best).is_eq());
+        }
+        Ok(())
+    }
+
+    fn pattern_paths<'p>(
+        &mut self,
+        group: &'p GraphPattern,
+        seed: &Trail<'p>,
+        owner: Option<ElementId>,
+    ) -> Result<Vec<Trail<'p>>> {
+        use ast::PatternKind;
+        let mut matches = Vec::new();
+        let mut conjunction = vec![seed.clone()];
+        for path in &group.paths {
+            let inputs = match group.kind {
+                PatternKind::All => std::mem::take(&mut conjunction),
+                _ => vec![seed.clone()],
+            };
+            for mut input in inputs {
+                input.end = if path.start.is_some() { None } else { seed.end };
+                if group.kind == PatternKind::None {
+                    input.edges.clear();
+                }
+                let found = self.pattern_path(path, input, owner)?;
+                match group.kind {
+                    PatternKind::None if !found.is_empty() => return Ok(Vec::new()),
+                    PatternKind::None => (),
+                    PatternKind::Any => matches.extend(found),
+                    PatternKind::All => conjunction.extend(found),
                 }
             }
         }
-        let mut paths = Vec::new();
-        for i in 0..self.model.nodes.len() {
-            let node = NodeId(i);
-            let mut names = BTreeMap::new();
-            if self.match_node(node, &pattern.start, owner, &mut names)? {
-                let selected = (position == Vertex(0)).then_some(ElementId::Node(node));
-                paths.push((node, selected, names));
+        Ok(match group.kind {
+            PatternKind::All => conjunction,
+            PatternKind::Any => matches,
+            PatternKind::None => vec![seed.clone()],
+        })
+    }
+
+    fn pattern_path<'p>(&mut self, path: &'p PatternPath, seed: Trail<'p>, owner: Option<ElementId>) -> Result<Vec<Trail<'p>>> {
+        let mut trails = Vec::new();
+        if let Some(GraphPatternNode::Set(members, range)) = &path.start {
+            if !path.parts.is_empty() {
+                return Err(error(*range, "a matched vertex set has no single end for a connection"));
             }
-        }
-        for (step_index, step) in pattern.steps.iter().enumerate() {
-            let mut next = BTreeSet::new();
-            for (source, selected, names) in paths {
-                let mut targets: BTreeSet<NodeId> = BTreeSet::new();
+            let mut assignments = vec![(seed, BTreeSet::new())];
+            for member in members {
+                let mut next = Vec::new();
+                for (trail, chosen) in assignments {
+                    for i in 0..self.model.nodes.len() {
+                        let id = NodeId(i);
+                        if chosen.contains(&id) {
+                            continue;
+                        }
+                        let mut candidate = trail.clone();
+                        if self.pattern_vertex(id, member, &mut candidate, owner)? {
+                            let mut vertices = chosen.clone();
+                            vertices.insert(id);
+                            next.push((candidate, vertices));
+                        }
+                    }
+                }
+                assignments = next;
+            }
+            let mut seen = BTreeSet::new();
+            for (mut trail, set) in assignments {
+                if seen.insert(set) {
+                    trail.end = None;
+                    trails.push(trail);
+                }
+            }
+        } else if let Some(start) = &path.start {
+            if path.parts.is_empty()
+                && let GraphPatternNode::Constraint(c) = start
+                && c.kind == "hyperedge"
+            {
                 for i in 0..self.model.edges.len() {
-                    let edge = &self.model.edges[i];
-                    if edge.cycle != step.cycle
-                        || edge.direction != step.direction
-                        || !step.edges.iter().any(|constraint| constraint.kind == edge.kind)
-                    {
-                        continue;
-                    }
-                    let anchor = self.raw_edges[i].source.clone();
-                    let Some(left) = self.endpoint(&anchor)?.node() else {
-                        continue;
-                    };
-                    if left == source {
-                        self.resolve_edge(EdgeId(i))?;
-                        targets.extend(self.model.edges[i].target.node());
-                    } else if step.direction == Direction::Undirected {
-                        self.resolve_edge(EdgeId(i))?;
-                        if self.model.edges[i].target == ElementId::Node(source) {
-                            targets.insert(left);
-                        }
-                    }
-                }
-                for target in targets {
-                    let mut names = names.clone();
-                    if !self.match_node(target, &step.target, owner, &mut names)? {
-                        continue;
-                    }
-                    let selected = if position == Vertex(step_index + 1) {
-                        Some(ElementId::Node(target))
-                    } else {
-                        selected
-                    };
-                    let mut candidates = Vec::new();
-                    let mut edge_names = HashSet::new();
-                    if step
-                        .edges
-                        .iter()
-                        .filter_map(|edge| edge.name.as_deref())
-                        .any(|name| !edge_names.insert(name))
-                    {
-                        continue;
-                    }
-                    for constraint in &step.edges {
-                        let mut matched = Vec::new();
-                        for i in 0..self.model.edges.len() {
-                            let edge = &self.model.edges[i];
-                            let (left, right) = (ElementId::Node(source), ElementId::Node(target));
-                            if ((edge.source == left && edge.target == right)
-                                || (edge.direction == Direction::Undirected && edge.source == right && edge.target == left))
-                                && edge.direction == step.direction
-                                && edge.cycle == step.cycle
-                                && constraint.name.as_deref().is_none_or(|name| match names.get(name) {
-                                    Some(element) => *element == ElementId::Edge(EdgeId(i)),
-                                    None => !names.values().any(|element| *element == ElementId::Edge(EdgeId(i))),
-                                })
-                                && self.matches_constraint(ElementId::Edge(EdgeId(i)), constraint, owner)?
-                            {
-                                matched.push(EdgeId(i));
-                            }
-                        }
-                        candidates.push(matched);
-                    }
-                    let mut assignments = vec![(names, candidates)];
-                    for (index, constraint) in step.edges.iter().enumerate() {
-                        // Only later steps need the identities of these names.
-                        if step_index + 1 == pattern.steps.len() {
-                            break;
-                        }
-                        let Some(name) = constraint.name.as_deref() else { continue };
-                        let mut extended = Vec::new();
-                        for (names, choices) in assignments {
-                            for &edge in &choices[index] {
-                                let mut names = names.clone();
-                                if bind_match(&mut names, Some(name), ElementId::Edge(edge)) {
-                                    let mut choices = choices.clone();
-                                    choices[index] = vec![edge];
-                                    if distinct_edge_assignment(&choices, None) {
-                                        extended.push((names, choices));
-                                    }
-                                }
-                            }
-                        }
-                        assignments = extended;
-                    }
-                    for (names, candidates) in assignments {
-                        if let Edge(connection, index) = position
-                            && connection == step_index
-                        {
-                            for edge in &candidates[index] {
-                                if distinct_edge_assignment(&candidates, Some((index, *edge))) {
-                                    next.insert((target, Some(ElementId::Edge(*edge)), names.clone()));
-                                }
-                            }
-                        } else if distinct_edge_assignment(&candidates, None) {
-                            next.insert((target, selected, names));
-                        }
+                    let mut trail = seed.clone();
+                    let element = ElementId::Edge(EdgeId(i));
+                    if self.matches_constraint(element, c, owner)? && trail.capture(c.name.as_deref(), element) {
+                        trails.push(trail);
                     }
                 }
             }
-            paths = next.into_iter().collect();
+            for i in 0..self.model.nodes.len() {
+                let mut trail = seed.clone();
+                let node = NodeId(i);
+                if seed.end.is_none_or(|end| end == node) && self.pattern_vertex(node, start, &mut trail, owner)? {
+                    trails.push(trail);
+                }
+            }
+        } else {
+            trails.push(seed);
         }
-        short.extend(paths.into_iter().filter_map(|(_, selected, _)| selected));
-        Ok(short)
+        for part in &path.parts {
+            let mut next = Vec::new();
+            for trail in trails {
+                next.extend(match part {
+                    PatternPart::Step(step) => self.pattern_step(step, trail, owner)?,
+                    PatternPart::Group(group) => self.pattern_group(group, trail, owner)?,
+                });
+            }
+            trails = next;
+        }
+        Ok(trails)
+    }
+
+    fn pattern_vertex<'p>(
+        &mut self,
+        node: NodeId,
+        pattern: &'p GraphPatternNode,
+        trail: &mut Trail<'p>,
+        owner: Option<ElementId>,
+    ) -> Result<bool> {
+        let name = match pattern {
+            GraphPatternNode::Constraint(c) => {
+                if let Some(count) = c.count {
+                    return Err(error(
+                        count.range,
+                        "repeat the connection or the group that leads to this vertex",
+                    ));
+                }
+                c.name.as_deref()
+            }
+            _ => None,
+        };
+        trail.end = Some(node);
+        Ok(self.match_node(node, pattern, owner, &mut trail.names)? && trail.capture(name, node.into()))
+    }
+
+    fn pattern_step<'p>(
+        &mut self,
+        step: &'p GraphPatternStep,
+        seed: Trail<'p>,
+        owner: Option<ElementId>,
+    ) -> Result<Vec<Trail<'p>>> {
+        let Some(origin) = seed.end else { return Ok(Vec::new()) };
+        let mut assignments = vec![(seed, None, None)];
+        for (index, header) in step.edges.iter().enumerate() {
+            let mut next = Vec::new();
+            let unordered = index > 0
+                && header.name.is_none()
+                && header.count.is_none()
+                && header.props.is_none()
+                && step.edges[index - 1].name.is_none()
+                && step.edges[index - 1].count.is_none()
+                && step.edges[index - 1].props.is_none()
+                && step.edges[index - 1].kind == header.kind;
+            for (mut trail, common_end, previous) in assignments {
+                trail.end = Some(origin);
+                let (min, max) = bounds(header.count);
+                let mut frontier = vec![(trail, None)];
+                let mut depth = 0;
+                while !frontier.is_empty() {
+                    let mut later = Vec::new();
+                    for (trail, last) in frontier {
+                        if depth >= min && common_end.is_none_or(|end| trail.end == Some(end)) {
+                            next.push((trail.clone(), trail.end, last));
+                        }
+                        if depth < max {
+                            for (id, end) in self.matching_edges(step, header, &trail, owner)? {
+                                if unordered && previous.is_some_and(|prev| id <= prev) {
+                                    continue;
+                                }
+                                let mut extended = trail.clone();
+                                if depth == 0 && header.name.as_deref().is_some_and(|n| trail.names.contains_key(n)) {
+                                    continue;
+                                }
+                                if header.count.is_none()
+                                    && let Some(name) = header.name.as_deref()
+                                {
+                                    extended.names.insert(name, ElementId::Edge(id));
+                                }
+                                if !extended.capture(header.name.as_deref(), ElementId::Edge(id)) {
+                                    continue;
+                                }
+                                extended.edges.insert(id);
+                                extended.elements.push(end.into());
+                                extended.end = Some(end);
+                                later.push((extended, Some(id)));
+                            }
+                        }
+                    }
+                    frontier = later;
+                    depth += 1;
+                }
+            }
+            assignments = next;
+        }
+        let mut found = Vec::new();
+        for (mut trail, target, _) in assignments {
+            if let Some(node) = target
+                && self.pattern_vertex(node, &step.target, &mut trail, owner)?
+            {
+                found.push(trail);
+            }
+        }
+        Ok(found)
+    }
+
+    fn matching_edges(
+        &mut self,
+        step: &GraphPatternStep,
+        header: &GraphPatternConstraint,
+        trail: &Trail<'_>,
+        owner: Option<ElementId>,
+    ) -> Result<Vec<(EdgeId, NodeId)>> {
+        let mut found = Vec::new();
+        for i in 0..self.model.edges.len() {
+            let edge = &self.model.edges[i];
+            let id = EdgeId(i);
+            if edge.cycle != step.cycle
+                || edge.direction != step.direction
+                || edge.kind != header.kind
+                || trail.edges.contains(&id)
+            {
+                continue;
+            }
+            let raw = &self.raw_edges[i];
+            let anchor = if step.backward { &raw.target } else { &raw.source }.clone();
+            let Some(left) = self.endpoint(&anchor)?.node() else {
+                continue;
+            };
+            if Some(left) != trail.end && step.direction != Direction::Undirected {
+                continue;
+            }
+            self.resolve_edge(id)?;
+            let edge = &self.model.edges[i];
+            let far = if step.backward { edge.source } else { edge.target };
+            let Some(right) = far.node() else {
+                continue;
+            };
+            let target = if Some(left) == trail.end {
+                right
+            } else if Some(right) == trail.end {
+                left
+            } else {
+                continue;
+            };
+            if self.matches_constraint(ElementId::Edge(id), header, owner)? {
+                found.push((id, target));
+            }
+        }
+        Ok(found)
+    }
+
+    fn matched_elements(&mut self, expr: &ast::Expr, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
+        if let ast::ExprKind::PatternRef(pattern) = &expr.kind {
+            return self.pattern_elements(pattern, owner);
+        }
+        let cursor = self.cursor(expr, owner)?;
+        if let Cursor::Family(key, prefix) = cursor {
+            return Ok(self.families[&key].elements(&prefix));
+        }
+        self.element(cursor, expr.range).map(|element| vec![element])
     }
 
     fn resolve_set(&mut self, id: NodeId) -> Result<Vec<NodeId>> {
@@ -2502,7 +2729,14 @@ impl Modeler {
             let candidates: Vec<_> = self.model.edges[..written]
                 .iter()
                 .enumerate()
-                .filter(|(index, edge)| matching(edge) && !claimed.contains(&EdgeId(*index)))
+                .filter(|(index, edge)| {
+                    matching(edge)
+                        && !claimed.contains(&EdgeId(*index))
+                        && edge.wire.as_ref().is_none_or(|w| {
+                            self.model.bindings[w.give.0].path == [give.as_str()]
+                                && self.model.bindings[w.take.0].path == [take.as_str()]
+                        })
+                })
                 .map(|(index, _)| EdgeId(index))
                 .collect();
             let named = header
@@ -2523,7 +2757,7 @@ impl Modeler {
             } else {
                 match candidates.as_slice() {
                     [] => None,
-                    [edge] if pairs[&(source, target, cycle)] == 1 => Some(*edge),
+                    [edge] if self.model.edges[edge.0].wire.is_some() || pairs[&(source, target, cycle)] == 1 => Some(*edge),
                     _ => {
                         self.errors.extend(error(
                             range,
@@ -2540,7 +2774,9 @@ impl Modeler {
                             .extend(error(range, "the wire header must agree with the written edge kind"));
                         continue;
                     }
-                    if let Some(props) = header.props {
+                    if self.model.edges[id.0].wire.is_none()
+                        && let Some(props) = header.props
+                    {
                         let owner = ElementId::Edge(id);
                         let mut fields = self.fields.get(&(owner, true)).cloned().unwrap_or_default();
                         fields.extend(props);
@@ -3985,6 +4221,120 @@ fn kind_direction(field: &ast::Attr, kind: &mut Kind) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Default)]
+struct Trail<'p> {
+    end: Option<NodeId>,
+    elements: Vec<ElementId>,
+    edges: BTreeSet<EdgeId>,
+    routes: BTreeMap<&'p str, Vec<ElementId>>,
+    names: BTreeMap<&'p str, ElementId>,
+    captures: BTreeMap<&'p str, Vec<ElementId>>,
+}
+
+impl<'p> Trail<'p> {
+    fn capture(&mut self, name: Option<&'p str>, element: ElementId) -> bool {
+        if let Some(name) = name {
+            if self
+                .captures
+                .iter()
+                .any(|(other, values)| *other != name && values.contains(&element))
+            {
+                return false;
+            }
+            self.captures.entry(name).or_default().push(element);
+        }
+        if self.elements.last() != Some(&element) {
+            self.elements.push(element);
+        }
+        true
+    }
+}
+
+fn bounds(count: Option<ast::PatternCount>) -> (u64, u64) {
+    count.map_or((1, 1), |c| (c.min, c.max.unwrap_or(u64::MAX)))
+}
+
+fn validate_names<'p>(group: &'p GraphPattern, names: &mut BTreeSet<&'p str>, negative: bool) -> Result<()> {
+    let negative = negative || group.kind == ast::PatternKind::None;
+    fn bind<'p>(name: Option<&'p str>, range: SrcRange, names: &mut BTreeSet<&'p str>, negative: bool) -> Result<()> {
+        if let Some(name) = name {
+            if negative && !names.contains(name) {
+                return Err(error(range, "a none pattern cannot introduce a name"));
+            }
+            names.insert(name);
+        }
+        Ok(())
+    }
+    let inherited = names.clone();
+    bind(group.name.as_deref(), group.range, names, negative)?;
+    for path in &group.paths {
+        let mut branch = if group.kind == ast::PatternKind::All {
+            names.clone()
+        } else {
+            inherited.clone()
+        };
+        fn vertex<'p>(node: &'p GraphPatternNode, names: &mut BTreeSet<&'p str>, negative: bool) -> Result<()> {
+            match node {
+                GraphPatternNode::Reference(_) => Ok(()),
+                GraphPatternNode::Constraint(c) => bind(c.name.as_deref(), c.range, names, negative),
+                GraphPatternNode::Set(members, _) => {
+                    for member in members {
+                        vertex(member, names, negative)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        if let Some(node) = &path.start {
+            vertex(node, &mut branch, negative)?;
+        }
+        for part in &path.parts {
+            match part {
+                PatternPart::Group(group) => validate_names(group, &mut branch, negative)?,
+                PatternPart::Step(step) => {
+                    for c in &step.edges {
+                        bind(c.name.as_deref(), c.range, &mut branch, negative)?;
+                    }
+                    if let GraphPatternNode::Constraint(c) = &step.target {
+                        bind(c.name.as_deref(), c.range, &mut branch, negative)?;
+                    }
+                }
+            }
+        }
+        names.extend(branch);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum TrailCost {
+    Integer(i128),
+    Float(f64),
+}
+
+impl TrailCost {
+    fn add(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) => Self::Integer(a + b),
+            _ => Self::Float(self.float() + other.float()),
+        }
+    }
+
+    fn float(self) -> f64 {
+        match self {
+            Self::Integer(n) => n as f64,
+            Self::Float(n) => n,
+        }
+    }
+
+    fn compare(self, other: Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) => a.cmp(&b),
+            _ => self.float().partial_cmp(&other.float()).unwrap(),
+        }
+    }
+}
+
 // A name keeps its identity along a path. Distinct names bind distinct elements.
 fn bind_match<'p>(names: &mut BTreeMap<&'p str, ElementId>, name: Option<&'p str>, element: ElementId) -> bool {
     let Some(name) = name else { return true };
@@ -3995,39 +4345,6 @@ fn bind_match<'p>(names: &mut BTreeMap<&'p str, ElementId>, name: Option<&'p str
         return false;
     }
     names.insert(name, element);
-    true
-}
-
-// find one distinct edge per constraint without enumerating their permutations
-fn distinct_edge_assignment(candidates: &[Vec<EdgeId>], fixed: Option<(usize, EdgeId)>) -> bool {
-    fn assign(
-        index: usize,
-        candidates: &[Vec<EdgeId>],
-        fixed: Option<(usize, EdgeId)>,
-        owners: &mut HashMap<EdgeId, usize>,
-        visited: &mut HashSet<EdgeId>,
-    ) -> bool {
-        for edge in &candidates[index] {
-            if fixed.is_some_and(|(_, fixed_edge)| *edge == fixed_edge) || !visited.insert(*edge) {
-                continue;
-            }
-            let previous = owners.get(edge).copied();
-            if previous.is_none_or(|previous| assign(previous, candidates, fixed, owners, visited)) {
-                owners.insert(*edge, index);
-                return true;
-            }
-        }
-        false
-    }
-    let mut owners = HashMap::new();
-    for index in 0..candidates.len() {
-        if fixed.is_some_and(|(fixed_index, _)| index == fixed_index) {
-            continue;
-        }
-        if !assign(index, candidates, fixed, &mut owners, &mut HashSet::new()) {
-            return false;
-        }
-    }
     true
 }
 

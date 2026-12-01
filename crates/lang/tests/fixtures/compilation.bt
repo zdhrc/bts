@@ -321,6 +321,10 @@
 # these refer to definitions, not execution occurrences or collected paths
 # parser must distinguish closing > from arrows and comparison operators
 (pattern_references:vars {evaluate: "lazy"}) {
+    terminal_tools: [.../:all (t:tool), /:none (t)-|:control|->(:tool)/ /.(t)],
+    incoming: [.../:all (lookup)<-|e:control|-(:node)/.|e|],
+    shortest: [.../:all {shortest: true} (collect)-|e:control[1..]|->(lookup)/.|e|],
+    two_hops: [.../:all (collect)-|e:control[2]|->(:node)/.|e|],
     tool_node: /:all (collect)-|:control|->(matched:tool)/.(matched),
     next_edge: /:all (collect)-|matched:control|->(lookup)/.|matched|,
 };

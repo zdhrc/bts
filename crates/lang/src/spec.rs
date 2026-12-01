@@ -874,7 +874,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.pattern_constraints"),
-        summary: "A fixed path pattern starts with /:all and ends with a slash. Bind a vertex or edge by writing a name before its kind. Select that vertex with .(name) or that edge with .|name| after the final slash. Without access, the selection includes every vertex and edge in the matched paths. Kinds and constant properties filter existing definitions. Runtime-dependent matching is rejected. Each edge constraint in a step matches a distinct edge with the same endpoints, respecting its direction and ordinary or loop-back connector. An undirected pattern matches either endpoint orientation while retaining the selected edge identity and authored left and right endpoints. Patterns do not declare graph elements.",
+        summary: "A slash-delimited pattern combines comma-separated paths. The all kind matches every path with shared bindings, any matches each alternative, and none requires that every alternative be absent. A none group introduces no names and contributes no elements. The shortest property keeps all matches tied for the least total cost across the paths in the group. Use true to count edges or a string to sum that constant numeric property on every matched edge. Bind a vertex or edge by writing a name before its kind. Select that vertex with .(name) or that edge with .|name| after the final slash. Without access, the selection includes every vertex and edge in the matched paths. Kinds and constant properties filter existing definitions. Runtime-dependent matching is rejected. Each edge constraint in a step matches a distinct edge with the same endpoints, respecting its direction and ordinary or loop-back connector. A backward step <-|:kind|- follows a directed edge from its target to its source. Paths in an all group may share vertices by name. Different names bind distinct elements. An undirected pattern matches either endpoint orientation while retaining the selected edge identity and authored left and right endpoints. Patterns do not declare graph elements.",
     },
     RuleDesc {
         tags: &[],
@@ -914,7 +914,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.families"),
-        summary: "A count after a pattern kind records exact or inclusive repetition bounds, including open bounds. Repeated matching is reserved. A bound name generates one member per integer in its inclusive interval. Bindings are in scope for its properties, body and remaining connections. An indexed header without a kind visits existing members. Families follow graph and module scope. Descending intervals generate no members. Compilation permits up to 100000 index iterations per module. Consecutive brackets add dimensions, with the first index varying slowest. A bare family and its members accessor give the ordered array of references.",
+        summary: "A count after a pattern kind records exact or inclusive repetition bounds, including open bounds. A counted edge tests its vertex constraint at the last hop. A nested counted group repeats all its constraints. Separate consecutive closing slashes with whitespace because // starts a line comment. A trail may revisit a vertex and uses each edge at most once. A repeated name captures each matching element. A bound name generates one member per integer in its inclusive interval. Bindings are in scope for its properties, body and remaining connections. An indexed header without a kind visits existing members. Families follow graph and module scope. Descending intervals generate no members. Compilation permits up to 100000 index iterations per module. Consecutive brackets add dimensions, with the first index varying slowest. A bare family and its members accessor give the ordered array of references.",
     },
     RuleDesc {
         tags: &[],
@@ -1488,9 +1488,11 @@ port_source = identifier | "(", reference_expression, ")", ".", identifier
 name = identifier | plain_string
 kind = identifier
 edge_reference = "|", (reference_expression | name, index_binding, {index_binding}), "|", {".|", name, "|"}
-pattern = "/:all", [count], pattern_node, {pattern_step}, "/", [".", ("(", name, ")" | "|", name, "|")]
-pattern_node = "(", reference_expression, ")" | "(", pattern_header, ")"
-pattern_step = ("-|", pattern_headers, ("|->" | "|-") | "~|", pattern_headers, "|~>"), pattern_node
+pattern = pattern_group, [".", ("(", name, ")" | "|", name, "|")]
+pattern_group = "/", [name], ":", ("all" | "any" | "none"), [count], [fields], pattern_path, {",", pattern_path}, [","], "/"
+pattern_path = (pattern_node | pattern_step | pattern_group), {pattern_step | pattern_group}
+pattern_node = "(:set", pattern_node, {",", pattern_node}, [","], ")" | "(", reference_expression, ")" | "(", pattern_header, ")"
+pattern_step = ("<-|", pattern_headers, "|-" | "-|", pattern_headers, ("|->" | "|-") | "~|", pattern_headers, "|~>"), pattern_node
 pattern_headers = pattern_header, {",", pattern_header}, [","]
 count = "[", (unsigned_integer | [unsigned_integer], "..", [unsigned_integer]), "]"
 pattern_header = [name], ":", kind, [count], [fields]

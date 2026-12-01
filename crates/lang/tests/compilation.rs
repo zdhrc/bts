@@ -1197,6 +1197,13 @@ fn handles_truncated_splits_and_joins_without_panicking() {
     assert!(parse(source).is_ok());
 }
 
+fn pattern_step(pattern: &bts_lang::syntax::GraphPattern, index: usize) -> &bts_lang::syntax::GraphPatternStep {
+    let bts_lang::syntax::PatternPart::Step(step) = &pattern.paths[0].parts[index] else {
+        panic!("expected connection")
+    };
+    step
+}
+
 #[test]
 fn pattern_references_select_nodes_or_edges_without_declarations() {
     use bts_lang::syntax::GraphPatternNode;
@@ -1206,19 +1213,19 @@ fn pattern_references_select_nodes_or_edges_without_declarations() {
     let ExprKind::PatternRef(node) = &field(refs, "node").kind else {
         panic!("expected pattern")
     };
-    assert!(matches!(node.start, GraphPatternNode::Reference(_)));
-    let GraphPatternNode::Constraint(target) = &node.steps[0].target else {
+    assert!(matches!(node.paths[0].start, Some(GraphPatternNode::Reference(_))));
+    let GraphPatternNode::Constraint(target) = &pattern_step(node, 0).target else {
         panic!("expected node constraint")
     };
     assert_eq!(target.name.as_deref(), Some("matched"));
     assert_eq!(target.kind, "node");
-    assert!(node.steps[0].edges[0].name.is_none());
+    assert!(pattern_step(node, 0).edges[0].name.is_none());
     let ExprKind::PatternRef(edge) = &field(refs, "edge").kind else {
         panic!("expected pattern")
     };
-    assert_eq!(edge.steps[0].edges[0].name.as_deref(), Some("matched"));
-    assert_eq!(edge.steps[0].edges[0].kind, "control");
-    assert!(matches!(edge.steps[0].target, GraphPatternNode::Reference(_)));
+    assert_eq!(pattern_step(edge, 0).edges[0].name.as_deref(), Some("matched"));
+    assert_eq!(pattern_step(edge, 0).edges[0].kind, "control");
+    assert!(matches!(pattern_step(edge, 0).target, GraphPatternNode::Reference(_)));
     assert_eq!(
         &source[node.range.start..node.range.end],
         "/:all (collect)-|:control|->(matched:node)/.(matched)"
@@ -1233,15 +1240,15 @@ fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
     let ExprKind::PatternRef(pattern) = expr.kind else {
         panic!("expected pattern")
     };
-    let GraphPatternNode::Constraint(start) = &pattern.start else {
+    let Some(GraphPatternNode::Constraint(start)) = &pattern.paths[0].start else {
         panic!("expected constraint")
     };
     assert_eq!(start.name.as_deref(), Some("matched"));
     assert_eq!(start.props.as_ref().unwrap()[0].key, "name");
-    assert_eq!(pattern.steps.len(), 2);
-    assert_eq!(pattern.steps[0].edges.len(), 2);
-    assert!(!pattern.steps[0].cycle);
-    assert!(pattern.steps[1].cycle);
+    assert_eq!(pattern.paths[0].parts.len(), 2);
+    assert_eq!(pattern_step(&pattern, 0).edges.len(), 2);
+    assert!(!pattern_step(&pattern, 0).cycle);
+    assert!(pattern_step(&pattern, 1).cycle);
 }
 
 #[test]
@@ -4284,14 +4291,10 @@ fn counts_on_kinds_are_reserved_for_matching() {
         let ExprKind::PatternRef(parsed) = bts_lang::syntax::parse_expression(&pattern).unwrap().kind else {
             panic!()
         };
-        let bounds = parsed.steps[0].edges[0].count.unwrap();
+        let bounds = pattern_step(&parsed, 0).edges[0].count.unwrap();
         assert_eq!((bounds.min, bounds.max), (min, max));
-        let source = format!("(n:node) {{held: {pattern}}};");
-        let errors = compile(&source).unwrap_err();
-        assert!(
-            errors.iter().any(|d| d.what.contains("repeated pattern matching")
-                && source[d.r#where.start..d.r#where.end] == format!("[{count}]"))
-        );
+        let source = format!("(n:node) {{held: [...{pattern}]}};");
+        compiled(&source);
     }
     for count in ["", "..", "4..2", "-1", "0.5"] {
         assert!(bts_lang::syntax::parse_expression(&format!("/:all[{count}] (:node)/")).is_err());

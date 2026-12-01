@@ -201,33 +201,89 @@ pub struct PatternCount {
     pub range: SrcRange,
 }
 
-/// A path pattern that selects one existing node or edge.
+/// How a pattern combines its paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatternKind {
+    /// Match every path with shared bindings.
+    All,
+    /// Match each alternative independently.
+    Any,
+    /// Keep matches where every alternative is absent.
+    None,
+}
+
+/// A group of paths matched against the graph.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphPattern {
-    /// Repetitions of the whole pattern.
+    /// How to combine the paths.
+    pub kind: PatternKind,
+    /// A name for the elements of this group.
+    pub name: Option<String>,
+    /// Inclusive bounds on repetitions.
     pub count: Option<PatternCount>,
-    /// The selected position when the pattern has vertex or edge access.
-    pub access: Option<PatternPosition>,
-    /// The initial node reference or constraint.
-    pub start: GraphPatternNode,
-    /// Connections that constrain the matching path.
-    pub steps: Vec<GraphPatternStep>,
-    /// The complete pattern range, including its enclosing punctuation.
+    /// Properties that constrain the whole match.
+    pub props: Vec<Attr>,
+    /// The name selected after the closing slash.
+    pub access: Option<String>,
+    /// Paths in this group.
+    pub paths: Vec<PatternPath>,
+    /// The complete pattern range.
     pub range: SrcRange,
 }
 
-/// A position in a fixed path. Vertex zero starts the path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PatternPosition {
-    /// The vertex at this position.
-    Vertex(usize),
-    /// A header on a connection, by step and header index.
-    Edge(usize, usize),
+/// A path starts at a vertex or continues from its enclosing group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternPath {
+    /// The explicit starting vertex.
+    pub start: Option<GraphPatternNode>,
+    /// Steps in traversal order.
+    pub parts: Vec<PatternPart>,
+}
+
+/// A connection or nested group along a path.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternPart {
+    /// One connection with a common destination.
+    Step(GraphPatternStep),
+    /// A nested pattern.
+    Group(GraphPattern),
+}
+
+impl GraphPattern {
+    pub(crate) fn names_path(&self, name: &str) -> bool {
+        self.name.as_deref() == Some(name)
+            || self
+                .paths
+                .iter()
+                .flat_map(|p| &p.parts)
+                .any(|part| matches!(part, PatternPart::Group(group) if group.names_path(name)))
+    }
+
+    pub(crate) fn declares(&self, name: &str, vertex: bool) -> bool {
+        fn contains(n: &GraphPatternNode, name: &str) -> bool {
+            match n {
+                GraphPatternNode::Set(members, _) => members.iter().any(|m| contains(m, name)),
+                GraphPatternNode::Constraint(c) => c.name.as_deref() == Some(name),
+                GraphPatternNode::Reference(_) => false,
+            }
+        }
+        let node = |n: &GraphPatternNode| contains(n, name);
+        self.paths.iter().any(|p| {
+            (vertex && p.start.as_ref().is_some_and(node))
+                || p.parts.iter().any(|part| match part {
+                    PatternPart::Group(group) => group.declares(name, vertex),
+                    PatternPart::Step(step) if vertex => node(&step.target),
+                    PatternPart::Step(step) => step.edges.iter().any(|e| e.name.as_deref() == Some(name)),
+                })
+        })
+    }
 }
 
 /// An existing node reference or a node constrained by kind and properties.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphPatternNode {
+    /// An unordered set of distinct vertices.
+    Set(Vec<GraphPatternNode>, SrcRange),
     /// A node-valued reference, without creating a node.
     Reference(Expr),
     /// A node match, optionally marked as the selected result.

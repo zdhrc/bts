@@ -215,11 +215,13 @@ pub mod syntax {
     pub use crate::ast::GraphDocument as Ast;
     pub use crate::ast::{Attr, BinOp, Expr, ExprKind, ObjectItem, Port, PortDirection, PortSource, TemplatePart, UnaryOp};
     pub use crate::ast::{
-        Definition, GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphJoinInput, GraphNode, GraphNodeDecl,
-        GraphOrigin, GraphPath, GraphReferenceKind, GraphSplit, GraphStep, IndexBinding,
+        Definition, GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphJoinInput, GraphJoinTarget, GraphNode,
+        GraphNodeDecl, GraphOrigin, GraphPath, GraphReferenceKind, GraphSplit, GraphStep, IndexBinding, Removal, RewriteRule,
+        RuleAction,
     };
     pub use crate::ast::{
-        GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep, PatternCount, PatternPosition,
+        GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep, PatternCount, PatternKind, PatternPart,
+        PatternPath,
     };
 
     /// Parses a source graph without checking its meaning.
