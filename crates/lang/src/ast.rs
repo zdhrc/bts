@@ -4,10 +4,45 @@ use std::fmt;
 /// Candidate graph paths before semantic validation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphDocument {
+    /// Rewrite statements in source order.
+    pub rules: Vec<RewriteRule>,
     /// Definition statements in source order.
     pub definitions: Vec<Definition>,
     /// Root paths in source order.
     pub paths: Vec<GraphPath>,
+}
+
+/// A structural match and the replacement applied for each match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RewriteRule {
+    /// The shape matched before applying this rule.
+    pub pattern: GraphPattern,
+    /// The path added or vertex updated.
+    pub action: RuleAction,
+    /// The entire statement.
+    pub range: SrcRange,
+}
+
+/// The right side of a rewrite rule.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuleAction {
+    /// Remove the captured elements.
+    Remove(Removal, String),
+    /// Add one path.
+    Add(Box<GraphPath>),
+    /// Set properties and add fields to a captured vertex.
+    Update(String, Vec<Attr>, Vec<Attr>),
+}
+
+/// The boundary around a capture in a removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// A vertex in parentheses.
+    Vertex,
+    /// An edge between pipes.
+    Edge,
+    /// A named group between slashes.
+    Path,
 }
 
 /// A `+` statement defining one kind or schema.

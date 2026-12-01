@@ -55,7 +55,15 @@ impl<'src> Parser<'src> {
     fn parse_graph(mut self) -> Result<GraphDocument, Errors> {
         let mut paths = Vec::new();
         let mut definitions = Vec::new();
+        let mut rules = Vec::new();
         while !self.eof() {
+            if self.pattern_opens() {
+                match self.parse_rule() {
+                    Some(rule) => rules.push(rule),
+                    None => break,
+                }
+                continue;
+            }
             if self.check(token!(Plus)) {
                 match self.parse_definition() {
                     Some(definition) => definitions.push(definition),
@@ -69,10 +77,65 @@ impl<'src> Parser<'src> {
             }
         }
         if self.errors.is_empty() {
-            Ok(GraphDocument { paths, definitions })
+            Ok(GraphDocument {
+                paths,
+                definitions,
+                rules,
+            })
         } else {
             Err(self.errors)
         }
+    }
+
+    fn parse_rule(&mut self) -> Option<crate::ast::RewriteRule> {
+        use crate::ast::RuleAction;
+        let pattern = self.parse_pattern_group(false)?;
+        let start = pattern.range.start;
+        self.expect(token!(FatArrow), ErrorKind::UnexpectedToken)?;
+        let update = self.check(token!(LParen))
+            && matches!(self.peek_ahead().kind, TokenKind::Ident(_) | TokenKind::String(_))
+            && (self.tokens.get(self.index + 2).is_some_and(|t| t.kind == TokenKind::LBrace)
+                || self.tokens.get(self.index + 2).is_some_and(|t| t.kind == TokenKind::RParen)
+                    && self.tokens.get(self.index + 3).is_some_and(|t| t.kind == TokenKind::LBrace));
+        let action = if self.consume(token!(Bang)).is_some() {
+            use crate::ast::Removal;
+            let (kind, close) = match self.next().kind {
+                TokenKind::LParen => (Removal::Vertex, TokenKind::RParen),
+                TokenKind::Pipe => (Removal::Edge, TokenKind::Pipe),
+                TokenKind::Slash => (Removal::Path, TokenKind::Slash),
+                _ => {
+                    self.errors.push(Error::new(ErrorKind::UnexpectedToken, self.peek().range));
+                    return None;
+                }
+            };
+            let name = self.parse_graph_name()?;
+            self.expect(|t| (*t == close).then_some(()), ErrorKind::UnexpectedToken)?;
+            self.expect(token!(Semicolon), ErrorKind::ExpectedStatementEnd)?;
+            RuleAction::Remove(kind, name)
+        } else if update {
+            self.next();
+            let name = self.parse_graph_name()?;
+            let props = if self.check(token!(LBrace)) {
+                self.parse_graph_fields()?
+            } else {
+                Vec::new()
+            };
+            self.expect(token!(RParen), ErrorKind::UnexpectedToken)?;
+            let fields = if self.check(token!(LBrace)) {
+                self.parse_graph_fields()?
+            } else {
+                Vec::new()
+            };
+            self.expect(token!(Semicolon), ErrorKind::ExpectedStatementEnd)?;
+            RuleAction::Update(name, props, fields)
+        } else {
+            RuleAction::Add(Box::new(self.parse_graph_path()?))
+        };
+        Some(crate::ast::RewriteRule {
+            pattern,
+            action,
+            range: self.range(start, self.tokens[self.index - 1].range.end),
+        })
     }
 
     // a definition is a root path whose head declares a name with an unquoted identifier

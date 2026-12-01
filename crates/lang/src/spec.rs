@@ -1450,12 +1450,13 @@ pub static SPEC: std::sync::LazyLock<Spec> = std::sync::LazyLock::new(|| Spec {
     summary: "A language for defining graphs, references and expressions without domain-specific node schemas.",
     surface: SurfaceDesc {
         notation: "Typed graph elements with comma-separated properties and content fields.",
-        grammar: r#"document = { (root_path | definition), ";" }
+        grammar: r#"document = { (root_path | definition | rewrite_rule), ";" }
+rewrite_rule = pattern_group, "=>", ("!", ("(", name, ")" | "|", name, "|" | "/", name, "/") | path | "(", name, [fields], ")", [fields])
 definition = "+(", identifier, ":", construct, [fields], [graph_path, {",", graph_path}, [","]], ")", [fields], {relationship}
 construct = "node" | "edge" | "split" | "join" | "graph" | "subgraph" | "schema"
 relationship = "-|:", ("extends" | "has" | "on"), "|->(", identifier, ")"
     | "-|:", ("provides" | "requires"), fields, "|->(context)"
-root_path = (endpoint | join), steps
+root_path = (endpoint | join | transition), steps
 endpoint = (node | graph | set | edge_reference), {".", ("(", name, ")" | "|", name, "|")}
 attached_path = (selector | join), steps
 steps = {edge | cycle}, [split | arms]

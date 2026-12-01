@@ -149,6 +149,7 @@ pub mod semantics {
         }
 
         let mut ast = crate::ast::GraphDocument {
+            rules: Vec::new(),
             paths: Vec::new(),
             definitions: Vec::new(),
         };
@@ -156,6 +157,7 @@ pub mod semantics {
         for (index, &file) in files.iter().enumerate() {
             match document(file, index) {
                 Ok(parsed) => {
+                    ast.rules.extend(parsed.rules);
                     ast.paths.extend(parsed.paths);
                     ast.definitions.extend(parsed.definitions);
                 }
@@ -166,15 +168,20 @@ pub mod semantics {
             return Err(errors);
         }
 
-        let empty = ast.paths.is_empty() && ast.definitions.is_empty();
+        let empty = ast.rules.is_empty() && ast.paths.is_empty() && ast.definitions.is_empty();
         let mut supplied_definitions = Vec::new();
         for (index, definition) in definitions.iter().enumerate() {
             let supplied = document(*definition, index + files.len())?;
-            if let Some(path) = supplied.paths.first() {
+            if let Some(range) = supplied
+                .paths
+                .first()
+                .map(|p| p.range)
+                .or_else(|| supplied.rules.first().map(|r| r.range))
+            {
                 return Err(vec![Diag {
                     when: DiagPhase::Validation,
                     what: "definition sources may contain only definitions".to_owned(),
-                    r#where: path.range,
+                    r#where: range,
                 }]);
             }
             supplied_definitions.extend(supplied.definitions);
@@ -188,7 +195,7 @@ pub mod semantics {
         }
         supplied_definitions.append(&mut ast.definitions);
         ast.definitions = supplied_definitions;
-        let mut compiled = if ast.paths.is_empty() && ast.definitions.is_empty() && kinds.is_empty() {
+        let mut compiled = if ast.rules.is_empty() && ast.paths.is_empty() && ast.definitions.is_empty() && kinds.is_empty() {
             Model::default()
         } else {
             tracing::info_span!("model").in_scope(|| model(ast, functions, kinds, files.len(), definitions.len()))?

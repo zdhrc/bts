@@ -137,6 +137,8 @@ enum Cursor {
 }
 
 struct Modeler {
+    rule_scope: Option<RuleBindings>,
+    rule_fields: HashMap<ElementId, Vec<RuleBindings>>,
     remaining_iterations: usize,
     graph_templates: HashMap<String, Rc<[ast::GraphPath]>>,
     expanding: Vec<String>,
@@ -184,6 +186,8 @@ struct Modeler {
 impl Modeler {
     fn new(functions: &[FunctionDesc]) -> Self {
         Self {
+            rule_scope: None,
+            rule_fields: HashMap::new(),
             remaining_iterations: 100_000,
             graph_templates: HashMap::new(),
             expanding: Vec::new(),
@@ -1791,7 +1795,9 @@ impl Modeler {
                         if let Some((_, value)) = variables.iter().rev().find(|(v, _)| v == name) {
                             Cursor::Value(self.reference_value(Value::Num(Number::Int(*value))))
                         } else {
-                            self.named_cursor(name, owner)
+                            self.rule_binding(name, owner, expr.range)?
+                                .map(Cursor::Element)
+                                .or_else(|| self.named_cursor(name, owner))
                                 .ok_or_else(|| error(expr.range, format!("unresolved graph name `{name}`")))?
                         }
                     }
@@ -4541,6 +4547,533 @@ fn disjoint(a: &Value, b: &Value, bindings: &[Binding]) -> bool {
     })
 }
 
+#[derive(Clone)]
+struct RuleBindings {
+    range: SrcRange,
+    values: Rc<BTreeMap<String, Vec<ElementId>>>,
+}
+
+impl Modeler {
+    fn rule_binding(&self, name: &str, owner: Option<ElementId>, range: SrcRange) -> Result<Option<ElementId>> {
+        let scopes = owner
+            .and_then(|id| self.rule_fields.get(&id))
+            .into_iter()
+            .flatten()
+            .chain(self.rule_scope.iter());
+        for scope in scopes {
+            if scope.range.source == range.source
+                && range.start >= scope.range.start
+                && range.end <= scope.range.end
+                && let Some(values) = scope.values.get(name)
+            {
+                return match values.as_slice() {
+                    [id] => Ok(Some(*id)),
+                    _ => Err(error(
+                        range,
+                        format!("rule reference `{name}` requires a single captured element"),
+                    )),
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    fn apply_rules(&mut self, rules: &[ast::RewriteRule]) {
+        if rules.is_empty() {
+            return;
+        }
+        self.lower_ports();
+        let mut applications = Vec::new();
+        let mut removed = BTreeSet::new();
+        for rule in rules {
+            if let ast::RuleAction::Update(name, ..) = &rule.action
+                && !rule.pattern.declares(name, true)
+            {
+                self.errors
+                    .extend(error(rule.range, format!("unknown matched vertex `{name}`")));
+                continue;
+            }
+            let matches = match self.rule_matches(&rule.pattern) {
+                Ok(matches) => matches,
+                Err(diags) => {
+                    self.errors.extend(diags);
+                    continue;
+                }
+            };
+            if let ast::RuleAction::Remove(kind, name) = &rule.action {
+                let bound = match kind {
+                    ast::Removal::Path => rule.pattern.names_path(name),
+                    ast::Removal::Vertex => rule.pattern.declares(name, true),
+                    ast::Removal::Edge => rule.pattern.declares(name, false),
+                };
+                if !bound {
+                    self.errors
+                        .extend(error(rule.range, format!("unknown removal capture `{name}`")));
+                } else if self.errors.is_empty() {
+                    removed.extend(matches.into_iter().filter_map(|mut m| m.remove(name)).flatten());
+                }
+                continue;
+            }
+            applications.push((rule, matches));
+        }
+        let mut assignments = HashSet::new();
+        for (rule, matches) in applications {
+            for values in matches {
+                let scope = RuleBindings {
+                    range: rule.range,
+                    values: Rc::new(values),
+                };
+                self.rule_scope = Some(scope.clone());
+                match &rule.action {
+                    ast::RuleAction::Remove(..) => unreachable!(),
+                    ast::RuleAction::Add(path) => {
+                        let before = (
+                            self.model.nodes.len(),
+                            self.model.edges.len(),
+                            self.model.splits.len(),
+                            self.model.joins.len(),
+                        );
+                        for raw in self.paths(path, None) {
+                            if let Some(path) = self.lower_path(raw) {
+                                self.model.paths.push(path);
+                            }
+                        }
+                        for id in (before.0..self.model.nodes.len())
+                            .map(|i| ElementId::Node(NodeId(i)))
+                            .chain((before.1..self.model.edges.len()).map(|i| ElementId::Edge(EdgeId(i))))
+                            .chain((before.2..self.model.splits.len()).map(|i| ElementId::Split(SplitId(i))))
+                            .chain((before.3..self.model.joins.len()).map(|i| ElementId::Join(JoinId(i))))
+                        {
+                            self.rule_fields.entry(id).or_default().push(scope.clone());
+                        }
+                    }
+                    ast::RuleAction::Update(name, props, fields) => {
+                        let mut visited = HashSet::new();
+                        for &id in scope.values.get(name).into_iter().flatten() {
+                            if !visited.insert(id) {
+                                continue;
+                            }
+                            self.rule_fields.entry(id).or_default().push(scope.clone());
+                            for (property, additions) in [(true, props), (false, fields)] {
+                                if additions.is_empty() {
+                                    continue;
+                                }
+                                let mut attrs = self.fields.remove(&(id, property)).unwrap_or_default();
+                                for attr in additions {
+                                    if property && !assignments.insert((id, attr.key.clone())) {
+                                        self.errors.extend(error(
+                                            attr.range,
+                                            format!("multiple rewrite assignments to property `{}`", attr.key),
+                                        ));
+                                        continue;
+                                    }
+                                    if let Some(i) = attrs.iter().position(|a| a.key == attr.key) {
+                                        if !property {
+                                            self.errors.extend(error(
+                                                attr.range,
+                                                format!("rule cannot overwrite field `{}`", attr.key),
+                                            ));
+                                            continue;
+                                        }
+                                        attrs.remove(i);
+                                    }
+                                    self.defaults.remove(&Slot {
+                                        owner: id,
+                                        property,
+                                        path: vec![attr.key.clone()],
+                                    });
+                                    attrs.push(attr.clone());
+                                }
+                                self.fields(id, property, &attrs);
+                            }
+                        }
+                    }
+                }
+                self.rule_scope = None;
+            }
+            self.slots.clear();
+        }
+        if self.errors.is_empty() {
+            self.remove_elements(removed);
+        }
+    }
+}
+
+// Element ids index dense arrays. Rebuild those indices before lowering fields on the surviving graph.
+struct Surviving {
+    ids: BTreeMap<ElementId, ElementId>,
+}
+
+impl Surviving {
+    fn new(model: &Model, removed: &BTreeSet<ElementId>) -> Self {
+        let mut ids = BTreeMap::new();
+        let mut record = |count: usize, id: fn(usize) -> ElementId| {
+            for (new, old) in (0..count).map(id).filter(|e| !removed.contains(e)).enumerate() {
+                ids.insert(old, id(new));
+            }
+        };
+        record(model.nodes.len(), |i| NodeId(i).into());
+        record(model.edges.len(), |i| ElementId::Edge(EdgeId(i)));
+        record(model.splits.len(), |i| ElementId::Split(SplitId(i)));
+        record(model.joins.len(), |i| ElementId::Join(JoinId(i)));
+        Self { ids }
+    }
+
+    fn element(&self, old: ElementId) -> Option<ElementId> {
+        if let ElementId::Connection(a, b) = old {
+            let facets: Vec<_> = (a.0..=b.0).filter_map(|i| self.edge(EdgeId(i))).collect();
+            return (!facets.is_empty()).then(|| ElementId::facets(&facets));
+        }
+        self.ids.get(&old).copied()
+    }
+
+    fn node(&self, old: NodeId) -> Option<NodeId> {
+        self.element(old.into())?.node()
+    }
+    fn edge(&self, old: EdgeId) -> Option<EdgeId> {
+        match self.ids.get(&ElementId::Edge(old))? {
+            ElementId::Edge(id) => Some(*id),
+            _ => unreachable!(),
+        }
+    }
+    fn split(&self, old: SplitId) -> Option<SplitId> {
+        match self.ids.get(&ElementId::Split(old))? {
+            ElementId::Split(id) => Some(*id),
+            _ => unreachable!(),
+        }
+    }
+    fn join(&self, old: JoinId) -> Option<JoinId> {
+        match self.ids.get(&ElementId::Join(old))? {
+            ElementId::Join(id) => Some(*id),
+            _ => unreachable!(),
+        }
+    }
+    fn names(&self, names: &mut BTreeMap<String, ElementId>) {
+        names.retain(|_, old| {
+            self.element(*old).is_some_and(|new| {
+                *old = new;
+                true
+            })
+        });
+    }
+    fn paths(&self, paths: &mut Vec<GraphPath>) {
+        paths.retain_mut(|path| {
+            let origin = match path.origin {
+                PathOrigin::Element(e) => self.element(e).map(PathOrigin::Element),
+                PathOrigin::Join(j) => self.join(j).map(PathOrigin::Join),
+                PathOrigin::Selector { split, target } => self
+                    .split(split)
+                    .zip(self.element(target))
+                    .map(|(split, target)| PathOrigin::Selector { split, target }),
+            };
+            let Some(origin) = origin else { return false };
+            path.origin = origin;
+            self.steps(&mut path.steps);
+            true
+        });
+    }
+    fn steps(&self, steps: &mut Vec<PathStep>) {
+        steps.retain_mut(|step| match step {
+            PathStep::Edges(edges) => {
+                *edges = edges.iter().filter_map(|e| self.edge(*e)).collect();
+                !edges.is_empty()
+            }
+            PathStep::Split(id) => self.split(*id).is_some_and(|new| {
+                *id = new;
+                true
+            }),
+            PathStep::Arms(arms) => {
+                for arm in arms.iter_mut() {
+                    self.steps(arm);
+                }
+                arms.retain(|arm| !arm.is_empty());
+                !arms.is_empty()
+            }
+        });
+    }
+}
+
+impl Modeler {
+    fn remove_elements(&mut self, mut removed: BTreeSet<ElementId>) {
+        if removed.is_empty() {
+            return;
+        }
+        self.lower_memberships();
+        let mut incoming: HashMap<BindingId, Vec<EdgeId>> = HashMap::new();
+        for (index, edge) in self.model.edges.iter().enumerate() {
+            if let Some(wire) = &edge.wire {
+                incoming.entry(wire.take).or_default().push(EdgeId(index));
+            }
+        }
+        loop {
+            let absent = |e: ElementId| match e {
+                ElementId::Connection(a, b) => (a.0..=b.0).all(|i| removed.contains(&ElementId::Edge(EdgeId(i)))),
+                _ => removed.contains(&e),
+            };
+            let orphan_port = |binding| {
+                incoming
+                    .get(&binding)
+                    .is_some_and(|edges| edges.iter().all(|e| absent(ElementId::Edge(*e))))
+            };
+            let mut orphans = Vec::new();
+            for (i, edge) in self.model.edges.iter().enumerate() {
+                if edge.wire.as_ref().is_some_and(|w| orphan_port(w.give))
+                    || absent(edge.source)
+                    || absent(edge.target)
+                    || edge.split.is_some_and(|s| absent(ElementId::Split(s)))
+                {
+                    orphans.push(ElementId::Edge(EdgeId(i)));
+                }
+            }
+            for split in &self.model.splits {
+                if absent(split.source) || split.branches.iter().flatten().all(|e| absent(ElementId::Edge(*e))) {
+                    orphans.push(ElementId::Split(split.id));
+                }
+            }
+            for join in &self.model.joins {
+                if absent(join.target)
+                    || join.inputs.iter().all(|e| absent(ElementId::Edge(*e)))
+                    || join.split.is_some_and(|s| absent(ElementId::Split(s)))
+                {
+                    orphans.push(ElementId::Join(join.id));
+                }
+            }
+            for (id, home) in &self.model.containers {
+                if absent((*home).into()) {
+                    orphans.push(*id);
+                }
+            }
+            for (i, n) in self.model.nodes.iter().enumerate() {
+                if n.def.derives(kinds::Set) && n.members.nodes.iter().all(|id| absent((*id).into())) {
+                    orphans.push(NodeId(i).into());
+                }
+            }
+            let n = removed.len();
+            removed.extend(orphans);
+            if n == removed.len() {
+                break;
+            }
+        }
+        let keep = Surviving::new(&self.model, &removed);
+        for (take, inputs) in incoming {
+            let binding = &self.model.bindings[take.0];
+            let field = &binding.path[0];
+            if removed.contains(&binding.owner) {
+                continue;
+            }
+            if inputs.iter().all(|e| removed.contains(&ElementId::Edge(*e))) {
+                if self
+                    .kind_schema(binding.owner)
+                    .is_some_and(|k| k.fields.iter().any(|f| f.name == *field && f.required))
+                {
+                    self.errors.extend(error(
+                        binding.range,
+                        format!("removing the last wire would orphan required field `{field}`"),
+                    ));
+                }
+                if let Some(attrs) = self.fields.get_mut(&(binding.owner, false)) {
+                    attrs.retain(|a| a.key != *field);
+                }
+            } else if inputs.iter().any(|e| removed.contains(&ElementId::Edge(*e))) {
+                let mut dead = BTreeSet::new();
+                for edge in inputs.iter().filter(|e| removed.contains(&ElementId::Edge(**e))) {
+                    let wire = &self.model.edges[edge.0];
+                    if let Some(name) = &wire.name {
+                        dead.insert(name.clone());
+                    }
+                }
+                if let Some(attr) = self
+                    .fields
+                    .get_mut(&(binding.owner, false))
+                    .and_then(|fs| fs.iter_mut().find(|a| a.key == *field))
+                    && let ast::ExprKind::Port(port) = &mut attr.value.kind
+                    && let ast::PortDirection::Take(inputs) | ast::PortDirection::Relay(inputs) = &mut port.direction
+                {
+                    inputs.retain(|src| src.wire.as_ref().is_none_or(|n| !dead.contains(n)));
+                }
+            }
+        }
+        let wires: Vec<_> = self
+            .model
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let w = e.wire.as_ref()?;
+                let slot = |id: BindingId| {
+                    let b = &self.model.bindings[id.0];
+                    Some(Slot {
+                        owner: keep.element(b.owner)?,
+                        property: false,
+                        path: b.path.clone(),
+                    })
+                };
+                Some((
+                    keep.edge(EdgeId(i))?,
+                    slot(w.give)?,
+                    slot(w.take)?,
+                    w.arrivals.iter().filter_map(|id| keep.edge(*id)).collect::<Vec<_>>(),
+                    e.range,
+                ))
+            })
+            .collect();
+        self.model.nodes = std::mem::take(&mut self.model.nodes)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, mut n)| {
+                keep.node(NodeId(i))?;
+                n.members.nodes = n.members.nodes.into_iter().filter_map(|id| keep.node(id)).collect();
+                n.members.edges = n.members.edges.into_iter().filter_map(|id| keep.edge(id)).collect();
+                Some(n)
+            })
+            .collect();
+        self.model.edges = std::mem::take(&mut self.model.edges)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, mut edge)| {
+                keep.edge(EdgeId(i))?;
+                edge.source = keep.element(edge.source)?;
+                edge.target = keep.element(edge.target)?;
+                edge.split = edge.split.and_then(|id| keep.split(id));
+                Some(edge)
+            })
+            .collect();
+        self.model.splits.retain_mut(|split| {
+            let Some(id) = keep.split(split.id) else { return false };
+            split.id = id;
+            split.source = keep.element(split.source).unwrap();
+            for branch in &mut split.branches {
+                *branch = branch.iter().filter_map(|id| keep.edge(*id)).collect();
+            }
+            split.branches.retain(|b| !b.is_empty());
+            keep.paths(&mut split.continuations);
+            true
+        });
+        self.model.joins.retain_mut(|join| {
+            let Some(id) = keep.join(join.id) else { return false };
+            join.id = id;
+            join.target = keep.element(join.target).unwrap();
+            join.inputs = join.inputs.iter().filter_map(|e| keep.edge(*e)).collect();
+            join.split = join.split.and_then(|s| keep.split(s));
+            true
+        });
+        self.model.graphs = std::mem::take(&mut self.model.graphs)
+            .into_iter()
+            .filter_map(|(id, mut graph)| {
+                keep.names(&mut graph.names);
+                keep.paths(&mut graph.paths);
+                Some((keep.node(id)?, graph))
+            })
+            .collect();
+        self.model.containers = std::mem::take(&mut self.model.containers)
+            .into_iter()
+            .filter_map(|(e, n)| Some((keep.element(e)?, keep.node(n)?)))
+            .collect();
+        keep.names(&mut self.model.names);
+        keep.paths(&mut self.model.paths);
+        self.raw_edges = self
+            .model
+            .edges
+            .iter()
+            .map(|e| RawEdge {
+                source: Anchor::Resolved(e.source),
+                target: Anchor::Resolved(e.target),
+            })
+            .collect();
+        self.raw_splits = self
+            .model
+            .splits
+            .iter()
+            .map(|s| RawSplit {
+                source: Anchor::Resolved(s.source),
+            })
+            .collect();
+        self.raw_joins = self
+            .model
+            .joins
+            .iter()
+            .map(|j| RawJoin {
+                inputs: j.inputs.iter().copied().map(RawInput::Arc).collect(),
+                target: Anchor::Resolved(j.target),
+            })
+            .collect();
+        self.edge_state = vec![RESOLVED; self.raw_edges.len()];
+        self.split_state = vec![RESOLVED; self.raw_splits.len()];
+        self.join_state = vec![RESOLVED; self.raw_joins.len()];
+        self.continuations = vec![Vec::new(); self.raw_splits.len()];
+        self.fields = std::mem::take(&mut self.fields)
+            .into_iter()
+            .filter_map(|((e, p), v)| Some(((keep.element(e)?, p), v)))
+            .collect();
+        self.element_indices = std::mem::take(&mut self.element_indices)
+            .into_iter()
+            .filter_map(|(e, v)| Some((keep.element(e)?, v)))
+            .collect();
+        self.families = std::mem::take(&mut self.families)
+            .into_iter()
+            .filter_map(|((home, name), mut family)| {
+                let home = match home {
+                    Some(n) => Some(keep.node(n)?),
+                    None => None,
+                };
+                family.members.retain(|_, e| {
+                    keep.element(*e).is_some_and(|new| {
+                        *e = new;
+                        true
+                    })
+                });
+                Some(((home, name), family))
+            })
+            .collect();
+        self.declarations = self
+            .model
+            .names
+            .iter()
+            .map(|(n, id)| ((None, n.clone()), self.element_range(*id)))
+            .chain(
+                self.model
+                    .graphs
+                    .iter()
+                    .flat_map(|(home, g)| g.names.iter().map(move |(n, id)| ((Some(*home), n.clone()), *id)))
+                    .map(|(key, id)| (key, self.element_range(id))),
+            )
+            .collect();
+        self.computed = std::mem::take(&mut self.computed)
+            .into_iter()
+            .filter_map(|((e, n), v)| Some(((keep.element(e)?, n), v)))
+            .collect();
+        self.defaults = std::mem::take(&mut self.defaults)
+            .into_iter()
+            .filter_map(|(mut slot, v)| {
+                slot.owner = keep.element(slot.owner)?;
+                Some((slot, v))
+            })
+            .collect();
+        self.rule_fields = std::mem::take(&mut self.rule_fields)
+            .into_iter()
+            .filter_map(|(e, mut scopes)| {
+                let id = keep.element(e)?;
+                for scope in &mut scopes {
+                    for captured in Rc::make_mut(&mut scope.values).values_mut() {
+                        *captured = captured.iter().filter_map(|e| keep.element(*e)).collect();
+                    }
+                }
+                Some((id, scopes))
+            })
+            .collect();
+        self.slots.clear();
+        self.model.refs.clear();
+        self.model.bindings.clear();
+        self.context_reads.clear();
+        for (id, give, take, arrivals, range) in wires {
+            match both(self.binding(give, range), self.binding(take, range)) {
+                Ok((give, take)) => self.model.edges[id.0].wire = Some(Wire { give, take, arrivals }),
+                Err(diags) => self.errors.extend(diags),
+            }
+        }
+    }
+}
+
 pub(super) fn model(
     ast: ast::GraphDocument,
     functions: &[FunctionDesc],
@@ -4553,7 +5086,7 @@ pub(super) fn model(
     // depend on it are skipped, so each independent mistake is reported once
     modeler.definitions(&ast.definitions, built, user_count, user_count + definition_count);
     let paths: Vec<_> = ast.paths.iter().flat_map(|path| modeler.paths(path, None)).collect();
-    if ast.paths.is_empty() && ast.definitions.is_empty() && built.is_empty() {
+    if ast.rules.is_empty() && ast.paths.is_empty() && ast.definitions.is_empty() && built.is_empty() {
         return Err(error(SrcRange::new(0, 0), "expected at least one graph statement"));
     }
     let mut resolved = Vec::new();
@@ -4571,6 +5104,7 @@ pub(super) fn model(
             modeler.errors.extend(errors);
         }
     }
+    modeler.apply_rules(&ast.rules);
     modeler.lower_ports();
     modeler.lower_fields();
     modeler.lower_memberships();

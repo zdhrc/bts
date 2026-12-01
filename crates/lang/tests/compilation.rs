@@ -4399,3 +4399,131 @@ fn family_bounds_and_vertex_sets() {
         );
     }
 }
+
+#[test]
+fn rules_over_sets_match_each_unordered_pair_once() {
+    let cities = r#"+(city:node {region: {type:"string"}})-|:extends|->(node);
+        (oslo:city {region:"north"}); (bergen:city {region:"north"}); (rome:city {region:"south"});"#;
+    let model = compiled(&format!(
+        "{cities} /:all (:set (a:city), (b:city))/ => (a)-|:link {{when: a.props.region == b.props.region}}|-(b);"
+    ));
+    assert_eq!(model.edges.len(), 3);
+    let mut pairs = std::collections::BTreeSet::new();
+    let mut active = 0;
+    for edge in &model.edges {
+        assert_ne!(edge.source, edge.target);
+        assert!(pairs.insert((edge.source.min(edge.target), edge.source.max(edge.target))));
+        let guard = edge
+            .props
+            .iter()
+            .map(|id| &model.bindings[id.0])
+            .find(|b| b.path == ["when"])
+            .unwrap();
+        if matches!(guard.value, Value::Bool(true)) {
+            active += 1
+        }
+    }
+    assert_eq!(active, 1);
+    let model = compiled(&format!("{cities} /:all (a:city), (b:city)/ => (a)-|:link|->(b);"));
+    assert_eq!(model.edges.len(), 6);
+}
+#[test]
+fn removal_rules_cascade_and_keep_surviving_join_inputs() {
+    let graph = "(a:node {obsolete:true})-|ab:control|->(b:node); (c:node)-|cb:control|->(b);
+        [|ab|,|cb|]=|both:synchronize|=>(d:node); [|ab|]=|just_a:synchronize|=>(d);
+        (d)-|audit:link|->|ab|; (e:node)-|audit_again:link|->|audit|;
+        /:all (n:node {obsolete:true})/ => !(n);";
+    let model = compiled(graph);
+    assert_eq!(model.nodes.len(), 4);
+    assert_eq!(model.edges.len(), 1);
+    assert_eq!(model.joins.len(), 1);
+    assert_eq!(model.joins[0].inputs, [bts_lang::EdgeId(0)]);
+    assert_eq!(model.edges[0].source, model.names["c"]);
+    assert_eq!(model.edges[0].target, model.names["b"]);
+    assert_eq!(model.joins[0].target, model.names["d"]);
+    for name in ["ab", "audit", "audit_again", "just_a", "a"] {
+        assert!(!model.names.contains_key(name));
+    }
+    let model = compiled("(a:node)-|one:link,two:link|->(b:node); /:all (a)-|old:link|->(b)/ => !|old|;");
+    assert!(model.edges.is_empty());
+    assert_eq!(model.nodes.len(), 2);
+    let model = compiled(
+        "(a:node)-|:link|->(b:node)-|:link|->(c:node); (alone:node);
+        /:all (a) /route:all[2] -|:link|->(:node)/ / => !/route/;",
+    );
+    assert_eq!(model.nodes.len(), 1);
+    assert!(model.names.contains_key("alone"));
+    let model = compiled(
+        "(a:node) {id: -{1}->}-|:control|->(b:node) {value: <-{id}-};
+        /:all (a)-|wire:data|->(b)/ => !|wire|;",
+    );
+    assert_eq!(model.edges.len(), 1);
+    assert!(model.nodes[1].fields.is_empty());
+    assert_eq!(model.nodes[0].fields.len(), 1);
+    assert!(compile("(a:node); /:all (a)/ => !|missing|;").is_err());
+}
+#[test]
+fn rewrite_patterns_share_one_snapshot_across_files() {
+    use bts_lang::semantics::{Source, compile_files};
+    let nodes = Source {
+        name: "nodes.bt",
+        text: "(a:node);",
+    };
+    let mark = Source {
+        name: "mark.bt",
+        text: "/:all (n:node)/ => (n {marked:true});",
+    };
+    let read = Source {
+        name: "read.bt",
+        text: "/:all (n:node {marked:true})/ => (n) {extra:1};",
+    };
+    for files in [[nodes, mark, read], [nodes, read, mark]] {
+        let model = compile_files(&files, &PROVIDER, false).unwrap();
+        let node = &model.nodes[model.names["a"].node_end().0];
+        assert!(node.fields.is_empty());
+        assert!(node.props.iter().any(|id| model.bindings[id.0].path == ["marked"]));
+    }
+    let conflicting = Source {
+        name: "other.bt",
+        text: "/:all (n:node)/ => (n {marked:false});",
+    };
+    for files in [[nodes, mark, conflicting], [nodes, conflicting, mark]] {
+        let errors = compile_files(&files, &PROVIDER, false).unwrap_err();
+        assert!(errors.iter().any(|e| e.what.contains("multiple rewrite assignments")));
+    }
+}
+#[test]
+fn additive_rules_apply_each_match_with_its_own_bindings() {
+    let model = compiled(
+        r#"
+        (one:node {origin:true}) {out: -{"first"}->}-|:control|->(:node);
+        (two:node {origin:true}) {out: -{"second"}->}-|:control|->(:node);
+        /:all (a:node)-|:control|->(b:node)/ => (b) {input: <-{(a).out}-};
+        /:all (a:node)-|:control|->(b:node)/ => (a)-|:link|->(b);
+        /:all (a:node {origin:true})/ => (a {marked:true});
+        /:all (a:node {origin:true})/ => (a) {result: a.props.origin};
+    "#,
+    );
+    assert_eq!(model.edges.iter().filter(|e| e.wire.is_some()).count(), 2);
+    for edge in model.edges.iter().filter(|e| e.wire.is_some()) {
+        let wire = edge.wire.as_ref().unwrap();
+        assert_eq!(model.bindings[wire.give.0].owner, edge.source);
+        assert_eq!(model.bindings[wire.take.0].owner, edge.target);
+    }
+    assert_eq!(model.edges.iter().filter(|e| e.kind == "link").count(), 2);
+    assert!(matches!(binding(&model, "one", "result").value, Value::Bool(true)));
+    let error = compile("(a:node){held:1}; /:all (t:node)/ => (t){held:2};").unwrap_err();
+    assert!(error.iter().any(|d| d.what.contains("cannot overwrite field")));
+    let files = [
+        bts_lang::semantics::Source {
+            name: "rules.bt",
+            text: "/:all (t:node)/ => (t) {added:true};",
+        },
+        bts_lang::semantics::Source {
+            name: "nodes.bt",
+            text: "(a:node);",
+        },
+    ];
+    let model = bts_lang::semantics::compile_files(&files, &PROVIDER, false).unwrap();
+    assert!(matches!(binding(&model, "a", "added").value, Value::Bool(true)));
+}
