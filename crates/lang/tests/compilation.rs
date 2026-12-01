@@ -4570,6 +4570,19 @@ fn graph_classes_constrain_the_selected_members_together() {
 }
 
 #[test]
+fn timed_control_edges_check_their_event_and_delay() {
+    let source = r#"(start:node)-|:control {event:"paid", after:1.5, when:true}|->(finish:node);"#;
+    compiled(source);
+    for invalid in [
+        source.replace("1.5", "-1"),
+        source.replace("1.5", "\"5s\""),
+        source.replace("\"paid\"", "3"),
+    ] {
+        assert!(compile(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn a_call_cannot_wait_for_its_parent_to_finish() {
     let prefix = "+(nested:edge)-|:extends|->(calls);";
     for kind in ["calls", "nested"] {

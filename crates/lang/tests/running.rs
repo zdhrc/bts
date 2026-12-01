@@ -1063,3 +1063,100 @@ fn ranked_siblings_interleave_with_parallel_branches() {
         .1;
     assert_ne!(middle.parent, branches[0].parent);
 }
+
+#[test]
+fn timed_edges_run_when_ready_in_each_occurrence() {
+    use std::time::Duration;
+    struct Clock;
+    impl Environment for Clock {
+        fn draw(&self, at: &Position, draw: Draw<'_>) -> Result<Datum, String> {
+            Ok(first(at, draw))
+        }
+        fn event(&self, at: &Position, name: &str, earliest: Duration) -> Option<Duration> {
+            assert_eq!(at.run, 4);
+            match (name, at.rounds.as_slice()) {
+                ("paid", [0]) => Some(earliest + Duration::from_secs(1)),
+                ("paid", [1]) => None,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    let (model, outcome) = ran_with(
+        r#"
+        (root:task)=|:each {items:[1,2]}|=>[-|:control|->(start:task)];
+        (start)-|:control {after:10}|->(late:task);
+        (start)-|:control {after:2,event:"paid"}|->(paid:task);
+        (start)-|:control|->(immediate:task);
+    "#,
+        &Clock,
+        4,
+    );
+    assert_eq!(outcome.failures, []);
+    assert_eq!(
+        names(&model, &outcome),
+        ["start", "immediate", "paid", "late", "start", "immediate", "late"]
+    );
+}
+#[test]
+fn cancellation_preserves_completed_work_and_other_instances() {
+    let (model, out) = ran(r#"(root:task)=|:each {items:[0,1]}|=>[-|:control|->(begin:task)];
+        (begin)-|:control|->(done:task);
+        (begin)-|slow:control {after:10}|->(work:task);
+        (begin)-|:control {after:2, when:context.index == 0}|->(stop:task)-|:cancels|->|slow|;
+    "#);
+    assert_eq!(out.failures, []);
+    assert_eq!(names(&model, &out), ["begin", "done", "stop", "begin", "done", "work"]);
+}
+#[test]
+fn cancelling_joins_stop_the_inputs_that_are_still_waiting() {
+    for (kind, winners) in [
+        ("discriminator {cancel_remaining:true}", vec!["one", "finish"]),
+        ("quorum {count:2,cancel_remaining:true}", vec!["one", "two", "finish"]),
+    ] {
+        let (model, out) = ran(&format!(
+            r#"(root:task)=|:parallel|=>[
+            -|c:control {{after:3}}|->(three:task), -|b:control {{after:2}}|->(two:task), -|a:control {{after:1}}|->(one:task)];
+            [|a|,|b|,|c|]=|:{kind}|=>(finish:task);"#
+        ));
+        assert_eq!(out.failures, []);
+        assert_eq!(names(&model, &out), winners);
+    }
+}
+#[test]
+fn a_timeout_cancels_only_the_selected_graph_instance() {
+    let (model, out) = ran(r#"
+        +(process:graph -|:entry|->(begin:task)-|:control {after:10}|->(end:task)-|:exit|->);
+        (root:task)-|:control|->(west:process)-|:control|->(closed:task);
+        (root)-|:control|->(east:process)-|:control|->(delivered:task);
+        (root)-|:control {after:2}|->(timeout:task)-|:cancels|->(west);
+    "#);
+    assert_eq!(out.failures, []);
+    let completed: Vec<_> = out
+        .steps()
+        .filter_map(|(_, o)| match o.what {
+            Occurred::Step { element, .. } => Some(element),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        model.names["delivered"],
+        model.graphs[&model.names["east"].node_end()].names["end"],
+    ] {
+        assert!(completed.contains(&expected))
+    }
+    for cancelled in [
+        model.names["closed"],
+        model.graphs[&model.names["west"].node_end()].names["end"],
+    ] {
+        assert!(!completed.contains(&cancelled))
+    }
+}
+#[test]
+fn discriminator_continues_before_a_later_timer_finishes() {
+    let (model, out) = ran(r#"
+        (root:task)=|:parallel|=>[-|a:control {after:1}|->(one:task), -|b:control {after:5}|->(two:task)];
+        [|a|,|b|]=|:discriminator|=>(finish:task);
+    "#);
+    assert_eq!(out.failures, []);
+    assert_eq!(names(&model, &out), ["one", "finish", "two"]);
+}

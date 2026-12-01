@@ -24,6 +24,7 @@ use crate::model::{
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// One element a kind is asked about, with read access to the model it is in.
 ///
@@ -942,6 +943,9 @@ impl Unfolder<'_> {
     fn traversal(&self, edge: EdgeId) -> Option<Traversal> {
         let element = ElementId::Edge(edge);
         let kind = self.model.kind_of(element);
+        if kind.cancel().is_some() {
+            return Some(traverse(&self.site(element)));
+        }
         Some(kind.control()?.traverse(&self.site(element)))
     }
 
@@ -1281,6 +1285,9 @@ impl Unfolder<'_> {
             })
         };
         match traversal {
+            Traversal::Forward { when, .. } if self.model.edges[edge.0].def.cancel().is_some() => {
+                left.after.push(guarded(when, Vec::new()));
+            }
             Traversal::Forward { to, when }
                 if self
                     .model
@@ -1299,7 +1306,12 @@ impl Unfolder<'_> {
             Traversal::Forward { to, when } => {
                 let (parts, reached) = self.arrive(to, Some(edge))?;
                 left.reached.extend(reached);
-                let parts = if when.is_some() || matches!(to, ElementId::Edge(_) | ElementId::Connection(_, _)) {
+                let site = self.site(ElementId::Edge(edge));
+                let parts = if when.is_some()
+                    || site.property("event").is_some()
+                    || site.property("after").is_some()
+                    || matches!(to, ElementId::Edge(_) | ElementId::Connection(_, _))
+                {
                     vec![guarded(when, parts)]
                 } else {
                     parts
@@ -2311,6 +2323,16 @@ pub enum Draw<'a> {
 /// An answer depends on what is asked and where, and on nothing else, so the same run
 /// always gives the same result.
 pub trait Environment {
+    /// Time on the provider clock, measured from the start of this run.
+    fn now(&self, _at: &Position) -> Duration {
+        Duration::ZERO
+    }
+
+    /// The next matching event at or after the earliest eligible time for this occurrence.
+    fn event(&self, _at: &Position, _name: &str, _earliest: Duration) -> Option<Duration> {
+        None
+    }
+
     /// Makes one draw. The answer is fixed by the position.
     fn draw(&self, at: &Position, draw: Draw<'_>) -> Result<Datum, String>;
 
@@ -2638,7 +2660,18 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
         values: HashMap::new(),
         items: HashMap::new(),
         exited: BTreeSet::new(),
+        continuations: Vec::new(),
         again: HashMap::new(),
+        pending: Vec::new(),
+        time: Duration::ZERO,
+        timed_sources: model
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(id, _)| Site::new(model, ElementId::Edge(EdgeId(*id))).property("after").is_some())
+            .map(|(_, edge)| edge.source)
+            .collect(),
+        finished: HashMap::new(),
         folds: Vec::new(),
         cx: Cx {
             site: 0,
@@ -2656,7 +2689,9 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
         },
         Held::Nothing,
     );
+    runner.finish(root, plan.root.holder);
     runner.parts(&plan.root.parts, root);
+    runner.settle(root);
     let halted = runner.failures.len();
     runner.yields();
     if model.nodes.iter().any(|n| n.def.container().is_some()) {
@@ -2697,6 +2732,13 @@ struct Cx {
     range: SrcRange,
 }
 
+struct WaitingBranch<'a> {
+    due: Duration,
+    split: usize,
+    index: usize,
+    branch: &'a Branch,
+}
+
 struct Runner<'a> {
     model: &'a Model,
     environment: &'a dyn Environment,
@@ -2714,7 +2756,12 @@ struct Runner<'a> {
     items: HashMap<usize, Vec<Datum>>,
     // the loop-back edges traversed in each round of a loop
     exited: BTreeSet<usize>,
+    continuations: Vec<(usize, usize, &'a Split)>,
     again: HashMap<usize, Vec<EdgeId>>,
+    pending: Vec<WaitingBranch<'a>>,
+    time: Duration,
+    timed_sources: BTreeSet<ElementId>,
+    finished: HashMap<usize, Duration>,
     // the running value and the arrival of each fold being computed, innermost last
     folds: Vec<(Datum, Datum)>,
     cx: Cx,
@@ -2824,6 +2871,7 @@ impl<'a> Runner<'a> {
     // ---- control ----
 
     fn parts(&mut self, parts: &'a [Part], frame: usize) {
+        let mut routes = HashMap::new();
         for part in parts {
             match part {
                 Part::Step(step) => self.step(step, frame),
@@ -2839,10 +2887,21 @@ impl<'a> Runner<'a> {
                     );
                     self.parts(&scope.parts, inside);
                 }
-                Part::Split(split) => self.split(split, frame),
+                Part::Split(split) => {
+                    if matches!(split.routing, Routing::Exited)
+                        && let holder = self.graph_holder(frame, split.by)
+                        && self.waiting_inside(holder)
+                    {
+                        self.continuations.push((holder, frame, split));
+                    } else {
+                        self.split(split, frame, &mut routes);
+                    }
+                }
                 Part::Loop(part) => self.looped(part, frame),
                 Part::Instances(part) => self.instances(part, frame),
-                Part::Join(join) => self.join(join, frame),
+                Part::Join(join) => {
+                    self.join(join, frame);
+                }
             }
         }
     }
@@ -2874,51 +2933,230 @@ impl<'a> Runner<'a> {
         }
         if let Some(inside) = &step.inside {
             self.parts(&inside.parts, occurrence);
+            if kind.container().is_none() {
+                self.settle(occurrence);
+            }
+        }
+        self.finish(occurrence, step.element);
+    }
+
+    fn finish(&mut self, occurrence: usize, element: ElementId) {
+        if self.timed_sources.contains(&element) {
+            let position = Position {
+                run: self.run,
+                address: self.occurrences[occurrence].address.clone(),
+                rounds: self.rounds(occurrence),
+                binding: None,
+                draw: 0,
+            };
+            self.finished
+                .insert(occurrence, self.time.max(self.environment.now(&position)));
         }
     }
 
-    fn split(&mut self, split: &'a Split, frame: usize) {
-        let at = range(self.model, split.by);
-        let taken = self.at(frame, at, |this| this.route(split));
-        let taken = match taken {
-            Ok(taken) => taken,
-            Err(failure) => return self.record(failure),
+    fn split(&mut self, split: &'a Split, frame: usize, routes: &mut HashMap<ElementId, (usize, Vec<usize>)>) {
+        let first = split.routing_index(0);
+        if first == 0 {
+            routes.remove(&split.by);
+            let at = range(self.model, split.by);
+            let taken = match self.at(frame, at, |this| this.route(split)) {
+                Ok(taken) => taken,
+                Err(failure) => return self.record(failure),
+            };
+            let occurrence = self.add(Some(frame), split.address.clone(), Occurred::Split, Held::Nothing);
+            routes.insert(split.by, (occurrence, taken));
+        }
+        let Some((occurrence, taken)) = routes.get(&split.by) else {
+            return;
         };
-        let occurrence = self.add(Some(frame), split.address.clone(), Occurred::Split, Held::Nothing);
-        for index in taken {
-            let branch = &split.branches[index];
-            let inside = self.add(
-                Some(occurrence),
-                branch.address.clone(),
-                Occurred::Branch { index },
-                Held::Nothing,
-            );
-            // a branch that loops back tells the loop it is in to go round again
-            for edge in &branch.edges {
-                let target = self.model.edges[edge.0].target;
-                if self
-                    .model
-                    .kind_of(target)
-                    .container()
-                    .is_some_and(|c| c.exits(&Site::new(self.model, target)).contains(edge))
-                {
-                    let mut ancestor = Some(frame);
-                    while let Some(at) = ancestor {
-                        if matches!(self.occurrences[at].what, Occurred::Step {element, ..} if element == target)
-                            || matches!(self.occurrences[at].what, Occurred::Scope {holder, ..} if holder == target)
-                        {
-                            self.exited.insert(at);
-                            break;
-                        }
-                        ancestor = self.occurrences[at].parent;
+        let occurrence = *occurrence;
+        for (local, branch) in split.branches.iter().enumerate() {
+            let index = first + local;
+            if taken.binary_search(&index).is_err() {
+                continue;
+            }
+            match self.at(frame, range(self.model, split.by), |this| this.ready(branch)) {
+                Ok(Some(due)) if due > self.time => self.pending.push(WaitingBranch {
+                    due,
+                    split: occurrence,
+                    index,
+                    branch,
+                }),
+                Ok(Some(_)) => self.take_branch(occurrence, index, branch),
+                Ok(None) => {}
+                Err(error) => self.record(error),
+            }
+        }
+    }
+
+    fn ready(&mut self, branch: &Branch) -> Computed<Option<Duration>> {
+        let mut due = self.time;
+        for edge in &branch.edges {
+            let site = Site::new(self.model, ElementId::Edge(*edge));
+            let (delay, event) = (site.property("after"), site.property("event"));
+            if delay.is_none() && event.is_none() {
+                continue;
+            }
+            let position = Position {
+                run: self.run,
+                address: branch.address.clone(),
+                rounds: self.rounds(self.cx.site),
+                binding: None,
+                draw: 0,
+            };
+            let start = if delay.is_some() {
+                let source = self.model.edges[edge.0].source;
+                let mut frame = Some(self.cx.site);
+                let mut finished = None;
+                while let Some(at) = frame {
+                    let occurrence = self.graph_holder(at, source);
+                    if matches!(self.occurrences[occurrence].what, Occurred::Step {element,..} if element == source)
+                        || matches!(self.occurrences[occurrence].what, Occurred::Scope {holder,..} if holder == source)
+                    {
+                        finished = self.finished.get(&occurrence).copied();
+                        break;
                     }
+                    frame = self.occurrences[at].parent;
                 }
-                if let Some(round) = self.loop_round(inside, *edge) {
-                    self.again.entry(round).or_default().push(*edge);
+                finished.unwrap_or(self.time)
+            } else {
+                self.time.max(self.environment.now(&position))
+            };
+            let mut earliest = start;
+            if let Some(id) = delay {
+                let invalid = self.failure(FailureKind::Shape, self.model.bindings[id.0].range);
+                let seconds = self.read(self.cx.site, id)?.number().ok_or_else(|| invalid.clone())?;
+                let duration = Duration::try_from_secs_f64(seconds).map_err(|_| invalid.clone())?;
+                earliest = start.checked_add(duration).ok_or(invalid)?;
+            }
+            if let Some(id) = event {
+                let Datum::Str(name) = self.read(self.cx.site, id)? else {
+                    return Err(self.failure(FailureKind::Shape, self.model.bindings[id.0].range));
+                };
+                let Some(time) = self.environment.event(&position, &name, earliest) else {
+                    return Ok(None);
+                };
+                if time < earliest {
+                    return Err(self.refused("event precedes its eligible time".into(), self.model.bindings[id.0].range));
+                }
+                earliest = time;
+            }
+            due = due.max(earliest);
+        }
+        Ok(Some(due))
+    }
+
+    fn graph_holder(&self, frame: usize, element: ElementId) -> usize {
+        self.occurrences[frame]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .find(|index| matches!(self.occurrences[*index].what, Occurred::Step { element: found, .. } if found == element))
+            .unwrap_or(frame)
+    }
+
+    fn waiting_inside(&self, frame: usize) -> bool {
+        self.pending.iter().any(|wait| self.inside(wait.split, frame))
+            || self
+                .continuations
+                .iter()
+                .any(|(holder, _, _)| *holder != frame && self.inside(*holder, frame))
+    }
+
+    fn resume_graphs(&mut self) {
+        while let Some(index) = self
+            .continuations
+            .iter()
+            .position(|(holder, _, _)| !self.waiting_inside(*holder))
+        {
+            let (holder, frame, split) = self.continuations.remove(index);
+            self.finish(holder, split.by);
+            self.split(split, frame, &mut HashMap::new());
+        }
+    }
+
+    fn settle(&mut self, frame: usize) {
+        while let Some((index, _)) = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, wait)| self.inside(wait.split, frame))
+            .min_by_key(|(_, wait)| wait.due)
+        {
+            let waiting = self.pending.remove(index);
+            self.time = self.time.max(waiting.due);
+            self.take_branch(waiting.split, waiting.index, waiting.branch);
+            self.resume_graphs();
+        }
+    }
+
+    fn take_branch(&mut self, split: usize, index: usize, branch: &'a Branch) {
+        let inside = self.add(Some(split), branch.address.clone(), Occurred::Branch { index }, Held::Nothing);
+        // a branch that loops back tells the loop it is in to go round again
+        for edge in &branch.edges {
+            let target = self.model.edges[edge.0].target;
+            if self.model.edges[edge.0].def.cancel().is_some() {
+                self.cancel_pending(target, split);
+                continue;
+            }
+            if self
+                .model
+                .kind_of(target)
+                .container()
+                .is_some_and(|c| c.exits(&Site::new(self.model, target)).contains(edge))
+            {
+                let mut ancestor = Some(split);
+                while let Some(at) = ancestor {
+                    if matches!(self.occurrences[at].what, Occurred::Step {element, ..} if element == target)
+                        || matches!(self.occurrences[at].what, Occurred::Scope {holder, ..} if holder == target)
+                    {
+                        self.exited.insert(at);
+                        break;
+                    }
+                    ancestor = self.occurrences[at].parent;
                 }
             }
-            self.parts(&branch.parts, inside);
+            if let Some(round) = self.loop_round(inside, *edge) {
+                self.again.entry(round).or_default().push(*edge);
+            }
         }
+        self.parts(&branch.parts, inside);
+    }
+
+    fn cancel_pending(&mut self, target: ElementId, from: usize) {
+        let group = self.split_round(from).unwrap_or(0);
+        let model = self.model;
+        let includes = |mut element: ElementId| {
+            loop {
+                if element == target {
+                    return true;
+                }
+                if let Some(region) = model.subgraphs.iter().find(|region| ElementId::Node(region.node) == target)
+                    && match element {
+                        ElementId::Node(node) => region.nodes.contains(&node),
+                        ElementId::Edge(edge) => region.edges.contains(&edge),
+                        _ => false,
+                    }
+                {
+                    return true;
+                }
+                let Some(parent) = model.containers.get(&element) else {
+                    return false;
+                };
+                element = ElementId::Node(*parent);
+            }
+        };
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.retain(|wait| {
+            !self.inside(wait.split, group)
+                || !wait.branch.edges.iter().any(|edge| {
+                    let path = &model.edges[edge.0];
+                    includes(ElementId::Edge(*edge)) || includes(path.target)
+                })
+        });
+        self.pending = pending;
+        self.resume_graphs();
     }
 
     // the branches a split takes, computed where the split is
@@ -2937,18 +3175,10 @@ impl<'a> Runner<'a> {
         };
         match &split.routing {
             Routing::Exited => {
-                let graph = self.occurrences[site]
-                    .children
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(
-                        |index| matches!(self.occurrences[*index].what, Occurred::Step { element, .. } if element == split.by),
-                    )
-                    .unwrap_or(site);
+                let graph = self.graph_holder(site, split.by);
                 Ok(if self.exited.contains(&graph) { vec![0] } else { vec![] })
             }
-            Routing::All => Ok((0..split.branches.len()).collect()),
+            Routing::All => Ok((0..split.segment.map_or(split.branches.len(), |segment| segment.total)).collect()),
             Routing::Where { conditions, .. } => {
                 let mut taken = Vec::new();
                 for (index, conditions) in conditions.iter().enumerate() {
@@ -3048,6 +3278,7 @@ impl<'a> Runner<'a> {
                     );
                     let body = expanded.map_or(part.parts.as_slice(), |rounds| rounds[index].parts.as_ref());
                     self.parts(body, round);
+                    self.settle(round);
                 }
             }
             Err(failure) => self.record(failure),
@@ -3064,6 +3295,7 @@ impl<'a> Runner<'a> {
                 Held::Loop(part),
             );
             self.parts(&part.parts, ran);
+            self.settle(ran);
             let Some(traversed) = self.again.get(&ran).cloned() else {
                 break;
             };
@@ -3097,8 +3329,72 @@ impl<'a> Runner<'a> {
         }
     }
 
+    fn settle_inputs(&mut self, join: &'a Join, frame: usize) -> Computed<()> {
+        let site = Site::new(self.model, ElementId::Join(join.join));
+        let cancel = match site.property("cancel_remaining") {
+            Some(id) => match self.read(frame, id)? {
+                Datum::Bool(flag) => flag,
+                _ => return Err(self.failure(FailureKind::Shape, self.model.bindings[id.0].range)),
+            },
+            None => false,
+        };
+        let threshold = match join.enabled.rule {
+            Enabling::First => 1,
+            Enabling::Count(id) => match self.read(frame, id)? {
+                Datum::Int(n) if n > 0 => n as usize,
+                _ => return Err(self.failure(FailureKind::Shape, self.model.bindings[id.0].range)),
+            },
+            _ => {
+                self.settle(frame);
+                return Ok(());
+            }
+        };
+        if !cancel && join.enabled.correlate.is_some() {
+            self.settle(frame);
+            return Ok(());
+        }
+        while let Some((index, _)) = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, wait)| {
+                self.inside(wait.split, frame) && join.inputs.iter().any(|input| input.place.within(&wait.branch.address))
+            })
+            .min_by_key(|(_, wait)| wait.due)
+        {
+            let wait = self.pending.remove(index);
+            let group = match join.enabled.correlate {
+                Some(id) => Some(self.force(wait.split, id)?),
+                None => None,
+            };
+            let mut arrived = BTreeSet::new();
+            for (occurrence, position) in self.arrived(join, frame) {
+                if let (Some(key), Some(id)) = (&group, join.enabled.correlate)
+                    && !self.force(occurrence, id)?.same(key)
+                {
+                    continue;
+                }
+                arrived.insert(position);
+            }
+            if arrived.len() >= threshold {
+                if !cancel {
+                    self.pending.insert(index, wait);
+                    break;
+                }
+            } else {
+                self.time = self.time.max(wait.due);
+                self.take_branch(wait.split, wait.index, wait.branch);
+                self.resume_graphs();
+            }
+        }
+        Ok(())
+    }
+
     fn join(&mut self, join: &'a Join, frame: usize) {
         let at = self.model.joins[join.join.0].range;
+        if let Err(error) = self.at(frame, at, |this| this.settle_inputs(join, frame)) {
+            return self.record(error);
+        }
         let occurrence = self.add(Some(frame), join.address.clone(), Occurred::Join, Held::Nothing);
         let fired = self.at(occurrence, at, |this| this.firings(join, frame));
         let firings = match fired {
@@ -3157,10 +3453,7 @@ impl<'a> Runner<'a> {
         Ok(accumulator)
     }
 
-    // the arrivals each firing of a join goes on with, taken in the order they happened
-    fn firings(&mut self, join: &'a Join, frame: usize) -> Computed<Vec<Vec<Datum>>> {
-        let at = self.cx.range;
-        let gate_site = self.cx.site;
+    fn arrived(&self, join: &Join, frame: usize) -> Vec<(usize, usize)> {
         // every time an input's place occurred under the frame the join is in
         let mut arrived: Vec<(usize, usize)> = Vec::new();
         for (position, input) in join.inputs.iter().enumerate() {
@@ -3177,6 +3470,14 @@ impl<'a> Runner<'a> {
             }
         }
         arrived.sort();
+        arrived
+    }
+
+    // the arrivals each firing of a join goes on with, taken in the order they happened
+    fn firings(&mut self, join: &'a Join, frame: usize) -> Computed<Vec<Vec<Datum>>> {
+        let at = self.cx.range;
+        let gate_site = self.cx.site;
+        let arrived = self.arrived(join, frame);
         let count = match join.enabled.rule {
             Enabling::Count(binding) => match self.force(gate_site, binding)? {
                 Datum::Int(count) if count >= 0 => count as usize,

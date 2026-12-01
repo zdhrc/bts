@@ -449,6 +449,9 @@ pub mod traits {
         }
     }
 
+    /// An edge that cancels pending work at its target.
+    pub trait Cancel: Connector {}
+
     /// A connector that routes activity to its outgoing branches.
     pub trait Split: Connector {
         /// Describes which branches of one split are taken.
@@ -580,6 +583,7 @@ pub(crate) struct KindParts {
     pub(crate) control: Option<Arc<dyn Control>>,
     pub(crate) data: Option<Arc<dyn Data>>,
     pub(crate) call: Option<Arc<dyn Call>>,
+    pub(crate) cancel: Option<Arc<dyn traits::Cancel>>,
     pub(crate) split: Option<Arc<dyn traits::Split>>,
     pub(crate) join: Option<Arc<dyn traits::Join>>,
     pub(crate) container: Option<Arc<dyn traits::Container>>,
@@ -663,6 +667,7 @@ impl KindParts {
             control: None,
             data: None,
             call: None,
+            cancel: None,
             split: None,
             join: None,
             container: None,
@@ -898,6 +903,11 @@ impl KindDef {
     /// This kind as an edge of the call graph.
     pub fn call(&self) -> Option<&dyn Call> {
         self.0.call.as_deref()
+    }
+
+    /// The cancellation capability of an edge.
+    pub fn cancel(&self) -> Option<&dyn traits::Cancel> {
+        self.0.cancel.as_deref()
     }
 
     /// The routing behavior of a split kind.

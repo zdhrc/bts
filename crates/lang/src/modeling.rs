@@ -5739,6 +5739,7 @@ pub mod kinds {
         settling(
             join("discriminator")
                 .extends(Join)
+                .property("cancel_remaining", FieldType::Boolean)
                 .summary("Emit the earliest arrival within a correlation group to the target, preserving its input identity and data. Emit at most once per group and ignore later arrivals. No arrivals means no emission. context.arrivals contains the winning arrival. This does not implicitly cancel upstream work.")
                 .property("correlate", FieldType::Any)
                 .provides("arrivals", FieldType::Array)
@@ -5754,6 +5755,7 @@ pub mod kinds {
         settling(
             join("quorum")
                 .extends(Join)
+                .property("cancel_remaining", FieldType::Boolean)
                 .summary("Emit one grouped arrival after count distinct listed inputs have arrived within a correlation group. Preserve the contributing input identities and data. count is a required constant integer from one through the number of listed inputs. Repeated arrivals from one input count once. Select once per group and ignore later arrivals. An unmet quorum fails at closure. context.arrivals lists contributing inputs in declared input order.")
                 .property("correlate", FieldType::Any)
                 .property("count", FieldType::Number)
@@ -5782,6 +5784,14 @@ pub mod kinds {
             .summary("Directed progression from source to target. An eligible traversal advances behavior to the target. It does not imply copying source fields into the target.")
             .directed()
             .control(Control)
+            .build()
+    );
+
+    built_in!(
+        /// Cancels work at the target within the current activation.
+        Cancels: Element, Connector, Cancel => EdgeKind,
+        edge("cancels").extends(Edge).directed().cancel(Cancels)
+            .summary("Cancel pending work at a vertex, edge or graph region when execution reaches the source.")
             .build()
     );
 
@@ -6663,6 +6673,7 @@ pub mod kinds {
             Link.into(),
             Control.into(),
             Calls.into(),
+            Cancels.into(),
             Entry.into(),
             Exit.into(),
             Requires.into(),
@@ -6802,6 +6813,9 @@ mod tests {
         assert_eq!(
             entries(&derived.description().properties),
             [
+                ("order", FieldType::Number, false),
+                ("event", FieldType::String, false),
+                ("after", FieldType::Number, false),
                 ("when", FieldType::Any, false),
                 ("weight", FieldType::Number, false),
                 ("max_traversals", FieldType::Number, false),

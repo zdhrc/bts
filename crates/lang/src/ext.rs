@@ -328,6 +328,12 @@ impl EdgeBuilder {
         self
     }
 
+    /// Cancels pending work when the edge is traversed.
+    pub fn cancel(mut self, answers: impl crate::traits::Cancel) -> Self {
+        self.0.cancel = Some(Arc::new(answers));
+        self
+    }
+
     /// Makes this an edge of the control flow graph that says what traversing it does.
     pub fn traverse(self, traverse: impl Fn(&Site<'_>) -> Traversal + Send + Sync + 'static) -> Self {
         self.control(Traverses(traverse))
