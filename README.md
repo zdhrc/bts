@@ -2,7 +2,7 @@
 
 A framework for turning graph definitions into behavior models.
 
-Define a graph in a `.bt` shape file using `nodes`, `edges`, `splits`, and `joins`. Kinds and properties give those elements meaning, while fields and expressions describe their data. Together, they can model relationships, data flow, alternative paths, repeated steps, and how results come together.
+Define a graph in a `.bt` shape file using `vertices`, `edges`, `splits`, and `joins`. Kinds and properties give those elements meaning, while fields and expressions describe their data. Together, they can model relationships, data flow, alternative paths, repeated steps, and how results come together.
 
 The language compiles these definitions into a resolved graph. Consumers interpret that graph as a behavior model using the kinds and capabilities they support. A model can describe a single expected path or many possible behaviors, with different consumers producing different results from the same definition.
 
@@ -75,7 +75,7 @@ This graph models a support agent that looks up an article and uses it in a resp
 
 (request)-|:calls|->(search:tool) {
     input: {query: request.input.question},
-    output: ~|{question: request.input.question, article: "Download invoices from Billing > Invoices."}|~>,
+    output: ~|:data {} {question: request.input.question, article: "Download invoices from Billing > Invoices."}|~>,
 }
     -|:control|->(reply:llm) {
         input: <~|handoff:data (search).output|~,
@@ -84,7 +84,7 @@ This graph models a support agent that looks up an article and uses it in a resp
     };
 ```
 
-`(search:tool)` declares a named `node`. `(search)` refers to it. The body holds fields, which can contain literals, expressions, and references to other `nodes`. Arrays use `[...]`. Commas separate fields and array items, and semicolons end root statements.
+`(search:tool)` declares a named `vertex`. `(search)` refers to it. The body holds fields, which can contain literals, expressions, and references to other `vertices`. Arrays use `[...]`. Commas separate fields and array items, and semicolons end root statements.
 
 `Edges` state different relationships explicitly:
 
@@ -94,11 +94,11 @@ This graph models a support agent that looks up an article and uses it in a resp
 | `calls` | Advances like `control` and goes down a level, so the target is a child span of its source |
 | `data` | Connects the giving field `search.output` to the receiving field `reply.input` |
 
-`search.output` gives the object inside `~|…|~>`. On `reply.input`, the header `handoff:data` names the wire and `(search).output` selects the giving field. A take ends in `|~`. A relay, such as `input: <~|output|~>`, takes the upstream field and gives its value onward.
+`search.output` gives an object through an anonymous `data` wire. The first `{}` holds wire properties and the next braces hold the object fields. On `reply.input`, the header `handoff:data` names the wire and `(search).output` selects the giving field. A take ends in `|~`. A relay, such as `input: <~|output|~>`, takes the upstream field and gives its value onward.
 
-The Braintrust provider interprets the `agent` `node` and every step its entry leads to as a behavior model. During trace generation, the agent does not emit a span itself. Its entry task becomes the trace root. Here `search` is a child of `request` because a `calls` edge reaches it, and `reply` follows `search` along `control`, so it is a child of `request` too.
+The Braintrust provider interprets the `agent` `vertex` and every step its entry leads to as a behavior model. During trace generation, the agent does not emit a span itself. Its entry task becomes the trace root. Here `search` is a child of `request` because a `calls` edge reaches it, and `reply` follows `search` along `control`, so it is a child of `request` too.
 
-`tool`, `llm`, and `task` are Braintrust kinds built on the language's `node` primitive. In mock generation they describe data and spans, not real tool or model calls. The `reply` reads the lookup's actual article, keeping the response consistent with the evidence in the trace.
+`tool`, `llm`, and `task` are Braintrust kinds built on the language's `vertex` primitive. In mock generation they describe data and spans, not real tool or model calls. The `reply` reads the lookup's actual article, keeping the response consistent with the evidence in the trace.
 
 ### Branch and reconcile
 
@@ -129,7 +129,7 @@ The Braintrust provider interprets the `agent` `node` and every step its entry l
         };
 ```
 
-`exclusive` chooses a qualifying branch. `discriminator` observes a selected branch's result and supplies it to `finish`. `Node` names identify definitions, while named `edges` such as `[known]` identify the `join`'s inputs. Indentation attaches continuations to the correct `split`.
+`exclusive` chooses a qualifying branch. `discriminator` observes a selected branch's result and supplies it to `finish`. The join selects its input edges by reference, using `|known|` and `|unknown|`. Indentation attaches continuations to the correct `split`.
 
 A `parallel` split activates every branch. An `exclusive` split with branch weights samples one alternative. An `each` split creates one instance per item, and `0..2` supplies three items. Joins such as `synchronize` and `reduce` combine results. A control edge returning to a dominating loop header can carry a guard and a traversal limit. Write it as `(body)-|retry:control|->(head)` or `(head)<-|retry:control|-(body)`.
 
@@ -137,18 +137,18 @@ See [parallel workers](examples/fanout_parallel_workers.bt), [tool loops](exampl
 
 ### Extend a kind
 
-A definition starts with `+` and is written like a `node`: its header holds property descriptors, its body holds field descriptors, and an `extends` `edge` names its base. Kinds can add schemas to existing primitives or provider definitions. For example, append this to `support.bt`:
+A definition starts with `+` and is written like a `vertex`: its header holds property descriptors, its body holds field descriptors, and an `extends` `edge` names its base. Kinds can add schemas to existing primitives or provider definitions. For example, append this to `support.bt`:
 
 ```bts
-+(billing_lookup:node {service: {type: "string", required: true}})-|:extends|->(tool);
++(billing_lookup:vertex {service: {type: "string", required: true}})-|:extends|->(tool);
 ```
 
-Then change `(search:tool)` to `(search:billing_lookup {service: "billing"})`. Properties inside the `node` header configure that instance and are checked against the inherited schema. The body remains its data and expressions. This extension adds a contract, not a service implementation.
+Then change `(search:tool)` to `(search:billing_lookup {service: "billing"})`. Properties inside the `vertex` header configure that instance and are checked against the inherited schema. The body remains its data and expressions. This extension adds a contract, not a service implementation.
 
 A field descriptor can also carry `value`, an expression that computes the field for every instance that omits it:
 
 ```bts
-+(clean_query:node) {output: {type: "string", value: lower(trim(self.input))}}
++(clean_query:vertex) {output: {type: "string", value: lower(trim(self.input))}}
     -|:extends|->(tool);
 ```
 
@@ -191,7 +191,7 @@ bts build agent --from support.bt --lang python --out generated/python
 bts build agent --from support.bt --lang typescript --out generated/typescript
 ```
 
-Builds use `uvx` for pinned Ruff formatting or `npx` for pinned Prettier formatting. The first uncached build needs network access. Generated Python requires Python 3.10 or newer, and generated TypeScript requires `Node`.js 24.2 or newer.
+Builds use `uvx` for pinned Ruff formatting or `npx` for pinned Prettier formatting. The first uncached build needs network access. Generated Python requires Python 3.10 or newer, and generated TypeScript requires `Vertex`.js 24.2 or newer.
 
 For Python:
 
@@ -228,7 +228,7 @@ Append these definitions to `support.bt`:
 
 The experiment supplies each case's input to the task and scores its result. Scorers read `context.input`, `context.output`, `context.expected`, and `context.metadata`. A scorer can also define a `judge` object with a model, prompt, and scored options, as shown in [judge_scorer.bt](examples/judge_scorer.bt).
 
-Cases can use inline values or capture a graph `node` through `source: (search)`. See [dataset cases](examples/dataset_cases.bt) for whole traces, individual spans, and field references. [experiments.bt](examples/experiments.bt) compares basic and improved account recovery against the same five cases, linking the improved experiment with `baseline: ("recovery-baseline")`.
+Cases can use inline values or capture a graph `vertex` through `source: (search)`. See [dataset cases](examples/dataset_cases.bt) for whole traces, individual spans, and field references. [experiments.bt](examples/experiments.bt) compares basic and improved account recovery against the same five cases, linking the improved experiment with `baseline: ("recovery-baseline")`.
 
 ```sh
 bts write experiments --from support.bt --dry-run
@@ -248,7 +248,7 @@ uv run bt eval --runner python src/evals/support_check_eval.py --no-send-logs
 
 ### Apply automations
 
-Scorer automations select spans for deployed scoring functions. Topics automations connect facet prompts to conversation analysis. Both are graph `node` definitions managed by the Braintrust provider.
+Scorer automations select spans for deployed scoring functions. Topics automations connect facet prompts to conversation analysis. Both are graph `vertex` definitions managed by the Braintrust provider.
 
 ```sh
 bts sync automation scorers --from examples/scoring_automations.bt --dry-run

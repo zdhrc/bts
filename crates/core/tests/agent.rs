@@ -10,8 +10,8 @@ use std::{
 };
 
 const SOURCE: &str = r#"# shared mock data and mock code case
-+(intake_request:node) {patient_id: {type: "any"}}-|:extends|->(task);
-+(patient_lookup:node) {patient_id: {type: "string"}}-|:extends|->(tool);
++(intake_request:vertex) {patient_id: {type: "any"}}-|:extends|->(task);
++(patient_lookup:vertex) {patient_id: {type: "string"}}-|:extends|->(tool);
 
 (intake:agent) {
     input: {patient_id: "p-123"},
@@ -19,13 +19,13 @@ const SOURCE: &str = r#"# shared mock data and mock code case
 };
 
 (intake)-|:control|->(request:intake_request) {
-    patient_id: ~|self.input.patient_id|~>,
+    patient_id: ~|:data {} {self.input.patient_id}|~>,
     input: intake.input,
     output: lookup.output,
 };
 
 (request)-|:calls|->(lookup:patient_lookup) {
-    patient_id: <-,
+    patient_id: <~,
     input: {patient_id: self.patient_id},
     output: {patient_id: self.patient_id, found: true},
 };
@@ -121,7 +121,7 @@ fn graph_agent_preserves_sibling_progression_and_inherited_kinds() {
         .replace("lookup:patient_lookup", "lookup:lookup_kind")
         .replace("output: lookup.output", "output: finish.output");
     let source = format!(
-        r#"+(intake_kind:node)-|:extends|->(agent); +(lookup_kind:node)-|:extends|->(patient_lookup);
+        r#"+(intake_kind:vertex)-|:extends|->(agent); +(lookup_kind:vertex)-|:extends|->(patient_lookup);
 {source}
 (lookup)-|:control|->(finish:tool) {{input: intake.input, output: {{patient_id: self.input.patient_id, found: true}}}};
 "#
@@ -255,7 +255,10 @@ fn execute_generated(model: &bts_core::mocking::Model, lang: ScorerLang, program
 
 #[test]
 fn graph_agent_rejects_invalid_parenting_and_unsupported_flow() {
-    let missing = SOURCE.replace("patient_id: ~|self.input.patient_id|~>", "patient_id: self.input.patient_id");
+    let missing = SOURCE.replace(
+        "patient_id: ~|:data {} {self.input.patient_id}|~>",
+        "patient_id: self.input.patient_id",
+    );
     let errors = Bundle.compile_module(&missing, false).unwrap_err();
     assert!(errors.iter().any(|error| error.what.contains("must give the field")));
 
@@ -266,7 +269,7 @@ fn graph_agent_rejects_invalid_parenting_and_unsupported_flow() {
         ),
         (
             format!(
-                "{SOURCE}\n(request)-|:calls|->(other:intake_request) {{patient_id: ~|request.patient_id|~>, output: 1}}; (other)-|:calls|->(lookup);"
+                "{SOURCE}\n(request)-|:calls|->(other:intake_request) {{patient_id: ~|:data {{}} {{request.patient_id}}|~>, output: 1}}; (other)-|:calls|->(lookup);"
             ),
             "`lookup` is reached under different parent spans, `request` and `other`",
         ),
@@ -296,7 +299,7 @@ fn graph_agent_rejects_invalid_parenting_and_unsupported_flow() {
 #[test]
 fn graph_bindings_cache_samples_per_invocation() {
     let source = SOURCE
-        .replace("patient_id: <-,", "patient_id: <-, local: {token: hex(8)},")
+        .replace("patient_id: <~,", "patient_id: <~, local: {token: hex(8)},")
         .replace(
             "found: true",
             "found: true, first: self.local.token, second: self.local.token",
@@ -338,7 +341,7 @@ fn typed_propagation_is_checked_by_data_and_generated_code() {
         for valid in [true, false] {
             let value = if valid { value } else { "null" };
             let source = format!(
-                "+(checked_tool:node) {{patient_id: {{type: \"{ty}\"}}}}-|:extends|->(tool);\n{}",
+                "+(checked_tool:vertex) {{patient_id: {{type: \"{ty}\"}}}}-|:extends|->(tool);\n{}",
                 SOURCE
                     .replace("lookup:patient_lookup", "lookup:checked_tool")
                     .replace("\"p-123\"", value)
@@ -360,7 +363,7 @@ fn typed_propagation_is_checked_by_data_and_generated_code() {
                     panic!("expected evaluation failure")
                 };
                 assert_eq!(error.kind(), data::EvaluationErrorKind::SchemaTypeMismatch);
-                assert_eq!(&source[error.range.start..error.range.end], "<-");
+                assert_eq!(&source[error.range.start..error.range.end], "<~");
             }
             let py = r#"
 import json
@@ -981,12 +984,12 @@ fn weighted_splits_resample_in_each_repetition_scope() {
 
 const CYCLE_SOURCE: &str = r#"
 (retrying:agent) {input: {attempt: 0}, output: finish.output};
-(retrying)-|:control|->(root:task) {input: ~|retrying.input|~>, output: finish.output};
+(retrying)-|:control|->(root:task) {input: ~|:data {} {retrying.input}|~>, output: finish.output};
 (root)-|:calls|->(lookup:tool) {
-    input: <-,
+    input: <~,
     output: {attempt: self.input.attempt, earlier: len(context.history.lookup)},
 };
-(lookup)-|:control|->(check:task) {input: ~|self.output.next_input|~>, output: {retry: lookup.output.attempt < 2, next_input: {attempt: lookup.output.attempt + 1}}};
+(lookup)-|:control|->(check:task) {input: ~|:data {} {self.output.next_input}|~>, output: {retry: lookup.output.attempt < 2, next_input: {attempt: lookup.output.attempt + 1}}};
 (check) =|:exclusive|=>[
     -|:control {when: source.output.retry, max_traversals: 3}, :data {when: source.output.retry}|->(lookup),
     -|:control {when: !source.output.retry}|->(finish:task) {output: lookup.output},
@@ -1137,7 +1140,7 @@ fn an_agent_reports_the_shared_multiple_entry_diagnostic() {
 "#;
     let error = lower(text).unwrap_err();
     assert!(
-        error.contains("single entry node") && error.contains("entry_a") && error.contains("entry_b"),
+        error.contains("single entry vertex") && error.contains("entry_a") && error.contains("entry_b"),
         "{error}"
     );
 }
@@ -1209,15 +1212,15 @@ fn a_relay_gives_the_value_from_the_arriving_wire() {
     let source = r#"
 (joined:agent) {input: true, output: "done"};
 (joined)-|:control|->(root:task) {input: joined.input};
-(root)=|:parallel|=>[-|:calls|->(grill:tool) {output: ~|dish:data "hot"|~>}, -|:calls|->(salad:tool) {output: ~|"cold"|~>}];
+(root)=|:parallel|=>[-|:calls|->(grill:tool) {output: ~|dish:data {} {temperature: "hot"}|~>}, -|:calls|->(salad:tool) {output: ~|:data {} {"cold"}|~>}];
 [(salad)-|cold:control|->, (grill)-|hot:control|->]=|:discriminator|=>(plate:task) {
     input: <~|inputs: [{from: (salad).output}, {from: (grill).output, wire: |dish|}]|~>,
 };
 (plate)-|:control|->(serve:task) {output: <~|input|~};
 "#;
     for (kind, expected) in [
-        ("discriminator", vec![json!("hot")]),
-        ("multimerge", vec![json!("hot"), json!("cold")]),
+        ("discriminator", vec![json!({"temperature": "hot"})]),
+        ("multimerge", vec![json!({"temperature": "hot"}), json!("cold")]),
     ] {
         let source = source.replace("discriminator", kind);
         let model = lower(&source).unwrap();
@@ -1482,7 +1485,7 @@ fn cycle_groups_keep_limits_and_values_separate_inside_repetition() {
         .replace("output: finish.output", "output: \"done\"")
         .replace(
             "(root)-|:calls|->(lookup:tool)",
-            "(root) =|:each {items: 0..1}|=>[-|:calls|->(turn:task) {input: ~|root.input|~>}]; (turn)-|:calls|->(lookup:tool)",
+            "(root) =|:each {items: 0..1}|=>[-|:calls|->(turn:task) {input: ~|:data {} {root.input}|~>}]; (turn)-|:calls|->(lookup:tool)",
         )
         .replace("max_traversals: 3", "max_traversals: 2");
     let batch = one_trace(&source);
@@ -1919,13 +1922,13 @@ fn definitions_supply_context_values_to_data_and_code() {
 +(tenant_scoped:schema {tenant: {type: "string", required: true}})
     -|:on|->(vertex)
     -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context);
-+(scoped_agent:node)
++(scoped_agent:vertex)
     -|:extends|->(agent)
     -|:has|->(tenant_scoped);
 +(ticketed:schema)
     -|:on|->(vertex)
     -|:provides {ticket: {type: "object", value: {id: self.input, round: context.index}}}|->(context);
-+(ticket_task:node)
++(ticket_task:vertex)
     -|:extends|->(task)
     -|:has|->(ticketed);
 
@@ -1999,9 +2002,9 @@ fn definitions_supply_context_values_to_data_and_code() {
 fn kinds_compute_fields_for_data_and_code() {
     // a kind states its output once, an extension restates it, and the last step writes its own
     let source = r#"
-+(clean_query:node) {output: {type: "string", value: lower(trim(self.input))}}
++(clean_query:vertex) {output: {type: "string", value: lower(trim(self.input))}}
     -|:extends|->(tool);
-+(shout_query:node) {output: {value: upper(trim(self.input))}}
++(shout_query:vertex) {output: {value: upper(trim(self.input))}}
     -|:extends|->(clean_query);
 
 (help:agent) {input: "  Rotate MY Keys ", output: request.output};
@@ -2520,7 +2523,7 @@ fn a_way_of_talking_that_samples_agrees_in_data_and_code() {
     let source = r#"+(sloppy:schema)
     -|:on|->(vertex)
     -|:provides {speaker: {type: "object", value: {wording: {style: "text_message", probability: 0.6, typos: {probability: 0.7, max_errors: 2}}}}}|->(context);
-+(texter:node) {said: {type: "array", value: context.steps}, gives: {type: "array", value: self.said}}
++(texter:vertex) {said: {type: "array", value: context.steps}, gives: {type: "array", value: self.said}}
     -|:extends|->(walk)
     -|:has|->(sloppy);
 (maya:texter)
@@ -3056,8 +3059,8 @@ fn an_entry_that_reads_its_sibling_takes_a_name_no_value_has() {
     // name, so the entry is told apart by a number and the loop still prints in the order it runs
     let source = CYCLE_SOURCE
         .replace(
-            "input: ~|retrying.input|~>, output: finish.output};",
-            "input: ~|retrying.input|~>, output: finish.output, local: {metrics_prompt_tokens: 1}};",
+            "input: ~|:data {} {retrying.input}|~>, output: finish.output};",
+            "input: ~|:data {} {retrying.input}|~>, output: finish.output, local: {metrics_prompt_tokens: 1}};",
         )
         .replace(
             "earlier: len(context.history.lookup)},\n};",
@@ -4154,8 +4157,8 @@ fn structural_edge_sources_can_share_a_module_with_an_agent() {
     let source = r#"
         (test:agent) {input: null, output: request.output};
         (test)-|:control|->(request:task) {input: test.input, output: "done"};
-        (policy:node)-|rule:link|->|route:control|->(review:node);
-        |route|-|:data|->(audit:node);
+        (policy:vertex)-|rule:link|->|route:control|->(review:vertex);
+        |route|-|:data|->(audit:vertex);
         [(audit)-|ready:control|->]=|gate:multimerge|=>|send:data|->(review);
     "#;
     let (data, code) = span_names(source, "test");
@@ -4165,7 +4168,7 @@ fn structural_edge_sources_can_share_a_module_with_an_agent() {
     }
     let message = lower(&source.replace(
         "(test)-|:control|->(request:task)",
-        "(test)-|:control|->|entry|; (other:node)-|entry:control|->(request:task)",
+        "(test)-|:control|->|entry|; (other:vertex)-|entry:control|->(request:task)",
     ))
     .unwrap_err();
     assert!(message.contains("reach a span directly"), "{message}");

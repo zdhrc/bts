@@ -2,10 +2,10 @@
 # a retrieval step states how many documents it considered, whatever span kind it is
 +(retrieval:schema) {considered: {type: "number", required: true}}
     -|:on|->(vertex);
-+(doc_search:node)
++(doc_search:vertex)
     -|:extends|->(tool)
     -|:has|->(retrieval);
-+(doc_rerank:node)
++(doc_rerank:vertex)
     -|:extends|->(task)
     -|:has|->(retrieval);
 

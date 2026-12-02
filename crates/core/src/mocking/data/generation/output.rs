@@ -1225,7 +1225,7 @@ mod tests {
             r#"
 (t:agent) {input: null, output: null};
 (t)-|:control|->(root:task) {input: t.input};
-(root)=|:each {items: 0..1}|=>[-|:calls|->(iteration:node) {index: context.index}];
+(root)=|:each {items: 0..1}|=>[-|:calls|->(iteration:vertex) {index: context.index}];
 (iteration)=|:each {items: 0..iteration.index + 1 - 1}|=>[-|:calls|->(step:task) {metrics: {inner: context.index, of: context.count}}];
 "#,
         )
@@ -2214,7 +2214,7 @@ mod tests {
         let source = r#"
 (t:agent) {input: null, output: null};
 (t)-|:control|->(root:task) {input: t.input};
-(root)=|:each {items: 0..7}|=>[-|:calls|->(iteration:node) {pick: range(0, 1)}];
+(root)=|:each {items: 0..7}|=>[-|:calls|->(iteration:vertex) {pick: range(0, 1)}];
 (iteration)=|:exclusive|=>[
     -|:calls {when: iteration.pick == 0}|->(a:tool),
     -|:calls {when: iteration.pick == 1}|->(b:function),

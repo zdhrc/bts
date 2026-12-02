@@ -66,7 +66,7 @@ pub struct Part {
 pub struct Supplied {
     /// The elements the contributor walks. The provider reads their fields and leaves the rest alone.
     pub elements: Vec<ElementId>,
-    /// The value of a context key on a node the contributor walks.
+    /// The value of a context key on a vertex the contributor walks.
     pub context: Vec<Supply>,
 }
 
@@ -82,12 +82,12 @@ pub struct Supply {
 }
 
 impl Supplied {
-    /// Whether a contributor walks a node.
+    /// Whether a contributor walks a vertex.
     pub fn walks(&self, node: NodeId) -> bool {
         self.elements.contains(&ElementId::Node(node))
     }
 
-    /// The value supplied for a context key on a node.
+    /// The value supplied for a context key on a vertex.
     pub fn value(&self, node: NodeId, key: &str) -> Option<&Value> {
         (self.context.iter())
             .find(|supply| supply.node == node && supply.key == key)

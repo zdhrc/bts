@@ -513,7 +513,7 @@ impl Contributor for Inconsistent {
             name: "Inconsistent",
             definitions: &[bts_lang::semantics::Source {
                 name: "inconsistent.bt",
-                text: "+(widget:node);",
+                text: "+(widget:vertex);",
             }],
             nodes: &["widget", "gadget", "control"],
             edges: &["control"],
@@ -728,7 +728,7 @@ fn a_function_a_consumer_cannot_run_is_reported_where_it_is_called() {
 #[test]
 fn a_computed_field_a_consumer_cannot_run_is_reported_at_its_call() {
     // the kind states the call once, so the report points into the kind for the agent that uses it
-    let source = r#"+(reporting:node) {output: {value: {report: attachment("report.pdf", "application/pdf")}}}
+    let source = r#"+(reporting:vertex) {output: {value: {report: attachment("report.pdf", "application/pdf")}}}
     -|:extends|->(task);
 (files:agent) {input: null, output: work.output};
 (files)-|:control|->(work:reporting {name: "work"}) {input: files.input};

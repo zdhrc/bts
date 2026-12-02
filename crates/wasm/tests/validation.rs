@@ -1321,7 +1321,7 @@ fn graph_fixture_runs_cycles_weighted_splits_and_joins() {
 
 #[wasm_bindgen_test]
 fn provider_definition_conflicts_point_to_the_user_declaration() {
-    let result = validate("+(span:node);");
+    let result = validate("+(span:vertex);");
     assert_eq!(result["valid"], false);
     assert!(
         result["diagnostics"]

@@ -92,13 +92,13 @@ mod tests {
 
     #[test]
     fn provider_definition_conflicts_point_to_the_user_declaration() {
-        let source = "+(span:node);";
+        let source = "+(span:vertex);";
         let errors = crate::providers::SELECTED.compile_module(source, false).unwrap_err();
         let report = SourceDiags::new("shape.bt", source, errors).to_string();
         assert!(report.contains("shape.bt:"));
         assert!(!report.contains("braintrust.bt:"));
         assert!(report.contains("duplicate kind or schema name"));
-        assert!(report.contains("+(span:node"));
+        assert!(report.contains("+(span:vertex"));
     }
 
     #[test]

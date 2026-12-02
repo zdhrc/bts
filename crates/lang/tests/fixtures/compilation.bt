@@ -190,7 +190,7 @@
 +(patient_scope:schema)
     -|:on|->(vertex)
     -|:provides {patient_id: {type: "string"}, purpose: {type: "string"}}|->(context);
-+(scoped_agent:node)
++(scoped_agent:vertex)
     -|:extends|->(agent)
     -|:has|->(patient_scope);
 
@@ -219,7 +219,7 @@
 # independent incoming paths can combine through an explicit join target
 # the example scope property remains illustrative, not a finalized schema
 # a kind can provide context without a trait, and a join reads what its inputs carry
-+(visit_agent:node)
++(visit_agent:vertex)
     -|:extends|->(agent)
     -|:provides {visit_id: {type: "string"}}|->(context);
 
@@ -285,7 +285,7 @@
 # edge lists, source/target access, and cycles
 (review_request:task) {
     input: <~|output|~,
-    payload: ~|self.output.payload|~>,
+    payload: ~|:data {} {self.output.payload}|~>,
     output: {ready: true, payload: "visit details"},
 }
     -|
@@ -293,7 +293,7 @@
         supply:data,
     |->(validate_request:tool) {
         input: <~|(review_request).payload|~,
-        output: ~|{valid: chance(0.9)}|~>,
+        output: ~|:data {} {valid: chance(0.9)}|~>,
     }
         -|
             retry:attempted {when: !source.output.valid, max_attempts: |review_interface.advance_edge|.props.max_attempts},
@@ -322,9 +322,9 @@
 # parser must distinguish closing > from arrows and comparison operators
 (pattern_references:vars {evaluate: "lazy"}) {
     terminal_tools: [.../:all (t:tool), /:none (t)-|:control|->(:tool)/ /.(t)],
-    incoming: [.../:all (lookup)<-|e:control|-(:node)/.|e|],
+    incoming: [.../:all (lookup)<-|e:control|-(:vertex)/.|e|],
     shortest: [.../:all {shortest: true} (collect)-|e:control[1..]|->(lookup)/.|e|],
-    two_hops: [.../:all (collect)-|e:control[2]|->(:node)/.|e|],
+    two_hops: [.../:all (collect)-|e:control[2]|->(:vertex)/.|e|],
     tool_node: /:all (collect)-|:control|->(matched:tool)/.(matched),
     next_edge: /:all (collect)-|matched:control|->(lookup)/.|matched|,
 };
@@ -382,7 +382,7 @@
 
 # span and tool_span are supplied by the provider source in compilation.rs
 # local kinds inherit strict properties and a closed set of content fields
-+(patient_lookup:node {resource: {type: "string", default: "patients"}}) {
++(patient_lookup:vertex {resource: {type: "string", default: "patients"}}) {
     patient_id: {required: true},
     note: {type: "string"},
 }
@@ -402,7 +402,7 @@
 
 # an incoming field is a requirement, its destination reference does not read it
 (patient_request:span {name: "Patient request"}) {
-    patient_id: ~|context.patient_id|~>,
+    patient_id: ~|:patient_data {} {context.patient_id}|~>,
     patient: {id: self.patient_id},
     description: "Patient ${self.patient_id}",
 }
@@ -422,9 +422,9 @@
 
 # undirected endpoints keep their authored positions when matched in reverse
 +(friendship:edge {direction: "undirected", weight: {type: "number"}})-|:extends|->(link);
-(graph_a:node) {affinity: 4, records: [1, 2, 3]};
-(graph_b:node) {affinity: 2};
-(graph_c:node);
+(graph_a:vertex) {affinity: 4, records: [1, 2, 3]};
+(graph_b:vertex) {affinity: 2};
+(graph_c:vertex);
 (graph_a)-|undirected_ab:friendship {weight: min(left.affinity, right.affinity)}|-(graph_b)
     -|undirected_bc:friendship|-(graph_c);
 (graph_c)-|return_to_a:control|->(graph_a);
@@ -469,7 +469,7 @@
 # each occurrence belongs to one group and reduce waits for explicit closure
 (graph_a)
     =|record_batch:each {items: source.records, concurrency: 2}|=>[
-        -|processed:control|->(processor:node) {
+        -|processed:control|->(processor:vertex) {
             value: context.item,
             index: context.index,
         },
@@ -481,11 +481,11 @@
             order: "source",
             on_failure: "fail",
             on_cancel: "fail",
-        }|=>(total:node) {value: context.accumulator};
+        }|=>(total:vertex) {value: context.accumulator};
 
 # caller inputs retain references even when their authored fallback is constant
 # an open kind takes content fields beyond the ones it declares
-+(supplied_values:node {open: true}) {payload: {type: "object", role: "input"}};
++(supplied_values:vertex {open: true}) {payload: {type: "object", role: "input"}};
 (caller_values:supplied_values) {
     payload: {count: 2, enabled: true},
     observed: self.payload.count,
@@ -500,10 +500,10 @@
 
 # loop-back and exit are alternatives, with explicit data carried into the next visit
 # a kind requires the context its own instances read, supplied by a consumer
-+(cycle_step:node {open: true})-|:requires {lookup_result: {type: "any"}, retry_decision: {type: "object"}}|->(context);
-(cycle_lookup:cycle_step) {input: <-, output: context.lookup_result};
-(cycle_check:cycle_step) {input: ~|self.output.next_input|~>, output: context.retry_decision};
-(cycle_finish:node);
++(cycle_step:vertex {open: true})-|:requires {lookup_result: {type: "any"}, retry_decision: {type: "object"}}|->(context);
+(cycle_lookup:cycle_step) {input: <~, output: context.lookup_result};
+(cycle_check:cycle_step) {input: ~|:data {} {self.output.next_input}|~>, output: context.retry_decision};
+(cycle_finish:vertex);
 (cycle_lookup)-|:control|->(cycle_check)
     =|:exclusive|=>[
         -|:control {when: source.output.retry, max_traversals: 3},
@@ -523,12 +523,12 @@
 # join results remain explicit rather than overwriting destination fields
 (graph_a)
     =|:parallel|=>[
-        -|arrival_a:control|->(arrival_left:node),
-        -|arrival_b:control|->(arrival_right:node),
+        -|arrival_a:control|->(arrival_left:vertex),
+        -|arrival_b:control|->(arrival_right:vertex),
     ]
-        [|arrival_a|, |arrival_b|]=|:multimerge|=>(merged:node) {arrivals: context.arrivals}
-        [|arrival_a|, |arrival_b|]=|:discriminator|=>(winner:node) {arrivals: context.arrivals}
-        [|arrival_a|, |arrival_b|]=|:quorum {count: 2}|=>(quorum_result:node) {arrivals: context.arrivals};
+        [|arrival_a|, |arrival_b|]=|:multimerge|=>(merged:vertex) {arrivals: context.arrivals}
+        [|arrival_a|, |arrival_b|]=|:discriminator|=>(winner:vertex) {arrivals: context.arrivals}
+        [|arrival_a|, |arrival_b|]=|:quorum {count: 2}|=>(quorum_result:vertex) {arrivals: context.arrivals};
 
 # aligned continuation lines share an origin, deeper lines continue the chain
 (dispatch:task) {output: "ready"}
@@ -554,7 +554,7 @@
 +(retained:schema {retention_days: {type: "number", default: 30}})
     -|:on|->(vertex);
 
-+(patient_export:node {format: {type: "string", default: "fhir"}}) {
++(patient_export:vertex {format: {type: "string", default: "fhir"}}) {
     patient_id: {type: "string"},
     kept_for: {type: "number"},
     checked_by: {type: "string"},
@@ -568,7 +568,7 @@
     -|:has|->(audited);
 
 (export_request:span {name: "Export request"}) {
-    patient_id: ~|"p-500"|~>,
+    patient_id: ~|:audited_data {} {"p-500"}|~>,
 }
     -|:audited_data {auditor: "privacy"}|->
         (export_records:patient_export {name: "Export records", retention_days: 7}) {
@@ -580,7 +580,7 @@
 
 # a kind computes a field for the instances that omit it, from the instance's own fields
 # an instance that writes the field replaces the kind's value
-+(prescription:node) {
++(prescription:vertex) {
     dose_mg: {type: "number", required: true},
     doses_per_day: {type: "number", default: 1},
     daily_mg: {type: "number", value: self.dose_mg * self.doses_per_day},
@@ -588,18 +588,18 @@
 (standard_course:prescription) {dose_mg: 250, doses_per_day: 3};
 (tapered_course:prescription) {dose_mg: 250, doses_per_day: 3, daily_mg: 500};
 
-(draft:node)-|review_handoff:control|->(review:node);
-(policy:node)-|:link|->|review_handoff|-|:data|->(audit:node);
+(draft:vertex)-|review_handoff:control|->(review:vertex);
+(policy:vertex)-|:link|->|review_handoff|-|:data|->(audit:vertex);
 (draft)-|review_policy:link|-|review_route:control, review_data:data|->(review);
 [(review)-|reviewed:control|->]=|review_done:multimerge|=>|deliver_review:data|->(audit);
-(kitchen:graph (prep:node)-|recipe:link|->(cook:node) {dish: "soup"}) {plated: (cook).dish};
+(kitchen:graph (prep:vertex)-|recipe:link|->(cook:vertex) {dish: "soup"}) {plated: (cook).dish};
 (kitchen).(cook)-|:link|->(audit);
-(draft)-|:control|->(packing:graph -|:entry|->(pack:node)-|:exit|->,)-|:control|->(review);
+(draft)-|:control|->(packing:graph -|:entry|->(pack:vertex)-|:exit|->,)-|:control|->(review);
 (:set (draft), (review))-|audit_pair:link|-(:set (audit));
 
-(worker[i in 0..2]:node {tier: i}) {label: "Worker ${i}"};
+(worker[i in 0..2]:vertex {tier: i}) {label: "Worker ${i}"};
 
-+(review_flow:graph (draft:node)-|review:link|->(approved:node));
++(review_flow:graph (draft:vertex)-|review:link|->(approved:vertex));
 (legal:review_flow);
 (finance:review_flow);
 (legal).(draft)-|:link|->(finance).(approved);
@@ -607,18 +607,18 @@
 +(review_selection:subgraph) {label: {type: "string"}};
 (legal_selection:review_selection (legal).(draft), (legal).(approved), (legal).|review|) {label: "legal"};
 
-/:all (n:node {phase_five_fixture: true})/ => (n {marked: true});
+/:all (n:vertex {phase_five_fixture: true})/ => (n {marked: true});
 
-/:all (obsolete:node {retired_fixture: true})/ => !(obsolete);
+/:all (obsolete:vertex {retired_fixture: true})/ => !(obsolete);
 
-/:all (:set (left_member:node {pair_fixture: true}), (right_member:node {pair_fixture: true}))/
+/:all (:set (left_member:vertex {pair_fixture: true}), (right_member:vertex {pair_fixture: true}))/
     => (left_member)-|:link|-(right_member);
 
-+(partition_place:node);
-+(partition_action:node);
++(partition_place:vertex);
++(partition_action:vertex);
 (partition_fixture:graph {class: ["tree", "simple"], partition: ["partition_place", "partition_action"]}
     (source_place:partition_place)-|:calls {order: 1}|->(action_vertex:partition_action),
 );
 (draft)-|:control {event: "published", after: 1.5}|->(audit);
-[(audit)-|:control|->,(review)-|:control|->]=|:transition|=>[-|:control|->(filed:node),-|:control|->(notified:node)];
+[(audit)-|:control|->,(review)-|:control|->]=|:transition|=>[-|:control|->(filed:vertex),-|:control|->(notified:vertex)];
 (notified)-|:cancels|->(review);

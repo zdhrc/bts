@@ -1,13 +1,13 @@
-+(lookup_request:node) {next_attempt: {type: "number"}}-|:extends|->(task);
-+(lookup_tool:node {service: {type: "string", required: true}}) {attempt: {type: "number"}, next_attempt: {type: "number"}}-|:extends|->(tool);
++(lookup_request:vertex) {next_attempt: {type: "number"}}-|:extends|->(task);
++(lookup_tool:vertex {service: {type: "string", required: true}}) {attempt: {type: "number"}, next_attempt: {type: "number"}}-|:extends|->(tool);
 
 # retries, a weighted route and two results reconciled into one payload
 (workflow:agent) {input: 2, output: finish.output};
-(workflow)-|:control|->(request:lookup_request) {next_attempt: ~|0|~>, input: workflow.input, output: finish.output};
+(workflow)-|:control|->(request:lookup_request) {next_attempt: ~|:data {} {0}|~>, input: workflow.input, output: finish.output};
 
 (request)-|:calls|->(attempt:lookup_tool {service: "patients"}) {
     attempt: <~|next_attempt|~,
-    next_attempt: ~|self.output|~>,
+    next_attempt: ~|:data {} {self.output}|~>,
     output: self.attempt + 1,
 };
 (attempt)-|:control {when: source.output < request.input, max_traversals: 3}|->(attempt);

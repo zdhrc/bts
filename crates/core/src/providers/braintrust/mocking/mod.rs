@@ -25,7 +25,7 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     name: "Braintrust mocking",
     definitions: &[],
     // a span and the kinds derived from it emit spans, node and vars carry values without one
-    nodes: &["span", "node", "vars"],
+    nodes: &["span", "vertex", "vars"],
     // calls derives from next
     edges: &["control", "data"],
     splits: &["parallel", "inclusive", "exclusive", "each"],
@@ -110,7 +110,7 @@ pub fn unsupported(model: &graph::Model) -> graph::Diags {
 /// The functions are the implementations calls in the model refer to: Braintrust's
 /// own, and those of any contributor it is joined with.
 ///
-/// A step may read a field of a node a contributor walks. The contributor supplies
+/// A step may read a field of a vertex a contributor walks. The contributor supplies
 /// what that node's context holds, and each field read this way is computed once
 /// for a trace.
 pub fn lower(
@@ -235,22 +235,22 @@ fn resolved<'a>(graph: &'a graph::Model, mut value: &'a graph::Value) -> &'a gra
 
 fn node_ref(graph: &graph::Model, value: &graph::Value, kind: Option<Resource>) -> Result<graph::NodeId, Error> {
     let graph::Value::GraphRef { ref_id, .. } = resolved(graph, value) else {
-        return Err("expected a node reference".into());
+        return Err("expected a vertex reference".into());
     };
     let graph::ElementId::Node(node) = graph.refs[ref_id.0].target else {
-        return Err("expected a node reference".into());
+        return Err("expected a vertex reference".into());
     };
     if let Some(role) = kind
         && graph.nodes[node.0].def.detail::<Resource>() != Some(&role)
     {
-        return Err(format!("expected a {} node", role.name()).into());
+        return Err(format!("expected a {} vertex", role.name()).into());
     }
     Ok(node)
 }
 
 fn node_refs(graph: &graph::Model, value: &graph::Value, kind: Option<Resource>) -> Result<Vec<graph::NodeId>, Error> {
     let graph::Value::Array(array) = resolved(graph, value) else {
-        return Err("expected an array of node references".into());
+        return Err("expected an array of vertex references".into());
     };
     array
         .elem
@@ -714,7 +714,7 @@ fn scorer_steps(graph: &graph::Model, value: Option<&graph::Value>) -> Result<Ve
         .collect()
 }
 
-// What a node that no agent arrives at may read. A scorer that is called reads its arguments,
+// What a vertex that no agent arrives at may read. A scorer that is called reads its arguments,
 // through context, and its own fields. A case reads its own fields and what the steps of an agent hold, as written.
 // Anything else is refused here, where the element responsible can be named.
 struct Called<'a> {
@@ -725,7 +725,7 @@ struct Called<'a> {
     reading: Vec<graph::BindingId>,
     // whether the node is a scorer, which is given arguments and reads no other element
     scorer: bool,
-    // the agents whose steps a node that is not a scorer may read
+    // the agents whose steps a vertex that is not a scorer may read
     agents: &'a [execution::WalkedAgent],
 }
 
@@ -757,7 +757,7 @@ impl Called<'_> {
             if owners != 1 {
                 let named = match &self.graph.nodes[node.0].name {
                     Some(name) => format!("`{name}`"),
-                    None => "this node".to_owned(),
+                    None => "this vertex".to_owned(),
                 };
                 return Err(if owners == 0 {
                     format!(
@@ -2411,7 +2411,7 @@ impl<'a> AgentCheck<'a> {
             if owners.len() != 1 {
                 let named = match &self.graph.nodes[node.0].name {
                     Some(name) => format!("`{name}`"),
-                    None => "this node".to_owned(),
+                    None => "this vertex".to_owned(),
                 };
                 return Err(if owners.is_empty() {
                     format!(
@@ -2484,7 +2484,7 @@ impl<'a> AgentCheck<'a> {
                 owner: graph::ElementId::Node(node),
                 path,
             } if path.first().is_some_and(|key| self.beside.value(*node, key).is_some()) => {
-                // the contributor that walks this node says what the key holds
+                // the contributor that walks this vertex says what the key holds
                 let supplied = self.beside.value(*node, &path[0]).unwrap().clone();
                 let value = self.value(&supplied)?;
                 if path.len() == 1 { value } else { Written::Computed }
@@ -2515,7 +2515,7 @@ impl<'a> AgentCheck<'a> {
                 }
                 if self.carried.contains_key(binding) {
                     let graph::ElementId::Node(target) = self.graph.bindings[binding.0].owner else {
-                        return Err("a fed field belongs to a node".into());
+                        return Err("a fed field belongs to a vertex".into());
                     };
                     let group = Group::Loop(target);
                     self.across.push(group);
@@ -2612,14 +2612,14 @@ impl<'a> AgentCheck<'a> {
                 owner: graph::ElementId::Node(node),
                 path,
             } if path.first().is_some_and(|key| key == "history") => {
-                let name = path.get(1).ok_or("history needs a node name")?;
+                let name = path.get(1).ok_or("history needs a vertex name")?;
                 let target = self
                     .graph
                     .nodes
                     .iter()
                     .position(|node| node.name.as_ref() == Some(name))
                     .map(graph::NodeId)
-                    .ok_or("history node does not exist")?;
+                    .ok_or("history vertex does not exist")?;
                 // the earlier rounds of the innermost group the reader and the step share
                 let (group, _) = self.enclosing(target).ok_or("history requires a repetition group")?;
                 if !self.all_groups(*node).contains(&group) {
@@ -2713,10 +2713,10 @@ impl<'a> AgentCheck<'a> {
                     return Err(format!("unsupported mocking context field {first:?}").into());
                 }
                 let graph::ElementId::Node(node) = owner else {
-                    return Err("scorer context requires a node".into());
+                    return Err("scorer context requires a vertex".into());
                 };
                 if self.graph.nodes[node.0].def.detail::<Output>() != Some(&Output::Score) {
-                    return Err("this context requires a scorer node".into());
+                    return Err("this context requires a scorer vertex".into());
                 }
                 let parent = *self.parents.get(node).ok_or("scorer span needs a parent")?;
                 let value = match self.binding(parent, first) {

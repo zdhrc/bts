@@ -1,6 +1,6 @@
 # a kind states once how a field is computed, and every instance that omits the field gets it
 # the query cleaner derives its output from its input, so its instance writes an input alone
-+(clean_query:node) {output: {type: "string", value: lower(trim(self.input))}}
++(clean_query:vertex) {output: {type: "string", value: lower(trim(self.input))}}
     -|:extends|->(tool);
 
 (help_desk:agent) {input: "  How do I ROTATE my API keys?  ", output: answer.output.content};

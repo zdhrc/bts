@@ -322,7 +322,7 @@ impl Modeler {
             let header = &definition.head.header;
             let defined = match [Construct::Vertex, Construct::Edge, Construct::Split, Construct::Join]
                 .into_iter()
-                .find(|c| c.root_name() == header.kind)
+                .find(|c| c.name() == header.kind)
             {
                 Some(construct) => Defined::Kind(construct),
                 None if matches!(header.kind.as_str(), "graph" | "subgraph") => Defined::Kind(Construct::Vertex),
@@ -330,7 +330,7 @@ impl Modeler {
                 None => {
                     self.errors.extend(error(
                         header.range,
-                        "a definition head names its construct: node, edge, split, join, graph, subgraph or schema",
+                        "a definition head names its construct: vertex, edge, split, join, graph, subgraph or schema",
                     ));
                     continue;
                 }
@@ -355,7 +355,7 @@ impl Modeler {
                     );
                 }
             }
-            if builtin_construct(name).is_some() || reserved_name(name) || name == "schema" || name == "vertex" {
+            if builtin_construct(name).is_some() || reserved_name(name) || name == "schema" {
                 self.errors.extend(error(range, "definition name is reserved"));
             } else if resolver.names.contains_key(name) || resolver.registered.contains_key(name) {
                 self.errors.extend(error(range, "duplicate kind or schema name"));
@@ -416,7 +416,7 @@ impl Modeler {
                     // a placeholder is only reachable with errors recorded, so the model holding it is never returned
                     self.model.kinds.push(kind.unwrap_or_else(|| Kind {
                         name,
-                        base: construct.root_name().to_owned(),
+                        base: construct.name().to_owned(),
                         base_kind: None,
                         construct,
 
@@ -646,14 +646,14 @@ impl Modeler {
         let message = if self.model.schema_names.contains_key(name) {
             format!("`{name}` is a schema, not a kind")
         } else if let Some(category) = declared.or_else(|| builtin_construct(name)) {
-            if category == construct {
+            if category == construct || kinds::named(construct, name).is_some() {
                 return;
             }
             "kind does not belong to this graph construct".to_owned()
         } else if let Some(replacement) = match (construct, name) {
             (Construct::Split, "weighted") => Some("use an exclusive split with branch weights"),
             (Construct::Split, "repeat") => Some("use each over an integer interval"),
-            (Construct::Vertex, "vertex") => Some("vertex is abstract, use a concrete kind such as node"),
+            (Construct::Vertex, "node") => Some("use vertex"),
             (Construct::Vertex, "network") => Some("use subgraph and list its members inside the parentheses"),
             (Construct::Vertex, "relation") => Some("use hyperedge"),
             (Construct::Edge, "next") => Some("use control"),
@@ -676,7 +676,7 @@ impl Modeler {
             let known = (built_in.iter())
                 .filter(|kind| kind.description().construct == construct && kind.base().is_some())
                 .map(|kind| kind.name())
-                .chain([construct.root_name()])
+                .chain([construct.name()])
                 .chain(
                     self.model
                         .kinds
@@ -720,7 +720,7 @@ impl Modeler {
             });
         }
         // the root node kind takes any property, every other built-in has a fixed set
-        if property && schema.is_none() && name != "node" && builtin_construct(&name) == Some(construct) {
+        if property && schema.is_none() && name != "vertex" && kinds::named(construct, &name).is_some() {
             let known = kinds::named(construct, &name)
                 .map(|kind| kind.description().properties.clone())
                 .unwrap_or_default();
@@ -1326,6 +1326,10 @@ impl Modeler {
                 }
                 self.model.edges[id.0].source = source;
                 self.model.edges[id.0].target = target;
+                self.raw_edges[id.0] = RawEdge {
+                    source: Anchor::Resolved(source),
+                    target: Anchor::Resolved(target),
+                };
                 self.edge_state[id.0] = RESOLVED;
                 Ok(())
             }
@@ -1360,6 +1364,7 @@ impl Modeler {
         if failed {
             return self.unresolved(ElementId::Split(id), diags);
         }
+        self.raw_splits[id.0].source = Anchor::Resolved(self.model.splits[id.0].source);
         self.split_state[id.0] = RESOLVED;
         Ok(())
     }
@@ -1858,7 +1863,7 @@ impl Modeler {
                 let mut cursor = match name.as_str() {
                     "self" => match owner {
                         Some(ElementId::Node(node)) => Cursor::Element(ElementId::Node(node)),
-                        _ => return Err(error(expr.range, "self requires a node-owned expression")),
+                        _ => return Err(error(expr.range, "self requires a vertex-owned expression")),
                     },
                     "context" => {
                         let owner = owner.ok_or_else(|| error(expr.range, "context requires an owning graph element"))?;
@@ -2681,6 +2686,7 @@ impl Modeler {
             give: String,
             take: String,
             header: Option<ast::GraphHeader>,
+            reference: Option<ast::Expr>,
             range: SrcRange,
         }
         let mut ports = BTreeMap::new();
@@ -2757,35 +2763,13 @@ impl Modeler {
                             take.props.get_or_insert_with(Vec::new).extend(props.clone());
                         }
                     }
-                    if let Some(name) = &source.wire
-                        && header.as_ref().and_then(|h| h.name.as_ref()) != Some(name)
-                    {
-                        let Some(ElementId::Edge(edge)) = self.model.lookup(name, Some(ElementId::Node(*target))) else {
-                            self.errors.extend(error(*range, format!("unknown wire `{name}`")));
-                            continue;
-                        };
-                        let selected = header.get_or_insert_with(|| ast::GraphHeader {
-                            indices: Vec::new(),
-                            name: None,
-                            name_range: None,
-                            kind: self.model.edges[edge.0].kind.clone(),
-                            kind_range: *range,
-                            range: *range,
-                            props: None,
-                        });
-                        if selected.name.as_ref().is_some_and(|other| other != name) {
-                            self.errors.extend(error(*range, "the input and header name different wires"));
-                            continue;
-                        }
-                        selected.name = Some(name.clone());
-                        selected.name_range = Some(*range);
-                    }
                     wires.push(PortPair {
                         source: giver,
                         target: *target,
                         arrivals,
                         give: source.field.clone(),
                         take: take.clone(),
+                        reference: source.wire.clone(),
                         header,
                         range: *range,
                     });
@@ -2811,7 +2795,12 @@ impl Modeler {
             *pairs.entry((pair.source, pair.target)).or_insert(0usize) += 1;
         }
         // Named takes claim their edge first, so inference is independent of field order.
-        wires.sort_by_key(|wire| wire.header.as_ref().and_then(|header| header.name.as_ref()).is_none());
+        wires.sort_by_key(|wire| {
+            (
+                wire.header.as_ref().and_then(|header| header.name.as_ref()).is_none(),
+                wire.reference.is_none(),
+            )
+        });
         let written = self.model.edges.len();
         let mut claimed = HashSet::new();
         let mut bindings = Vec::new();
@@ -2822,6 +2811,7 @@ impl Modeler {
             give,
             take,
             header,
+            reference,
             range,
         } in wires
         {
@@ -2835,6 +2825,30 @@ impl Modeler {
                 props: None,
                 range,
             });
+            let range = reference.as_ref().map_or(range, |reference| reference.range);
+            // Register a named port edge before resolving a reference to that same edge.
+            let owner = ElementId::Node(target);
+            let mut named = header.name.as_ref().and_then(|name| self.model.lookup(name, Some(owner)));
+            let mut created = None;
+            if header.name.is_some() && named.is_none() {
+                match self.create_port_edge(&header, source, target) {
+                    Ok(id) => {
+                        created = Some(id);
+                        named = Some(ElementId::Edge(id));
+                    }
+                    Err(errors) => {
+                        self.errors.extend(errors);
+                        continue;
+                    }
+                }
+            }
+            let selected = match reference.as_ref().map(|expr| self.wire_reference(expr, owner)).transpose() {
+                Ok(edge) => edge.map(ElementId::Edge),
+                Err(errors) => {
+                    self.errors.extend(errors);
+                    continue;
+                }
+            };
             let matching = |edge: &Edge| {
                 edge.source == ElementId::Node(source) && edge.target == ElementId::Node(target) && edge.def.data().is_some()
             };
@@ -2851,21 +2865,19 @@ impl Modeler {
                 })
                 .map(|(index, _)| EdgeId(index))
                 .collect();
-            let named = header
-                .name
-                .as_ref()
-                .and_then(|name| self.model.lookup(name, Some(ElementId::Node(target))));
-            let existing = if let Some(element) = named {
+            if selected.is_some() && named.is_some() && selected != named {
+                self.errors.extend(error(range, "the input and header name different wires"));
+                continue;
+            }
+            let existing = if let Some(element) = selected.or(named) {
                 match element {
-                    ElementId::Edge(id) if candidates.contains(&id) => Some(id),
+                    ElementId::Edge(id) if created == Some(id) || candidates.contains(&id) => Some(id),
                     _ => {
                         self.errors
                             .extend(error(range, "this wire name already belongs to a different connection"));
                         continue;
                     }
                 }
-            } else if header.name.is_some() {
-                None
             } else {
                 match candidates.as_slice() {
                     [] => None,
@@ -2886,7 +2898,8 @@ impl Modeler {
                             .extend(error(range, "the wire header must agree with the written edge kind"));
                         continue;
                     }
-                    if self.model.edges[id.0].wire.is_none()
+                    if created.is_none()
+                        && self.model.edges[id.0].wire.is_none()
                         && let Some(props) = header.props
                     {
                         let owner = ElementId::Edge(id);
@@ -2896,27 +2909,13 @@ impl Modeler {
                     }
                     id
                 }
-                None => {
-                    let home = self.model.containers.get(&ElementId::Node(target)).copied();
-                    self.container = home.filter(|id| self.model.containers.get(&ElementId::Node(source)) == Some(id));
-                    let id = self.connect(
-                        std::slice::from_ref(&header),
-                        Anchor::Node(source),
-                        Anchor::Node(target),
-                        Direction::Directed,
-                        None,
-                    )[0];
-                    self.container = None;
-                    if let Err(errors) = self.resolve_edge(id) {
+                None => match self.create_port_edge(&header, source, target) {
+                    Ok(id) => id,
+                    Err(errors) => {
                         self.errors.extend(errors);
                         continue;
                     }
-                    if self.model.edges[id.0].def.data().is_none() {
-                        self.errors.extend(error(range, "a wire requires a data edge kind"));
-                        continue;
-                    }
-                    id
-                }
+                },
             };
             claimed.insert(id);
             bindings.push((id, source, give, target, take, arrivals, range));
@@ -2941,6 +2940,32 @@ impl Modeler {
                 }
                 Err(errors) => self.errors.extend(errors),
             }
+        }
+    }
+
+    fn create_port_edge(&mut self, header: &ast::GraphHeader, source: NodeId, target: NodeId) -> Result<EdgeId> {
+        let home = self.model.containers.get(&ElementId::Node(target)).copied();
+        self.container = home.filter(|id| self.model.containers.get(&ElementId::Node(source)) == Some(id));
+        let id = self.connect(
+            std::slice::from_ref(header),
+            Anchor::Node(source),
+            Anchor::Node(target),
+            Direction::Directed,
+            None,
+        )[0];
+        self.container = None;
+        self.resolve_edge(id)?;
+        if self.model.edges[id.0].def.data().is_none() {
+            return Err(error(header.kind_range, "a wire requires a data edge kind"));
+        }
+        Ok(id)
+    }
+
+    fn wire_reference(&mut self, reference: &ast::Expr, owner: ElementId) -> Result<EdgeId> {
+        let cursor = self.cursor(reference, Some(owner))?;
+        match self.element(cursor, reference.range)? {
+            ElementId::Edge(id) if self.model.edges[id.0].def.data().is_some() => Ok(id),
+            _ => Err(error(reference.range, "a wire requires a data edge")),
         }
     }
 
@@ -3146,7 +3171,7 @@ impl Modeler {
         loop {
             let mut arriving: Vec<(ElementId, Keys)> = Vec::new();
             for (index, edge) in model.edges.iter().enumerate() {
-                // keys that reach a node travel along edges of the control flow graph only
+                // keys that reach a vertex travel along edges of the control flow graph only
                 let mut keys = if model.kind_of(ElementId::Edge(EdgeId(index))).control().is_some() {
                     seen(&reach, index)
                 } else {
@@ -3226,7 +3251,7 @@ impl Modeler {
                         {
                             errors.extend(error(
                                 *range,
-                                format!("unknown history node `{name}`{}", suggestion(name, nodes())),
+                                format!("unknown history vertex `{name}`{}", suggestion(name, nodes())),
                             ));
                         }
                         continue;
@@ -3824,11 +3849,11 @@ impl<'a> Definitions<'a> {
         if !resolved.fields.is_empty() && resolved.on.iter().any(|construct| *construct != Construct::Vertex) {
             errors.extend(error(
                 range,
-                "only nodes have content fields, a schema with fields applies to vertex alone",
+                "only vertices have content fields, a schema with fields applies to vertex alone",
             ));
         }
         if resolved.fields.iter().any(|field| field.name == "props") {
-            errors.extend(error(range, "props is reserved for node properties"));
+            errors.extend(error(range, "props is reserved for vertex properties"));
         }
         if errors.is_empty() { Ok(resolved) } else { Err(errors) }
     }
@@ -3994,7 +4019,7 @@ impl<'a> Definitions<'a> {
                 direction: description.direction,
                 props: placed(&description.properties),
                 fields: Vec::new(),
-                // the built-in node kinds take any content field
+                // the built-in vertex kinds take any content field
                 open: true,
                 provides: placed(&description.provides),
                 requires: placed(&description.requires),
@@ -4006,7 +4031,7 @@ impl<'a> Definitions<'a> {
         let mut origins = HashMap::new();
         let mut kind = match base {
             None if matches!(head.header.kind.as_str(), "graph" | "subgraph") => root(&head.header.kind, range),
-            None => root(construct.root_name(), range),
+            None => root(construct.name(), range),
             Some(relationship) => {
                 let target = relationship.target.as_str();
                 match self.names.get(target).copied() {
@@ -4040,7 +4065,7 @@ impl<'a> Definitions<'a> {
                     None => {
                         let found = builtin_construct(target)
                             .ok_or_else(|| error(relationship.range, format!("unknown base kind `{target}`")))?;
-                        if found != construct {
+                        if found != construct && kinds::named(construct, target).is_none() {
                             return Err(crosses(relationship.range));
                         }
                         root(target, range)
@@ -4063,7 +4088,7 @@ impl<'a> Definitions<'a> {
         // a declared kind is closed unless it says otherwise, and a closed base stays closed
         let base_open = std::mem::replace(&mut kind.open, false);
         if construct == Construct::Vertex {
-            // open is a reserved header key on node kinds, not a property descriptor
+            // open is a reserved header key on vertex kinds, not a property descriptor
             let mut seen = false;
             props.retain(|field| {
                 if field.key != "open" {
@@ -4102,12 +4127,12 @@ impl<'a> Definitions<'a> {
         }
         let body = head.body.as_deref().unwrap_or(&[]);
         if construct != Construct::Vertex && !body.is_empty() {
-            errors.extend(error(body[0].range, "only node kinds have content fields"));
+            errors.extend(error(body[0].range, "only vertex kinds have content fields"));
         } else if let Err(diags) = schema_attrs(body, &mut kind.fields, true, &mut self.over) {
             errors.extend(diags);
         }
         if kind.fields.iter().any(|field| field.name == "props") {
-            errors.extend(error(kind.range, "props is reserved for node properties"));
+            errors.extend(error(kind.range, "props is reserved for vertex properties"));
         }
         for relationship in context {
             let keys = match relationship.relation {
@@ -5894,7 +5919,7 @@ pub mod kinds {
         Link: Element, Endpoint, Connector => EdgeKind,
         edge("link")
             .extends(Edge)
-            .summary("Directed or undirected adjacency between nodes. Establishes a relationship without prescribing activation or data transfer.")
+            .summary("Directed or undirected adjacency between vertices. Establishes a relationship without prescribing activation or data transfer.")
             .build()
     );
 
@@ -6006,7 +6031,7 @@ pub mod kinds {
         Vars: Endpoint => VertexKind,
         vertex("vars")
             .extends(Node)
-            .summary("A node of named expression bindings. The evaluate property accepts lazy or eager. Evaluation lifetime is a consumer concern.")
+            .summary("A vertex of named expression bindings. The evaluate property accepts lazy or eager. Evaluation lifetime is a consumer concern.")
             .property("evaluate", FieldType::String)
             .element(Vars)
         .build()
@@ -6242,7 +6267,7 @@ pub mod kinds {
 
     impl traits::Element for Graph {
         fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
-            let ElementId::Node(id) = cx.element() else { return Ok(()) };
+            let ElementId::Node(_) = cx.element() else { return Ok(()) };
             let site = crate::walking::Site::new(cx.model(), cx.element());
             let container = cx.kind();
             let container = container.container().unwrap();
@@ -6894,8 +6919,8 @@ mod tests {
 
     #[test]
     fn an_authored_kind_is_made_from_its_base() {
-        let source = "+(task:node {priority: {type: \"number\"}}) {title: {type: \"string\"}};\n\
-                      +(urgent:node)-|:extends|->(task);\n\
+        let source = "+(task:vertex {priority: {type: \"number\"}}) {title: {type: \"string\"}};\n\
+                      +(urgent:vertex)-|:extends|->(task);\n\
                       +(hands:edge {direction: \"directed\"})-|:extends|->(control);\n\
                       (a:urgent {priority: 1}) {title: \"x\"}-|:hands|->(b:vars);";
         let model = crate::semantics::compile(source).unwrap();

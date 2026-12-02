@@ -228,7 +228,7 @@ pub struct GraphEdgeStep {
 /// The graph boundary used for a reference expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphReferenceKind {
-    /// Parentheses select a node.
+    /// Parentheses select a vertex.
     Node,
     /// Pipes select an edge, split or join.
     Edge,
@@ -408,7 +408,7 @@ pub enum PortDirection {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PortSource {
     /// The written wire to reuse for this input.
-    pub wire: Option<String>,
+    pub wire: Option<Expr>,
     /// An explicit giver, or the preceding vertex on the control path.
     pub vertex: Option<Expr>,
     /// The field on that vertex.

@@ -44,7 +44,7 @@ Working result: scenario families with plausible frequencies, varied details, an
 
 ### 5. Make the behavior observable
 
-Decide which inputs, tool results, agent decisions, and outputs a person must see to understand each outcome. If the customer has an existing tracing scheme, follow its real execution path where possible. Otherwise, create a tree whose nesting reflects responsibility and whose data shows cause and effect. Carry facts forward with node references so later decisions agree with earlier evidence. Detailed naming, payload, and metric guidance lives in the separate Braintrust presentation reference.
+Decide which inputs, tool results, agent decisions, and outputs a person must see to understand each outcome. If the customer has an existing tracing scheme, follow its real execution path where possible. Otherwise, create a tree whose nesting reflects responsibility and whose data shows cause and effect. Carry facts forward with vertex references so later decisions agree with earlier evidence. Detailed naming, payload, and metric guidance lives in the separate Braintrust presentation reference.
 
 Working result: a trace tree that lets a person follow the cause of each outcome from input through agent decisions to final output.
 
@@ -80,7 +80,7 @@ Name the root for the application's entrypoint. Name child spans for stable oper
 
 ### Inputs, outputs, and causality
 
-Give each span the input it consumed and the output it produced. Carry facts through the workflow with node references. A tool result should inform the decision and answer that follow it. Inside a `each` split, select authored turns by `context.index` and include earlier turns in later LLM inputs. If a failure changes the answer, gate its error, retry, and escalation together. A person should be able to follow the cause of the final answer through the tree.
+Give each span the input it consumed and the output it produced. Carry facts through the workflow with vertex references. A tool result should inform the decision and answer that follow it. Inside a `each` split, select authored turns by `context.index` and include earlier turns in later LLM inputs. If a failure changes the answer, gate its error, retry, and escalation together. A person should be able to follow the cause of the final answer through the tree.
 
 Use chat messages for LLM inputs and an assistant message for the output so the conversation renders usefully. Where the API you are modeling carries JSON as a string, such as the `arguments` of a tool call or the `content` of a tool message, write it with `json`. Round a score or an amount a real system reports to a few places with `decimal`. Put model parameters on LLM spans and arguments and results on tool spans. Keep model and provider consistent within a trace unless the workflow actually changes them.
 
@@ -94,14 +94,14 @@ Inspect the rendered result, not just the source. Check that names, nesting, cha
 
 pub const GRAPH: &str = r#"## Braintrust graph definitions
 
-The CLI and browser interface compile source with the following provider definitions already supplied. Extend these kinds with new definitions rather than redefining them. Node properties configure instances, while node bodies hold fields. A span body takes only the fields its kind declares. Put values that a shape computes for its own expressions under local, for example local: {route: range(0, 1)} read as self.local.route. The local field is never emitted.
+The CLI and browser interface compile source with the following provider definitions already supplied. Extend these kinds with new definitions rather than redefining them. Vertex properties configure instances, while vertex bodies hold fields. A span body takes only the fields its kind declares. Put values that a shape computes for its own expressions under local, for example local: {route: range(0, 1)} read as self.local.route. The local field is never emitted.
 
 An agent describes a behavior graph and does not emit a span. Give it input and output fields and one unconditional control edge to a task or span entry. The entry input references the agent input. Every step the entry leads to belongs to the agent. A calls edge schedules its target like next and goes down a level, so the target is a child span of its source. Steps that follow along control edges stay on that level. The first step after the entry needs a calls edge. To continue beside a nested task, draw next from that task itself, after the steps inside it.
 
-Control edges schedule steps, data edges supply fields marked <-, splits route branches and joins combine arrivals. Cycles create fresh occurrences with an execution budget and optional max_traversals. Read grouped results through context.arrivals and reductions through context.accumulator.
+Control edges schedule steps, data edges supply fields marked <~, splits route branches and joins combine arrivals. Cycles create fresh occurrences with an execution budget and optional max_traversals. Read grouped results through context.arrivals and reductions through context.accumulator.
 
-Scorer nodes supply a score expression or judge object and optional lang and file properties. Callable scorers read context.input, context.output, context.expected and context.metadata. Dataset cases refer to graph nodes through source or supply inline input. Experiments reference a dataset, task and scorer nodes. Facet and automation nodes are synchronization resources, not emitted spans.
+Scorer vertices supply a score expression or judge object and optional lang and file properties. Callable scorers read context.input, context.output, context.expected and context.metadata. Dataset cases refer to graph vertices through source or supply inline input. Experiments reference a dataset, task and scorer vertices. Facet and automation vertices are synchronization resources, not emitted spans.
 
-These are mock behaviors. Tool and llm nodes describe emitted data rather than calling external services. Syntax validation does not guarantee that runtime expressions succeed.
+These are mock behaviors. Tool and llm vertices describe emitted data rather than calling external services. Syntax validation does not guarantee that runtime expressions succeed.
 
 "#;

@@ -215,8 +215,8 @@ fn steps_in_a_chain_are_walked_like_steps_in_a_fan() {
 
 #[test]
 fn an_author_declares_a_walk_and_its_steps() {
-    let world = r#"+(itinerary:node) {legs: {type: "array", value: context.steps}}-|:extends|->(walk);
-+(leg:node {to: {type: "string", required: true}}) {gives: {type: "string", value: self.props.to}};
+    let world = r#"+(itinerary:vertex) {legs: {type: "array", value: context.steps}}-|:extends|->(walk);
++(leg:vertex {to: {type: "string", required: true}}) {gives: {type: "string", value: self.props.to}};
 (trip:itinerary)
     -|:control|->(:leg {to: "Lisbon"})
     -|:control|->(:leg {to: "Porto"});"#;
@@ -232,15 +232,15 @@ fn an_author_declares_a_walk_and_its_steps() {
 #[test]
 fn an_author_changes_what_a_shipped_kind_computes_by_extending_it() {
     // the provider decides what its kinds compute, and an extension states a field again
-    let world = r#"+(shout:node) {text: {value: upper(realize(self.clause))}}
+    let world = r#"+(shout:vertex) {text: {value: upper(realize(self.clause))}}
     -|:extends|->(sentence);
-+(numbered:node) {text: {value: format("{} rules. {}", len(self.items), compose(self.items))}}
++(numbered:vertex) {text: {value: format("{} rules. {}", len(self.items), compose(self.items))}}
     -|:extends|->(list);
-+(past:node) {defaults: {value: {tense: "past"}}}
++(past:vertex) {defaults: {value: {tense: "past"}}}
     -|:extends|->(sentence);
-+(asked:node {form: {default: "question"}})
++(asked:vertex {form: {default: "question"}})
     -|:extends|->(part);
-+(house_rule:node {subject: {default: "the house"}})
++(house_rule:vertex {subject: {default: "the house"}})
     -|:extends|->(policy);
 (ask:shout)
     -|:control|->(:part {subject: "I", person: "first", modal: "must"})
@@ -666,7 +666,7 @@ fn a_series_is_several_traces_that_belong_together() {
     );
     // an extension says where a conversation ends in its own way
     let paired = format!(
-        "+(pair:node) {{number: {{value: floor(context.trace_index / 2)}}, turn: {{value: context.trace_index % 2}}}}\n    -|:extends|->(series);\n{}",
+        "+(pair:vertex) {{number: {{value: floor(context.trace_index / 2)}}, turn: {{value: context.trace_index % 2}}}}\n    -|:extends|->(series);\n{}",
         source.replace("(chat:series {turns: 3})", "(chat:pair)")
     );
     let paired = turns(&paired, 5);
@@ -981,7 +981,7 @@ fn a_world_graph_rejects_what_a_walk_cannot_take() {
             "this step gives nothing to `w`, its kind needs a `gives` field",
         ),
         (
-            "+(stop:node {at: {type: \"string\"}});\n(w:list)-|:control|->(p:stop {at: \"noon\"});".to_owned(),
+            "+(stop:vertex {at: {type: \"string\"}});\n(w:list)-|:control|->(p:stop {at: \"noon\"});".to_owned(),
             "w.text",
             "this step gives nothing to `w`, its kind needs a `gives` field",
         ),

@@ -91,7 +91,7 @@ pub struct WalkedAgent {
 
 pub use crate::providers::braintrust::kinds::SpanKind;
 
-/// A named callable agent and its entry node.
+/// A named callable agent and its entry vertex.
 #[derive(Debug, Clone)]
 pub struct Agent {
     /// The name written in source.

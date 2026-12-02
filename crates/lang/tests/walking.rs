@@ -51,9 +51,9 @@ fn an_address_is_a_position_in_the_tree() {
 
     let (_, plan) = plan(
         r#"
-(root:node)-|:control|->(a:node);
-(a)-|:calls|->(b:node)-|:control|->(c:node);
-(a)-|:control|->(d:node);
+(root:vertex)-|:control|->(a:vertex);
+(a)-|:calls|->(b:vertex)-|:control|->(c:vertex);
+(a)-|:control|->(d:vertex);
 "#,
     );
     let steps = plan.steps();
@@ -71,11 +71,11 @@ fn control_edges_unfold_in_the_order_written_and_calls_go_inside() {
     assert_eq!(
         outline(
             r#"
-(root:node)-|:control|->(entry:node);
-(entry)-|:calls|->(first:node)-|:control|->(second:node)-|:calls|->(deep:node);
-(second)-|:control|->(third:node);
-(entry)-|:control|->(last:node);
-(first)-|:link|->(aside:node);
+(root:vertex)-|:control|->(entry:vertex);
+(entry)-|:calls|->(first:vertex)-|:control|->(second:vertex)-|:calls|->(deep:vertex);
+(second)-|:control|->(third:vertex);
+(entry)-|:control|->(last:vertex);
+(first)-|:link|->(aside:vertex);
 "#
         ),
         "\
@@ -94,9 +94,9 @@ scope root
 fn a_guard_on_an_edge_is_a_split_that_holds_what_the_edge_leads_to() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:control|->(a:node) {ok: true};
-(a)-|:control {when: a.ok}|->(b:node)-|:control|->(c:node);
-(a)-|:control|->(d:node);
+(root:vertex)-|:control|->(a:vertex) {ok: true};
+(a)-|:control {when: a.ok}|->(b:vertex)-|:control|->(c:vertex);
+(a)-|:control|->(d:vertex);
 "#,
     );
     assert_eq!(
@@ -130,10 +130,10 @@ fn each_split_kind_describes_its_routing() {
     let source = |kind: &str, guards: [&str; 2]| {
         format!(
             r#"
-(root:node)-|:control|->(a:node) {{n: 1}};
+(root:vertex)-|:control|->(a:vertex) {{n: 1}};
 (a) =|:{kind}|=>[
-    -|:control {}|->(b:node),
-    -|:control {}|->(c:node),
+    -|:control {}|->(b:vertex),
+    -|:control {}|->(c:vertex),
 ];
 "#,
             guards[0], guards[1]
@@ -173,13 +173,13 @@ fn each_split_kind_describes_its_routing() {
 fn a_split_that_takes_its_branches_several_times_starts_instances_of_itself() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:control|->(a:node) {files: ["x", "y"]};
+(root:vertex)-|:control|->(a:vertex) {files: ["x", "y"]};
 (a) =|:each {items: a.files}|=>[
-    -|:calls|->(read:node),
+    -|:calls|->(read:vertex),
 ];
-(read)-|:control|->(parse:node);
+(read)-|:control|->(parse:vertex);
 (a) =|:each {items: 0..1}|=>[
-    -|:control|->(again:node),
+    -|:control|->(again:vertex),
 ];
 "#,
     );
@@ -212,10 +212,10 @@ scope root
 fn a_back_edge_marks_a_loop_at_its_header_and_is_not_unrolled() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:control|->(entry:node);
-(entry)-|:calls|->(before:node)-|:control|->(head:node) {again: true}-|:control|->(body:node);
+(root:vertex)-|:control|->(entry:vertex);
+(entry)-|:calls|->(before:vertex)-|:control|->(head:vertex) {again: true}-|:control|->(body:vertex);
 (body)-|:control {when: head.again, max_traversals: 3}|->(head);
-(body)-|:control|->(after:node);
+(body)-|:control|->(after:vertex);
 "#,
     );
     assert_eq!(
@@ -250,12 +250,12 @@ scope root
 fn a_join_sits_after_its_split_and_holds_its_target() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:control|->(a:node);
+(root:vertex)-|:control|->(a:vertex);
 (a) =|:parallel|=>[
-    -|x:calls|->(b:node),
-    -|y:calls|->(c:node),
+    -|x:calls|->(b:vertex),
+    -|y:calls|->(c:vertex),
 ]
-    [|x|, |y|]=|:synchronize {observe: "result"}|=>(d:node)-|:control|->(e:node);
+    [|x|, |y|]=|:synchronize {observe: "result"}|=>(d:vertex)-|:control|->(e:vertex);
 "#,
     );
     assert_eq!(
@@ -298,11 +298,11 @@ fn each_join_kind_describes_when_it_goes_on() {
     let join = |join: &str| {
         let (_, plan) = plan(&format!(
             r#"
-(root:node)-|:control|->(a:node);
+(root:vertex)-|:control|->(a:vertex);
 (a) =|:each {{items: 0..1}}|=>[
-    -|x:control|->(b:node),
+    -|x:control|->(b:vertex),
 ]
-    [|x|]=|:{join}|=>(d:node);
+    [|x|]=|:{join}|=>(d:vertex);
 "#
         ));
         let Part::Join(join) = &plan.root.parts[2] else {
@@ -335,8 +335,8 @@ fn each_join_kind_describes_when_it_goes_on() {
 fn a_data_edge_is_recorded_on_the_step_that_takes_the_value() {
     let (model, plan) = plan(
         r#"
-(root:node)-|:control|->(a:node) {out: ~|1|~>};
-(a)-|:control|->(b:node) {given: <~|out|~};
+(root:vertex)-|:control|->(a:vertex) {out: ~|:data {} {1}|~>};
+(a)-|:control|->(b:vertex) {given: <~|out|~};
 "#,
     );
     let steps = plan.steps();
@@ -350,9 +350,9 @@ fn a_step_reached_by_two_routes_with_no_join_appears_twice() {
     assert_eq!(
         outline(
             r#"
-(root:node)-|:control|->(a:node);
-(a)-|:control|->(b:node)-|:control|->(d:node);
-(a)-|:control|->(c:node)-|:control|->(d);
+(root:vertex)-|:control|->(a:vertex);
+(a)-|:control|->(b:vertex)-|:control|->(d:vertex);
+(a)-|:control|->(c:vertex)-|:control|->(d);
 "#
         ),
         "\
@@ -368,14 +368,14 @@ scope root
 
 #[test]
 fn unfold_refuses_what_has_no_finite_plan() {
-    assert!(outline("(root:node)-|:control|->(a:node)-|:control|->(b:node)-|:control|->(a);").contains("loop"));
+    assert!(outline("(root:vertex)-|:control|->(a:vertex)-|:control|->(b:vertex)-|:control|->(a);").contains("loop"));
     assert_eq!(
         refused(
             r#"
-(root:node)-|:control|->(a:node);
+(root:vertex)-|:control|->(a:vertex);
 (a) =|:parallel|=>[
-    -|:calls|->(b:node),
-    -|:control|->(c:node),
+    -|:calls|->(b:vertex),
+    -|:control|->(c:vertex),
 ];
 "#
         ),
@@ -421,9 +421,9 @@ fn a_method_a_kind_leaves_out_is_answered_by_the_kind_above_it() {
     let source = |kind: &str| {
         format!(
             r#"
-(root:node)-|:control|->(a:node);
+(root:vertex)-|:control|->(a:vertex);
 (a) =|:{kind} {{times: 2}}|=>[
-    -|:control {{weight: 1}}|->(b:node),
+    -|:control {{weight: 1}}|->(b:vertex),
 ];
 "#
         )
@@ -474,7 +474,7 @@ fn a_built_kind_must_extend_what_its_definition_extends() {
     let errors = compile_module_with_provider(
         Source {
             name: "walk.bt",
-            text: "(a:node);",
+            text: "(a:vertex);",
         },
         &provider,
         false,
@@ -489,7 +489,7 @@ fn a_built_kind_must_extend_what_its_definition_extends() {
 #[test]
 fn control_traverses_a_referenced_edge() {
     let (model, triggered) = plan(
-        "(root:node)-|trigger:control|->|handoff|; (a:node)-|handoff:control|->(b:node); |handoff|-|record:data|->(audit:node);",
+        "(root:vertex)-|trigger:control|->|handoff|; (a:vertex)-|handoff:control|->(b:vertex); |handoff|-|record:data|->(audit:vertex);",
     );
     let steps = triggered.steps();
     assert_eq!(steps.len(), 1);
@@ -497,7 +497,7 @@ fn control_traverses_a_referenced_edge() {
     assert_eq!(steps[0].via.map(ElementId::Edge), Some(model.names["handoff"]));
     assert_eq!(model.edges[2].source, model.names["handoff"]);
     assert!(matches!(model.paths[2].origin, bts_lang::PathOrigin::Element(id) if id == model.names["handoff"]));
-    let (_, structural) = plan("(root:node)-|:link|->|handoff|; (a:node)-|handoff:control|->(b:node);");
+    let (_, structural) = plan("(root:vertex)-|:link|->|handoff|; (a:vertex)-|handoff:control|->(b:vertex);");
     assert!(structural.steps().is_empty());
 }
 
@@ -505,19 +505,19 @@ fn control_traverses_a_referenced_edge() {
 fn edge_endpoint_errors_point_to_the_authored_failure() {
     for (source, message, location) in [
         (
-            "(a:node)-|e:control|->(b:node); (b)-|d:data|->|e|;",
+            "(a:vertex)-|e:control|->(b:vertex); (b)-|d:data|->|e|;",
             "does not accept data",
             "d:data",
         ),
         (
-            "[(a:node)-|ticket:control|->]=|gate:multimerge|=>|out:data|->|ticket|;",
+            "[(a:vertex)-|ticket:control|->]=|gate:multimerge|=>|out:data|->|ticket|;",
             "does not accept data",
             "out:data",
         ),
-        ("(a:node)-|e:link|->|a|;", "reference boundary", "|a|"),
-        ("(a:node)-|e:link|->|missing|;", "unresolved graph name", "missing"),
+        ("(a:vertex)-|e:link|->|a|;", "reference boundary", "|a|"),
+        ("(a:vertex)-|e:link|->|missing|;", "unresolved graph name", "missing"),
         (
-            "(a:node)-|e:link|->|f|; (a)-|f:link|->|e|;",
+            "(a:vertex)-|e:link|->|f|; (a)-|f:link|->|e|;",
             "circular static endpoint",
             "|e|",
         ),
@@ -542,17 +542,17 @@ fn edge_endpoint_errors_point_to_the_authored_failure() {
 
 #[test]
 fn inline_series_preserve_topology_and_control_order() {
-    let (inline, first) = plan("(root:node)-|x:control|->|y:link|->|z:control|->(b:node)-|w:control|->(c:node);");
+    let (inline, first) = plan("(root:vertex)-|x:control|->|y:link|->|z:control|->(b:vertex)-|w:control|->(c:vertex);");
     let (named, second) =
-        plan("(root:node)-|x:control|->|y|; (root)-|y:link|->|z|; (root)-|z:control|->(b:node)-|w:control|->(c:node);");
+        plan("(root:vertex)-|x:control|->|y|; (root)-|y:link|->|z|; (root)-|z:control|->(b:vertex)-|w:control|->(c:vertex);");
     assert_eq!(first.outline(&inline), second.outline(&named));
     for (edge, other) in inline.edges.iter().zip(&named.edges) {
         assert_eq!((edge.source, edge.target), (other.source, other.target));
     }
-    let (model, bundled) = plan("(root:node)-|enter:control|->|a:link, b:link|->(n:node);");
+    let (model, bundled) = plan("(root:vertex)-|enter:control|->|a:link, b:link|->(n:vertex);");
     assert_eq!(bundled.steps().len(), 1);
     assert_eq!(bundled.steps()[0].element, model.names["n"]);
-    let (model, _) = plan("(root:node)-|whole:link|-|a:control, b:data|->(n:node); (root)-|one:link|->|b|;");
+    let (model, _) = plan("(root:vertex)-|whole:link|-|a:control, b:data|->(n:vertex); (root)-|one:link|->|b|;");
     assert_eq!(
         model.edges[0].target,
         ElementId::Connection(bts_lang::EdgeId(1), bts_lang::EdgeId(2))
@@ -562,7 +562,8 @@ fn inline_series_preserve_topology_and_control_order() {
 
 #[test]
 fn multiple_entry_regions_are_diagnosed_from_the_selected_root() {
-    let graph = "(root:node)-|:control|->(header:node); (a:node)-|ab:control|->(b:node)-|ba:control|->(a); (outside:node);";
+    let graph =
+        "(root:vertex)-|:control|->(header:vertex); (a:vertex)-|ab:control|->(b:vertex)-|ba:control|->(a); (outside:vertex);";
     let enter_a = "(header)-|via_a:control|->(a);";
     let enter_b = "(header)-|via_b:control|->(b);";
     for incoming in [format!("{enter_a}{enter_b}"), format!("{enter_b}{enter_a}")] {
@@ -573,7 +574,7 @@ fn multiple_entry_regions_are_diagnosed_from_the_selected_root() {
             assert_eq!(errors.len(), 2);
             for diag in &errors {
                 assert!(
-                    diag.what.contains("single entry node") && diag.what.contains("via_a") && diag.what.contains("via_b"),
+                    diag.what.contains("single entry vertex") && diag.what.contains("via_a") && diag.what.contains("via_b"),
                     "{diag:?}"
                 );
             }
@@ -588,13 +589,13 @@ fn multiple_entry_regions_are_diagnosed_from_the_selected_root() {
 #[test]
 fn multiple_incoming_edges_to_one_header_and_wires_into_the_body_are_reducible() {
     let text = r#"
-(root:node)-|:control|->(via_one:node)-|:control|->(head:node);
-(root)-|:control|->(via_two:node)-|:control|->(head);
-(head)-|:control|->(body:node) {id: <~|wire:data (supply).id|~};
+(root:vertex)-|:control|->(via_one:vertex)-|:control|->(head:vertex);
+(root)-|:control|->(via_two:vertex)-|:control|->(head);
+(head)-|:control|->(body:vertex) {id: <~|wire:data (supply).id|~};
 (head)<-|retry:control|-(body);
-(head)-|:control|->(exit_a:node);
-(body)-|:control|->(exit_b:node);
-(supply:node) {id: ~|1|~>};
+(head)-|:control|->(exit_a:vertex);
+(body)-|:control|->(exit_b:vertex);
+(supply:vertex) {id: ~|:data {} {1}|~>};
 "#;
     let (model, plan) = plan(text);
     let ElementId::Edge(back) = model.names["retry"] else {

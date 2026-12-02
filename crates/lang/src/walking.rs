@@ -253,7 +253,7 @@ pub enum Observe {
 pub enum Arrival {
     /// Each selected vertex receives the arrival.
     Members,
-    /// The element runs. This is a node.
+    /// The element runs. This is a vertex.
     Runs,
     /// The element is traversed. This is an edge.
     Traversed,
@@ -902,7 +902,12 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
         }
     }
     let removed = |_: NodeId, id: Option<EdgeId>| id.is_some_and(|id| backs.contains(&id));
-    let label = |node: NodeId| model.nodes[node.0].name.clone().unwrap_or_else(|| format!("node {}", node.0));
+    let label = |node: NodeId| {
+        model.nodes[node.0]
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("vertex {}", node.0))
+    };
     let mut diagnostics = Vec::new();
     let mut reported = BTreeSet::new();
     for node in irreducible {
@@ -938,7 +943,7 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
             .collect::<Vec<_>>()
             .join(", ");
         let message = format!(
-            "Control can enter this cycle at {names}. Loop rounds require a single entry node. Incoming control edges: {routes}"
+            "Control can enter this cycle at {names}. Loop rounds require a single entry vertex. Incoming control edges: {routes}"
         );
         for (_, _, edge) in entries {
             diagnostics.extend(fail(
@@ -953,15 +958,27 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
 /// Lays out a plan in which arriving at a boundary node finishes that path.
 pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) -> bool) -> Result<Plan, Diags> {
     let Some(node) = root.node() else {
-        return Err(fail(range(model, root), "a plan starts from a node"));
+        return Err(fail(range(model, root), "a plan starts from a vertex"));
     };
     let returns = control_returns(model, node, &boundary)?;
+    let mut deferred = HashMap::new();
+    for selection in model
+        .subgraphs
+        .iter()
+        .filter(|s| s.validate != crate::ValidationStage::Definition)
+    {
+        for &member in std::iter::once(&selection.node).chain(&selection.nodes) {
+            deferred.entry(member).or_insert(selection.node);
+        }
+    }
     let mut unfolder = Unfolder {
+        deferred,
         returns: &returns,
         model,
         boundary: &boundary,
         open: Vec::new(),
     };
+    unfolder.check_materialization(root)?;
     unfolder.open.push(Open { node, backs: Vec::new() });
     let left = unfolder.leave(node)?;
     let backs = unfolder.open.pop().map(|open| open.backs).unwrap_or_default();
@@ -1114,6 +1131,7 @@ enum Departure {
 }
 
 struct Unfolder<'a> {
+    deferred: HashMap<NodeId, NodeId>,
     returns: &'a BTreeSet<EdgeId>,
     boundary: &'a dyn Fn(NodeId) -> bool,
     model: &'a Model,
@@ -1203,7 +1221,7 @@ impl Unfolder<'_> {
             return Ok((left.inside, left.reached));
         }
         let Some(node) = to.node() else {
-            return Err(fail(at, "control arrives at a node"));
+            return Err(fail(at, "control arrives at a vertex"));
         };
         if self.open.iter().any(|open| open.node == node) {
             return Err(fail(
@@ -3115,7 +3133,7 @@ impl<'a> Runner<'a> {
             },
             Held::Step(step),
         );
-        // only a node runs, the other endpoints cannot be arrived at yet
+        // only a vertex runs, the other endpoints cannot be arrived at yet
         if arrival != Arrival::Runs {
             return self.record(Failure {
                 kind: FailureKind::Unsupported,
@@ -4225,7 +4243,7 @@ impl<'a> Runner<'a> {
         Ok(value)
     }
 
-    // the value a definition supplies for a context key that reaches a node
+    // the value a definition supplies for a context key that reaches a vertex
     fn supplied(&self, owner: ElementId, key: &str) -> Computed<Option<BindingId>> {
         let ElementId::Node(node) = owner else {
             return Ok(None);

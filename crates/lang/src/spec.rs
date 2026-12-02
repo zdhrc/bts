@@ -723,17 +723,17 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("kind.declarations"),
-        summary: "The + marker introduces a root definition, written as a graph statement. Its head is a node declaration whose name is the defined name and whose head kind is node, edge, split, join, graph, subgraph or schema. A node is a concrete kind of the abstract vertex construct. A schema applies to vertex with -|:on|->(vertex). Edges from the head relate it to other definitions: extends names its base, has attaches a schema, on lists the constructs a schema applies to, and provides and requires declare context keys. Graph and subgraph heads derive from the corresponding built-in vertex kind. Other kinds without extends derive from their construct root. Bases resolve forward to declared kinds or built-in roots and primitives. Names must be unquoted identifiers in definitions, relationship targets and instances. Kinds and schemas are unique in one namespace separate from instance names, cannot shadow built-ins or reserved names, and cannot form inheritance cycles. A kind extends at most one base, and bases and instances must use the same construct category. A definition-only module is valid. Derived kinds retain their base primitive validation and operation identity.",
+        summary: "The + marker introduces a root definition, written as a graph statement. Its head is a vertex declaration whose name is the defined name and whose head kind is vertex, edge, split, join, graph, subgraph or schema. A schema applies to vertex with -|:on|->(vertex). Edges from the head relate it to other definitions: extends names its base, has attaches a schema, on lists the constructs a schema applies to, and provides and requires declare context keys. Graph and subgraph heads derive from the corresponding built-in vertex kind. Other kinds without extends derive from their construct root. Bases resolve forward to declared kinds or built-in roots and primitives. Definition names, kind names and definition relationship targets are unquoted identifiers. Instance names also accept plain strings. Kinds and schemas are unique in one namespace separate from instance names, cannot shadow built-ins or reserved names, and cannot form inheritance cycles. A kind extends at most one base, and bases and instances must use the same construct category. A definition-only module is valid. Derived kinds retain their base primitive validation and operation identity.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("kind.schemas"),
-        summary: "The braces in a definition head hold property descriptors and its body holds field descriptors, mirroring an instance's properties and content. Only node kinds and schemas on vertex have a body. On an edge kind the header key direction is reserved: it takes directed, undirected or either instead of a descriptor. Omitting direction inherits the base allowance. Extensions may narrow either but cannot widen or contradict an inherited allowance. On a node kind the header key open is reserved: it takes a literal boolean instead of a descriptor. A node kind is closed unless open is true, and a kind whose base is closed cannot set it. Each descriptor accepts type, required, default and role, and a field descriptor also accepts value. Types are any, string, number, boolean, array and object. Omitted type is any for a new field and inherited for an override. required is a literal boolean. Defaults are constant expressions without instance references or function evaluation. A value is an expression that computes the field for each instance that omits it. It is lowered once for each such instance as if that instance had written it, so self is the instance. It reads self and context only, and a graph name or a pattern in it is an error. It may sample and call functions. An object literal an instance writes over a value that is an object literal is merged with it, one level deep: the value's keys keep their order, a key the instance writes replaces the value's, and the instance's other keys follow. The keys left to the value stay the kind's expressions and the rest are the instance's. Any other written field, including <- and an object with a spread, replaces the value whole. A descriptor takes a default or a value, not both, and a property descriptor takes no value. An error inside a value is reported at the instance, with the kind and the field named. A computed field affects nothing but itself. role does not install an operation. The input role preserves references to the field and its nested values as runtime reads, even when its authored fallback is constant. Consumers may supply a value at that boundary. Constant folding and branch proofs cannot assume the fallback is the supplied value. Output roles preserve field reference identity without installing evaluation behavior. Other roles remain descriptive metadata. Duplicate keys and unknown descriptors are errors. Nested object schemas and collection element schemas are not yet supported.",
+        summary: "The braces in a definition head hold property descriptors and its body holds field descriptors, mirroring an instance's properties and content. Only vertex kinds and schemas on vertex have a body. On an edge kind the header key direction is reserved: it takes directed, undirected or either instead of a descriptor. Omitting direction inherits the base allowance. Extensions may narrow either but cannot widen or contradict an inherited allowance. On a vertex kind the header key open is reserved: it takes a literal boolean instead of a descriptor. A vertex kind is closed unless open is true, and a kind whose base is closed cannot set it. Each descriptor accepts type, required, default and role, and a field descriptor also accepts value. Types are any, string, number, boolean, array and object. Omitted type is any for a new field and inherited for an override. required is a literal boolean. Defaults are constant expressions without instance references or function evaluation. A value is an expression that computes the field for each instance that omits it. It is lowered once for each such instance as if that instance had written it, so self is the instance. It reads self and context only, and a graph name or a pattern in it is an error. It may sample and call functions. An object literal an instance writes over a value that is an object literal is merged with it, one level deep: the value's keys keep their order, a key the instance writes replaces the value's, and the instance's other keys follow. The keys left to the value stay the kind's expressions and the rest are the instance's. Any other written field, including <~ and an object with a spread, replaces the value whole. A descriptor takes a default or a value, not both, and a property descriptor takes no value. An error inside a value is reported at the instance, with the kind and the field named. A computed field affects nothing but itself. role does not install an operation. The input role preserves references to the field and its nested values as runtime reads, even when its authored fallback is constant. Consumers may supply a value at that boundary. Constant folding and branch proofs cannot assume the fallback is the supplied value. Output roles preserve field reference identity without installing evaluation behavior. Other roles remain descriptive metadata. Duplicate keys and unknown descriptors are errors. Nested object schemas and collection element schemas are not yet supported.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("kind.inheritance"),
-        summary: "Extensions inherit properties, fields, requiredness, defaults, values, roles and schemas. They may add entries, narrow any to a specific type, require optional fields and override defaults and values. Stating a default replaces an inherited value, and stating a value replaces an inherited default. An object value stated over an inherited object value is merged over it by key, one level deep, the way an object an instance writes is merged over a computed object: the inherited keys keep their place, a stated key replaces the inherited one, and new keys follow. A stated value that is not an object literal, or an object with a spread, replaces the inherited value whole, and so does any value stated over one that is not an object literal. An instance writes over the merged object in the same way. They cannot change a concrete inherited type or make a required field optional. Effective defaults must satisfy the effective type, and a computed value must satisfy it for each instance. Declared properties are strict. Content fields are strict for a closed kind and free for an open one. Described content fields receive type and requiredness checks. Bindings retain declared types for subsequent references even when their values depend on runtime context. Consumers must validate runtime values against these types. Each reachable alternative of a conditional expression must satisfy its expected type, while genuinely unknown runtime values defer validation. Missing fields receive their value or default when available, otherwise required fields must be explicitly supplied. An authored <- counts as a declared input, not a delivered value. Extensions inherit context keys. A declaration may narrow an inherited key from any to a specific type and cannot change a concrete type. One kind may both provide and require a key. The key history cannot be declared.",
+        summary: "Extensions inherit properties, fields, requiredness, defaults, values, roles and schemas. They may add entries, narrow any to a specific type, require optional fields and override defaults and values. Stating a default replaces an inherited value, and stating a value replaces an inherited default. An object value stated over an inherited object value is merged over it by key, one level deep, the way an object an instance writes is merged over a computed object: the inherited keys keep their place, a stated key replaces the inherited one, and new keys follow. A stated value that is not an object literal, or an object with a spread, replaces the inherited value whole, and so does any value stated over one that is not an object literal. An instance writes over the merged object in the same way. They cannot change a concrete inherited type or make a required field optional. Effective defaults must satisfy the effective type, and a computed value must satisfy it for each instance. Declared properties are strict. Content fields are strict for a closed kind and free for an open one. Described content fields receive type and requiredness checks. Bindings retain declared types for subsequent references even when their values depend on runtime context. Consumers must validate runtime values against these types. Each reachable alternative of a conditional expression must satisfy its expected type, while genuinely unknown runtime values defer validation. Missing fields receive their value or default when available, otherwise required fields must be explicitly supplied. An authored <~ counts as a declared input, not a delivered value. Extensions inherit context keys. A declaration may narrow an inherited key from any to a specific type and cannot change a concrete type. One kind may both provide and require a key. The key history cannot be declared.",
     },
     RuleDesc {
         tags: &[],
@@ -743,17 +743,17 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("kind.schema-attachments"),
-        summary: "A schema declares property and field descriptors and context keys that kinds attach with has. It carries no primitive behavior and cannot be instantiated. A schema lists the constructs it applies to with on, and a kind may only have schemas that are on its construct. Only nodes have content fields, so a schema with fields is on vertex alone. A schema may extend one schema: it inherits that schema's entries under the kind inheritance rules and its on list, and may list on only to narrow it. A schema cannot use has. A kind's schemas are those of its base, those it attaches and every schema they extend, and attaching one it already has changes nothing. Schema entries are merged after the base and before the kind's own descriptors, which may restrict them like inherited entries. An entry or context key declared by two unrelated schemas, or by a schema and the kind's base, is an error at the has relationship. Models retain each kind's schemas.",
+        summary: "A schema declares property and field descriptors and context keys that kinds attach with has. It carries no primitive behavior and cannot be instantiated. A schema lists the constructs it applies to with on, and a kind may only have schemas that are on its construct. Only vertices have content fields, so a schema with fields is on vertex alone. A schema may extend one schema: it inherits that schema's entries under the kind inheritance rules and its on list, and may list on only to narrow it. A schema cannot use has. A kind's schemas are those of its base, those it attaches and every schema they extend, and attaching one it already has changes nothing. Schema entries are merged after the base and before the kind's own descriptors, which may restrict them like inherited entries. An entry or context key declared by two unrelated schemas, or by a schema and the kind's base, is an error at the has relationship. Models retain each kind's schemas.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.inputs"),
-        summary: "A direct vertex field gives an expression with ~|expression|~>, takes a field with <~|field|~, or relays it with <~|field|~>. Both <~||~ and <- take the field of the same name. Every immediate control predecessor must give the requested name. Each occurrence takes from its arriving predecessor. After a combining join use a vertex reference such as <~|(order).id|~. A reference can also take from a giver beyond the immediate predecessor. A receiving field keeps its schema type and suppresses its default.",
+        summary: "A direct vertex field gives a value with ~|:data {} {expression}|~>, takes a field with <~|field|~, or relays it with <~|field|~>. Bare <~ takes the field of the same name. Every immediate control predecessor must give the requested name. Each occurrence takes from its arriving predecessor. After a combining join use a vertex reference such as <~|(order).id|~. A reference can also take from a giver beyond the immediate predecessor. A receiving field keeps its schema type and suppresses its default.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.destinations"),
-        summary: "Each giving and receiving field pair connects through one directed data edge. Inside the wire delimiters an optional graph header names and types the wire and may set properties. The remaining contents give the expression or select the incoming source. A relay header describes its incoming wire. A receiving port can list alternatives in inputs. Each entry has a from field and an optional wire reference to a written edge. A relay uses the selected input and gives its value onward. A single pair can reuse a written data edge with the same endpoints. When several pairs share the endpoints, name the written edge on its intended pair. Other pairs infer separate edges. Each bound wire carries the value of its giving field. A data edge whose source is itself an edge records a structural connection. Value delivery requires a giving port and a receiving port. Known payload types must fit the receiving field.",
+        summary: "Each giving and receiving field pair connects through one directed data edge. A giving wire has an optional name, a required colon and kind, then required properties. Its optional payload encloses a field list or one expression. Omitted and empty payloads give null. The payload {{}} gives an empty object. A relay header describes its incoming wire. A receiving port can list alternatives in inputs. Each entry has a from field and an optional wire reference to a written edge. A relay uses the selected input and gives its value onward. A single pair can reuse a written data edge with the same endpoints. When several pairs share the endpoints, name the written edge on its intended pair. Other pairs infer separate edges. Each bound wire carries the value of its giving field. A data edge whose source is itself an edge records a structural connection. Value delivery requires a giving port and a receiving port. Known payload types must fit the receiving field.",
     },
     RuleDesc {
         tags: &[],
@@ -798,7 +798,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.observation"),
-        summary: "Built-in joins accept observe: arrival by default or result. Arrival observes data delivered along a listed edge. Result observes the emitted payload of the destination occurrence reached through that edge, not every occurrence of its node definition. Consumers define payload production through authored values or registered operations. An undirected arrival records which endpoint it reached. Split context identifies the branch destination. A standalone undirected arrival must carry its destination explicitly.",
+        summary: "Built-in joins accept observe: arrival by default or result. Arrival observes data delivered along a listed edge. Result observes the emitted payload of the destination occurrence reached through that edge, not every occurrence of its vertex definition. Consumers define payload production through authored values or registered operations. An undirected arrival records which endpoint it reached. Split context identifies the branch destination. A standalone undirected arrival must carry its destination explicitly.",
     },
     RuleDesc {
         tags: &[],
@@ -864,7 +864,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.cycles"),
-        summary: "The planner follows control edges from the selected root. An edge returning to an active ancestor starts a new round when the target dominates the source. Either direction of drawing gives the same return. A reachable cycle with distinct entry nodes is valid as a graph and yields a planning diagnostic identifying the incoming control edges. Graph cycles do not permit circular field dependencies. Each traversed loop-back creates a fresh target occurrence and evaluates its outgoing paths again. source denotes the current occurrence and target the new occurrence. An explicit data edge supplies values before target evaluation, with no implicit copying of prior fields. max_traversals is an optional nonnegative integer bound on traversals of that edge within its execution group. A qualifying traversal beyond the limit fails rather than silently terminating. Mocking also stops a loop-back that sets no max_traversals after 10000 traversals. Cycle edges can be split branches and do not implicitly suppress other outgoing edges. Exclusive splits express mutually exclusive retry and exit paths. context.history exposes completed earlier occurrences in the current execution or repetition batch and excludes in-flight occurrences. It is readable on every node. Its view is fixed when the reading occurrence starts, even when its fields are evaluated later.",
+        summary: "The planner follows control edges from the selected root. An edge returning to an active ancestor starts a new round when the target dominates the source. Either direction of drawing gives the same return. A reachable cycle with distinct entry vertices is valid as a graph and yields a planning diagnostic identifying the incoming control edges. Graph cycles do not permit circular field dependencies. Each traversed loop-back creates a fresh target occurrence and evaluates its outgoing paths again. source denotes the current occurrence and target the new occurrence. An explicit data edge supplies values before target evaluation, with no implicit copying of prior fields. max_traversals is an optional nonnegative integer bound on traversals of that edge within its execution group. A qualifying traversal beyond the limit fails rather than silently terminating. Mocking also stops a loop-back that sets no max_traversals after 10000 traversals. Cycle edges can be split branches and do not implicitly suppress other outgoing edges. Exclusive splits express mutually exclusive retry and exit paths. context.history exposes completed earlier occurrences in the current execution or repetition batch and excludes in-flight occurrences. It is readable on every vertex. Its view is fixed when the reading occurrence starts, even when its fields are evaluated later.",
     },
     RuleDesc {
         tags: &[],
@@ -884,12 +884,12 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.names"),
-        summary: "Named nodes, edges and splits share one document namespace. Forward references are resolved after declaration registration. The names self, source, target, left, right, context, true, false and null are reserved for contextual references and literals, including when quoted. They cannot name graph declarations or comprehension bindings. Property and content keys may use these names.",
+        summary: "Named vertices, edges, splits and joins share a namespace within their containing graph or at the document root. Forward references are resolved after declaration registration. The names self, source, target, left, right, context, true, false and null are reserved for contextual references and literals, including when quoted. They cannot name graph declarations or comprehension bindings. Property and content keys may use these names.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.references"),
-        summary: "References preserve graph identity through aliases, statically selected collection elements and constant conditional expressions. Node endpoints must resolve statically to nodes, join inputs to exact edges. Both node and edge boundaries accept reference expressions, including fields and array indexes. A standalone quoted name inside a boundary looks up that graph name. Dynamic endpoint or input selection is rejected. Referencing an existing edge does not redeclare it or change its endpoints. Properties can read configuration from another edge through its reference.",
+        summary: "References preserve graph identity through aliases, statically selected collection elements and constant conditional expressions. Vertex endpoints must resolve statically to vertices, join inputs to exact edges. Both vertex and edge boundaries accept reference expressions, including fields and array indexes. A standalone quoted name inside a boundary looks up that graph name. Dynamic endpoint or input selection is rejected. Referencing an existing edge does not redeclare it or change its endpoints. Properties can read configuration from another edge through its reference.",
     },
     RuleDesc {
         tags: &[],
@@ -904,7 +904,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.vertex-set"),
-        summary: "A vertex set contains distinct vertex declarations or references. An edge incident to a set is one short hyperedge. Directed hyperedges expose tail and head lists. Undirected hyperedges expose a vertices list. Control arriving at a set reaches each member.",
+        summary: "A vertex set contains distinct vertex declarations or references. An edge incident to a set is one short hyperedge. Its hyperedge accessor is true. A binary edge between ordinary vertices has hyperedge false. The filter property can test e.hyperedge and select can return e. An edge retains its declared kind. The explicit edge kind hyperedge requires at least one set endpoint. A representative vertex in an incidence graph has its own identity and matches (h:hyperedge). Directed hyperedges expose tail and head lists. Undirected hyperedges expose a vertices list. Control arriving at a set reaches each member.",
     },
     RuleDesc {
         tags: &[],
@@ -919,12 +919,12 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.module"),
-        summary: "A module can contain several files. Each file parses independently. Top-level declarations share one namespace across files, and a file can refer forward to any other file. Directory inputs include the .bt files immediately inside the directory.",
+        summary: "A module can contain several files. Each file parses independently. Top-level instance names share the root scope across files, and a file can refer forward to any other file. Directory inputs include the .bt files immediately inside the directory.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.attachment"),
-        summary: "Indentation attaches continuation lines. Aligned edge and split lines share an origin, the last node of the nearest shallower line. A line indented deeper continues from the last node of the line it sits under. Indentation also attaches selectors and joins to splits. Selectors must select the opposite endpoints of branches in their attached split. Split origin determines the branch destination even for undirected edges.",
+        summary: "Indentation attaches continuation lines. Aligned edge and split lines share an origin, the last vertex of the nearest shallower line. A line indented deeper continues from the last vertex of the line it sits under. Indentation also attaches selectors and joins to splits. Selectors must select the opposite endpoints of branches in their attached split. Split origin determines the branch destination even for undirected edges.",
     },
     RuleDesc {
         tags: &[],
@@ -934,7 +934,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.patterns"),
-        summary: "Matching paths can select the same element. Each distinct identity appears once. Join inputs and subgraph contents accept plural selections. A vertex or edge endpoint and an ordinary field value require exactly one identity. Array spread collects zero or more references, as in [.../:all (t:task)/.(t)].",
+        summary: "Element-consuming positions require an explicit accessor or an element-valued select. A join takes edges. A subgraph takes vertices and edges and requires their endpoints as members. A singular accessor or endpoint needs exactly one distinct identity. An accessor spread collects distinct identities in traversal order. A select expression returns an array preserving multiplicity.",
     },
     RuleDesc {
         tags: &[],
@@ -1193,7 +1193,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.cancellation"),
         summary: "Cancel a pending delivery",
         note: "The timeout cancels the delivery if it is still waiting for approval.",
-        source: r#"(start:node)-|delivery:control {event:"approved"}|->(sent:node); (start)-|:control {after:60}|->(timeout:node)-|:cancels|->|delivery|;"#,
+        source: r#"(start:vertex)-|delivery:control {event:"approved"}|->(sent:vertex); (start)-|:control {after:60}|->(timeout:vertex)-|:cancels|->|delivery|;"#,
         valid: true,
     },
     Example {
@@ -1201,7 +1201,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.calls"),
         summary: "Run a nested step",
         note: "The lookup runs inside the request.",
-        source: "(request:node)-|:calls|->(lookup:node);",
+        source: "(request:vertex)-|:calls|->(lookup:vertex);",
         valid: true,
     },
     Example {
@@ -1217,7 +1217,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.pairs"),
         summary: "Connect each unordered pair",
         note: "Three distinct vertices produce three links.",
-        source: "(a:node); (b:node); (c:node); /:all (:set (u:node), (v:node))/ => (u)-|:link|-(v);",
+        source: "(a:vertex); (b:vertex); (c:vertex); /:all (:set (u:vertex), (v:vertex))/ => (u)-|:link|-(v);",
         valid: true,
     },
     Example {
@@ -1225,15 +1225,15 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.remove-link"),
         summary: "Remove obsolete links",
         note: "Both endpoints remain available after the link is removed.",
-        source: "(a:node)-|:link|->(b:node); /:all (a)-|e:link|->(b)/ => !|e|;",
+        source: "(a:vertex)-|:link|->(b:vertex); /:all (a)-|e:link|->(b)/ => !|e|;",
         valid: true,
     },
     Example {
         tags: &[],
         id: Id::new("example.rewrite-property"),
         summary: "Mark every matching vertex",
-        note: "The rule applies once to each node in the path.",
-        source: "(a:node)-|:link|->(b:node); /:all (n:node)/ => (n {marked: true});",
+        note: "The rule applies once to each vertex in the path.",
+        source: "(a:vertex)-|:link|->(b:vertex); /:all (n:vertex)/ => (n {marked: true});",
         valid: true,
     },
     Example {
@@ -1265,7 +1265,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.counted-trail"),
         summary: "Select the two edges on a route",
         note: "The destination constraint applies after both hops.",
-        source: "(a:node)-|:link|->(b:node)-|:link|->(c:node); (route:subgraph (a), (b), (c), /:all (a)-|e:link[2]|->(c)/.|e|);",
+        source: "(a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex); (route:subgraph (a), (b), (c), /:all (a)-|e:link[2]|->(c)/.|e|);",
         valid: true,
     },
     Example {
@@ -1281,7 +1281,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.graph-boundary"),
         summary: "Control crosses a graph through its boundary edges",
         note: "Finishing prep lets serve run.",
-        source: "(order:node)-|:control|->(kitchen:graph -|:entry|->(prep:node)-|:exit|->,)-|:control|->(serve:node);",
+        source: "(order:vertex)-|:control|->(kitchen:graph -|:entry|->(prep:vertex)-|:exit|->,)-|:control|->(serve:vertex);",
         valid: true,
     },
     Example {
@@ -1289,7 +1289,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.graph-members"),
         summary: "A graph exposes a result from a local vertex",
         note: "The graph body reads its own cook. A crossing edge selects cook through kitchen.",
-        source: "(kitchen:graph (cook:node) {dish: \"soup\"}) {plated: (cook).dish}; (kitchen).(cook)-|:link|->(audit:node);",
+        source: "(kitchen:graph (cook:vertex) {dish: \"soup\"}) {plated: (cook).dish}; (kitchen).(cook)-|:link|->(audit:vertex);",
         valid: true,
     },
     Example {
@@ -1297,7 +1297,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.join-delivery"),
         summary: "A join delivers its arrivals",
         note: "The data edge starts at the join and report reads its arrivals.",
-        source: "[(a:node)-|ready:control|->]=|gate:multimerge|=>|out:data|->(report:node) {results: context.arrivals};",
+        source: "[(a:vertex)-|ready:control|->]=|gate:multimerge|=>|out:data|->(report:vertex) {results: context.arrivals};",
         valid: true,
     },
     Example {
@@ -1305,7 +1305,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.inline-series"),
         summary: "A link selects a whole connection",
         note: "Both facets connect draft to review.",
-        source: "(draft:node)-|:link|->|advance:control, record:data|->(review:node);",
+        source: "(draft:vertex)-|:link|->|advance:control, record:data|->(review:vertex);",
         valid: true,
     },
     Example {
@@ -1313,7 +1313,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.edge-endpoint"),
         summary: "A policy applies to a particular handoff",
         note: "The link targets the handoff itself.",
-        source: "(draft:node)-|handoff:control|->(review:node); (policy:node)-|:link|->|handoff|;",
+        source: "(draft:vertex)-|handoff:control|->(review:vertex); (policy:vertex)-|:link|->|handoff|;",
         valid: true,
     },
     Example {
@@ -1321,7 +1321,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.kind-input"),
         summary: "A typed input takes a value from its predecessor",
         note: "Compilation retains the input and destination identities without delivering data.",
-        source: r#"+(receiver:node) {id: {type: "string", required: true}}; (a:node) {id: ~|"p-1"|~>} -|:control|->(b:receiver) {id: <-};"#,
+        source: r#"+(receiver:vertex) {id: {type: "string", required: true}}; (a:vertex) {id: ~|:data {} {"p-1"}|~>} -|:control|->(b:receiver) {id: <~};"#,
         valid: true,
     },
     Example {
@@ -1329,7 +1329,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.kind-property"),
         summary: "Declared properties are strict",
         note: "Additional content fields are allowed, additional properties are rejected.",
-        source: r#"+(record:node {name: {type: "string"}}); (a:record {typo: true});"#,
+        source: r#"+(record:vertex {name: {type: "string"}}); (a:record {typo: true});"#,
         valid: false,
     },
     Example {
@@ -1337,15 +1337,15 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.kind-join"),
         summary: "A join kind retains its base operation",
         note: "The head names the join construct, and extends names the base whose operation the kind keeps.",
-        source: "+(joined:join)-|:extends|->(synchronize); (:node)-|e:link|->(:node); [|e|]=|:joined|=>(:node);",
+        source: "+(joined:join)-|:extends|->(synchronize); (:vertex)-|e:link|->(:vertex); [|e|]=|:joined|=>(:vertex);",
         valid: true,
     },
     Example {
         tags: &[],
         id: Id::new("example.schema"),
         summary: "A kind has a schema's properties and fields",
-        note: "The schema applies to node kinds. Its property goes in the instance header and its field in the body.",
-        source: r#"+(metered:schema {unit: {type: "string", default: "ms"}}) {metrics: {type: "object", required: true}}-|:on|->(vertex); +(lookup:node)-|:has|->(metered); (a:lookup {unit: "s"}) {metrics: {elapsed: 2}};"#,
+        note: "The schema applies to vertex kinds. Its property goes in the instance header and its field in the body.",
+        source: r#"+(metered:schema {unit: {type: "string", default: "ms"}}) {metrics: {type: "object", required: true}}-|:on|->(vertex); +(lookup:vertex)-|:has|->(metered); (a:lookup {unit: "s"}) {metrics: {elapsed: 2}};"#,
         valid: true,
     },
     Example {
@@ -1353,7 +1353,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.schema-collision"),
         summary: "Two schemas cannot declare the same field",
         note: "The error is reported at the second has relationship.",
-        source: r#"+(metered:schema) {metrics: {type: "object"}}-|:on|->(vertex); +(counted:schema) {metrics: {type: "object"}}-|:on|->(vertex); +(lookup:node)
+        source: r#"+(metered:schema) {metrics: {type: "object"}}-|:on|->(vertex); +(counted:schema) {metrics: {type: "object"}}-|:on|->(vertex); +(lookup:vertex)
     -|:has|->(metered)
     -|:has|->(counted);"#,
         valid: false,
@@ -1363,7 +1363,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.unknown-function"),
         summary: "A call names a function the language or the provider defines",
         note: "The misspelled name is rejected at the call, with the nearest known function.",
-        source: r#"(a:node) {value: uper("hello")};"#,
+        source: r#"(a:vertex) {value: uper("hello")};"#,
         valid: false,
     },
     Example {
@@ -1371,23 +1371,23 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.closed-kind"),
         summary: "A declared kind takes only its declared fields",
         note: "The misspelled field is rejected at its key, with the nearest declared name.",
-        source: r#"+(record:node) {value: {type: "number"}}; (a:record) {valeu: 1};"#,
+        source: r#"+(record:vertex) {value: {type: "number"}}; (a:record) {valeu: 1};"#,
         valid: false,
     },
     Example {
         tags: &[],
         id: Id::new("example.open-kind"),
         summary: "An open kind takes any field",
-        note: "The open header key keeps the free content of the root node kind.",
-        source: "+(notes:node {open: true}); (a:notes) {anything: 1};",
+        note: "The open header key keeps the free content of the root vertex kind.",
+        source: "+(notes:vertex {open: true}); (a:notes) {anything: 1};",
         valid: true,
     },
     Example {
         tags: &[],
         id: Id::new("example.unknown-kind"),
         summary: "An unknown kind is an error",
-        note: "Every kind is a built-in or a definition, for nodes, edges, splits and joins alike.",
-        source: "(a:node)-|:contorl|->(b:node);",
+        note: "Every kind is a built-in or a definition, for vertices, edges, splits and joins alike.",
+        source: "(a:vertex)-|:contorl|->(b:vertex);",
         valid: false,
     },
     Example {
@@ -1395,7 +1395,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.context-read"),
         summary: "A split kind provides context to its branch destinations",
         note: "Each instance can read its item, index and count.",
-        source: "(a:node) {records: [1, 2]} =|:each {items: source.records}|=>[-|:control|->(b:node) {value: context.item}];",
+        source: "(a:vertex) {records: [1, 2]} =|:each {items: source.records}|=>[-|:control|->(b:vertex) {value: context.item}];",
         valid: true,
     },
     Example {
@@ -1403,7 +1403,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.context-unavailable"),
         summary: "A context key must reach its reader",
         note: "Nothing upstream of b provides item, so the read is rejected at the reference.",
-        source: "(a:node)-|:control|->(b:node) {value: context.item};",
+        source: "(a:vertex)-|:control|->(b:vertex) {value: context.item};",
         valid: false,
     },
     Example {
@@ -1413,7 +1413,7 @@ const EXAMPLES: &[Example] = &[
         note: "The key travels along the control edge from a to b. A consumer supplies its value.",
         source: r#"+(tenant_scoped:schema)
     -|:on|->(vertex)
-    -|:provides {tenant: {type: "string"}}|->(context); +(intake_kind:node)-|:has|->(tenant_scoped); (a:intake_kind)-|:control|->(b:node) {tenant: context.tenant};"#,
+    -|:provides {tenant: {type: "string"}}|->(context); +(intake_kind:vertex)-|:has|->(tenant_scoped); (a:intake_kind)-|:control|->(b:vertex) {tenant: context.tenant};"#,
         valid: true,
     },
     Example {
@@ -1423,7 +1423,7 @@ const EXAMPLES: &[Example] = &[
         note: "Every element of a kind with the schema supplies its own tenant property. b reads the value a supplies.",
         source: r#"+(tenant_scoped:schema {tenant: {type: "string", required: true}})
     -|:on|->(vertex)
-    -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context); +(intake_kind:node)-|:has|->(tenant_scoped); (a:intake_kind {tenant: "acme"})-|:control|->(b:node) {tenant: context.tenant};"#,
+    -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context); +(intake_kind:vertex)-|:has|->(tenant_scoped); (a:intake_kind {tenant: "acme"})-|:control|->(b:vertex) {tenant: context.tenant};"#,
         valid: true,
     },
     Example {
@@ -1431,7 +1431,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.computed-field"),
         summary: "A kind computes a field for its instances",
         note: "a omits total, so it is computed from a's own fields. b writes total, which replaces the kind's value.",
-        source: r#"+(order:node) {price: {type: "number"}, quantity: {type: "number"}, total: {type: "number", value: self.price * self.quantity}}; (a:order) {price: 4, quantity: 3}; (b:order) {price: 4, quantity: 3, total: 10};"#,
+        source: r#"+(order:vertex) {price: {type: "number"}, quantity: {type: "number"}, total: {type: "number", value: self.price * self.quantity}}; (a:order) {price: 4, quantity: 3}; (b:order) {price: 4, quantity: 3, total: 10};"#,
         valid: true,
     },
     Example {
@@ -1439,7 +1439,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.computed-field-merge"),
         summary: "An object an instance writes is merged over a computed object",
         note: "a's size is {width: 9, height: 3, depth: 1}. The kind's keys keep their place, a replaces width and adds depth.",
-        source: r#"+(box:node) {size: {type: "object", value: {width: 2, height: 3}}}; (a:box) {size: {depth: 1, width: 9}};"#,
+        source: r#"+(box:vertex) {size: {type: "object", value: {width: 2, height: 3}}}; (a:box) {size: {depth: 1, width: 9}};"#,
         valid: true,
     },
     Example {
@@ -1447,7 +1447,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.computed-field-extension"),
         summary: "An object an extension states is merged over the object it inherits",
         note: "a's size is {width: 9, height: 3, depth: 1}. The extension states the keys it changes, and b writes over the merged object.",
-        source: r#"+(box:node) {size: {type: "object", value: {width: 2, height: 3}}}; +(crate:node) {size: {value: {depth: 1, width: 9}}}-|:extends|->(box); (a:crate); (b:crate) {size: {height: 4}};"#,
+        source: r#"+(box:vertex) {size: {type: "object", value: {width: 2, height: 3}}}; +(crate:vertex) {size: {value: {depth: 1, width: 9}}}-|:extends|->(box); (a:crate); (b:crate) {size: {height: 4}};"#,
         valid: true,
     },
     Example {
@@ -1455,7 +1455,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.computed-field-reads"),
         summary: "A computed field reads self and context only",
         note: "A kind does not know the graph it is used in, so the name a is rejected at b, the instance the value is computed for.",
-        source: r#"+(copy:node) {held: {type: "number", value: a.held}}; (a:node) {held: 1}; (b:copy);"#,
+        source: r#"+(copy:vertex) {held: {type: "number", value: a.held}}; (a:vertex) {held: 1}; (b:copy);"#,
         valid: false,
     },
     Example {
@@ -1463,7 +1463,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.context-requires"),
         summary: "A kind requires the context its instances read",
         note: "The key is readable on every instance of the kind and is supplied from outside the graph.",
-        source: r#"+(caller_step:node {open: true})-|:requires {request_id: {type: "string"}}|->(context); (a:caller_step) {id: context.request_id};"#,
+        source: r#"+(caller_step:vertex {open: true})-|:requires {request_id: {type: "string"}}|->(context); (a:caller_step) {id: context.request_id};"#,
         valid: true,
     },
     Example {
@@ -1473,7 +1473,7 @@ const EXAMPLES: &[Example] = &[
         note: "The key reaches b across the delegated edge and continues to c along next. A consumer supplies its value.",
         source: r#"+(delegated:edge {direction: "directed"})
     -|:extends|->(control)
-    -|:provides {owner: {type: "string"}}|->(context); (a:node)-|:delegated|->(b:node) {by: context.owner}; (b)-|:control|->(c:node) {by: context.owner};"#,
+    -|:provides {owner: {type: "string"}}|->(context); (a:vertex)-|:delegated|->(b:vertex) {by: context.owner}; (b)-|:control|->(c:vertex) {by: context.owner};"#,
         valid: true,
     },
     Example {
@@ -1483,15 +1483,15 @@ const EXAMPLES: &[Example] = &[
         note: "The delegated edge provides owner to b. Nothing provides it to a, so the read is rejected.",
         source: r#"+(delegated:edge {direction: "directed"})
     -|:extends|->(control)
-    -|:provides {owner: {type: "string"}}|->(context); (a:node) {by: context.owner}; (a)-|:delegated|->(b:node);"#,
+    -|:provides {owner: {type: "string"}}|->(context); (a:vertex) {by: context.owner}; (a)-|:delegated|->(b:vertex);"#,
         valid: false,
     },
     Example {
         tags: &[],
         id: Id::new("example.graph"),
         summary: "A graph with a forward reference",
-        note: "The root node kind takes any property and field.",
-        source: "(a:node)-|:control|->(b); (b:node);",
+        note: "The root vertex kind takes any property and field.",
+        source: "(a:vertex)-|:control|->(b); (b:vertex);",
         valid: true,
     },
     Example {
@@ -1499,15 +1499,15 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.fan-out"),
         summary: "Aligned continuation lines share an origin",
         note: "All three edges leave a. Writing them as separate statements means the same.",
-        source: "(a:node)\n    -|:control|->(b:node)\n    -|:control|->(c:node)\n    -|:control|->(d:node);",
+        source: "(a:vertex)\n    -|:control|->(b:vertex)\n    -|:control|->(c:vertex)\n    -|:control|->(d:vertex);",
         valid: true,
     },
     Example {
         tags: &[],
         id: Id::new("example.chain"),
         summary: "Deeper continuation lines chain",
-        note: "Each line continues from the last node of the line it sits under, so the edges run a to b, b to c and c to d.",
-        source: "(a:node)\n    -|:control|->(b:node)\n        -|:control|->(c:node)\n            -|:control|->(d:node);",
+        note: "Each line continues from the last vertex of the line it sits under, so the edges run a to b, b to c and c to d.",
+        source: "(a:vertex)\n    -|:control|->(b:vertex)\n        -|:control|->(c:vertex)\n            -|:control|->(d:vertex);",
         valid: true,
     },
     Example {
@@ -1529,9 +1529,9 @@ const EXAMPLES: &[Example] = &[
     Example {
         tags: &[],
         id: Id::new("example.duplicate"),
-        summary: "Names are globally unique",
-        note: "Kinds do not create namespaces.",
-        source: "(a:node); (a:vars);",
+        summary: "Names are unique in their graph scope",
+        note: "Both declarations use the name a at the document root.",
+        source: "(a:vertex); (a:vars);",
         valid: false,
     },
     Example {
@@ -1539,7 +1539,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.subgraph-definition"),
         summary: "Define a reusable selection",
         note: "Each instance supplies its own members.",
-        source: "+(review:subgraph); (draft:node); (approved:node); (legal:review (draft)); (finance:review (approved));",
+        source: "+(review:subgraph); (draft:vertex); (approved:vertex); (legal:review (draft)); (finance:review (approved));",
         valid: true,
     },
     Example {
@@ -1547,7 +1547,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.graph-instances"),
         summary: "Two independent review flows",
         note: "A crossing edge names a member in each instance.",
-        source: "+(review:graph (draft:node)-|:link|->(approved:node)); (legal:review); (finance:review); (legal).(approved)-|:link|->(finance).(draft);",
+        source: "+(review:graph (draft:vertex)-|:link|->(approved:vertex)); (legal:review); (finance:review); (legal).(approved)-|:link|->(finance).(draft);",
         valid: true,
     },
     Example {
@@ -1555,7 +1555,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.family"),
         summary: "Generate three workers",
         note: "Each worker has its own tier and label.",
-        source: r#"(worker[i in 0..2]:node {tier: i}) {label: "Worker ${i}"};"#,
+        source: r#"(worker[i in 0..2]:vertex {tier: i}) {label: "Worker ${i}"};"#,
         valid: true,
     },
     Example {

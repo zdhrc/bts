@@ -109,7 +109,7 @@ impl Model {
     }
 }
 
-/// One context key that reaches a node.
+/// One context key that reaches a vertex.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ContextSupply {
     /// Key name.
@@ -155,12 +155,6 @@ impl Construct {
             Self::Edge => "edge",
             Self::Split => "split",
             Self::Join => "join",
-        }
-    }
-    pub(crate) fn root_name(self) -> &'static str {
-        match self {
-            Self::Vertex => "node",
-            construct => construct.name(),
         }
     }
 }
@@ -342,7 +336,7 @@ pub struct Kind {
     pub props: Vec<FieldSchema>,
     /// Effective node content schema, including inherited entries.
     pub fields: Vec<FieldSchema>,
-    /// Whether a node of this kind accepts content fields the kind does not declare.
+    /// Whether a vertex of this kind accepts content fields the kind does not declare.
     pub open: bool,
     /// Context keys an instance supplies to what it leads to, including inherited and attached schema entries.
     pub provides: Vec<FieldSchema>,
@@ -649,7 +643,7 @@ impl KindParts {
     pub(crate) fn root(construct: Construct) -> Self {
         Self {
             description: Description {
-                name: construct.root_name().to_owned(),
+                name: construct.name().to_owned(),
                 construct,
                 summary: String::new(),
                 properties: Vec::new(),
@@ -857,7 +851,7 @@ impl KindDef {
 
     /// Whether this definition is admitted by a provider's declared base names.
     pub fn supported_by(&self, names: &[&str]) -> bool {
-        let construct = self.description().construct.root_name();
+        let construct = self.description().construct.name();
         let mut next = Some(self);
         while let Some(kind) = next {
             if names.contains(&kind.name()) && (kind.name() != construct || kind == self) {
@@ -1765,7 +1759,7 @@ pub enum ArrayElem {
 }
 
 /// An ordered collection of named value expressions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Object {
     /// Entries in source order.
     pub elem: Vec<ObjectField>,
@@ -1803,7 +1797,7 @@ pub struct ProviderSchema<'a> {
     /// Compilation supplies these in order, so a source range with source index
     /// `n + 1` lies in `definitions[n]`.
     pub definitions: &'a [crate::semantics::Source<'a>],
-    /// Supported node kinds.
+    /// Supported vertex kinds.
     pub nodes: &'a [&'a str],
     /// Supported edge kinds.
     pub edges: &'a [&'a str],
@@ -1963,7 +1957,7 @@ impl Model {
         for element in elements {
             let (construct, kind, range, supported) = match *element {
                 ElementId::Connection(_, _) => continue,
-                ElementId::Node(id) => ("node", &model.nodes[id.0].kind, model.nodes[id.0].range, provider.nodes),
+                ElementId::Node(id) => ("vertex", &model.nodes[id.0].kind, model.nodes[id.0].range, provider.nodes),
                 ElementId::Edge(id) => ("edge", &model.edges[id.0].kind, model.edges[id.0].range, provider.edges),
                 ElementId::Split(id) => ("split", &model.splits[id.0].kind, model.splits[id.0].range, provider.splits),
                 ElementId::Join(id) => ("join", &model.joins[id.0].kind, model.joins[id.0].range, provider.joins),

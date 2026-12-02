@@ -34,12 +34,12 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     definitions: &[Source {
         name: "test.bt",
         text: r#"
-+(task:node {open: true}) {
++(task:vertex {open: true}) {
     input: {type: "any", role: "input"},
     output: {type: "any", role: "output"},
 }
     -|:requires {run: {type: "number"}, twice: {type: "number"}, missing: {type: "any"}}|->(context);
-+(labelled:node {open: true})-|:provides {label: {type: "string", value: "from the definition"}}|->(context);
++(labelled:vertex {open: true})-|:provides {label: {type: "string", value: "from the definition"}}|->(context);
 "#,
     }],
     nodes: &[],
@@ -195,9 +195,9 @@ fn a_data_edge_feeds_the_field_that_takes_it() {
     let source = |value: &str| {
         format!(
             r#"
-+(fed:node) {{given: {{type: "number"}}, output: {{type: "any", role: "output"}}}};
++(fed:vertex) {{given: {{type: "number"}}, output: {{type: "any", role: "output"}}}};
 (root:task);
-(root)-|:control|->(a:task) {{output: ~|{value}|~>}};
+(root)-|:control|->(a:task) {{output: ~|:data {{}} {{{value}}}|~>}};
 (a)-|:control|->(b:fed) {{given: <~|output|~, output: self.given + 1}};
 "#
         )
@@ -358,14 +358,14 @@ fn a_step_outside_instances_cannot_read_one_of_them() {
 }
 
 const LOOP: &str = r#"
-+(fed:node) {input: {type: "any", role: "input"}, output: {type: "any", role: "output"}};
++(fed:vertex) {input: {type: "any", role: "input"}, output: {type: "any", role: "output"}};
 (root:task) {input: {attempt: 0}};
-(root)-|:control|->(entry:task) {input: ~|root.input|~>};
+(root)-|:control|->(entry:task) {input: ~|:data {} {root.input}|~>};
 (entry)-|:calls|->(lookup:fed) {
-    input: <-,
+    input: <~,
     output: {attempt: self.input.attempt, earlier: len(context.history.lookup)},
 };
-(lookup)-|:control|->(check:task) {input: ~|self.output.next|~>, output: {retry: lookup.output.attempt < 2, next: {attempt: lookup.output.attempt + 1}}};
+(lookup)-|:control|->(check:task) {input: ~|:data {} {self.output.next}|~>, output: {retry: lookup.output.attempt < 2, next: {attempt: lookup.output.attempt + 1}}};
 (check) =|:exclusive|=>[
     -|:control {when: source.output.retry, max_traversals: 3}, :data {when: source.output.retry}|->(lookup),
     -|:control {when: !source.output.retry}|->(finish:task) {output: lookup.output.attempt},
@@ -938,7 +938,7 @@ fn control_arriving_at_an_edge_obeys_its_guard() {
 #[test]
 fn an_edge_sourced_data_connection_has_no_port_value() {
     let source = r#"
-        (root:task)-|:control|->(draft:task) {id: ~|42|~>}
+        (root:task)-|:control|->(draft:task) {id: ~|:data {} {42}|~>}
             -|handoff:control|->(review:task)-|:control|->(audit:task) {
                 output: <~|(draft).id|~,
             };
@@ -1206,4 +1206,33 @@ fn discriminator_continues_before_a_later_timer_finishes() {
     "#);
     assert_eq!(out.failures, []);
     assert_eq!(names(&model, &out), ["one", "finish", "two"]);
+}
+
+#[test]
+fn a_relay_delivers_each_payload_value() {
+    let object = |key: &str, value| Datum::Object(vec![(key.to_owned(), value)]);
+    for (payload, expected) in [
+        ("", Datum::Null),
+        ("{}", Datum::Null),
+        ("{{}}", Datum::Object(vec![])),
+        ("{17}", int(17)),
+        ("{config.n}", int(4)),
+        ("{double(config.n)}", int(8)),
+        ("{config.n > 3 ? 5 : 2}", int(5)),
+        ("{id: {nested: 17}}", object("id", object("nested", int(17)))),
+    ] {
+        let source = format!(
+            "(config:vars) {{n: 4}};
+(root:task)-|:control|->(a:task) {{output: ~|:data {{}} {payload}|~>}}
+    -|:control|->(b:task) {{ticket: <~|receipt:data output|~>}}
+        -|:control|->(c:task) {{ticket: <~, output: [self.ticket]}};"
+        );
+        let (model, outcome) = ran(&source);
+        assert!(outcome.failures.is_empty(), "{payload}: {:?}", outcome.failures);
+        assert_eq!(
+            yields(&model, &outcome, "output").last().unwrap().1,
+            Datum::Array(vec![expected]),
+            "{payload}"
+        );
+    }
 }

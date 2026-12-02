@@ -1,5 +1,5 @@
-+(intake_request:node) {patient_id: {type: "string"}}-|:extends|->(task);
-+(patient_lookup:node) {patient_id: {type: "string"}}-|:extends|->(tool);
++(intake_request:vertex) {patient_id: {type: "string"}}-|:extends|->(task);
++(patient_lookup:vertex) {patient_id: {type: "string"}}-|:extends|->(tool);
 
 # a behavior graph for scheduling intake, with two possible patient journeys
 (intake:agent) {
@@ -8,7 +8,7 @@
 };
 
 (intake)-|:control|->(request:intake_request) {
-    patient_id: ~|self.input.patient_id|~>,
+    patient_id: ~|:data {} {self.input.patient_id}|~>,
     input: intake.input,
     output: reply.output,
     metadata: {workflow: "hospital-intake"},
@@ -16,7 +16,7 @@
 
 # going down a level and data transfer are separate edges between the same nodes
 (request)-|:calls|->(lookup:patient_lookup) {
-    patient_id: <-,
+    patient_id: <~,
     input: {patient_id: self.patient_id},
     output: {
         patient_id: self.patient_id,

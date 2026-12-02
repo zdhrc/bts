@@ -1,6 +1,6 @@
 # provider definitions are supplied by the host
-+(intake_request:node) {patient_id: {type: "string"}}-|:extends|->(span);
-+(patient_lookup:node {resource: {type: "string", default: "patients"}}) {
++(intake_request:vertex) {patient_id: {type: "string"}}-|:extends|->(span);
++(patient_lookup:vertex {resource: {type: "string", default: "patients"}}) {
     patient_id: {type: "string", required: true},
 }
     -|:extends|->(tool);
@@ -13,7 +13,7 @@
 
 # both consumers start here and resolve the same authored field dependencies
 (intake)-|:control|->(request:intake_request {name: "intake"}) {
-    patient_id: ~|self.output.patient_id|~>,
+    patient_id: ~|:data {} {self.output.patient_id}|~>,
     input: intake.input,
     output: {patient_id: self.input.patient_id},
     tags: ["intake"],
@@ -22,7 +22,7 @@
 
 # calls goes down a level, and the steps that follow along next stay on it
 (request)-|:calls|->(lookup:patient_lookup) {
-    patient_id: <-,
+    patient_id: <~,
     input: {patient_id: self.patient_id},
     output: {found: true},
     duration: 0.2,

@@ -39,6 +39,7 @@ pub(super) enum TokenKind {
     Arrow,
     GiveOpen,
     TakeOpen,
+    SameName,
     GiveClose,
     TakeClose,
     Upstream,
@@ -144,6 +145,7 @@ impl<'src> Lexer<'src> {
                 self.next();
                 tokens.push(Token::new(TokenKind::TakeOpen, idx, idx + 3));
             }
+            '<' if self.lex_trailing('~').is_some() => tokens.push(Token::new(TokenKind::SameName, idx, idx + 2)),
             '|' if self.lex_trailing('~').is_some() => {
                 if let Some(end) = self.lex_trailing('>') {
                     tokens.push(Token::new(TokenKind::GiveClose, idx, end));
@@ -885,11 +887,12 @@ mod tests {
 
     #[test]
     fn lexes_graph_punctuation_with_exact_ranges() {
-        let source = "-> ~| <~| |~> |~ / @ ; [ ] => <-";
+        let source = "-> ~| <~ <~| |~> |~ / @ ; [ ] => <-";
         let tokens = Lexer::new(source).lex().unwrap();
         let expected = [
             (TokenKind::Arrow, "->"),
             (TokenKind::GiveOpen, "~|"),
+            (TokenKind::SameName, "<~"),
             (TokenKind::TakeOpen, "<~|"),
             (TokenKind::GiveClose, "|~>"),
             (TokenKind::TakeClose, "|~"),

@@ -3,7 +3,7 @@
 +(invoiced:schema {account: {type: "string", required: true}, amount_usd: {type: "number", required: true}})
     -|:on|->(vertex)
     -|:provides {invoice: {type: "object", value: {account: self.props.account, amount_usd: self.props.amount_usd}}}|->(context);
-+(invoice_request:node)
++(invoice_request:vertex)
     -|:extends|->(task)
     -|:has|->(invoiced);
 

@@ -199,7 +199,7 @@ pub(super) fn body(
         return Err("an agent enters one step".into());
     };
     let ElementId::Node(root) = entry.element else {
-        return Err("an agent enters a node".into());
+        return Err("an agent enters a vertex".into());
     };
     let mut used = reserved();
     let taken = used.clone();
@@ -763,7 +763,7 @@ fn frames<'a>(
         below(&inside.parts, &mut steps);
     }
     let name = |step: &Step| -> Result<String, String> {
-        let node = step.element.node().ok_or("a step is a node")?;
+        let node = step.element.node().ok_or("a step is a vertex")?;
         emitted(graph, node).ok_or_else(|| "mocking span names must be constant strings".to_owned())
     };
     let sort = |step: &Step| step.element.node().map(|node| sort(graph, node));
@@ -776,7 +776,7 @@ fn frames<'a>(
     }
     let mut frames = vec![Frame {
         address: entry.address.clone(),
-        node: entry.element.node().ok_or("a step is a node")?,
+        node: entry.element.node().ok_or("a step is a vertex")?,
         function: String::new(),
         state: "root".into(),
         scorer: false,
@@ -784,7 +784,7 @@ fn frames<'a>(
         children: Vec::new(),
     }];
     for step in steps {
-        let node = step.element.node().ok_or("a step is a node")?;
+        let node = step.element.node().ok_or("a step is a vertex")?;
         let name = name(step)?;
         let stem = identifier_stem(&name).unwrap_or_default();
         let scorer = sort(step) == Some(Sort::Scorer);
@@ -902,7 +902,7 @@ impl Emitter<'_> {
         })
     }
 
-    // the value a definition supplies for a context key that reaches a node
+    // the value a definition supplies for a context key that reaches a vertex
     fn supplied(&self, node: graph::NodeId, key: &str) -> Option<Vec<BindingId>> {
         let supply = (self.graph.context.get(node.0)?.iter()).find(|supply| supply.key == key)?;
         let values: Vec<_> = (self.graph.context_values.iter())
@@ -1784,7 +1784,7 @@ impl Emitter<'_> {
                 .first()
                 .is_some_and(|key| self.walked.supplied.value(*node, key).is_some()) =>
             {
-                // the contributor that walks this node says what the key holds
+                // the contributor that walks this vertex says what the key holds
                 let supplied = self.walked.supplied.value(*node, &path[0]).expect("checked above");
                 index(self.value(supplied, at, building)?, &path[1..])
             }
@@ -1892,8 +1892,8 @@ impl Emitter<'_> {
                 path,
             } if path.first().is_some_and(|key| key == "history") => {
                 // the rounds before the reader's, kept in a list as each round ends
-                let name = path.get(1).ok_or("history needs a node name")?;
-                let element = (self.graph.names.get(name)).ok_or("history node does not exist")?;
+                let name = path.get(1).ok_or("history needs a vertex name")?;
+                let element = (self.graph.names.get(name)).ok_or("history vertex does not exist")?;
                 let reach = (self.plan.history(&at.reader, *element)).ok_or("history requires a repetition group")?;
                 let history = (self.histories.iter())
                     .find(|history| history.rounds == reach.from && Some(&history.step) == reach.target.as_ref())
