@@ -6502,7 +6502,7 @@ pub mod kinds {
         KindParts, Members, NodeId, Number, SplitKind, ValidationStage, Value, VertexKind, traits,
     };
     use crate::walking::{self, Enabled, Enabling, Instancing, Routing, Site, Weight};
-    use crate::{Check, Diags};
+    use crate::{Check, Diags, GraphClass};
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::{Arc, LazyLock};
 
@@ -6589,21 +6589,36 @@ pub mod kinds {
         }
     );
 
+    const STRUCTURE_PROPERTIES: &[(&str, FieldType)] = &[
+        ("validate", FieldType::String),
+        ("partition", FieldType::Array),
+        ("class", FieldType::Array),
+        ("acyclic", FieldType::String),
+        ("connected", FieldType::String),
+        ("self_loops", FieldType::Boolean),
+        ("max_parallel", FieldType::Number),
+        ("indegree", FieldType::Object),
+        ("outdegree", FieldType::Object),
+        ("degree", FieldType::Object),
+    ];
+
+    fn graph_kind(name: &str) -> crate::ext::VertexBuilder {
+        let mut kind = vertex(name).extends(Node);
+        for &(key, ty) in STRUCTURE_PROPERTIES {
+            kind = kind.property(key, ty);
+        }
+        kind
+    }
+
+    pub(super) fn constrained(cx: &Check<'_>) -> bool {
+        STRUCTURE_PROPERTIES.iter().any(|(key, _)| cx.property(key).is_some())
+    }
+
     built_in!(
         /// A vertex containing a graph with its own names and paths.
         Graph: Endpoint => VertexKind,
-        vertex("graph").extends(Node)
+        graph_kind("graph")
             .summary("A vertex containing locally named paths and exposing fields in its body.")
-            .property("validate", FieldType::String)
-            .property("partition", FieldType::Array)
-            .property("class", FieldType::Array)
-            .property("acyclic", FieldType::String)
-            .property("connected", FieldType::String)
-            .property("self_loops", FieldType::Boolean)
-            .property("max_parallel", FieldType::Number)
-            .property("incoming", FieldType::Object)
-            .property("outgoing", FieldType::Object)
-            .property("degree", FieldType::Object)
             .container(Graph)
             .element(Graph)
             .build()
@@ -6618,24 +6633,12 @@ pub mod kinds {
 
     built_in!(
         /// A vertex that selects vertices and edges and constrains their structure.
-        Subgraph: Endpoint => VertexKind,
-        vertex("subgraph")
-            .extends(Node)
-            .summary("An explicit selection of nodes and edges with structural constraints. Definition checks run during compilation. Materialized checks are mandatory consumer obligations within each materialization group.")
-            .property("validate", FieldType::String)
-            .property("partition", FieldType::Array)
-            .property("class", FieldType::Array)
-            .property("acyclic", FieldType::String)
-            .property("connected", FieldType::String)
-            .property("self_loops", FieldType::Boolean)
-            .property("max_parallel", FieldType::Number)
-            .property("incoming", FieldType::Object)
-            .property("outgoing", FieldType::Object)
-            .property("degree", FieldType::Object)
+        Subgraph: Element, Endpoint => VertexKind,
+        graph_kind("subgraph")
+            .summary("An explicit selection of vertices and edges with structural constraints. Definition checks run during compilation. Materialized checks are mandatory consumer obligations within each materialization group.")
             .rejects(Flow::Data)
-            .element(Subgraph)
-        .selection(Subgraph)
-        .build()
+            .selection(Subgraph)
+            .build()
     );
 
     built_in!(
@@ -6652,6 +6655,26 @@ pub mod kinds {
             .element(Hyperedge)
         .build()
     );
+
+    built_in!(
+        /// An explicitly typed set-endpoint edge.
+        SetEdge: Endpoint, Connector => EdgeKind,
+        edge("hyperedge")
+            .extends(Edge)
+            .summary("A directed or undirected edge with a vertex set at one or both ends.")
+            .element(SetEdge)
+            .build()
+    );
+
+    impl traits::Element for SetEdge {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let ElementId::Edge(id) = cx.element() else { return Ok(()) };
+            if cx.resolved(cx.element()) && !cx.model().is_hyperedge(id) {
+                return cx.error("a hyperedge requires a vertex set endpoint");
+            }
+            Ok(())
+        }
+    }
 
     built_in!(
         /// An edge that attaches a participant to a hyperedge.
@@ -7154,31 +7177,7 @@ pub mod kinds {
                     return cx.error_at(edge.range, "a graph sending control needs an exit");
                 }
             }
-            if [
-                "validate",
-                "partition",
-                "class",
-                "acyclic",
-                "connected",
-                "self_loops",
-                "max_parallel",
-                "incoming",
-                "outgoing",
-                "degree",
-            ]
-            .iter()
-            .any(|key| cx.property(key).is_some())
-            {
-                subgraph(cx, id)?;
-            }
             Ok(())
-        }
-    }
-
-    impl traits::Element for Subgraph {
-        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
-            let ElementId::Node(id) = cx.element() else { return Ok(()) };
-            subgraph(cx, id).map(drop)
         }
     }
 
@@ -7414,8 +7413,6 @@ pub mod kinds {
         Ok(cx.model().nodes[id.0].members.clone())
     }
 
-    // the record of one selection with its constraints, checked unless they are left to materialization.
-    // `None` when a selected edge has no resolved ends to check against
     fn names_property(cx: &Check<'_>, key: &str) -> Result<Vec<String>, Diags> {
         let Some(value) = cx.property(key) else {
             return Ok(Vec::new());
@@ -7439,6 +7436,76 @@ pub mod kinds {
         Ok(names)
     }
 
+    fn graph_classes(cx: &Check<'_>, parts: usize) -> Result<Vec<GraphClass>, Diags> {
+        use GraphClass::*;
+        let Some(value) = cx.property("class") else {
+            return Ok(Vec::new());
+        };
+        let Value::Array(entries) = value else {
+            return cx.error("class requires a constant list of predicates");
+        };
+        if entries.elem.is_empty() {
+            return cx.error("class requires at least one predicate");
+        }
+        let parts = parts as u64;
+        let mut classes = Vec::new();
+        for entry in &entries.elem {
+            let crate::ArrayElem::Item(entry) = entry else {
+                return cx.error("class requires constant predicates");
+            };
+            let (mut kind, mut on, mut k) = (None, None, None);
+            match cx.follow(entry) {
+                Value::Str(name) => kind = Some(name.as_str()),
+                Value::Object(object) => {
+                    for field in &object.elem {
+                        match (field.key.as_str(), cx.follow(&field.value)) {
+                            ("kind", Value::Str(name)) => kind = Some(name),
+                            ("on", Value::Str(name)) => on = Some(name.as_str()),
+                            ("k", Value::Num(Number::Int(value))) if *value > 0 => {
+                                k = Some(*value as u64);
+                            }
+                            ("k", _) => return cx.error("multipartite k must be a positive integer"),
+                            _ => return cx.error(format!("invalid graph class field `{}`", field.key)),
+                        }
+                    }
+                }
+                _ => return cx.error("class requires a name or a predicate object"),
+            }
+            let Some(kind) = kind else {
+                return cx.error("a class object requires kind");
+            };
+            if on.is_some() && !(kind == "complete" && on == Some("underlying-simple")) {
+                return cx.error(format!("unsupported projection for {kind}"));
+            }
+            if k.is_some() && kind != "multipartite" {
+                return cx.error("only multipartite accepts k");
+            }
+            let class = match kind {
+                "tree" => Tree,
+                "forest" => Forest,
+                "dag" => Dag,
+                "simple" => Simple,
+                "complete" if on.is_some() => UnderlyingComplete,
+                "complete" => Complete,
+                "complete-digraph" => CompleteDigraph,
+                "bipartite" if parts == 0 || parts == 2 => Bipartite,
+                "bipartite" => return cx.error("bipartite requires two supplied parts"),
+                "multipartite" if parts > 0 && k.is_some_and(|k| k != parts) => {
+                    return cx.error("multipartite k must agree with the supplied parts");
+                }
+                "multipartite" if parts > 0 || k.is_some() => Multipartite(k.unwrap_or(parts)),
+                "multipartite" => return cx.error("multipartite requires k or supplied parts"),
+                _ => return cx.error(format!("unknown graph class `{kind}`")),
+            };
+            if classes.contains(&class) {
+                return cx.error(format!("duplicate {kind} predicate"));
+            }
+            classes.push(class);
+        }
+        Ok(classes)
+    }
+
+    // An unresolved edge already has a diagnostic.
     pub(super) fn subgraph(cx: &Check<'_>, node: NodeId) -> Result<Option<crate::Subgraph>, Diags> {
         let Members { nodes, mut edges } = members(cx)?;
         if cx.kind().container().is_some() {
@@ -7449,15 +7516,6 @@ pub mod kinds {
         }
         if edges.iter().any(|id| !cx.resolved(ElementId::Edge(*id))) {
             return Ok(None);
-        }
-        let members: HashSet<_> = nodes.iter().copied().collect();
-        for id in &edges {
-            let edge = &cx.model().edges[id.0];
-            if !edge.source.node().is_some_and(|node| members.contains(&node))
-                || !edge.target.node().is_some_and(|node| members.contains(&node))
-            {
-                return cx.error("both endpoints of a selected edge must be subgraph members");
-            }
         }
         let partition = names_property(cx, "partition")?;
         for name in &partition {
@@ -7471,10 +7529,29 @@ pub mod kinds {
                 return cx.error(format!("unknown vertex kind `{name}` in partition"));
             }
         }
-        let classes = names_property(cx, "class")?;
-        for class in &classes {
-            if !matches!(class.as_str(), "tree" | "forest" | "dag" | "simple" | "complete") {
-                return cx.error(format!("unknown graph class `{class}`"));
+        let classes = graph_classes(cx, partition.len())?;
+        let predicate = classes.first().map(|class| class.name()).or_else(|| {
+            STRUCTURE_PROPERTIES
+                .iter()
+                .map(|(key, _)| *key)
+                .find(|key| *key != "validate" && cx.property(key).is_some())
+        });
+        let members: HashSet<_> = nodes.iter().copied().collect();
+        for id in &edges {
+            let edge = &cx.model().edges[id.0];
+            if let Some(predicate) = predicate
+                && (cx.model().is_hyperedge(*id) || edge.source.node().is_none() || edge.target.node().is_none())
+            {
+                let name = edge.name.as_deref().unwrap_or(&edge.kind);
+                return cx.error_at(
+                    edge.range,
+                    format!("{predicate} requires binary edges between vertices, offending edge `{name}`"),
+                );
+            }
+            if !edge.source.node().is_some_and(|node| members.contains(&node))
+                || !edge.target.node().is_some_and(|node| members.contains(&node))
+            {
+                return cx.error("both endpoints of a selected edge must be subgraph members");
             }
         }
         let subgraph = crate::Subgraph {
@@ -7503,8 +7580,8 @@ pub mod kinds {
                 .property("max_parallel")
                 .map(|value| cx.count(value, "max_parallel"))
                 .transpose()?,
-            incoming: cx.bounds("incoming")?,
-            outgoing: cx.bounds("outgoing")?,
+            indegree: cx.bounds("indegree")?,
+            outdegree: cx.bounds("outdegree")?,
             degree: cx.bounds("degree")?,
         };
         if subgraph.validate != ValidationStage::Materialized {
@@ -7513,21 +7590,87 @@ pub mod kinds {
         Ok(Some(subgraph))
     }
 
+    fn colorable(adj: &[Vec<usize>], k: u64) -> bool {
+        if adj.iter().enumerate().any(|(i, neighbors)| neighbors.contains(&i)) {
+            return false;
+        }
+        if k >= adj.len() as u64 {
+            return true;
+        }
+        let mut colors = vec![0; adj.len()];
+        for start in 0..adj.len() {
+            if colors[start] != 0 {
+                continue;
+            }
+            // Try two colors while collecting this connected component.
+            let mut component = vec![start];
+            colors[start] = 1;
+            let mut bipartite = true;
+            let mut i = 0;
+            while i < component.len() {
+                let v = component[i];
+                for &w in &adj[v] {
+                    if colors[w] == 0 {
+                        colors[w] = 3 - colors[v];
+                        component.push(w);
+                    } else if colors[w] == colors[v] {
+                        bipartite = false;
+                    }
+                }
+                i += 1;
+            }
+            if k == 1 && component.len() > 1 {
+                return false;
+            }
+            if bipartite || k >= component.len() as u64 {
+                continue;
+            }
+            if k == 2 {
+                return false;
+            }
+            // Introduce colors in order so renaming an assignment never repeats the search.
+            component.sort_by_key(|v| std::cmp::Reverse(adj[*v].len()));
+            for &v in &component {
+                colors[v] = 0;
+            }
+            colors[component[0]] = 1;
+            let mut used = vec![1; component.len()];
+            let mut i = 1;
+            while i < component.len() {
+                let v = component[i];
+                let limit = k.min(used[i - 1] + 1);
+                if let Some(color) = (colors[v] + 1..=limit).find(|c| adj[v].iter().all(|w| colors[*w] != *c)) {
+                    colors[v] = color;
+                    used[i] = used[i - 1].max(color);
+                    i += 1;
+                } else {
+                    colors[v] = 0;
+                    if i == 1 {
+                        return false;
+                    }
+                    i -= 1;
+                }
+            }
+        }
+        true
+    }
+
     fn structure(cx: &Check<'_>, subgraph: &crate::Subgraph) -> Result<(), Diags> {
         let positions: HashMap<_, _> = subgraph.nodes.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let n = positions.len();
-        let class = |name| subgraph.classes.iter().any(|c| c == name);
-        let directed = subgraph.acyclic == Acyclic::Directed || class("dag");
-        let underlying = subgraph.acyclic == Acyclic::Underlying || class("tree") || class("forest");
-        let simple = class("simple");
+        let class = |class| subgraph.classes.contains(&class);
+        let directed = subgraph.acyclic == Acyclic::Directed || class(GraphClass::Dag);
+        let underlying = subgraph.acyclic == Acyclic::Underlying || class(GraphClass::Tree) || class(GraphClass::Forest);
+        let simple = class(GraphClass::Simple);
+        let independent = subgraph
+            .classes
+            .iter()
+            .any(|c| matches!(c, GraphClass::Bipartite | GraphClass::Multipartite(_)));
         let mut groups = Vec::new();
         if !subgraph.partition.is_empty() {
             for id in &subgraph.nodes {
                 let node = &cx.model().nodes[id.0];
-                let ancestors: Vec<_> = std::iter::successors(Some(&node.def), |k| k.base())
-                    .map(|k| k.name())
-                    .collect();
-                let mut found = subgraph.partition.iter().filter(|name| ancestors.contains(&name.as_str()));
+                let mut found = subgraph.partition.iter().filter(|name| node.def.derives_name(name));
                 let group = found.next();
                 if group.is_none() || found.next().is_some() {
                     return cx.error_at(node.range, "a partition vertex must belong to exactly one listed kind");
@@ -7554,7 +7697,7 @@ pub mod kinds {
             let edge = &cx.model().edges[id.0];
             let a = positions[&edge.source.node_end()];
             let b = positions[&edge.target.node_end()];
-            if !groups.is_empty() && groups[a] == groups[b] {
+            if independent && !groups.is_empty() && groups[a] == groups[b] {
                 return cx.error_at(edge.range, "a partition edge must connect different groups");
             }
             if (!subgraph.self_loops || simple) && a == b {
@@ -7574,6 +7717,8 @@ pub mod kinds {
             reverse[b].push(a);
             weak[a].push(b);
             weak[b].push(a);
+            degree[a] += 1;
+            degree[b] += 1;
             if edge.direction == Direction::Directed {
                 outgoing[a] += 1;
                 incoming[b] += 1;
@@ -7581,8 +7726,6 @@ pub mod kinds {
                 if directed {
                     return cx.error("directed acyclicity requires directed selected edges");
                 }
-                degree[a] += 1;
-                degree[b] += 1;
                 forward[b].push(a);
                 reverse[a].push(b);
             }
@@ -7596,8 +7739,8 @@ pub mod kinds {
             }
         }
         for (name, values, bounds) in [
-            ("incoming", &incoming, subgraph.incoming),
-            ("outgoing", &outgoing, subgraph.outgoing),
+            ("indegree", &incoming, subgraph.indegree),
+            ("outdegree", &outgoing, subgraph.outdegree),
             ("degree", &degree, subgraph.degree),
         ] {
             if values.iter().any(|value| !bounds.allows(*value)) {
@@ -7644,20 +7787,32 @@ pub mod kinds {
             Connectivity::Weak => connected(&weak),
             Connectivity::Strong => connected(&forward) && connected(&reverse),
         };
-        if class("complete")
-            && weak.iter().enumerate().any(|(i, neighbors)| {
-                neighbors
+        for predicate in &subgraph.classes {
+            let ok = match predicate {
+                GraphClass::Complete | GraphClass::CompleteDigraph => {
+                    let direction = if *predicate == GraphClass::CompleteDigraph {
+                        Direction::Directed
+                    } else {
+                        Direction::Undirected
+                    };
+                    pairs
+                        .iter()
+                        .all(|((dir, (a, b)), count)| *dir == direction && a != b && *count == 1)
+                        && forward.iter().all(|neighbors| neighbors.len() == n - 1)
+                }
+                GraphClass::UnderlyingComplete => weak
                     .iter()
-                    .copied()
-                    .filter(|next| *next != i)
-                    .collect::<HashSet<_>>()
-                    .len()
-                    != n - 1
-            })
-        {
-            return cx.error("a complete graph must connect every pair of vertices");
+                    .enumerate()
+                    .all(|(i, adj)| adj.iter().copied().filter(|j| i != *j).collect::<HashSet<_>>().len() == n - 1),
+                GraphClass::Bipartite if groups.is_empty() => colorable(&weak, 2),
+                GraphClass::Multipartite(k) if groups.is_empty() => colorable(&weak, *k),
+                _ => true,
+            };
+            if !ok {
+                return cx.error(format!("selection does not satisfy the {} graph class", predicate.name()));
+            }
         }
-        if !valid || (class("tree") && !connected(&weak)) {
+        if !valid || (class(GraphClass::Tree) && !connected(&weak)) {
             return cx.error("subgraph does not satisfy connected policy");
         }
         Ok(())

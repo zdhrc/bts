@@ -5409,3 +5409,187 @@ fn query_selectors_check_element_category_membership_and_cardinality() {
         assert!(compile(&format!("{graph} {use_site}")).is_err(), "{use_site}");
     }
 }
+
+#[test]
+fn complete_predicates_on_a_directed_triangle_preserve_the_authored_cycle() {
+    let graph = r#"(g:graph {class:[CLASS]} (a:vertex)-|ab:link|->(b:vertex)-|bc:link|->(c:vertex)-|ca:link|->(a),);"#;
+    for name in ["complete", "complete-digraph"] {
+        let source = graph.replace("CLASS", &format!(r#""{name}""#));
+        assert!(compile(&source).unwrap_err().iter().any(|d| d.what.contains(name)));
+    }
+    let projection = r#"{kind:"complete",on:"underlying-simple"}"#;
+    let model = compiled(&graph.replace("CLASS", projection));
+    let edges: Vec<_> = model
+        .edges
+        .iter()
+        .map(|e| {
+            assert_eq!(e.direction, bts_lang::Direction::Directed);
+            (
+                e.name.as_deref().unwrap(),
+                model.nodes[e.source.node_end().0].name.as_deref().unwrap(),
+                model.nodes[e.target.node_end().0].name.as_deref().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(edges, [("ab", "a", "b"), ("bc", "b", "c"), ("ca", "c", "a")]);
+    assert!(
+        compile(&graph.replace("CLASS", &format!(r#"{projection},"dag""#)))
+            .unwrap_err()
+            .iter()
+            .any(|d| d.what.contains("cycle"))
+    );
+}
+
+#[test]
+fn complete_classes_check_orientation_loops_multiplicity_and_coverage() {
+    let directed = "(a)-|:link|->(b), (b)-|:link|->(c), (c)-|:link|->(a),";
+    let reverse = "(b)-|:link|->(a), (c)-|:link|->(b), (a)-|:link|->(c),";
+    let triangle = directed.replace("->", "-");
+    let digraph = format!("{directed}{reverse}");
+    for (edges, complete, arcs, projected) in [
+        (triangle.clone(), true, false, true),
+        (digraph.clone(), false, true, true),
+        (triangle.replace("(c)-|:link|-(a),", ""), false, false, false),
+        (digraph.replace("(b)-|:link|->(a),", ""), false, false, true),
+        (format!("{triangle}(a)-|:link|-(a),"), false, false, true),
+        (format!("{digraph}(c)-|:link|->(c),"), false, false, true),
+        (format!("{triangle}(b)-|:link|-(a),"), false, false, true),
+        (format!("{digraph}(a)-|:link|->(b),"), false, false, true),
+        (format!("{triangle}(a)-|:link|->(b),"), false, false, true),
+        (format!("{digraph}(a)-|:link|-(b),"), false, false, true),
+    ] {
+        for (predicate, valid) in [
+            (r#""complete""#, complete),
+            (r#""complete-digraph""#, arcs),
+            (r#"{kind:"complete",on:"underlying-simple"}"#, projected),
+        ] {
+            let source = format!("(g:graph {{class:[{predicate}]}} (a:vertex),(b:vertex),(c:vertex),{edges});");
+            let result = compile(&source);
+            assert_eq!(result.is_ok(), valid, "{source} {:?}", result.err());
+        }
+    }
+}
+
+#[test]
+fn supplied_parts_assign_kinds_and_only_coloring_requires_independence() {
+    let source = r#"+(place:vertex); +(leaf:vertex)-|:extends|->(place); +(action:vertex);
+        (g:graph {partition:["place","action"]} (a:leaf)<-|:link|-(b:place), (c:action),);"#;
+    compiled(source);
+    compiled(&source.replace(r#"partition:["place","action"]"#, r#"class:["bipartite"]"#));
+    for class in [r#""bipartite""#, r#""multipartite""#, r#"{kind:"multipartite", k:2}"#] {
+        let with_class = source.replace("partition:", &format!("class:[{class}], partition:"));
+        assert!(
+            compile(&with_class)
+                .unwrap_err()
+                .iter()
+                .any(|d| d.what.contains("different groups"))
+        );
+        compiled(&with_class.replace("b:place", "b:action"));
+    }
+    for parts in [r#"["leaf","place","action"]"#, r#"["place"]"#] {
+        let invalid = source.replace(r#"["place","action"]"#, parts);
+        assert!(compile(&invalid).unwrap_err().iter().any(|d| d.what.contains("exactly one")));
+    }
+    for (property, message) in [
+        (r#"class:[{kind:"multipartite", k:3}], partition:["place","action"]"#, "agree"),
+        (r#"class:["multipartite"]"#, "requires k"),
+        (r#"class:["bipartite"], partition:["place"]"#, "two supplied parts"),
+    ] {
+        assert!(
+            compile(&source.replace(r#"partition:["place","action"]"#, property))
+                .unwrap_err()
+                .iter()
+                .any(|d| d.what.contains(message))
+        );
+    }
+    for k in ["0", "-1", "1.5", r#""3""#, "true"] {
+        let invalid = source.replace(
+            r#"partition:["place","action"]"#,
+            &format!(r#"class:[{{kind:"multipartite", k:{k}}}]"#),
+        );
+        assert!(
+            compile(&invalid)
+                .unwrap_err()
+                .iter()
+                .any(|d| d.what.contains("positive integer"))
+        );
+    }
+}
+
+#[test]
+fn coloring_checks_each_component_and_backtracks_when_three_colors_suffice() {
+    let path = "(a)-|:link|->(b),(c)-|:link|->(b),";
+    let triangle = format!("{path}(a)-|:link|-(c),");
+    let backtracking = "(a)-|:link|-(c),(a)-|:link|-(e),(a)-|:link|-(f),(b)-|:link|-(c),(b)-|:link|-(d),
+        (b)-|:link|-(g),(c)-|:link|-(e),(d)-|:link|-(f),(e)-|:link|-(g),(f)-|:link|-(g),";
+    let nodes = "(a:vertex),(b:vertex),(c:vertex),(d:vertex),(e:vertex),(f:vertex),(g:vertex),";
+    for (edges, two, three) in [
+        (format!("{path}(e)-|:link|-(d),(a)-|:link|->(b),"), true, true),
+        (triangle.clone(), false, true),
+        (
+            format!("{triangle}(d)-|:link|-(a),(d)-|:link|-(b),(d)-|:link|-(c),"),
+            false,
+            false,
+        ),
+        (format!("{path}(e)-|:link|->(e),"), false, false),
+        (format!("{path}(e)-|:link|-(e),"), false, false),
+        // First-fit in descending degree order needs a fourth color here.
+        (backtracking.to_owned(), false, true),
+    ] {
+        for (class, valid) in [
+            (r#""bipartite""#, two),
+            (r#"{kind:"multipartite",k:2}"#, two),
+            (r#"{kind:"multipartite",k:3}"#, three),
+        ] {
+            let source = format!("(net:graph {{class:[{class}]}} {nodes}{edges});");
+            assert_eq!(compile(&source).is_ok(), valid, "{source}");
+        }
+    }
+}
+
+#[test]
+fn mixed_degree_bounds_count_all_incident_ends() {
+    let graph = "(g:graph {BOUNDS} (a:vertex),(b:vertex),(a)-|:link|->(a),(b)-|:link|-(b),(b)-|:link|->(a),(b)-|:link|->(a),(a)-|:link|-(b),);";
+    // a has (3, 1, 5) and b has (0, 2, 5).
+    for (name, min, max) in [("indegree", 0, 3), ("outdegree", 1, 2), ("degree", 5, 5)] {
+        compiled(&graph.replace("BOUNDS", &format!("{name}:{{min:{min},max:{max}}}")));
+        for bound in [format!("min:{}", min + 1), format!("max:{}", max - 1)] {
+            assert!(
+                compile(&graph.replace("BOUNDS", &format!("{name}:{{{bound}}}")))
+                    .unwrap_err()
+                    .iter()
+                    .any(|d| d.what.contains(name))
+            );
+        }
+    }
+}
+
+#[test]
+fn ordinary_predicates_identify_the_higher_order_edge() {
+    for (definitions, members) in [
+        ("(s:set (a:vertex))-|special:link|->(b:vertex);", "(s),(b),|special|"),
+        (
+            "(a:vertex)-|road:link|->(b:vertex); (b)-|special:link|->|road|;",
+            "(a),(b),|road|,|special|",
+        ),
+    ] {
+        for (property, predicate) in [
+            (r#"class:["complete"]"#, "complete"),
+            (r#"connected:"weak""#, "connected"),
+            ("degree:{min:0}", "degree"),
+        ] {
+            let source = format!("{definitions} (selected:subgraph {{{property}}} {members});");
+            let errors = compile(&source).unwrap_err();
+            assert!(
+                errors.iter().any(|d| d.what.contains(predicate)
+                    && d.what.contains("special")
+                    && source[d.r#where.start..d.r#where.end].contains("special")),
+                "{errors:?}"
+            );
+        }
+    }
+    compiled(
+        r#"(r:hyperedge); (a:vertex)-|one:incidence|-(r)-|two:incidence|-(b:vertex);
+        (selection:subgraph {class:["tree","bipartite"]} (a),(r),(b),|one|,|two|);"#,
+    );
+}

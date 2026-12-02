@@ -1362,3 +1362,15 @@ fn validates_grouped_pattern_results() {
     assert_eq!(validate(source), serde_json::json!({"valid":true,"diagnostics":[]}));
     assert_eq!(validate(&source.replace("town:t", "town:road"))["valid"], false);
 }
+
+#[wasm_bindgen_test]
+fn validates_graph_predicates_alongside_a_scorer() {
+    let source = r#"(g:graph {class:[{kind:"complete", on:"underlying-simple"}]}
+        (a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex)-|:link|->(a),);
+        (quality:scorer) {score: 1};"#;
+    assert_eq!(validate(source)["valid"], true);
+    let invalid = source.replace(r#"{kind:"complete", on:"underlying-simple"}"#, r#""complete-digraph""#);
+    let result = validate(&invalid);
+    assert_eq!(result["valid"], false);
+    assert!(result["diagnostics"][0].to_string().contains("complete-digraph"));
+}

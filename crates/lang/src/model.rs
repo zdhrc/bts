@@ -318,13 +318,51 @@ impl DegreeBounds {
     }
 }
 
+/// A structural predicate on the selected vertices and edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphClass {
+    /// Connected with no underlying cycle.
+    Tree,
+    /// No underlying cycle.
+    Forest,
+    /// Directed and acyclic.
+    Dag,
+    /// No loops or parallel edges.
+    Simple,
+    /// Simple undirected and adjacent at every distinct pair.
+    Complete,
+    /// Complete after forgetting direction, loops and parallel edges.
+    UnderlyingComplete,
+    /// Exactly one arc in each direction at every distinct pair.
+    CompleteDigraph,
+    /// Two independent parts.
+    Bipartite,
+    /// At most this many independent parts.
+    Multipartite(u64),
+}
+
+impl GraphClass {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Forest => "forest",
+            Self::Dag => "dag",
+            Self::Simple => "simple",
+            Self::Complete | Self::UnderlyingComplete => "complete",
+            Self::CompleteDigraph => "complete-digraph",
+            Self::Bipartite => "bipartite",
+            Self::Multipartite(_) => "multipartite",
+        }
+    }
+}
+
 /// A subgraph node's resolved selection and enforcement contract.
 #[derive(Debug, Clone)]
 pub struct Subgraph {
-    /// The vertex kinds that form independent sets.
+    /// The vertex kinds assigning each member to one part.
     pub partition: Vec<String>,
     /// The graph classes this selection must satisfy.
-    pub classes: Vec<String>,
+    pub classes: Vec<GraphClass>,
     /// The node carrying this configuration.
     pub node: NodeId,
     /// Explicit participating nodes, including isolated nodes.
@@ -337,15 +375,15 @@ pub struct Subgraph {
     pub acyclic: Acyclic,
     /// Connectivity restriction.
     pub connected: Connectivity,
-    /// Whether selected edges may connect a node to itself.
+    /// Whether selected edges may connect a vertex to itself.
     pub self_loops: bool,
     /// Optional limit per endpoint pair and direction category.
     pub max_parallel: Option<usize>,
     /// Directed incoming degree bounds for every included node.
-    pub incoming: DegreeBounds,
+    pub indegree: DegreeBounds,
     /// Directed outgoing degree bounds for every included node.
-    pub outgoing: DegreeBounds,
-    /// Undirected degree bounds, counting a self-loop twice.
+    pub outdegree: DegreeBounds,
+    /// Incident end bounds, counting every loop twice.
     pub degree: DegreeBounds,
 }
 

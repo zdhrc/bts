@@ -616,7 +616,7 @@
 
 +(partition_place:vertex);
 +(partition_action:vertex);
-(partition_fixture:graph {class: ["tree", "simple"], partition: ["partition_place", "partition_action"]}
+(partition_fixture:graph {class: ["tree", "simple", "bipartite"], partition: ["partition_place", "partition_action"]}
     (source_place:partition_place)-|:calls {order: 1}|->(action_vertex:partition_action),
 );
 (draft)-|:control {event: "published", after: 1.5}|->(audit);
