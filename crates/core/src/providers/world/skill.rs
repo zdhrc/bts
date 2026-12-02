@@ -65,7 +65,7 @@ To build something of your own, declare a kind that extends `walk` and computes 
 
 ### A complete world
 
-One shape with each piece in place: a series, a fact that sets what a thread is about, two entities that belong together, rules of which one varies, a persona whose way of writing is drawn once for the series, a second persona for the agent's replies, and an agent that reads them all. The customer's first sentence and the agent's first reply are guarded on the same fact, so the reply answers what was asked, and each turn has its own reply. Steal the structure and replace the content.
+One shape with each piece in place: a series, a fact that sets what a thread is about, two entities that belong together, rules of which one varies, a persona whose way of writing is drawn once for the series, a second persona for the agent's replies, and an agent that reads them all. The customer's first sentence and the agent's first reply are guarded on the same fact, so the reply answers what was asked, and each turn has its own reply.
 
 ```bts
 # a thread is one to four traces, one for each message a customer sends

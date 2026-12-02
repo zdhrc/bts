@@ -92,8 +92,23 @@ pub struct SurfaceDesc {
     pub notation: &'static str,
     /// The source grammar as text.
     pub grammar: &'static str,
+    /// Graph concepts in authoring order.
+    pub concepts: &'static [Concept],
     /// Additional guidance for readers.
     pub notes: &'static [&'static str],
+}
+
+/// A graph concept and its concrete representation in source and results.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+pub struct Concept {
+    /// Familiar graph or query term.
+    pub name: &'static str,
+    /// A source fragment in its enclosing context.
+    pub spelling: &'static str,
+    /// Identity or value produced.
+    pub result: &'static str,
+    /// Conditions on the fragment's use.
+    pub constraint: &'static str,
 }
 
 /// Documentation for one supported expression form.
@@ -1187,7 +1202,7 @@ const EXPRESSIONS: &[ExprDesc] = &[
     ExprDesc {
         tags: &[],
         id: Id::new("expression.values"),
-        syntax: "null | true | false | number | string | |values| | {key: value}",
+        syntax: "null | true | false | number | string | [values] | {key: value}",
         summary: "Scalars and comma-separated containers, with optional trailing commas.",
         examples: &["[]", "{ready: true}"],
         rules: &[],
@@ -1195,7 +1210,7 @@ const EXPRESSIONS: &[ExprDesc] = &[
     ExprDesc {
         tags: &[],
         id: Id::new("expression.references"),
-        syntax: "(node), |edge|, |split|.|edge|, /:all path/.(vertex), /:all path/.|edge|",
+        syntax: "(vertex), |edge|, |split|.|edge|, /:all path/.(vertex), /:all path/.|edge|",
         summary: "Static references to graph elements and named parts of matching paths.",
         examples: &[
             "(entry)",
@@ -1215,19 +1230,216 @@ const EXPRESSIONS: &[ExprDesc] = &[
     ExprDesc {
         tags: &[],
         id: Id::new("expression.collections"),
-        syntax: "value|index| | value[start:end] | ...value | [for x in values: expression]",
+        syntax: "value[index] | value[start:end] | ...value | [for x in values: expression]",
         summary: "Indexing, slicing, spreads and comprehensions retain their type and bounds checks.",
         examples: &["[for x in [1, 2]: x + 1]"],
         rules: &[],
     },
 ];
+const CONCEPTS: &[Concept] = &[
+    Concept {
+        name: "Instance header",
+        spelling: "(lot[i in 0..2]:vertex {zone: i}) {label: i}",
+        result: "Three distinct vertices",
+        constraint: "Name then inclusive index bindings, colon and kind, properties inside the wrapper, content after it.",
+    },
+    Concept {
+        name: "Definition",
+        spelling: "+(road:edge)-|:extends|->(link);",
+        result: "An edge kind",
+        constraint: "Definition names are unquoted and share a namespace separate from instances.",
+    },
+    Concept {
+        name: "Directed arc",
+        spelling: "(a)-|r:link|->(b)",
+        result: "One edge from a to b",
+        constraint: "(b)<-|r:link|-(a) declares the same orientation.",
+    },
+    Concept {
+        name: "Undirected connection",
+        spelling: "(a)-|r:link|-(b)",
+        result: "One edge with two incident ends",
+        constraint: "The authored ends remain left and right.",
+    },
+    Concept {
+        name: "Parallel edges",
+        spelling: "(a)-|north:link, south:link|->(b)",
+        result: "Two edge identities",
+        constraint: "A bundle shares endpoints. Each header can carry properties.",
+    },
+    Concept {
+        name: "Split and join",
+        spelling: "=|fan:parallel|=>[-|r:control|->(b)]",
+        result: "A junction and branch edge",
+        constraint: "Join inputs precede the header, as in [|r|]=|j:synchronize|=>(c). Reference a named junction with pipes.",
+    },
+    Concept {
+        name: "Transition",
+        spelling: "[|r|]=|gate:transition|=>[-|:control|->(b)]",
+        result: "A junction that fires its output branches",
+        constraint: "Input edges precede the header. The default join synchronizes arrivals and the default split runs all branches.",
+    },
+    Concept {
+        name: "Pattern header",
+        spelling: "/route:all {shortest: true} (a)-|:link|->(b)/",
+        result: "One record per surviving match, with a named route",
+        constraint: "The optional name precedes the mode. Repetition follows the mode, then query properties and paths inside the slashes.",
+    },
+    Concept {
+        name: "Graph boundary",
+        spelling: "(g:graph -|:entry|->(a:vertex)-|:exit|->)",
+        result: "A graph with a local vertex",
+        constraint: "Entry and exit connect the exterior to interior control paths.",
+    },
+    Concept {
+        name: "Graph member",
+        spelling: "(g).(a)",
+        result: "The vertex a in g",
+        constraint: "Names belong to the containing graph. Another graph can have its own a.",
+    },
+    Concept {
+        name: "Edge reference",
+        spelling: "(g).|handoff[2]|",
+        result: "One indexed edge in g",
+        constraint: "Plain |handoff| and indexed |handoff[2]| use the current scope. Resolution checks category at use.",
+    },
+    Concept {
+        name: "Higher-order endpoint",
+        spelling: "(policy)-|:link|->|road|",
+        result: "A link to an existing edge",
+        constraint: "In a pattern |r:link| binds a matching endpoint. |road| requires the known identity.",
+    },
+    Concept {
+        name: "Directed hyperedge",
+        spelling: "(:set (a), (b))-|h:link|->(:set (c), (d))",
+        result: "One edge from a tail set to a head set",
+        constraint: "e.hyperedge tests structure. An incidence representation has a separate vertex identity.",
+    },
+    Concept {
+        name: "Supplied bipartition",
+        spelling: "{partition: [\"buyer\",\"seller\"], class: [\"bipartite\"]}",
+        result: "A checked vertex partition",
+        constraint: "Each vertex matches exactly one side by ancestry. Each side must be independent. Partition alone permits internal edges.",
+    },
+    Concept {
+        name: "Graph selection",
+        spelling: "(network:subgraph (a), (b), |road|)",
+        result: "A vertex selecting the existing members",
+        constraint: "Supply both endpoints of every ordinary edge. The same members can belong to several selections.",
+    },
+    Concept {
+        name: "Give and receive",
+        spelling: "total: ~|bill:data {} {17}|~>",
+        result: "A named wire carrying 17",
+        constraint: "The giving properties slot is required. total: <~ receives the predecessor’s same-named field.",
+    },
+    Concept {
+        name: "Payload",
+        spelling: "~|:data {} {{}}|~>",
+        result: "An empty object",
+        constraint: "Omitting the payload or writing {} after the properties sends null. {id: 17} sends an object.",
+    },
+    Concept {
+        name: "Relay",
+        spelling: "total: <~|bill:data total|~>",
+        result: "The incoming value forwarded",
+        constraint: "The header describes the incoming wire. inputs can select explicit sources and wire references.",
+    },
+    Concept {
+        name: "Inherited and exact kinds",
+        spelling: "(t:town)-|r:=road|->(:town)",
+        result: "Vertex and edge captures",
+        constraint: "The vertex constraint includes descendants. The road constraint accepts only the declared kind. Unknown kinds are errors even with no candidates.",
+    },
+    Concept {
+        name: "Definition query",
+        spelling: "/:all {from: \"definitions\", select: k} (k:edge)-|:extends|->(road)/",
+        result: "References to matching kind definitions",
+        constraint: "The whole pattern searches definitions. The default source is instances.",
+    },
+    Concept {
+        name: "Trail",
+        spelling: "/route:all (a)-|r:road[1..]|->(b)/",
+        result: "Ordered route and edge captures",
+        constraint: "A trail may revisit a vertex. Each edge identity occurs at most once.",
+    },
+    Concept {
+        name: "Match and filter",
+        spelling: "filter: r.props.minutes <= 20",
+        result: "Surviving match records",
+        constraint: "all shares bindings, any binds its successful arm, none introduces no names. Keep parallel matches.",
+    },
+    Concept {
+        name: "Shortest",
+        spelling: "shortest: \"minutes\"",
+        result: "All least-cost surviving ties",
+        constraint: "Filter first within each group. true uses hop count.",
+    },
+    Concept {
+        name: "Group",
+        spelling: "group: t",
+        result: "One record per vertex identity with its members",
+        constraint: "Grouping by t.name groups by value. Nested groups allow filter and shortest only.",
+    },
+    Concept {
+        name: "Project and aggregate",
+        spelling: "select: {town: t, roads: count()}",
+        result: "One projected value per group keyed by t",
+        constraint: "count() counts matches. collect(r) retains their identities. Other grouped captures require aggregation.",
+    },
+    Concept {
+        name: "Having",
+        spelling: "having: roads >= 2",
+        result: "Qualifying groups",
+        constraint: "Runs after projection and can read selected fields.",
+    },
+    Concept {
+        name: "Distinct destinations",
+        spelling: "select: t, distinct: true",
+        result: "One reference per distinct destination",
+        constraint: "Deduplicate after projection. Equal display names can belong to different vertices.",
+    },
+    Concept {
+        name: "Order and limit",
+        spelling: "order: [{desc: roads}], limit: 3",
+        result: "At most three ordered results",
+        constraint: "Sort stably in listed key order. Limit is a nonnegative integer applied last.",
+    },
+    Concept {
+        name: "Result cardinality",
+        spelling: "/:all {select: count()} (t:town)/",
+        result: "A one-item collection, including [0] on empty input",
+        constraint: "Ordinary empty queries and explicitly grouped empty queries yield []. Whole-stream collect(t) yields [[]] on empty input.",
+    },
+    Concept {
+        name: "Element selection",
+        spelling: "/:all (t:town)/.(t)",
+        result: "Selected vertex identities",
+        constraint: "Default rows are capture records. Select elements explicitly for membership and join inputs. A singular accessor requires exactly one distinct identity.",
+    },
+];
+
 const EXAMPLES: &[Example] = &[
+    Example {
+        tags: &[],
+        id: Id::new("example.parallel-count"),
+        summary: "Count parallel roads and distinct destinations",
+        note: "Two roads reach one town. roads is [2]. Each group contributes one item to the array, so destinations is 1.",
+        source: r#"+(road:edge)-|:extends|->(link);
++(town:vertex);
+(origin:vertex)-|north:road, south:road|->(end:town);
+(report:vars) {
+    roads: /:all {select: count()} (origin)-|:road|->(:town)/,
+    destinations: len(/:all {group: t, select: 1} (origin)-|:road|->(t:town)/)
+};"#,
+        valid: true,
+    },
     Example {
         tags: &[],
         id: Id::new("example.transition"),
         summary: "Publish after both reviews",
         note: "Each firing starts both outgoing branches.",
-        source: "[(legal:node)-|:control|->,(finance:node)-|:control|->]=|:transition|=>[-|:control|->(publish:node),-|:control|->(archive:node)];",
+        source: "[(legal:vertex)-|:control|->,(finance:vertex)-|:control|->]=|:transition|=>[-|:control|->(publish:vertex),-|:control|->(archive:vertex)];",
         valid: true,
     },
     Example {
@@ -1283,7 +1495,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.shortest-trail"),
         summary: "Select every edge on a shortest trail",
         note: "The direct connection takes one hop.",
-        source: "(a:node)-|:link|->(b:node)-|:link|->(c:node); (a)-|direct:link|->(c); (v:vars) {edge: /:all {shortest: true} (a)-|e:link[1..]|->(c)/.|e|};",
+        source: "(a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex); (a)-|direct:link|->(c); (v:vars) {edge: /:all {shortest: true} (a)-|e:link[1..]|->(c)/.|e|};",
         valid: true,
     },
     Example {
@@ -1291,7 +1503,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.backward-step"),
         summary: "Declare and follow a left-directed edge",
         note: "The selected edge retains its declared orientation.",
-        source: "(a:node)-|:link|->(b:node); (b)<-|:control|-(c:node); (v:vars) {source_node: /:all (a)-|:link|->(b)<-|:control|-(n:node)/.(n)};",
+        source: "(a:vertex)-|:link|->(b:vertex); (b)<-|:control|-(c:vertex); (v:vars) {source_node: /:all (a)-|:link|->(b)<-|:control|-(n:vertex)/.(n)};",
         valid: true,
     },
     Example {
@@ -1299,7 +1511,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.terminal-vertices"),
         summary: "Select vertices with no outgoing control edge",
         note: "The inner pattern checks the vertex bound by the outer path.",
-        source: "(a:node)-|:control|->(b:node); (ends:subgraph /:all (n:node), /:none (n)-|:control|->(:node)/ /.(n));",
+        source: "(a:vertex)-|:control|->(b:vertex); (ends:subgraph /:all (n:vertex), /:none (n)-|:control|->(:vertex)/ /.(n));",
         valid: true,
     },
     Example {
@@ -1627,61 +1839,79 @@ const EXAMPLES: &[Example] = &[
 ];
 /// The supported graph language and default expression contracts.
 pub static SPEC: std::sync::LazyLock<Spec> = std::sync::LazyLock::new(|| Spec {
-    schema_version: 2,
-    language_version: 2,
+    schema_version: 3,
+    language_version: 3,
     name: "bts",
-    summary: "A language for defining graphs, references and expressions without domain-specific node schemas.",
+    summary: "A language for defining graphs, references and expressions without domain-specific vertex schemas.",
     surface: SurfaceDesc {
-        notation: "Typed graph elements with comma-separated properties and content fields.",
+        notation: "EBNF uses quoted tokens, brackets for optional parts, braces for repetition and a vertical bar for alternatives. Layout and construct-specific checks follow the productions.",
         grammar: r#"document = { (root_path | definition | rewrite_rule), ";" }
-rewrite_rule = pattern_group, "=>", ("!", ("(", name, ")" | "|", name, "|" | "/", name, "/") | path | "(", name, [fields], ")", [fields])
+rewrite_rule = pattern_group, "=>", ("!", ("(", name, ")" | "|", name, "|" | "/", name, "/") | root_path | "(", name, [fields], ")", [fields])
 definition = "+(", identifier, ":", construct, [fields], [graph_path, {",", graph_path}, [","]], ")", [fields], {relationship}
-construct = "node" | "edge" | "split" | "join" | "graph" | "subgraph" | "schema"
+construct = "vertex" | "edge" | "split" | "join" | "graph" | "subgraph" | "schema"
 relationship = "-|:", ("extends" | "has" | "on"), "|->(", identifier, ")"
     | "-|:", ("provides" | "requires"), fields, "|->(context)"
 root_path = (endpoint | join | transition), steps
-endpoint = (node | graph | set | edge_reference), {".", ("(", name, ")" | "|", name, "|")}
-attached_path = (selector | join), steps
+endpoint = declaration | graph_reference | family_visit
+declaration = vertex | graph | set
+family_visit = ("(", family_indices, ")" | "|", family_indices, "|"), {".", member}
+family_indices = name, index_binding, {index_binding}
+attached_path = (selector | join | transition), steps
 steps = {edge}, [split | arms]
 arms = arm, {arm}
 arm = edge, steps | split
-node = "(", name, index_binding, {index_binding}, ")" | "(", header, [reference_expression, {",", reference_expression}, [","]], ")", [fields] | "(", reference_expression, ")"
-graph = "(", [name], ":graph", [fields], [graph_path, {",", graph_path}, [","]], ")", [fields]
-set = "(", [name], ":set", node, {",", node}, [","], ")"
-graph_path = ((endpoint | join) | "-|", [name], ":entry", [fields], "|->", endpoint), steps, [graph_exit]
+vertex = "(", header, [expression, {",", expression}, [","]], ")", [fields]  (* member lists belong to subgraph kinds *)
+graph = "(", [name, {index_binding}], ":graph", [fields], [graph_path, {",", graph_path}, [","]], ")", [fields]
+set = "(", [name, {index_binding}], ":set", [fields], vertex_operand, {",", vertex_operand}, [","], ")"
+vertex_operand = declaration | vertex_reference | family_visit  (* resolves to a vertex *)
+graph_path = ((endpoint | join | transition) | "-|", [name], ":entry", [fields], "|->", endpoint), steps, [graph_exit]
 graph_exit = "-|", [name], ":exit", [fields], "|->"
 header = [name, {index_binding}], ":", kind, [fields]
+plain_header = [name], ":", kind, [fields]
 index_binding = "[", identifier, "in", integer, "..", integer, "]"
 headers = header, {",", header}, [","]
 edge = ("-|", headers, ("|->" | "|-") | "<-|", headers, "|-"), {inline_connection}, endpoint
 inline_connection = "|", headers, ("|->" | "|-")
-split = "=|", header, "|=>[", edge, {",", edge}, [","], "]", {attached_path}
-selector = "->(", reference_expression, ")"
-join = "[", join_input, {",", join_input}, [","], "]=|", header, "|=>", [inline_connection], endpoint
-transition = "[", join_input, {",", join_input}, [","], "]=|", [name], ":transition", [fields], "|=>[", edge, {",", edge}, [","], "]", {attached_path}
-join_input = edge_reference | pattern | node, "-|", headers, "|->"
+split = "=|", plain_header, "|=>", outputs
+outputs = "[", branch, {",", branch}, [","], "]", {attached_path}
+branch = "-|", headers, ("|->" | "|-"), {inline_connection}, endpoint
+selector = "->", vertex_reference
+join = "[", join_input, {",", join_input}, [","], "]=|", plain_header, "|=>", [inline_connection], endpoint
+transition = "[", join_input, {",", join_input}, [","], "]=|", plain_header, "|=>", outputs  (* the kind must implement transition *)
+join_input = edge_reference | pattern | vertex_operand, "-|", headers, "|->"
 fields = "{", [field, {",", field}, [","]], "}"
 field = identifier, ":", (expression | port)
-port = "~|", [wire_header], expression, "|~>"
-     | "<~|", [wire_header], [port_source | port_inputs], ("|~" | "|~>")
-     | "<-"
+port = "~|", [name], ":", kind, fields, [payload], "|~>"
+     | "<~|", (wire_header, [port_source | port_inputs] | port_source | port_inputs), ("|~" | "|~>")
+     | "<~|", "|~>"
+     | "<~"
+payload = "{", [expression | field, {",", field}, [","]], "}"
 port_inputs = "inputs", ":", "[", port_input, {",", port_input}, [","], "]"
 port_input = "{", ("from", ":", port_source, [",", "wire", ":", edge_reference] | "wire", ":", edge_reference, ",", "from", ":", port_source), [","], "}"
-wire_header = [name], ":", kind, [fields] | fields
+wire_header = plain_header | fields
 port_source = identifier | "(", reference_expression, ")", ".", identifier
 name = identifier | plain_string
 kind = identifier
-edge_reference = "|", (reference_expression | name, index_binding, {index_binding}), "|", {".|", name, "|"}
+edge_reference = graph_reference  (* resolution checks the wrapper and the required role *)
+graph_reference = vertex_reference | "|", reference_expression, "|", {".", member}
+vertex_reference = "(", reference_expression, ")", {".", member}
+member = "(", name, {index}, ")" | "|", name, {index}, "|"
+index = "[", expression, "]"
 pattern = pattern_group, [".", ("(", name, ")" | "|", name, "|")]
 pattern_group = "/", [name], ":", ("all" | "any" | "none"), [count], [fields], pattern_path, {",", pattern_path}, [","], "/"
-pattern_path = (pattern_node | pattern_step | pattern_group), {pattern_step | pattern_group}
-pattern_node = "(:set", pattern_node, {",", pattern_node}, [","], ")" | "(", reference_expression, ")" | "(", pattern_header, ")"
-pattern_step = ("<-|", pattern_headers, "|-" | "-|", pattern_headers, ("|->" | "|-")), pattern_node
+pattern_path = (pattern_endpoint | relative_step | pattern_group), {pattern_step | pattern_group}
+relative_step = pattern_step  (* only inside a group continuing an outer path *)
+pattern_endpoint = graph_reference | "(", endpoint_header, ")" | "|", endpoint_header, "|" | "(:set", pattern_vertex, {",", pattern_vertex}, [","], ")"
+pattern_vertex = "(", endpoint_header, ")" | graph_reference
+endpoint_header = [name], ":", ["="], kind, [fields]
+pattern_step = ("<-|", pattern_headers, "|-" | "-|", pattern_headers, ("|->" | "|-")), pattern_endpoint
 pattern_headers = pattern_header, {",", pattern_header}, [","]
-count = "[", (unsigned_integer | [unsigned_integer], "..", [unsigned_integer]), "]"
-pattern_header = [name], ":", kind, [count], [fields]
-array = "[", [expression, {",", expression}, [","]], "]"
-object = "{", [field, {",", field}, [","]], "}"
+count = "[", (unsigned_integer, ["..", [unsigned_integer]] | "..", unsigned_integer), "]"
+pattern_header = [name], ":", ["="], kind, [count], [fields]
+array = "[", [array_item, {",", array_item}, [","]], "]"
+array_item = ["..."], expression
+object = "{", [object_item, {",", object_item}, [","]], "}"
+object_item = identifier, ":", expression | "...", expression
 group = "${", expression, "}"
 array_for = "[for", bindings, "in", expression, ":", expression, ["if", expression], "]"
 object_for = "{for", bindings, "in", expression, ":", expression, "=>", expression, ["if", expression], "}"
@@ -1692,27 +1922,55 @@ logical_or = logical_and, {"||", logical_and}
 logical_and = equality, {"&&", equality}
 equality = comparison, {("==" | "!="), comparison}
 comparison = interval, {("<" | "<=" | ">" | ">="), interval}
-interval = additive, ["..", additive]
+interval = additive, {"..", additive}
 additive = multiplicative, {("+" | "-"), multiplicative}
 multiplicative = unary, {("*" | "/" | "%"), unary}
 unary = ("!" | "-"), unary | postfix
-postfix = primary, {"[", expression, "]" | "[", [expression], ":", [expression], "]" | ".", identifier | ".|", name, "|"}
+postfix = primary, {"[", expression, "]" | "[", [expression], ":", [expression], "]" | ".", identifier | ".", member}
 primary = scalar | template | array | object | array_for | object_for | group | call | reference
 call = identifier, "(", [expression, {",", expression}, [","]], ")"
-reference = identifier | "(", reference_expression, ")" | edge_reference | pattern
+reference = identifier | graph_reference | pattern
 reference_expression = expression
+identifier = ascii_letter, {ascii_letter | digit | "_"}
+ascii_letter = "A" … "Z" | "a" … "z"
+digit = "0" … "9"
+unsigned_integer = digit, {digit}
+integer = ["-"], unsigned_integer
+scalar = "true" | "false" | "null" | unsigned_integer, [".", unsigned_integer] | plain_string
+plain_string = string_literal  (* no interpolation holes *)
+template = string_literal  (* at least one interpolation hole *)
+string_literal = quoted_string | multiline_string | heredoc
+quoted_string = '"', {quoted_character | interpolation}, '"'
+multiline_string = triple_quote, opener_line_end, text_lines, indentation, triple_quote
+triple_quote = '"""'
+heredoc = ("<<" | "<<-"), identifier, opener_line_end, text_lines, matching_delimiter_line
+opener_line_end = indentation, newline
+indentation = {horizontal_space}
+text_lines = {text_character | interpolation}
+matching_delimiter_line = indentation, opening_identifier
+opening_identifier = ? exact identifier from the heredoc opener, followed only by whitespace or a trailing comma on its line ?
+quoted_character = ? character before the closing quote, excluding an interpolation opener ?
+text_character = ? character before the matching multiline closer, excluding an interpolation opener ?
+horizontal_space = ? non-newline whitespace ?
+newline = ? line feed ?
+interpolation = "${", expression, "}"
+(* String text admits interpolation. $${ emits a literal ${. Delimiters of multiline
+   strings occupy their own lines. A heredoc closes on its opening identifier.
+   << preserves content indentation and <<- strips shared indentation.
+   Outside strings, # and // start comments through the end of the line. *)
 "#,
+        concepts: CONCEPTS,
         notes: &[
-            "This grammar describes token forms. The layout rules below constrain arm and attached_path repetition and legal positions. Scalar and template tokenization includes quoted, multiline and heredoc strings, interpolation, finite numbers, booleans and null.",
+            "Adjacent punctuation in the grammar shows conventional spelling. Lexical operators such as <~, ~| and |~> are indivisible. The layout rules below constrain arm and attached_path repetition and legal positions. Scalar and template tokenization includes quoted, multiline and heredoc strings, interpolation, finite numbers, booleans and null.",
             "Spaces establish continuation levels, with no fixed width. A step that begins a line is a continuation line, and it is indented deeper than the line it attaches to. Aligned continuation lines are siblings. A dedent returns to an established level. Tabs are not indentation. Delimited values and strings do not create graph scope.",
-            "Each arm begins a continuation line. Its origin is the last node of the nearest shallower line, so aligned arms share one origin and a deeper line continues the chain. Steps on one line chain, including a step that follows a node body on its closing line. A split may be an arm, and arms aligned with it after its attached paths share its origin.",
+            "Each arm begins a continuation line. Its origin is the last vertex of the nearest shallower line, so aligned arms share one origin and a deeper line continues the chain. Steps on one line chain, including a step that follows a vertex body on its closing line. A split may be an arm, and arms aligned with it after its attached paths share its origin.",
             "A definition's relationships follow the arm rules: one may sit on the head's line, and two or more each begin an aligned continuation line.",
-            "One selector or join may continue a split on the same line. Another sibling requires a new aligned line. Its attachment is to the enclosing split, never the preceding sibling's final node. Edge lines do not align with a split's selectors and joins.",
-            "A port is legal only as the entire value of a direct instance node content field. It is not an expression and is forbidden in properties, nested objects, arrays and schema descriptors.",
-            "Node bodies contain only fields. Node declarations are legal at path origins and connection targets. No declarations occur in expression values or properties. Empty node parentheses are invalid.",
+            "One selector or join may continue a split on the same line. Another sibling requires a new aligned line. Its attachment is to the enclosing split, never the preceding sibling's final vertex. Edge lines do not align with a split's selectors and joins.",
+            "A port is legal only as the entire value of a direct instance vertex content field. It is not an expression and is forbidden in properties, nested objects, arrays and schema descriptors.",
+            "Vertex bodies contain only fields. Vertex declarations are legal at path origins and connection targets. No declarations occur in expression values or properties. Empty vertex parentheses are invalid.",
             "Split entries contain exactly one ordinary directed or undirected edge step. Edge lists share their endpoints but retain separate names, properties and identities. Split lists and join lists are nonempty.",
             "Root paths require semicolons. Internal entries require commas between entries on one line or multiple lines. A trailing comma is optional, including for a single entry. Array and object spreads use ...expression in an entry position.",
-            "Node references use parentheses and edge references use pipes. Arrays use [ ], and expression grouping uses ${ }.",
+            "Vertex references use parentheses and edge references use pipes. Arrays use [ ], and expression grouping uses ${ }.",
             "Built-in, registered and authored kinds share one model. The language unfolds their behavior into a plan and runs it against an environment. The environment supplies inputs, draws, function results and domain values. A provider can also read a plan and its language values to generate code or supply values to another provider. Consumers report unsupported behavior at the element that requires it.",
         ],
     },

@@ -203,7 +203,7 @@ fn render_skill(spec: &DslSpec, cli_spec: &CliSpec) -> String {
     writeln!(cli_reference, "## CLI validation\n").unwrap();
     writeln!(
         cli_reference,
-        "Validate file-based source with `bts check syntax <path>` after editing.\n"
+        "Check language validity with `bts check syntax <path>`. Verify generated traces with a local dry run and build examples with the corresponding build command.\n"
     )
     .unwrap();
     render_cli_spec(&mut cli_reference, cli_spec);
@@ -361,6 +361,8 @@ mod tests {
         let skill = render_skill(&DSL_SPEC, &CLI_SPEC);
         assert!(skill.contains(GENERATED_MARKER));
         assert!(skill.contains(&bts_core::skill::reference(&DSL_SPEC)));
+        assert!(skill.contains(&format!("language version {}", DSL_SPEC.language_version)));
+        assert!(skill.contains("## Concept-to-bts table"));
         let preamble = skill.find("## Before using bts").unwrap();
         let authoring = skill.find("## Authoring realistic Braintrust data").unwrap();
         let presentation = skill.find("## Braintrust trace presentation").unwrap();

@@ -1142,6 +1142,42 @@ fn cancelling_joins_stop_the_inputs_that_are_still_waiting() {
 }
 
 #[test]
+fn runs_the_walks_in_the_language_reference() {
+    for (example, entry, expected) in [
+        (
+            "example.transition",
+            "(root:vertex)=|:parallel|=>[-|:control|->(legal),-|:control|->(finance)];",
+            &["legal", "finance", "publish", "archive"][..],
+        ),
+        (
+            "example.cancellation",
+            "(root:vertex)-|:control|->(start);",
+            &["start", "timeout"],
+        ),
+        (
+            "example.calls",
+            "(root:vertex)-|:control|->(request);",
+            &["request", "lookup"],
+        ),
+        (
+            "example.graph-boundary",
+            "(root:vertex)-|:control|->(order);",
+            &["order", "kitchen", "prep", "serve"],
+        ),
+        ("example.join-delivery", "(root:vertex)-|:control|->(a);", &["a", "report"]),
+    ] {
+        let example = bts_lang::spec::SPEC
+            .examples
+            .iter()
+            .find(|e| e.id.as_str() == example)
+            .unwrap();
+        let (model, outcome) = ran(&format!("{}\n{entry}", example.source));
+        assert_eq!(outcome.failures, [], "{}", example.id.as_str());
+        assert_eq!(names(&model, &outcome), expected, "{}", example.id.as_str());
+    }
+}
+
+#[test]
 fn transition_composes_a_join_and_split_for_each_firing() {
     let source = r#"
         (root:task)=|:parallel|=>[-|a:control|->(one:task),-|b:control|->(two:task)];

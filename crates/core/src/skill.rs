@@ -1,9 +1,6 @@
 use crate::providers::Contributor;
 use bts_lang::spec::{FuncDesc, RuleDesc, Spec as DslSpec};
 use std::fmt::Write as _;
-const EXAMPLES_PREAMBLE: &str = "These shapes are not hard and fast rules; they are examples to provoke your imagination. \
-Steal the structure, replace the content, and expand along the axis each one names.";
-
 /// A selectable section of a generated skill.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Part {
@@ -103,6 +100,22 @@ pub fn reference(spec: &DslSpec) -> String {
         writeln!(output).unwrap();
     }
 
+    writeln!(output, "## Concept-to-bts table\n").unwrap();
+    writeln!(output, "| Concept | Legal spelling | Identity or value | Constraint |").unwrap();
+    writeln!(output, "| --- | --- | --- | --- |").unwrap();
+    for concept in spec.surface.concepts {
+        writeln!(
+            output,
+            "| {} | {} | {} | {} |",
+            concept.name,
+            inline_code(concept.spelling).replace('|', "\\|"),
+            concept.result,
+            concept.constraint.replace('|', "\\|"),
+        )
+        .unwrap();
+    }
+    writeln!(output).unwrap();
+
     writeln!(output, "## Expression forms\n").unwrap();
     for expression in spec.expressions {
         writeln!(output, "### {}\n", inline_code(expression.id.as_str())).unwrap();
@@ -149,7 +162,6 @@ pub fn reference(spec: &DslSpec) -> String {
 
     if !spec.examples.is_empty() {
         writeln!(output, "## Complete examples\n").unwrap();
-        writeln!(output, "{EXAMPLES_PREAMBLE}\n").unwrap();
         for example in spec.examples {
             let validity = if example.valid { "Valid" } else { "Invalid" };
             writeln!(output, "### {}: {}\n", validity, example.summary).unwrap();
@@ -349,7 +361,10 @@ mod tests {
         assert!(skill.contains("### `llm` (vertex)"));
         assert!(skill.contains("computed from `{"));
         assert!(skill.contains("Field `cases` (array, required)"));
-        assert!(skill.contains(EXAMPLES_PREAMBLE));
+        for concept in DSL_SPEC.surface.concepts {
+            assert!(skill.contains(&inline_code(concept.spelling).replace('|', "\\|")));
+            assert!(skill.contains(concept.result));
+        }
         for example in DSL_SPEC.examples {
             assert!(skill.contains(example.summary));
             assert!(skill.contains(example.note));
