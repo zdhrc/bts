@@ -170,13 +170,18 @@ impl Module {
         }
     }
 
-    fn compile(&self) -> Result<bts_core::mocking::Model, bts_lang::Diags> {
+    fn validate(&self) -> Result<bts_lang::Model, bts_lang::Diags> {
         let files: Vec<_> = self
             .files
             .iter()
             .map(|(name, text)| bts_lang::semantics::Source { name, text })
             .collect();
-        PROVIDER.compile_files(&files, false)
+        PROVIDER.validate_files(&files, false)
+    }
+
+    fn prepare(&self, stage: &'static str) -> Result<bts_core::mocking::Model, OperationError> {
+        let model = self.validate().map_err(|errors| self.invalid(errors))?;
+        PROVIDER.prepare(&model).map_err(|errors| self.unsupported(stage, errors))
     }
 
     fn diagnostic(&self, diag: bts_lang::Diag) -> WebDiagnostic {
@@ -190,6 +195,15 @@ impl Module {
                 .map(|source| source.name.to_owned())
         };
         WebDiagnostic { diag, file }
+    }
+
+    fn unsupported(&self, stage: &'static str, diagnostics: bts_lang::Diags) -> OperationError {
+        OperationError {
+            stage,
+            message: format!("this graph is unsupported by {stage}"),
+            diagnostics: diagnostics.into_iter().map(|d| self.diagnostic(d)).collect(),
+            details: None,
+        }
     }
 
     fn invalid(&self, diagnostics: bts_lang::Diags) -> OperationError {
@@ -274,7 +288,7 @@ fn generate_batch(source: &Module, options: GenerateOptions) -> Result<Generated
     use bts_core::mocking::data::{self, Format};
     use bts_core::providers::braintrust::mocking::data::Format as BraintrustFormat;
     use std::time::UNIX_EPOCH;
-    let model = source.compile().map_err(|errors| source.invalid(errors))?;
+    let model = source.prepare("generate")?;
     let seed = options
         .seed
         .parse::<u64>()
@@ -432,7 +446,7 @@ pub fn validate_files(#[wasm_bindgen(unchecked_param_type = "ModuleSource")] sou
 }
 
 fn validate_module(source: &Module) -> Result<JsValue, JsValue> {
-    let diagnostics = source.compile().err().unwrap_or_default();
+    let diagnostics = source.validate().err().unwrap_or_default();
     serde_wasm_bindgen::to_value(&ValidationResult {
         valid: diagnostics.is_empty(),
         diagnostics: diagnostics.into_iter().map(|diag| source.diagnostic(diag)).collect(),
@@ -599,7 +613,7 @@ fn build_module(source: &Module, build_options: JsValue) -> Result<JsValue, JsVa
                 ));
             }
         }
-        let model = source.compile().map_err(|errors| source.invalid(errors))?;
+        let model = source.prepare("build")?;
         let language = build_options.lang.map(|language| match language {
             BuildLanguage::Python => bts_core::mocking::ScorerLang::Python,
             BuildLanguage::Typescript => bts_core::mocking::ScorerLang::Typescript,
@@ -615,12 +629,11 @@ fn build_module(source: &Module, build_options: JsValue) -> Result<JsValue, JsVa
         let plan = match build_options.target {
             BuildTarget::Scorers => {
                 if model.scorers.is_empty() {
-                    return Err(OperationError::new("build", "the graph declares no scorer nodes"));
+                    return Err(OperationError::new("build", "the graph declares no scorer vertices"));
                 }
                 let assembly = code::assemble(&model, &model.scorers, language, &PROVIDER.emitter(), &target).map_err(
                     |error| match error {
-                        // a function scorer code cannot run is a mistake in the source
-                        code::AssemblyError::Unsupported(diagnostics) => source.invalid(diagnostics),
+                        code::AssemblyError::Unsupported(diagnostics) => source.unsupported("build", diagnostics),
                         error => OperationError::new("build", error),
                     },
                 )?;
@@ -640,8 +653,7 @@ fn build_module(source: &Module, build_options: JsValue) -> Result<JsValue, JsVa
                 }
                 let language = language.unwrap_or(bts_core::mocking::ScorerLang::Python);
                 let assembly = code::assemble_agents(&model, language, &target).map_err(|error| match error {
-                    // a function the agent cannot run is a mistake in the source
-                    code::AgentError::Unsupported(diagnostics) => source.invalid(diagnostics),
+                    code::AgentError::Unsupported(diagnostics) => source.unsupported("build", diagnostics),
                     error => OperationError::new("build", error),
                 })?;
                 let assembly = target

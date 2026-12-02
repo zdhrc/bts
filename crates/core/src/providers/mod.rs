@@ -227,14 +227,24 @@ pub trait Provider: Contributor {
         )
     }
 
+    /// Resolves a module against all registered kind schemas and function descriptors.
+    fn validate_files(&self, files: &[Source<'_>], allow_empty: bool) -> Result<Model, Diags> {
+        bts_lang::semantics::compile_files(files, &self.schema(), allow_empty)
+    }
+
     /// Compiles and lowers the files of one module together.
     fn compile_files(&self, files: &[Source<'_>], allow_empty: bool) -> Result<Self::Lowered, Diags> {
-        let model = bts_lang::semantics::compile_files(files, &self.schema(), allow_empty)?;
-        let unsupported = self.unsupported(&model);
+        let model = self.validate_files(files, allow_empty)?;
+        self.prepare(&model)
+    }
+
+    /// Checks consumer capabilities and constructs the values a consumer needs.
+    fn prepare(&self, model: &Model) -> Result<Self::Lowered, Diags> {
+        let unsupported = self.unsupported(model);
         if !unsupported.is_empty() {
             return Err(unsupported);
         }
-        self.lower(&model, self.functions()).map_err(|diag| vec![diag])
+        self.lower(model, self.functions()).map_err(|diag| vec![diag])
     }
 }
 

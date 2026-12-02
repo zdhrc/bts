@@ -37,7 +37,7 @@ fn resolves_pattern_kinds_before_matching() {
 }
 
 #[wasm_bindgen_test]
-fn validates_agent_entrypoints() {
+fn generation_checks_agent_entrypoints() {
     let valid = r#"(support:agent) {input: null, output: request.output};
 (support)-|:control|->(request);
 (request:task) {
@@ -46,14 +46,17 @@ fn validates_agent_entrypoints() {
 };
 "#;
     assert_eq!(validate(valid), serde_json::json!({"valid": true, "diagnostics": []}));
+    let unresolved = "(support:agent) {input: null, output: null}; (support)-|:control|->(missing);";
+    assert_eq!(validate(unresolved)["valid"], false);
     for source in [
         r#"(support:agent) {input: null, output: null};"#,
-        r#"(support:agent) {input: null, output: null}; (support)-|:control|->(missing);"#,
         r#"(support:agent) {input: null, output: null}; (request:tool) {input: support.input}; (support)-|:control|->(request);"#,
     ] {
-        let result = validate(source);
-        assert_eq!(result["valid"], false, "{source}");
-        assert_eq!(result["diagnostics"][0]["phase"], "validation", "{source}");
+        assert_eq!(validate(source)["valid"], true, "{source}");
+        let result = generate_result(source, &serde_json::json!({"count":1,"over_ms":1000,"seed":"42"}));
+        assert_eq!(result["error"]["stage"], "generate", "{result}");
+        let range = &result["error"]["diagnostics"][0]["range"];
+        assert!(range["end"].as_u64().unwrap() > range["start"].as_u64().unwrap());
     }
 }
 
@@ -1352,6 +1355,18 @@ fn provider_definition_conflicts_point_to_the_user_declaration() {
 }
 
 #[wasm_bindgen_test]
+fn validates_graph_predicates_alongside_a_scorer() {
+    let source = r#"(g:graph {class:[{kind:"complete", on:"underlying-simple"}]}
+        (a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex)-|:link|->(a),);
+        (quality:scorer) {score: 1};"#;
+    assert_eq!(validate(source)["valid"], true);
+    let invalid = source.replace(r#"{kind:"complete", on:"underlying-simple"}"#, r#""complete-digraph""#);
+    let result = validate(&invalid);
+    assert_eq!(result["valid"], false);
+    assert!(result["diagnostics"][0].to_string().contains("complete-digraph"));
+}
+
+#[wasm_bindgen_test]
 fn validates_grouped_pattern_results() {
     let source = r#"
         (origin:vertex)-|north:link, south:link|->(town:vertex);
@@ -1364,13 +1379,18 @@ fn validates_grouped_pattern_results() {
 }
 
 #[wasm_bindgen_test]
-fn validates_graph_predicates_alongside_a_scorer() {
-    let source = r#"(g:graph {class:[{kind:"complete", on:"underlying-simple"}]}
-        (a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex)-|:link|->(a),);
-        (quality:scorer) {score: 1};"#;
-    assert_eq!(validate(source)["valid"], true);
-    let invalid = source.replace(r#"{kind:"complete", on:"underlying-simple"}"#, r#""complete-digraph""#);
-    let result = validate(&invalid);
-    assert_eq!(result["valid"], false);
-    assert!(result["diagnostics"][0].to_string().contains("complete-digraph"));
+fn validates_a_tree_without_a_consumer() {
+    let tree = r#"(tree_fixture:graph {class:["tree"]} (a:vertex)-|road:link|-(b:vertex));"#;
+    assert_eq!(validate(tree)["valid"], true);
+    let files = js_sys::Object::new();
+    js_sys::Reflect::set(&files, &"tree.bt".into(), &tree.into()).unwrap();
+    let result: Value = serde_wasm_bindgen::from_value(bts_wasm::validate_files(files.clone().into()).unwrap()).unwrap();
+    assert_eq!(result["valid"], true);
+    let options = serde_json::json!({"count":1,"over_ms":1000,"seed":"42"});
+    let options = serde::Serialize::serialize(&options, &serde_wasm_bindgen::Serializer::json_compatible()).unwrap();
+    let result: Value = serde_wasm_bindgen::from_value(bts_wasm::generate_files(files.into(), options).unwrap()).unwrap();
+    assert_eq!(result["error"]["stage"], "generate", "{result}");
+    let diagnostic = &result["error"]["diagnostics"][0];
+    assert_eq!(diagnostic["source"], "tree.bt");
+    assert_eq!(diagnostic["range"], serde_json::json!({"start":0,"end":tree.len()-1}));
 }

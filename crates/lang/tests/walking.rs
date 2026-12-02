@@ -603,3 +603,20 @@ fn multiple_incoming_edges_to_one_header_and_wires_into_the_body_are_reducible()
     };
     assert!(plan.is_back(&model, back));
 }
+
+#[test]
+fn a_walk_rejects_deferred_constraints_on_its_materialization() {
+    let source = r#"(root:vertex)-|:control|->(step:vertex); (isolated:vertex);
+        (region:subgraph {validate:"materialized", connected:"weak"} (step),(isolated));"#;
+    let model = compile(source);
+    assert_eq!(model.subgraphs[0].validate, bts_lang::ValidationStage::Materialized);
+    let errors = unfold(&model, model.names["root"]).unwrap_err();
+    assert!(
+        errors[0]
+            .what
+            .contains("cannot enforce materialized graph constraints for `region`")
+    );
+    assert_eq!(errors[0].r#where, model.nodes[model.names["region"].node_end().0].range);
+    let unrelated = compile(&format!("{source} (other:vertex);"));
+    unfold(&unrelated, unrelated.names["other"]).unwrap();
+}

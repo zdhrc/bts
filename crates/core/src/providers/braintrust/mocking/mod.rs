@@ -211,7 +211,10 @@ fn lower_model(
         && result.facets.is_empty()
         && result.automations.is_empty()
     {
-        return Err("the graph declares no agent or scorer nodes".into());
+        return Err(located(
+            model.nodes[0].range,
+            "the graph declares no Braintrust resource to lower",
+        ));
     }
     Ok(result)
 }
@@ -2169,7 +2172,7 @@ impl<'a> AgentCheck<'a> {
         Ok(result)
     }
 
-    // the values upstream elements supply for a context key that reaches a node
+    // the values upstream elements supply for a context key that reaches a vertex
     fn supplied(&self, node: graph::NodeId, path: &[String]) -> Option<Vec<graph::BindingId>> {
         let key = path.first()?;
         let supply = (self.graph.context.get(node.0)?.iter()).find(|supply| &supply.key == key)?;

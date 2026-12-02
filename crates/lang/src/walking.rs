@@ -1139,6 +1139,20 @@ struct Unfolder<'a> {
 }
 
 impl Unfolder<'_> {
+    fn check_materialization(&self, element: ElementId) -> Result<(), Diags> {
+        if let Some(selection) = element.node().and_then(|id| self.deferred.get(&id)) {
+            let node = &self.model.nodes[selection.0];
+            return Err(fail(
+                node.range,
+                format!(
+                    "a walk cannot enforce materialized graph constraints for `{}`",
+                    node.name.as_deref().unwrap_or(&node.kind)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn site(&self, element: ElementId) -> Site<'_> {
         Site::new(self.model, element)
     }
@@ -1169,6 +1183,7 @@ impl Unfolder<'_> {
 
     // the parts for arriving at an endpoint, and what they cover
     fn arrive(&mut self, to: ElementId, via: Option<EdgeId>) -> Result<(Vec<Part>, Reached), Diags> {
+        self.check_materialization(to)?;
         let at = via.map_or(range(self.model, to), |edge| self.model.edges[edge.0].range);
         if let ElementId::Connection(first, last) = to {
             let edges: Vec<_> = (first.0..=last.0).map(EdgeId).collect();

@@ -180,13 +180,19 @@ pub fn checked(model: &Model) -> Vec<ElementId> {
         .filter(|element| match element {
             ElementId::Node(node) => {
                 let def = &model.nodes[node.0].def;
-                def.detail::<Build>() == Some(&Build::Series)
+                matches!(def.detail::<Build>(), Some(Build::Series | Build::Members))
                     || def.detail::<bts_lang::Participants>().is_some()
-                    || def.selection().is_some()
             }
             _ => true,
         })
         .collect()
+}
+
+fn settings(model: &Model) -> impl Iterator<Item = &bts_lang::Subgraph> {
+    model
+        .subgraphs
+        .iter()
+        .filter(|s| model.nodes[s.node.0].def.detail::<Build>() == Some(&Build::Members))
 }
 
 /// The elements the world provider walks: every walk, and the steps, edges and splits it leads to.
@@ -215,11 +221,7 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
             }
         }
     }
-    for subgraph in &model.subgraphs {
-        if (subgraph.nodes.iter()).any(|member| model.nodes[member.0].def.detail::<Build>() == Some(&Build::Steps)) {
-            elements.insert(ElementId::Node(subgraph.node));
-        }
-    }
+    elements.extend(settings(model).map(|selection| ElementId::Node(selection.node)));
     for (relation, joined) in relations(model) {
         elements.insert(ElementId::Node(relation));
         elements.extend(joined.into_iter().map(|(edge, _)| ElementId::Edge(edge)));
@@ -772,6 +774,12 @@ fn related(model: &Model, walk: NodeId) -> Result<Graph, Diag> {
 /// A step's own fields do not depend on the walk, so they are read by name whether or
 /// not a walk visits the step. What was built is read from the walk.
 pub fn supply(model: &Model) -> Result<Supplied, Diag> {
+    if let Some(selection) = settings(model).find(|s| s.validate != bts_lang::ValidationStage::Definition) {
+        return Err(fail(
+            model.nodes[selection.node.0].range,
+            "world settings cannot enforce materialized graph constraints",
+        ));
+    }
     let mut supplied = Supplied {
         elements: elements(model),
         ..Supplied::default()
@@ -968,7 +976,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         }
     }
     // a subgraph gathers walks under one name, and reads what each of them gives
-    for subgraph in &model.subgraphs {
+    for subgraph in settings(model) {
         let mut elem = Vec::new();
         for member in &subgraph.nodes {
             let node = &model.nodes[member.0];

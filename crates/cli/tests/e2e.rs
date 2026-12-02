@@ -2102,21 +2102,33 @@ fn sync_datasets_recovers_an_ambiguous_create_without_creating_a_duplicate() {
 
 #[test]
 fn syntax_check_validates_files_and_stdin_semantics() {
-    let shape = write_shape(
-        r#"(valid_agent:agent {name: "valid"}) {input: null, output: valid.output};
-(valid_agent)-|:control|->(valid);
-(valid:task) {
-    output: "hello",
-    input: valid_agent.input
-};
-"#,
-    );
-    let output = bts().args(["check", "syntax"]).arg(&shape).output().unwrap();
-    fs::remove_file(&shape).unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(String::from_utf8_lossy(&output.stdout).ends_with(": valid\n"));
+    let tree = r#"(tree_fixture:graph {class:["tree"]} (a:vertex)-|road:link|-(b:vertex));"#;
+    let scorer = include_str!("../../../examples/code_scorer.bt");
+    let plain = tree.replace(r#" {class:["tree"]}"#, "");
+    for source in [
+        tree.to_owned(),
+        plain.clone(),
+        format!("{scorer}\n{tree}"),
+        format!("{scorer}\n{plain}"),
+    ] {
+        let shape = write_shape(&source);
+        let output = bts().args(["check", "syntax"]).arg(&shape).output().unwrap();
+        fs::remove_file(&shape).unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).ends_with(": valid\n"));
+    }
 
+    let cycle = tree.replace("(b:vertex)", "(b:vertex)-|back:link|-(a)");
     for (source, expected) in [
+        (tree, None),
+        (
+            cycle.as_str(),
+            Some("<stdin>:1:1: validation error: subgraph contains an underlying cycle"),
+        ),
+        (
+            "(quality:scorer) {scroe:1};",
+            Some("<stdin>:1:19: validation error: unknown field `scroe`"),
+        ),
         (
             r#"(valid_agent:agent {name: "valid"}) {input: null, output: valid.output};
 (valid_agent)-|:control|->(valid);

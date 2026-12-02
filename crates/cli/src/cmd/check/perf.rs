@@ -313,7 +313,7 @@ impl fmt::Display for Error {
         match self {
             Self::Read { path, source } => write!(formatter, "could not read {}: {source}", path.display()),
             Self::ReadStdin(source) => write!(formatter, "could not read stdin: {source}"),
-            Self::Invalid { details } => write!(formatter, "shape is invalid:\n{details}"),
+            Self::Invalid { details } => write!(formatter, "cannot generate traces from this shape:\n{details}"),
             Self::FailedGeneration { details } => write!(formatter, "generation failed:\n{details}"),
             Self::Generate(source) => source.fmt(formatter),
             Self::Format(source) => source.fmt(formatter),

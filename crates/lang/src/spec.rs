@@ -850,18 +850,23 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     },
     RuleDesc {
         tags: &[],
+        id: Id::new("graph.validity"),
+        summary: "Language validation resolves references, checks registered kind schemas and function signatures, and enforces definition-time graph constraints. A standalone graph is valid without an agent or scorer. Walking, generation, builds, writes and syncs check the capabilities and materialization obligations they consume.",
+    },
+    RuleDesc {
+        tags: &[],
         id: Id::new("graph.lowering"),
-        summary: "Compilation registers declarations before resolving endpoints and field dependencies. Each node, edge, split and join has a model-local identity. Names and source paths do not create implicit containment edges. Root and attached paths preserve authoring structure alongside the flattened graph tables.",
+        summary: "Compilation registers declarations before resolving endpoints and field dependencies. Each vertex, edge, split and join has a model-local identity. Names and source paths do not create implicit containment edges. Root and attached paths preserve authoring structure alongside the flattened graph tables.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.fields"),
-        summary: "Every instance kind is a built-in or a declared kind. An unknown kind is an error at the kind name. Properties are strict for every kind except the root node kind. A built-in accepts its fixed configuration properties, edge kinds also accept when, weight and max_traversals, and a declared kind accepts those of its base plus its own. Content fields are strict for a closed node kind and free for an open one. The built-in node kinds are open. A declared node kind is closed unless it sets open. A closed kind still holds free-form content under a declared field of type any or object. Duplicate properties or body keys are errors. The body key props is reserved. A missing authored field is an error, while a context read names a declared key. An unknown name reports the nearest declared name when one is close.",
+        summary: "Every instance kind is a built-in or a declared kind. An unknown kind is an error at the kind name. Properties are strict for every kind except the root vertex kind. A built-in accepts its fixed configuration properties, edge kinds also accept when, weight and max_traversals, and a declared kind accepts those of its base plus its own. Content fields are strict for a closed vertex kind and free for an open one. The built-in vertex kinds are open. A declared vertex kind is closed unless it sets open. A closed kind still holds free-form content under a declared field of type any or object. Duplicate properties or body keys are errors. The body key props is reserved. A missing authored field is an error, while a context read names a declared key. An unknown name reports the nearest declared name when one is close.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.accessors"),
-        summary: "Node fields use node.field or (node).field, and self refers to the owning node. Every configurable element exposes .props. Directed edges expose .source and .target. Undirected edges expose .left and .right in authored order, independent of traversal or pattern orientation. Both expose residual .scope. Splits expose .source and .paths, with no singular target. Within directed edge properties, source and target resolve their endpoints. Within undirected edge properties, left and right resolve their endpoints. Using the wrong orientation accessors is an error. Split properties expose source.",
+        summary: "Vertex fields use vertex.field or (vertex).field, and self refers to the owning vertex. Every configurable element exposes .props. Directed edges expose .source and .target. Undirected edges expose .left and .right in authored order, independent of traversal or pattern orientation. Both expose residual .scope. Splits expose .source and .paths, with no singular target. Within directed edge properties, source and target resolve their endpoints. Within undirected edge properties, left and right resolve their endpoints. Using the wrong orientation accessors is an error. Split properties expose source.",
     },
     RuleDesc {
         tags: &[],

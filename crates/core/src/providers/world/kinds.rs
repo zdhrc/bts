@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 pub(super) enum Build {
     Steps,
     Series,
+    Members,
 }
 
 impl Build {
@@ -146,6 +147,7 @@ static ENTITY: LazyLock<VertexKind> = LazyLock::new(|| {
 static SETTING: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("setting")
         .extends(kinds::Subgraph)
+        .describes(Build::Members)
         .closed()
         .field("members", T::Object)
         .value("context.members")

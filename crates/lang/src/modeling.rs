@@ -6472,16 +6472,15 @@ fn check_kinds(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved: &H
         let kind = cx.kind();
         match kind.check(&cx) {
             Err(diags) => errors.extend(diags),
-            // the record of a selection that the providers still read
             Ok(()) => {
-                if let (true, ElementId::Node(node)) = (
-                    kind.derives(kinds::Subgraph)
-                        || (kind.container().is_some()
-                            && (cx.property("partition").is_some() || cx.property("class").is_some())),
-                    *owner,
-                ) && let Ok(Some(subgraph)) = kinds::subgraph(&cx, node)
+                if let ElementId::Node(node) = *owner
+                    && (kind.derives(kinds::Subgraph) || (kind.container().is_some() && kinds::constrained(&cx)))
                 {
-                    subgraphs.push(subgraph);
+                    match kinds::subgraph(&cx, node) {
+                        Ok(Some(selection)) => subgraphs.push(selection),
+                        Ok(None) => (),
+                        Err(diags) => errors.extend(diags),
+                    }
                 }
             }
         }

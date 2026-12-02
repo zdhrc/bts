@@ -71,7 +71,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ReadShape { path, source } => write!(f, "failed to read shape {}: {source}", path.display()),
-            Self::InvalidShape { details } => write!(f, "invalid shape:\n{details}"),
+            Self::InvalidShape { details } => write!(f, "cannot sync automations from this shape:\n{details}"),
             Self::Directory(e) => e.fmt(f),
             Self::Config(e) => e.fmt(f),
             Self::ProviderConfig(e) => f.write_str(&crate::diag::braintrust_config_error(e)),

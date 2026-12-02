@@ -93,7 +93,7 @@ fn scripted_event_precedes_cancellation_in_its_instance() {
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen_test]
-fn public_generation_reports_unsupported_scheduling_at_compile_time() {
+fn public_generation_reports_unsupported_scheduling() {
     let options = serde_json::json!({"count": 1, "seed": "42", "over_ms": 1000, "until_ms": 5000});
     let options = serde::Serialize::serialize(&options, &serde_wasm_bindgen::Serializer::json_compatible()).unwrap();
     let generate = |source: &str| -> serde_json::Value {
@@ -123,8 +123,10 @@ fn public_generation_reports_unsupported_scheduling_at_compile_time() {
             "edge kind `cancels` is not supported",
         ),
     ] {
+        let valid: serde_json::Value = serde_wasm_bindgen::from_value(bts_wasm::validate(&source).unwrap()).unwrap();
+        assert_eq!(valid["valid"], true, "{valid}");
         let result = generate(&source);
-        assert_eq!(result["error"]["stage"], "compile", "{result}");
+        assert_eq!(result["error"]["stage"], "generate", "{result}");
         assert!(
             result["error"]["diagnostics"][0]["message"]
                 .as_str()

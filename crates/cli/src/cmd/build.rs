@@ -102,7 +102,6 @@ impl Args {
         let assembly = tracing::info_span!("assemble")
             .in_scope(|| code::assemble(&model, &model.scorers, lang, &emitter, &target))
             .map_err(|error| match error {
-                // a function scorer code cannot run is a mistake in the shape, shown where it is called
                 code::AssemblyError::Unsupported(diags) => self.invalid(&source, diags),
                 error => BuildError::Plan(error),
             })?;
@@ -131,7 +130,6 @@ impl Args {
         let assembly = tracing::info_span!("assemble")
             .in_scope(|| adapter.assemble_agents(&model, lang, &target))
             .map_err(|error| match error {
-                // a function the agent cannot run is a mistake in the shape, shown where it is called
                 code::AgentError::Unsupported(diags) => self.invalid(&source, diags),
                 code::AgentError::Generation(reason) => BuildError::Agent(reason),
             })?;
@@ -234,7 +232,7 @@ impl<A: fmt::Display, E: fmt::Display, T: fmt::Display> fmt::Display for BuildEr
             Self::ReadShape { path, source } => {
                 write!(formatter, "failed to read shape {}: {source}", path.display())
             }
-            Self::InvalidShape { details } => write!(formatter, "invalid shape:\n{details}"),
+            Self::InvalidShape { details } => write!(formatter, "cannot build this shape:\n{details}"),
             Self::Agent(reason) => write!(formatter, "failed to build agents: {reason}"),
             Self::Format(reason) => write!(formatter, "failed to format generated code: {reason}"),
             Self::NoScorers => formatter.write_str("the shape declares no scorer blocks"),

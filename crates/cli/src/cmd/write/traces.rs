@@ -272,7 +272,7 @@ impl<A: fmt::Display, F: fmt::Display, C: fmt::Display, S: fmt::Display> fmt::Di
                     path.display()
                 )
             }
-            Self::InvalidShape { details } => write!(formatter, "shape is invalid:\n{details}"),
+            Self::InvalidShape { details } => write!(formatter, "cannot generate traces from this shape:\n{details}"),
             Self::FailedGeneration { details } => write!(formatter, "generation failed:\n{details}"),
             Self::Generate(source) => source.fmt(formatter),
             Self::Config(source) => source.fmt(formatter),

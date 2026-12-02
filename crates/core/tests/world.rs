@@ -1034,3 +1034,24 @@ fn a_world_graph_rejects_what_a_walk_cannot_take() {
         "`w` is read here and is on no agent's path, put it on the path before the step that reads it or under a walk beside the agent"
     );
 }
+
+#[test]
+fn world_gathers_its_settings_alongside_ordinary_constrained_graphs() {
+    let world = r#"(g:graph {degree:{min:1}} (a:vertex)-|:link|->(b:vertex),);
+        (w:list)-|:control|->(:given {value:"hello"});
+        (gather:setting (w)); (ordinary:subgraph {degree:{min:0}} (w),(g));"#;
+    assert_eq!(outputs(&shape(world, "gather.members"), 0..1), [json!({"w":"hello"})]);
+    for (stage, minimum) in [("materialized", 1), ("both", 0)] {
+        let setting = format!(r#"gather:setting {{degree:{{min:{minimum}}}, validate:"{stage}"}}"#);
+        let source = shape(&world.replace("gather:setting", &setting), "gather.members");
+        let files = [bts_lang::semantics::Source {
+            name: "world.bt",
+            text: &source,
+        }];
+        let model = SELECTED.validate_files(&files, false).unwrap();
+        let errors = SELECTED.prepare(&model).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].what, "world settings cannot enforce materialized graph constraints");
+        assert_eq!(errors[0].r#where, model.nodes[model.names["gather"].node().unwrap().0].range);
+    }
+}
