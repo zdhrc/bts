@@ -343,6 +343,7 @@ fn sampled(value: &Graph, found: &mut Vec<(&'static str, SrcRange)>) {
         | Graph::Null
         | Graph::Context { .. }
         | Graph::BindingRef(..)
+        | Graph::DefinitionRef { .. }
         | Graph::GraphRef { .. } => {}
         Graph::Template(template) => {
             for part in &template.parts {

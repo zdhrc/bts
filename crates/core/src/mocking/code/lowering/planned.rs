@@ -847,7 +847,7 @@ impl Emitter<'_> {
             if let ElementId::Node(node) = binding.owner
                 && steps.contains(&node)
                 && !binding.property
-                && !matches!(resolved(graph, &binding.value), Value::GraphRef { .. })
+                && !resolved(graph, &binding.value).is_graph_reference()
                 && (self.own(id) || self.forward.iter().any(|r| r.binding == id))
             {
                 declared.push(id);
@@ -1910,7 +1910,7 @@ impl Emitter<'_> {
                 let key = path.first().map(String::as_str).unwrap_or_default();
                 return Err(format!("`context.{key}` is not printed from the plan yet"));
             }
-            Value::GraphRef { .. } | Value::FieldRef(_) => {
+            Value::DefinitionRef { .. } | Value::GraphRef { .. } | Value::FieldRef(_) => {
                 return Err("graph identities and context values are not supported by agent mocking yet".into());
             }
         })

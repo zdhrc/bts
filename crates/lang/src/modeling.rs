@@ -450,6 +450,49 @@ impl Modeler {
                 }
             }
         }
+        self.record_definitions(resolver.entries);
+    }
+
+    fn record_definitions(&mut self, entries: Vec<DefinitionEntry<'_>>) {
+        let model = &mut self.model;
+        let mut register = |name: &str, element| {
+            let id = DefinitionId(model.definitions.len());
+            model.definition_names.entry(name.to_owned()).or_default().push(id);
+            model.definitions.push(element);
+        };
+        for (i, kind) in model.kinds.iter().enumerate() {
+            register(&kind.name, DefinitionElement::Kind(KindId(i)));
+        }
+        for (i, schema) in model.schemas.iter().enumerate() {
+            register(&schema.name, DefinitionElement::Schema(SchemaId(i)));
+        }
+        for kind in kinds::all() {
+            register(kind.name(), DefinitionElement::Builtin(kind.clone()));
+        }
+        register("context", DefinitionElement::Context);
+        for entry in entries {
+            for relation in entry.relationships {
+                let Some(targets) = model.definition_names.get(&relation.target) else {
+                    continue;
+                };
+                let target = targets
+                    .iter()
+                    .find(|id| match (&model.definitions[id.0], entry.defined, relation.relation) {
+                        (DefinitionElement::Builtin(base), Defined::Kind(construct), Relation::Extends) => {
+                            base.description().construct == construct
+                        }
+                        _ => true,
+                    });
+                if let Some(&target) = target {
+                    model.definitions.push(DefinitionElement::Relationship {
+                        kind: relation.relation.name().into(),
+                        source: model.definition_names[entry.name][0],
+                        target,
+                        range: relation.range,
+                    });
+                }
+            }
+        }
     }
 
     fn element_kind(&self, owner: ElementId) -> (&str, Construct) {
@@ -3639,6 +3682,24 @@ enum Relation {
     Requires,
 }
 
+impl Relation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Extends => "extends",
+            Self::Has => "has",
+            Self::On => "on",
+            Self::Provides => "provides",
+            Self::Requires => "requires",
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        [Self::Extends, Self::Has, Self::On, Self::Provides, Self::Requires]
+            .into_iter()
+            .find(|r| r.name() == name)
+    }
+}
+
 // which list of a kind a trait entry lands in
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Entry {
@@ -4281,19 +4342,15 @@ fn relationship(step: &ast::GraphEdgeStep) -> Result<Relationship> {
     let [header] = step.edges.as_slice() else {
         return Err(error(step.range, "a relationship edge holds one relationship"));
     };
-    let relation = match header.kind.as_str() {
-        "extends" => Relation::Extends,
-        "has" => Relation::Has,
-        "on" => Relation::On,
-        "provides" => Relation::Provides,
-        "requires" => Relation::Requires,
-        other => {
-            return Err(error(
-                header.range,
-                format!("unknown relationship `{other}`, expected extends, has, on, provides or requires"),
-            ));
-        }
-    };
+    let relation = Relation::named(&header.kind).ok_or_else(|| {
+        error(
+            header.range,
+            format!(
+                "unknown relationship `{}`, expected extends, has, on, provides or requires",
+                header.kind
+            ),
+        )
+    })?;
     let context = matches!(relation, Relation::Provides | Relation::Requires);
     if header.name.is_some() || (!context && header.props.is_some()) {
         return Err(error(

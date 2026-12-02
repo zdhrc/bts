@@ -6452,7 +6452,7 @@ pub(crate) mod scoring {
                         what: "a value fed along an edge",
                     });
                 }
-                Value::GraphRef { .. } | Value::FieldRef(_) => {
+                Value::DefinitionRef { .. } | Value::GraphRef { .. } | Value::FieldRef(_) => {
                     return Err(Error::Unsupported {
                         what: "a reference to a graph element",
                     });

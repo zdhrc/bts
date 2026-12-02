@@ -2836,6 +2836,7 @@ impl Outcome {
 fn written(value: &Value) -> Option<SrcRange> {
     match value {
         Value::BindingRef(_, range)
+        | Value::DefinitionRef { range, .. }
         | Value::GraphRef { range, .. }
         | Value::Func { range, .. }
         | Value::Unary { range, .. }
@@ -3927,10 +3928,11 @@ impl<'a> Runner<'a> {
                     written = &self.model.bindings[id.0].value;
                 }
                 let names = match written {
-                    Value::GraphRef { .. } => true,
+                    value if value.is_graph_reference() => true,
                     Value::Array(array) => {
                         !array.elem.is_empty()
-                            && (array.elem.iter()).all(|elem| matches!(elem, ArrayElem::Item(Value::GraphRef { .. })))
+                            && (array.elem.iter())
+                                .all(|elem| matches!(elem, ArrayElem::Item(value) if value.is_graph_reference()))
                     }
                     _ => false,
                 };
@@ -4385,7 +4387,9 @@ impl<'a> Runner<'a> {
                 })
             }
             Value::Func { func, range } => self.func(func, *range)?,
-            Value::GraphRef { range, .. } => return Err(self.failure(FailureKind::Unsupported, *range)),
+            Value::DefinitionRef { range, .. } | Value::GraphRef { range, .. } => {
+                return Err(self.failure(FailureKind::Unsupported, *range));
+            }
             Value::FieldRef(_) => return Err(self.failure(FailureKind::Unsupported, here)),
         })
     }

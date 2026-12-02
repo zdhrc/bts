@@ -791,7 +791,7 @@ impl Called<'_> {
                 };
             }
             G::Input { .. } => return Err("upstream field has no data edge".into()),
-            G::GraphRef { .. } | G::FieldRef(_) => {
+            G::DefinitionRef { .. } | G::GraphRef { .. } | G::FieldRef(_) => {
                 return Err("graph identities and context values are not supported by agent mocking yet".into());
             }
             G::BindingRef(id, _) => return self.read(*id),
@@ -1594,7 +1594,7 @@ impl<'a> AgentCheck<'a> {
                 && self.order.contains(&node)
                 && self.enclosing(node).is_none()
                 && !binding.property
-                && !matches!(resolved(self.graph, &binding.value), graph::Value::GraphRef { .. })
+                && !resolved(self.graph, &binding.value).is_graph_reference()
                 && (self.graph.nodes[node.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
             {
                 self.binding_value(graph::BindingId(index))?;
@@ -1942,7 +1942,7 @@ impl<'a> AgentCheck<'a> {
                 graph::ElementId::Node(node) => {
                     self.within(node, group)
                         && !binding.property
-                        && !matches!(resolved(self.graph, &binding.value), graph::Value::GraphRef { .. })
+                        && !resolved(self.graph, &binding.value).is_graph_reference()
                         && (self.graph.nodes[node.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
                 }
                 graph::ElementId::Edge(edge) => {
@@ -2725,7 +2725,7 @@ impl<'a> AgentCheck<'a> {
                 };
                 if path.len() == 1 { value } else { Written::Computed }
             }
-            G::GraphRef { .. } | G::FieldRef(_) => {
+            G::DefinitionRef { .. } | G::GraphRef { .. } | G::FieldRef(_) => {
                 return Err("graph identities and context values are not supported by agent mocking yet".into());
             }
         })

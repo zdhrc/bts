@@ -13,6 +13,10 @@ pub struct Model {
     pub kinds: Vec<Kind>,
     /// Kind names live separately from graph instance names.
     pub kind_names: BTreeMap<String, KindId>,
+    /// Kind and schema definitions and the relationships written between them.
+    pub definitions: Vec<DefinitionElement>,
+    /// Definition names, including built-in relationship targets.
+    pub definition_names: BTreeMap<String, Vec<DefinitionId>>,
     /// Resolved schemas with inherited entries.
     pub schemas: Vec<Schema>,
     /// Schema names share the kind namespace, so no name is in both maps.
@@ -134,6 +138,32 @@ identity!(RefId, "A reference index within its owning model.");
 
 identity!(KindId, "A kind schema index within its owning model.");
 identity!(SchemaId, "A schema index within its owning model.");
+
+identity!(DefinitionId, "An element in the model's definition graph.");
+
+/// An identity available to a pattern over definitions.
+#[derive(Debug, Clone)]
+pub enum DefinitionElement {
+    /// A registered or authored kind.
+    Kind(KindId),
+    /// A language kind available as a named endpoint.
+    Builtin(KindDef),
+    /// An authored schema.
+    Schema(SchemaId),
+    /// The target of context relationships.
+    Context,
+    /// A relationship written on a definition.
+    Relationship {
+        /// The declared relationship kind.
+        kind: String,
+        /// The definition that declares this relationship.
+        source: DefinitionId,
+        /// The referenced definition.
+        target: DefinitionId,
+        /// The authored location.
+        range: SrcRange,
+    },
+}
 
 /// The graph construct described by a kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1287,6 +1317,13 @@ pub enum Value {
     Object(Object),
     /// A resolved field or variable binding and the location of this read.
     BindingRef(BindingId, SrcRange),
+    /// A reference into the owning model's definition graph.
+    DefinitionRef {
+        /// The selected definition or relationship.
+        target: DefinitionId,
+        /// The expression that selected it.
+        range: SrcRange,
+    },
     /// A graph reference resolved through the owning model.
     GraphRef {
         /// The index of the resolved reference in [`Model::refs`].
@@ -1567,6 +1604,11 @@ pub enum Func {
 }
 
 impl Value {
+    /// Whether this value refers to an instance or definition in the graph.
+    pub fn is_graph_reference(&self) -> bool {
+        matches!(self, Self::GraphRef { .. } | Self::DefinitionRef { .. })
+    }
+
     /// The expressions written directly inside this one, in the order written.
     ///
     /// A read of a binding has none: what the binding holds is another expression.
@@ -1580,6 +1622,7 @@ impl Value {
             | Value::Null
             | Value::Context { .. }
             | Value::BindingRef(..)
+            | Value::DefinitionRef { .. }
             | Value::GraphRef { .. } => Vec::new(),
             Value::Template(template) => (template.parts.iter())
                 .filter_map(|part| match part {

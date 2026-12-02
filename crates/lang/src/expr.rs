@@ -37,6 +37,7 @@ impl ExprType {
                 | Value::FieldRef(_)
                 | Value::BindingRef(_, _)
                 | Value::GraphRef { .. }
+                | Value::DefinitionRef { .. }
                 | Value::Context { .. }
                 | Value::Unary { .. }
                 | Value::Binary { .. }
@@ -1154,7 +1155,7 @@ impl<'a> ExpressionModeler<'a> {
                 }
             }
             // graph handles are identities, not collections to unroll
-            kind @ FoldedKind::Value(Value::GraphRef { .. }) => {
+            kind @ FoldedKind::Value(Value::GraphRef { .. } | Value::DefinitionRef { .. }) => {
                 let collection = Folded::new(kind, collection.range);
                 self.errors.push(Error::new(
                     ErrorKind::ForGraphRefCollection {
@@ -1282,7 +1283,7 @@ impl<'a> ExpressionModeler<'a> {
     fn value_reaches_context(&self, value: &Value) -> bool {
         let any = |values: &[Value]| values.iter().any(|value| self.value_reaches_context(value));
         match value {
-            Value::GraphRef { .. } | Value::FieldRef(_) => false,
+            Value::GraphRef { .. } | Value::DefinitionRef { .. } | Value::FieldRef(_) => false,
             Value::Input { .. } => true,
             Value::Context { .. } => true,
             Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Null => false,
@@ -2253,7 +2254,7 @@ impl<'a> ExpressionModeler<'a> {
                 .and_then(|ty| schema_static_type(*ty))
                 .or_else(|| self.vars.get(name).and_then(|value| self.static_type(value))),
             // a referenced field's shape is only known at evaluation
-            Value::GraphRef { .. } => Some(StaticType::Graph),
+            Value::GraphRef { .. } | Value::DefinitionRef { .. } => Some(StaticType::Graph),
             Value::Context { .. } => None,
             Value::FieldRef(_) => Some(StaticType::Graph),
             Value::Input { ty, .. } => match ty {
@@ -2544,6 +2545,7 @@ fn value_is_constant(value: &Value) -> bool {
         | Value::Func { .. }
         | Value::BindingRef(_, _)
         | Value::GraphRef { .. }
+        | Value::DefinitionRef { .. }
         | Value::Input { .. }
         | Value::FieldRef(_)
         | Value::Context { .. } => false,
@@ -3103,7 +3105,7 @@ pub(crate) fn constant(value: &Value) -> bool {
 // graph handles are fixed identities even when they are not literal constants
 pub(crate) fn static_value(value: &Value) -> bool {
     match value {
-        Value::GraphRef { .. } => true,
+        Value::GraphRef { .. } | Value::DefinitionRef { .. } => true,
         Value::Array(array) => array.elem.iter().all(|elem| match elem {
             ArrayElem::Item(value) => static_value(value),
             ArrayElem::Spread(_) => false,
@@ -3227,6 +3229,7 @@ fn collect_refs(value: &Value, found: &mut Vec<BindingId>) {
         | Value::Bool(_)
         | Value::Null
         | Value::GraphRef { .. }
+        | Value::DefinitionRef { .. }
         | Value::Input { .. }
         | Value::FieldRef(_)
         | Value::Context { .. } => {}
