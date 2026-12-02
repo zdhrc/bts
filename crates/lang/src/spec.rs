@@ -164,6 +164,10 @@ pub struct Example {
 pub mod ids {
     use super::Id;
     /// Stable language rule or function identifier.
+    pub const FUNC_COUNT: Id = Id::new("func.count");
+    /// Stable language rule or function identifier.
+    pub const FUNC_COLLECT: Id = Id::new("func.collect");
+    /// Stable language rule or function identifier.
     pub const FUNC_CHOICE: Id = Id::new("func.choice");
     /// Stable language rule or function identifier.
     pub const FUNC_RANGE: Id = Id::new("func.range");
@@ -405,6 +409,24 @@ const RANDOM_STRING_RULES: &[RuleDesc] = &[
 const UUID_RULES: &[RuleDesc] = &[FUNC_ARITY_RULE];
 
 const FUNCS: &[FuncDesc] = &[
+    FuncDesc {
+        tags: &["query"],
+        id: ids::FUNC_COUNT,
+        name: "count",
+        syntax: "count()",
+        summary: "Counts the matching records in the current query group. With no group key an empty input yields one zero.",
+        examples: &["/:all {select: count()} |road:link|/"],
+        rules: &[],
+    },
+    FuncDesc {
+        tags: &["query"],
+        id: ids::FUNC_COLLECT,
+        name: "collect",
+        syntax: "collect(expression)",
+        summary: "Evaluates the expression for each group member and collects the values in match order, preserving graph identities. With no group key an empty input yields one empty array.",
+        examples: &["/:all {select: collect(road)} |road:link|/"],
+        rules: &[],
+    },
     FuncDesc {
         tags: &[],
         id: ids::FUNC_CHOICE,
@@ -874,7 +896,12 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.pattern_constraints"),
-        summary: "A slash-delimited pattern combines comma-separated paths. The all kind matches every path with shared bindings, any matches each alternative, and none requires that every alternative be absent. A none group introduces no names and contributes no elements. The shortest property keeps all matches tied for the least total cost across the paths in the group. Use true to count edges or a string to sum that constant numeric property on every matched edge. Bind a vertex or edge by writing a name before its kind. Select that vertex with .(name) or that edge with .|name| after the final slash. Without access, the selection includes every vertex and edge in the matched paths. Kinds and constant properties filter existing definitions. Runtime-dependent matching is rejected. Each edge constraint in a step matches a distinct edge with the same endpoints, respecting its direction. A backward step <-|:kind|- follows a directed edge from its target to its source. Paths in an all group may share vertices by name. Different names bind distinct elements. An undirected pattern matches either endpoint orientation while retaining the selected edge identity and authored left and right endpoints. Patterns do not declare graph elements.",
+        summary: "A slash-delimited pattern combines comma-separated paths. The all kind matches every path with shared bindings, any matches each alternative, and none requires that every alternative be absent. A none group introduces no names and contributes no elements. The shortest property keeps all matches tied for the least total cost across the paths in the group. Use true to count edges or a string to sum that constant numeric property on every matched edge. A plain endpoint references an existing element, including scoped and indexed graph members. A typed endpoint binds a local name. Parentheses match vertices. Pipes match edges, splits and joins. A step can start or end at any of these identities. A kind constraint includes descendants. Write :=kind to require the exact kind, including before a repetition count. Select that vertex with .(name) or that edge with .|name| after the final slash. In a value expression, a pattern without access returns one record of named captures per match. Named routes contain vertices and edges in traversal order. An any arm exposes its own bindings. Selecting a capture requires it to be available in every possible arm. Patterns search instances by default. The from property set to the string definitions searches definitions and their declared relationships throughout the pattern. In that source (k:edge) binds an edge definition and (road) refers to the definition named road. Kind names resolve before matching begins. Constant properties constrain the element. Runtime-dependent matching is rejected. Each edge constraint in a step matches a distinct edge with the same endpoints, respecting its direction. A backward step <-|:kind|- follows a directed edge from its target to its source. Paths in an all group may share vertices by name. Different names bind distinct elements. An undirected pattern matches either endpoint orientation while retaining the selected edge identity and authored left and right endpoints. Patterns do not declare graph elements.",
+    },
+    RuleDesc {
+        tags: &[],
+        id: Id::new("graph.pattern_query"),
+        summary: "Header field order has no effect. Each group filters its matches before shortest retains every least-cost tie. Nested groups inherit outer captures and accept filter and shortest. The outer query then groups, projects, applies having, removes duplicates when distinct is true, orders stably by the listed asc or desc keys, and applies a nonnegative integer limit. A key groups graph references by identity and fields by value. A named key object exposes its fields. The default grouped record contains the key and the original records in members, a reserved key name. Select accepts an expression per row or group. Grouped captures outside the key require aggregation. With no group property an aggregate projection operates on the entire stream, including an empty stream. Explicit grouping over an empty stream yields no groups. Having and order may read selected fields. Distinct keeps the first equal value.",
     },
     RuleDesc {
         tags: &[],
@@ -1273,7 +1300,23 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.short-hyperedge"),
         summary: "One hyperedge connects two vertex sets",
         note: "The head of bake contains cake and smell.",
-        source: "(:set (flour:node), (eggs:node))-|bake:control|->(:set (cake:node), (smell:node));",
+        source: "(:set (flour:vertex), (eggs:vertex))-|bake:control|->(:set (cake:vertex), (smell:vertex));",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.edge-endpoint-pattern"),
+        summary: "Capture the edge governed by a policy",
+        note: "The row binds r to road. A pipe reference retrieves the captured edge.",
+        source: "(a:vertex)-|road:link|->(b:vertex); (policy:vertex)-|governs:link|->|road|; (q:vars) {rows: /:all (policy)-|:link|->|r:link|/, road: /:all (policy)-|:link|->|r:link|/.|r|};",
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.definition-pattern"),
+        summary: "Find the definitions that extend road",
+        note: "The result contains the toll_road definition even before any roads are declared.",
+        source: "+(road:edge); +(toll_road:edge)-|:extends|->(road); (q:vars) {derived: /:all {from: \"definitions\", select: k} (k:edge)-|:extends|->(road)/};",
         valid: true,
     },
     Example {

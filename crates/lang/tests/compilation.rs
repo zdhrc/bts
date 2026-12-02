@@ -4910,3 +4910,502 @@ fn headers_place_properties_before_contents_in_each_wrapper() {
         parse(source).unwrap_or_else(|errors| panic!("{source}: {errors:?}"));
     }
 }
+
+#[test]
+fn query_captures_an_edge_endpoint_by_identity() {
+    let model = compiled(
+        r#"
+        (a:vertex)-|road:link|->(b:vertex);
+        (policy:vertex)-|governs:link|->|road|;
+        (q:vars) {
+            rows: /:all (policy)-|:link|->|r:link|/,
+            from_row: q.rows[0].r,
+            retrieved: /:all (policy)-|:link|->|r:link|/.|r|,
+            known: /:all (policy)-|g:link|->|road|/.|g|,
+        };
+    "#,
+    );
+    let Value::Array(rows) = &binding(&model, "q", "rows").value else {
+        panic!()
+    };
+    let [bts_lang::ArrayElem::Item(Value::Object(row))] = rows.elem.as_slice() else {
+        panic!()
+    };
+    assert_eq!(row.elem.len(), 1);
+    assert_eq!(row.elem[0].key, "r");
+    for (value, name) in [
+        (&row.elem[0].value, "road"),
+        (&binding(&model, "q", "from_row").value, "road"),
+        (&binding(&model, "q", "retrieved").value, "road"),
+        (&binding(&model, "q", "known").value, "governs"),
+    ] {
+        let Value::GraphRef { ref_id, .. } = value else { panic!() };
+        assert_eq!(model.refs[ref_id.0].target, model.names[name]);
+    }
+}
+
+#[test]
+fn endpoint_rows_preserve_each_matching_connection() {
+    let model = compiled(
+        r#"
+        (a:vertex)-|north:link, south:link|->(b:vertex);
+        (policy:vertex)-|:link|->|north|;
+        (policy)-|:link|->|south|;
+        (q:vars) {
+            rows: /:all (policy)-|:link|->|r:link|/,
+            first: q.rows[0].r,
+            second: q.rows[1].r,
+            none: /:all (b)-|:link|->|r:link|/,
+        };
+    "#,
+    );
+    assert!(matches!(&binding(&model,"q","rows").value, Value::Array(rows) if rows.elem.len() == 2));
+    assert!(matches!(&binding(&model,"q","none").value, Value::Array(rows) if rows.elem.is_empty()));
+    for (field, name) in [("first", "north"), ("second", "south")] {
+        assert!(
+            matches!(binding(&model,"q",field).value, Value::GraphRef {ref_id,..} if model.refs[ref_id.0].target == model.names[name])
+        );
+    }
+}
+
+fn selected_instances(model: &bts_lang::Model, field: &str) -> Vec<bts_lang::ElementId> {
+    let Value::Array(array) = &binding(model, "q", field).value else {
+        panic!("expected array for {field}")
+    };
+    array
+        .elem
+        .iter()
+        .map(|item| {
+            let bts_lang::ArrayElem::Item(Value::GraphRef { ref_id, .. }) = item else {
+                panic!("expected graph reference")
+            };
+            model.refs[ref_id.0].target
+        })
+        .collect()
+}
+
+#[test]
+fn definition_patterns_use_declared_relationships_without_instances() {
+    let source = r#"
+        +(road:edge);
+        +(toll_road:edge)-|:extends|->(road);
+        (road:vertex);
+        (q:vars) {
+            instances: /:all {select: r} |r:road|/,
+            derived: /:all {from: "definitions", select: k} (k:edge)-|:extends|->(road)/,
+            kinds: /:all {from: "definitions", select: k} (k:edge)/,
+        };
+    "#;
+    let model = compiled(source);
+    assert!(selected_instances(&model, "instances").is_empty());
+    for (field, expected) in [("derived", vec!["toll_road"]), ("kinds", vec!["road", "toll_road"])] {
+        let Value::Array(array) = &binding(&model, "q", field).value else {
+            panic!()
+        };
+        let ids: Vec<_> = array
+            .elem
+            .iter()
+            .map(|item| {
+                let bts_lang::ArrayElem::Item(Value::DefinitionRef { target, .. }) = item else {
+                    panic!()
+                };
+                let bts_lang::DefinitionElement::Kind(id) = model.definitions[target.0] else {
+                    panic!()
+                };
+                id
+            })
+            .collect();
+        assert_eq!(ids, expected.iter().map(|name| model.kind_names[*name]).collect::<Vec<_>>());
+    }
+    for query in [
+        "/:all |r:raod|/",
+        "/:all |r:road|-|:raod|->(:vertex)/",
+        "/:all |r:road| /:any -|:link|->(:raod)/ /",
+    ] {
+        let bad = format!("{source} (bad:vars) {{matches: {query}}};");
+        let errors = compile(&bad).unwrap_err();
+        assert!(
+            errors.iter().any(|e| &bad[e.r#where.start..e.r#where.end] == "raod"),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn kind_constraints_include_descendants_and_exact_repetitions() {
+    let model = compiled(
+        r#"
+        +(town:vertex);
+        +(city:vertex)-|:extends|->(town);
+        +(road:edge)-|:extends|->(link);
+        +(toll_road:edge)-|:extends|->(road);
+        (a:town)-|one:road|->(b:city)-|two:road|->(c:vertex);
+        (b)-|toll:toll_road|->(c);
+        (q:vars) {
+            towns: /:all {select:t} (t:town)/,
+            exact_towns: /:all {select:t} (t:=town)/,
+            roads: /:all {select:r} |r:road|/,
+            exact_roads: /:all {select:r} |r:=road|/,
+            pairs: [.../:all (a)-|r:=road[2]|->(c)/.|r|],
+            ends: /:all {select:t} (a)-|r:road[2]|->(t:vertex)/,
+        };
+    "#,
+    );
+    for (field, names) in [
+        ("towns", vec!["a", "b"]),
+        ("exact_towns", vec!["a"]),
+        ("roads", vec!["one", "two", "toll"]),
+        ("exact_roads", vec!["one", "two"]),
+        ("pairs", vec!["one", "two"]),
+        ("ends", vec!["c", "c"]),
+    ] {
+        assert_eq!(
+            selected_instances(&model, field),
+            names.iter().map(|name| model.names[*name]).collect::<Vec<_>>(),
+            "{field}"
+        );
+    }
+    assert!(compile("(a:=vertex);").is_err());
+}
+
+#[test]
+fn endpoint_patterns_keep_junctions_scoped_members_and_indexed_edges() {
+    let model = compiled(
+        r#"
+        (a:vertex)=|fork:parallel|=>[-|first:control|->(b:vertex)];
+        [|first|]=|gate:synchronize|=>(ready:vertex);
+        (policy:vertex)-|controls:link|->|gate|;
+        (policy)-|allows:link|->|fork|;
+        (g:graph (a:vertex), (b:vertex), (a)-|road[i in 0..1]:link|->(b),
+            (q:vars) {local: /:all {select:r} |r:link|/});
+        (policy)-|scoped:link|->(g).|road[1]|;
+        (q:vars) {
+            join: /:all (policy)-|:link|->|j:synchronize|/.|j|,
+            join_edge: /:all (policy)-|g:link|->|gate|/.|g|,
+            split: /:all |s:split|<-|:link|-(policy)/.|s|,
+            member: /:all (policy)-|r:link|->(g).|road[1]|/.|r|,
+            indexed: /:all {select:r} (g).|road[1]|<-|r:link|-(policy)/,
+            targets: /:all {select:r} (policy)-|:link|->|r:link|/,
+            local_roads: /:all {select:r} (map:graph), (map).(a)-|r:link|->(map).(b)/,
+            captured_member: /:all {select:r} (map:graph), (map).|road[1]|<-|r:link|-(policy)/,
+            visible: /:all {select:r} |r:link|/,
+        };
+        /:all (policy)-|:link|->|j:synchronize|/ => (ready)-|copy:link|->|j|;
+    "#,
+    );
+    for (field, name) in [
+        ("join", "gate"),
+        ("join_edge", "controls"),
+        ("split", "fork"),
+        ("member", "scoped"),
+    ] {
+        assert!(
+            matches!(binding(&model,"q",field).value, Value::GraphRef {ref_id,..} if model.refs[ref_id.0].target == model.names[name])
+        );
+    }
+    assert_eq!(selected_instances(&model, "indexed"), [model.names["scoped"]]);
+    let roads = &model.nodes[model.names["g"].node_end().0].members.edges;
+    let roads: Vec<_> = roads.iter().copied().map(bts_lang::ElementId::Edge).collect();
+    assert_eq!(selected_instances(&model, "targets"), [roads[1]]);
+    assert_eq!(selected_instances(&model, "local_roads"), roads);
+    assert_eq!(selected_instances(&model, "captured_member"), [model.names["scoped"]]);
+    assert_eq!(
+        selected_instances(&model, "visible"),
+        [
+            model.names["controls"],
+            model.names["allows"],
+            model.names["scoped"],
+            model.names["copy"]
+        ]
+    );
+    let bts_lang::ElementId::Edge(id) = model.names["copy"] else {
+        panic!()
+    };
+    assert_eq!(model.edges[id.0].target, model.names["gate"]);
+}
+
+#[test]
+fn hyperedge_filter_selects_edge_identity_and_preserves_declared_kinds() {
+    let model = compiled(
+        r#"
+        (s:set (a:vertex), (b:vertex))-|send:control|->(t:set (c:vertex));
+        (s)-|pair:link|-(t);
+        (s)-|explicit:hyperedge|->(t);
+        (h:hyperedge)-|:incidence|-(a);
+        (h)-|:incidence|-(b);
+        (a)-|ordinary:control|->(b);
+        (q:vars) {
+            reps: /:all {select:h} (h:hyperedge)/,
+            controls: /:all {filter: e.hyperedge, select: e} |e:control|/,
+            edges: /:all {filter: e.hyperedge, select: e} |e:edge|/,
+            typed: /:all {select:e} |e:hyperedge|/,
+            set_ends: /:all {select:s} (s:set)-|:control|->(t)/,
+            ordinary: |ordinary|.hyperedge,
+        };
+    "#,
+    );
+    for (field, names) in [
+        ("reps", vec!["h"]),
+        ("controls", vec!["send"]),
+        ("edges", vec!["send", "pair", "explicit"]),
+        ("typed", vec!["explicit"]),
+        ("set_ends", vec!["s"]),
+    ] {
+        assert_eq!(
+            selected_instances(&model, field),
+            names.iter().map(|name| model.names[*name]).collect::<Vec<_>>()
+        );
+    }
+    assert!(matches!(binding(&model, "q", "ordinary").value, Value::Bool(false)));
+    assert_eq!((model.nodes.len(), model.edges.len()), (7, 6));
+    assert_eq!(model.edges[0].kind, "control");
+    assert_eq!(model.edges[1].kind, "link");
+    assert_eq!(model.edges[0].direction, bts_lang::Direction::Directed);
+    assert_eq!(model.edges[1].direction, bts_lang::Direction::Undirected);
+}
+
+fn query_items(value: &Value) -> Vec<&Value> {
+    let Value::Array(a) = value else {
+        panic!("expected array, got {value:?}")
+    };
+    a.elem
+        .iter()
+        .map(|v| match v {
+            bts_lang::ArrayElem::Item(v) => v,
+            _ => panic!("expected an item"),
+        })
+        .collect()
+}
+
+fn query_field<'a>(row: &'a Value, key: &str) -> &'a Value {
+    let Value::Object(o) = row else {
+        panic!("expected record, got {row:?}")
+    };
+    &o.elem.iter().find(|f| f.key == key).unwrap().value
+}
+
+fn query_target(model: &bts_lang::Model, value: &Value) -> bts_lang::ElementId {
+    let Value::GraphRef { ref_id, .. } = value else {
+        panic!("expected reference, got {value:?}")
+    };
+    model.refs[ref_id.0].target
+}
+
+#[test]
+fn parallel_road_query_preserves_match_records() {
+    let model = compiled(
+        r#"
+        +(town:vertex);
+        (origin:vertex)-|north:link, south:link|->(b:town);
+        (q:vars) {
+            rows: /:all (origin)-|road:link|->(town:town)/,
+            towns: /:all {select: town} (origin)-|road:link|->(town:town)/,
+            unique: /:all {select: town, distinct: true} (origin)-|road:link|->(town:town)/,
+            grouped: /:all {group: town} (origin)-|road:link|->(town:town)/
+        };
+    "#,
+    );
+    let items = |name| query_items(&binding(&model, "q", name).value);
+    let check_rows = |rows: Vec<&Value>| {
+        assert_eq!(rows.len(), 2);
+        for (row, road) in rows.into_iter().zip(["north", "south"]) {
+            assert_eq!(query_target(&model, query_field(row, "town")), model.names["b"]);
+            assert_eq!(query_target(&model, query_field(row, "road")), model.names[road]);
+        }
+    };
+    check_rows(items("rows"));
+    for (name, count) in [("towns", 2), ("unique", 1)] {
+        assert_eq!(
+            items(name).iter().map(|v| query_target(&model, v)).collect::<Vec<_>>(),
+            vec![model.names["b"]; count]
+        );
+    }
+    let grouped = items("grouped");
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(query_target(&model, query_field(grouped[0], "town")), model.names["b"]);
+    check_rows(query_items(query_field(grouped[0], "members")));
+}
+
+#[test]
+fn busiest_destinations_group_by_identity_and_order_selected_fields() {
+    let model = compiled(
+        r#"
+        +(town:vertex) {name:{type:"string"}};
+        +(road:edge {minutes:{type:"number"}});
+        (origin:vertex)-|a1:road {minutes:20}, a2:road {minutes:8}, a3:road {minutes:1}|->(a:town) {name:"West"};
+        (origin)-|b1:road {minutes:2}, b2:road {minutes:1}, b3:road {minutes:7}|->(b:town) {name:"East"};
+        (origin)-|c1:road {minutes:1}, c2:road {minutes:2}, c3:road {minutes:22}|->(c:town) {name:"East"};
+        (origin)-|d1:road {minutes:11}, d2:road {minutes:12}, d3:road {minutes:13}, d4:road {minutes:14}|->(d:town) {name:"South"};
+        (report:vars) {
+            busiest: /:all {
+                limit:5, having: routes >= 3, order:[{desc:routes},{asc:destination.name}],
+                select:{destination:town, routes:count(), roads:collect(road)},
+                group:town, filter:road.props.minutes <= 20
+            } (origin)-|road:road|->(town:town)/,
+            by_name: /:all {group:town.name, select:{city:name,routes:count()}, order:[{desc:routes}],
+                filter:road.props.minutes <= 20} (origin)-|road:road|->(town:town)/,
+            composite: /:all {group:{city:town.name,cost:road.props.minutes},select:{city:city,cost:cost,n:count()},
+                having:n>1} (origin)-|road:road|->(town:town)/,
+            first: report.busiest[:1][0].destination,
+            tied: /:all {select:town,limit:2,distinct:true,order:[{asc:0}]} (origin)-|road:road|->(town:town)/,
+            first_cost: /:all {select:town, distinct:true, order:[{asc:road.props.minutes}]} (origin)-|road:road|->(town:town)/,
+            empty: /:all {limit:0} (town:town)/
+        };
+    "#,
+    );
+    let items = |name| query_items(&binding(&model, "report", name).value);
+    let rows = items("busiest");
+    assert_eq!(rows.len(), 3);
+    for (row, (town, roads)) in rows.iter().zip([
+        ("d", &["d1", "d2", "d3", "d4"][..]),
+        ("b", &["b1", "b2", "b3"][..]),
+        ("a", &["a1", "a2", "a3"][..]),
+    ]) {
+        assert_eq!(query_target(&model, query_field(row, "destination")), model.names[town]);
+        assert!(matches!(query_field(row, "routes"), Value::Num(bts_lang::Number::Int(n)) if *n == roads.len() as i64));
+        assert_eq!(
+            query_items(query_field(row, "roads"))
+                .into_iter()
+                .map(|v| query_target(&model, v))
+                .collect::<Vec<_>>(),
+            roads.iter().map(|r| model.names[*r]).collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        query_target(&model, &binding(&model, "report", "first").value),
+        model.names["d"]
+    );
+    let names = items("by_name");
+    assert_eq!(names.len(), 3);
+    assert!(matches!(query_field(names[0],"city"),Value::Str(s) if s=="East"));
+    assert!(matches!(
+        query_field(names[0], "routes"),
+        Value::Num(bts_lang::Number::Int(5))
+    ));
+    let groups = items("composite");
+    assert_eq!(groups.len(), 2);
+    for row in groups {
+        assert!(matches!(query_field(row,"city"),Value::Str(s) if s=="East"));
+        assert!(matches!(query_field(row, "n"), Value::Num(bts_lang::Number::Int(2))));
+    }
+    assert_eq!(
+        items("tied").into_iter().map(|v| query_target(&model, v)).collect::<Vec<_>>(),
+        [model.names["a"], model.names["b"]]
+    );
+    assert_eq!(
+        items("first_cost")
+            .into_iter()
+            .map(|v| query_target(&model, v))
+            .collect::<Vec<_>>(),
+        ["c", "b", "d", "a"].map(|name| model.names[name])
+    );
+    assert!(items("empty").is_empty());
+}
+
+#[test]
+fn query_empty_aggregates_and_invalid_projections() {
+    let model = compiled(
+        r#"
+        +(road:edge);
+        (q:vars) {
+            n: /:all {select:count()} |road:road|/,
+            roads: /:all {select:collect(road)} |road:road|/,
+            grouped: /:all {group:road,select:count()} |road:road|/
+        };
+    "#,
+    );
+    let items = |name| query_items(&binding(&model, "q", name).value);
+    assert!(matches!(items("n")[..], [Value::Num(bts_lang::Number::Int(0))]));
+    assert_eq!(items("roads").len(), 1);
+    assert!(query_items(items("roads")[0]).is_empty());
+    assert!(items("grouped").is_empty());
+    for (query, diagnostic) in [
+        ("/:all {select:{road:r,n:count()}} |r:link|/", "requires aggregation"),
+        ("/:all {group:t, select:r} (a)-|r:link|->(t:vertex)/", "requires aggregation"),
+        ("/:all {group:{members:r}} |r:link|/", "collides"),
+        ("/:any {select:r} |r:data|, |s:control|/", "may be absent"),
+        ("/:all {limit:-1} |r:data|/", "nonnegative integer"),
+        ("/:all {limit:1.5} |r:data|/", "nonnegative integer"),
+    ] {
+        let source = format!("(a:vertex)-|x:link|->(b:vertex); (q:vars) {{v:{query}}};");
+        assert!(
+            compile(&source).unwrap_err().iter().any(|e| e.what.contains(diagnostic)),
+            "{query}"
+        );
+    }
+    for prop in ["group:t", "select:t", "having:true", "distinct:true", "order:[]", "limit:0"] {
+        let source = format!("(q:vars) {{v:/:all (a:vertex) /:all {{{prop}}} -|:link|->(t:vertex)/ /}};");
+        assert!(
+            compile(&source).unwrap_err().iter().any(|e| e.what.contains("outer pattern")),
+            "{prop}"
+        );
+    }
+}
+
+#[test]
+fn filtered_diamond_preserves_both_ordered_routes_and_branch_bindings() {
+    let model = compiled(
+        r#"
+        +(road:edge {open:{type:"boolean",default:true}});
+        (west_fork:vertex)-|finish_l:road|->(town:vertex);
+        (east_fork:vertex)-|finish_r:road|->(town);
+        (origin:vertex {start:true})-|closed:road {open:false}|->(town);
+        (origin)-|first_l:road {open:true}|->(west_fork);
+        (origin)-|first_r:road {open:true}|->(east_fork);
+        (q:vars) {
+            paths: /route:all {shortest:true, filter: road[0].props.open} (origin)-|road:road[1..]|->(town)/,
+            branches: /:all (origin) /west:all -|:road|->(west_fork)-|:road|->(town)/,
+                (origin) /east:all -|:road|->(east_fork)-|:road|->(town)/ /,
+            nested: /:all (o:vertex {start:true}) /p:all {shortest:true, filter:o.props.start && road[0].props.open}
+                -|road:road[1..]|->(town)/ /
+        };
+
+    "#,
+    );
+    let paths = |name| query_items(&binding(&model, "q", name).value);
+    let targets = |row, key| {
+        query_items(query_field(row, key))
+            .into_iter()
+            .map(|v| query_target(&model, v))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        ["origin", "first_l", "west_fork", "finish_l", "town"],
+        ["origin", "first_r", "east_fork", "finish_r", "town"],
+    ];
+    for (name, key) in [("paths", "route"), ("nested", "p")] {
+        let rows = paths(name);
+        assert_eq!(rows.len(), 2);
+        for (row, path) in rows.into_iter().zip(expected) {
+            assert_eq!(targets(row, key), path.map(|n| model.names[n]));
+            assert_eq!(targets(row, "road"), [model.names[path[1]], model.names[path[3]]]);
+        }
+    }
+    let branches = paths("branches");
+    assert_eq!(branches.len(), 1);
+    for (key, path) in ["west", "east"].into_iter().zip(expected) {
+        assert_eq!(targets(branches[0], key), path.map(|n| model.names[n]));
+    }
+}
+
+#[test]
+fn query_selectors_check_element_category_membership_and_cardinality() {
+    let graph = "(a:vertex)-|x:control, y:control|->(b:vertex);";
+    let model = compiled(&format!(
+        "{graph}
+        (view:subgraph (a), /:all {{select:r.target}} (a)-|r:control|->(b)/, /:all (a)-|r:control|->(b)/.|r|);
+        [/:all {{select:r}} (a)-|r:control|->(b)/]=|gate:synchronize|=>(done:vertex);
+        (done)-|last:link|->(/:all {{select:r.target}} (a)-|r:control|->(b)/);"
+    ));
+    assert_eq!(model.subgraphs[0].edges, model.joins[0].inputs);
+    assert_eq!(model.joins[0].inputs.len(), 2);
+    for use_site in [
+        "(v:subgraph /:all (t:vertex)/);",
+        "(v:subgraph /:all {select:r} |r:control|/);",
+        "[/:all {select:r.target} |r:control|/]=|gate:synchronize|=>(done:vertex);",
+        "(a)-|:link|->(/:all {select:t} (t:vertex)/);",
+        "(a)-|:link|->(/:all {select:r} |r:control|/);",
+    ] {
+        assert!(compile(&format!("{graph} {use_site}")).is_err(), "{use_site}");
+    }
+}

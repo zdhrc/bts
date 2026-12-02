@@ -18,6 +18,25 @@ fn accepts_valid_source() {
 }
 
 #[wasm_bindgen_test]
+fn resolves_pattern_kinds_before_matching() {
+    let source = r#"
+        +(road:edge);
+        +(toll_road:edge)-|:extends|->(road);
+        (q:vars) {
+            roads: /:all {select: r} |r:road|/,
+            derived: /:all {from: "definitions", select: k} (k:edge)-|:extends|->(road)/,
+        };
+        (quality:scorer) {score: 1};
+    "#;
+    assert_eq!(validate(source), serde_json::json!({"valid": true, "diagnostics": []}));
+    let invalid = source.replace("|r:road|", "|r:raod|");
+    let start = invalid.find("raod").unwrap();
+    let diagnostic = &validate(&invalid)["diagnostics"][0];
+    assert_eq!(diagnostic["phase"], "validation");
+    assert_eq!(diagnostic["range"], serde_json::json!({"start": start, "end": start + 4}));
+}
+
+#[wasm_bindgen_test]
 fn validates_agent_entrypoints() {
     let valid = r#"(support:agent) {input: null, output: request.output};
 (support)-|:control|->(request);
@@ -1330,4 +1349,16 @@ fn provider_definition_conflicts_point_to_the_user_declaration() {
             .iter()
             .all(|diagnostic| diagnostic.get("source").is_none())
     );
+}
+
+#[wasm_bindgen_test]
+fn validates_grouped_pattern_results() {
+    let source = r#"
+        (origin:vertex)-|north:link, south:link|->(town:vertex);
+        (q:vars) {rows: /:all {group:t, select:{town:t, n:count()}, having:n>=2}
+            (origin)-|road:link|->(t:vertex)/, destination:q.rows[0].town};
+        (quality:scorer) {score:1};
+    "#;
+    assert_eq!(validate(source), serde_json::json!({"valid":true,"diagnostics":[]}));
+    assert_eq!(validate(&source.replace("town:t", "town:road"))["valid"], false);
 }

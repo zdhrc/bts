@@ -3,7 +3,8 @@ use crate::{
     expr::{self, ReferenceValue},
     model::*,
 };
-use ast::{GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep, PatternPart, PatternPath};
+use ast::{ExprKind, GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep, PatternPart, PatternPath};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -139,6 +140,8 @@ enum Cursor {
 }
 
 struct Modeler {
+    pattern_kinds: HashMap<(usize, usize), KindDef>,
+    pattern_scopes: Vec<RuleBindings>,
     rule_scope: Option<RuleBindings>,
     rule_fields: HashMap<ElementId, Vec<RuleBindings>>,
     remaining_iterations: usize,
@@ -188,6 +191,8 @@ struct Modeler {
 impl Modeler {
     fn new(functions: &[FunctionDesc]) -> Self {
         Self {
+            pattern_kinds: HashMap::new(),
+            pattern_scopes: Vec::new(),
             rule_scope: None,
             rule_fields: HashMap::new(),
             remaining_iterations: 100_000,
@@ -1813,6 +1818,12 @@ impl Modeler {
                 Ok(Cursor::Context(owner, path))
             }
             Cursor::Element(ElementId::Edge(edge)) => match name {
+                "hyperedge" => {
+                    self.resolve_edge(edge)?;
+                    Ok(Cursor::Value(
+                        self.reference_value(Value::Bool(self.model.is_hyperedge(edge))),
+                    ))
+                }
                 "tail" | "head" | "vertices" => self.hyperedge_members(edge, name, range),
                 "source" | "left" if (name == "source") == (self.model.edges[edge.0].direction == Direction::Directed) => {
                     let source = self.raw_edges[edge.0].source.clone();
@@ -1899,6 +1910,73 @@ impl Modeler {
         self.cursor_in(expr, owner, &variables)
     }
 
+    fn graph_boundary(&mut self, cursor: Cursor, kind: ast::GraphReferenceKind, range: SrcRange) -> Result<Cursor> {
+        if let Cursor::Family(ref key, _) = cursor {
+            if self.families[key].vertex != (kind == ast::GraphReferenceKind::Node) {
+                return Err(error(range, "reference boundary does not match the family"));
+            }
+            return Ok(cursor);
+        }
+        let element = self.element(cursor, range)?;
+        let valid = match kind {
+            ast::GraphReferenceKind::Node => matches!(element, ElementId::Node(_)),
+            ast::GraphReferenceKind::Edge => {
+                matches!(
+                    element,
+                    ElementId::Edge(_) | ElementId::Connection(_, _) | ElementId::Split(_) | ElementId::Join(_)
+                )
+            }
+        };
+        if !valid {
+            return Err(error(range, "reference boundary does not match the graph element kind"));
+        }
+        Ok(Cursor::Element(element))
+    }
+
+    fn graph_member(&mut self, cursor: Cursor, name: &str, kind: ast::GraphReferenceKind, range: SrcRange) -> Result<Cursor> {
+        let owner = self.element(cursor, range)?;
+        if let ElementId::Node(id) = owner
+            && let Some(graph) = self.model.graphs.get(&id)
+        {
+            let key = (Some(id), name.to_owned());
+            if let Some(family) = self.families.get(&key) {
+                if family.vertex != (kind == ast::GraphReferenceKind::Node) {
+                    return Err(error(range, "reference boundary does not match the family"));
+                }
+                return Ok(Cursor::Family(key, Vec::new()));
+            }
+            let member = graph
+                .names
+                .get(name)
+                .copied()
+                .ok_or_else(|| error(range, format!("unknown graph member `{name}`")))?;
+            if member.node().is_some() != (kind == ast::GraphReferenceKind::Node) {
+                return Err(error(range, "reference boundary does not match the graph member"));
+            }
+            return Ok(Cursor::Element(member));
+        }
+        if kind == ast::GraphReferenceKind::Node {
+            return Err(error(range, "only a graph has vertex members"));
+        }
+        let Some(ElementId::Edge(edge)) = self.model.lookup(name, Some(owner)) else {
+            return Err(error(range, format!("unresolved edge `{name}`")));
+        };
+        match owner {
+            ElementId::Split(split) if self.model.edges[edge.0].split != Some(split) => {
+                return Err(error(range, "qualified edge is not a member of that split"));
+            }
+            ElementId::Join(join) => {
+                self.resolve_join(join)?;
+                if !self.model.joins[join.0].inputs.contains(&edge) {
+                    return Err(error(range, "qualified edge is not an input of that join"));
+                }
+            }
+            ElementId::Split(_) => {}
+            _ => return Err(error(range, "qualified edge lookup requires a split or join")),
+        }
+        Ok(Cursor::Element(ElementId::Edge(edge)))
+    }
+
     fn cursor_in(&mut self, expr: &ast::Expr, owner: Option<ElementId>, variables: &IndexValues) -> Result<Cursor> {
         match &expr.kind {
             ast::ExprKind::Ref { path } => {
@@ -1927,10 +2005,13 @@ impl Modeler {
                         ));
                     }
                     _ => {
-                        if let Some((_, value)) = variables.iter().rev().find(|(v, _)| v == name) {
+                        if let Some(id) = RuleBindings::lookup(self.pattern_scopes.iter().rev(), name, expr.range)? {
+                            Cursor::Element(id)
+                        } else if let Some((_, value)) = variables.iter().rev().find(|(v, _)| v == name) {
                             Cursor::Value(self.reference_value(Value::Num(Number::Int(*value))))
                         } else {
-                            self.rule_binding(name, owner, expr.range)?
+                            let field_scopes = owner.and_then(|id| self.rule_fields.get(&id)).into_iter().flatten();
+                            RuleBindings::lookup(field_scopes.chain(&self.rule_scope), name, expr.range)?
                                 .map(Cursor::Element)
                                 .or_else(|| self.named_cursor(name, owner))
                                 .ok_or_else(|| error(expr.range, format!("unresolved graph name `{name}`")))?
@@ -1943,85 +2024,26 @@ impl Modeler {
                 Ok(cursor)
             }
             ast::ExprKind::GraphRef { kind, target } => {
-                let cursor = self.cursor_in(target, owner, variables)?;
-                if let Cursor::Family(ref key, _) = cursor {
-                    if self.families[key].vertex != (*kind == ast::GraphReferenceKind::Node) {
-                        return Err(error(expr.range, "reference boundary does not match the family"));
-                    }
-                    return Ok(cursor);
-                }
-                let element = self.element(cursor, expr.range)?;
-                let valid = match kind {
-                    ast::GraphReferenceKind::Node => matches!(element, ElementId::Node(_)),
-                    ast::GraphReferenceKind::Edge => {
-                        matches!(element, ElementId::Edge(_) | ElementId::Split(_) | ElementId::Join(_))
-                    }
+                let cursor = match &target.kind {
+                    ast::ExprKind::PatternRef(pattern) => self.singular_pattern(pattern, owner)?,
+                    _ => self.cursor_in(target, owner, variables)?,
                 };
-                if !valid {
-                    return Err(error(expr.range, "reference boundary does not match the graph element kind"));
-                }
-                Ok(Cursor::Element(element))
+                self.graph_boundary(cursor, *kind, expr.range)
             }
             ast::ExprKind::GraphMember { target, name, kind } => {
                 let cursor = self.cursor_in(target, owner, variables)?;
-                let owner = self.element(cursor, expr.range)?;
-                if let ElementId::Node(id) = owner
-                    && let Some(graph) = self.model.graphs.get(&id)
-                {
-                    let key = (Some(id), name.clone());
-                    if let Some(family) = self.families.get(&key) {
-                        if family.vertex != (*kind == ast::GraphReferenceKind::Node) {
-                            return Err(error(expr.range, "reference boundary does not match the family"));
-                        }
-                        return Ok(Cursor::Family(key, Vec::new()));
-                    }
-                    let member = graph
-                        .names
-                        .get(name)
-                        .copied()
-                        .ok_or_else(|| error(expr.range, format!("unknown graph member `{name}`")))?;
-                    if member.node().is_some() != (*kind == ast::GraphReferenceKind::Node) {
-                        return Err(error(expr.range, "reference boundary does not match the graph member"));
-                    }
-                    return Ok(Cursor::Element(member));
-                }
-                if *kind == ast::GraphReferenceKind::Node {
-                    return Err(error(expr.range, "only a graph has vertex members"));
-                }
-                let Some(ElementId::Edge(edge)) = self.model.lookup(name, Some(owner)) else {
-                    return Err(error(expr.range, format!("unresolved edge `{name}`")));
-                };
-                match owner {
-                    ElementId::Split(split) if self.model.edges[edge.0].split != Some(split) => {
-                        return Err(error(expr.range, "qualified edge is not a member of that split"));
-                    }
-                    ElementId::Join(join) => {
-                        self.resolve_join(join)?;
-                        if !self.model.joins[join.0].inputs.contains(&edge) {
-                            return Err(error(expr.range, "qualified edge is not an input of that join"));
-                        }
-                    }
-                    ElementId::Split(_) => {}
-                    _ => return Err(error(expr.range, "qualified edge lookup requires a split or join")),
-                }
-                Ok(Cursor::Element(ElementId::Edge(edge)))
+                self.graph_member(cursor, name, *kind, expr.range)
             }
             ast::ExprKind::PatternRef(_) if self.computing.is_some() => Err(error(
                 expr.range,
                 "a computed field reads self and context, a graph pattern is not available to a kind",
             )),
             ast::ExprKind::PatternRef(pattern) => {
-                let found = self.pattern_elements(pattern, owner)?;
-                match found.as_slice() {
-                    [one] => Ok(Cursor::Element(*one)),
-                    _ => Err(error(
-                        pattern.range,
-                        format!(
-                            "pattern reference selects {} distinct graph elements, expected one",
-                            found.len()
-                        ),
-                    )),
+                if pattern.access.is_none() {
+                    let rows = self.pattern_values(pattern, owner)?;
+                    return Ok(Cursor::Value(self.reference_value(rows)));
                 }
+                self.singular_pattern(pattern, owner)
             }
             ast::ExprKind::Index { target, index } => {
                 let cursor = self.cursor_in(target, owner, variables)?;
@@ -2098,15 +2120,132 @@ impl Modeler {
         if let ast::ExprKind::Spread(operand) = &expr.kind
             && let ast::ExprKind::PatternRef(pattern) = &operand.kind
         {
-            let elements = self.pattern_elements(pattern, owner)?;
+            if pattern.props.iter().any(|p| p.key == "select") {
+                let rows = self.pattern_values(pattern, owner)?;
+                return Ok(self.reference_value(rows));
+            }
+            let elements = self.pattern_ids(pattern, owner)?;
             let elem = elements
                 .into_iter()
-                .map(|element| ArrayElem::Item(self.graph_value(element, expr.range).value))
+                .map(|element| ArrayElem::Item(self.match_value(element, expr.range)))
                 .collect();
             return Ok(self.reference_value(Value::Array(Array { elem })));
         }
         let cursor = self.cursor_in(&expr, owner, variables)?;
         self.finish(cursor, expr.range)
+    }
+
+    fn prepare_constraints(&mut self, group: &GraphPattern, definitions: bool, nested: bool) -> Result<()> {
+        let mut keys = BTreeSet::new();
+        for prop in &group.props {
+            if nested && !matches!(prop.key.as_str(), "filter" | "shortest") {
+                return Err(error(prop.range, format!("{} belongs to the outer pattern", prop.key)));
+            }
+            if !keys.insert(&prop.key) {
+                return Err(error(prop.range, "duplicate pattern property"));
+            }
+            if !matches!(
+                prop.key.as_str(),
+                "shortest" | "select" | "filter" | "from" | "group" | "having" | "distinct" | "order" | "limit"
+            ) {
+                return Err(error(prop.range, "unknown pattern property"));
+            }
+        }
+
+        for path in &group.paths {
+            if let Some(start) = &path.start {
+                self.prepare_endpoint(start, definitions)?;
+            }
+            for part in &path.parts {
+                match part {
+                    PatternPart::Group(group) => self.prepare_constraints(group, definitions, true)?,
+                    PatternPart::Step(step) => {
+                        for edge in &step.edges {
+                            self.prepare_kind(edge, &[Construct::Edge], definitions)?;
+                        }
+                        self.prepare_endpoint(&step.target, definitions)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_endpoint(&mut self, endpoint: &GraphPatternNode, definitions: bool) -> Result<()> {
+        match endpoint {
+            GraphPatternNode::Constraint(c) => {
+                if let Some(count) = c.count {
+                    return Err(error(
+                        count.range,
+                        "repeat the connection or the group that leads to this vertex",
+                    ));
+                }
+                let constructs: &[Construct] = match c.wrapper {
+                    ast::GraphReferenceKind::Node => &[Construct::Vertex],
+                    ast::GraphReferenceKind::Edge => &[Construct::Edge, Construct::Split, Construct::Join],
+                };
+                if definitions && c.wrapper == ast::GraphReferenceKind::Node {
+                    if matches!(c.kind.as_str(), "schema" | "context") {
+                        return Ok(());
+                    }
+                    self.prepare_kind(
+                        c,
+                        &[Construct::Vertex, Construct::Edge, Construct::Split, Construct::Join],
+                        false,
+                    )
+                } else {
+                    self.prepare_kind(c, constructs, definitions)
+                }
+            }
+            GraphPatternNode::Reference(_) => Ok(()),
+            GraphPatternNode::Set(members, _) => {
+                for member in members {
+                    self.prepare_endpoint(member, definitions)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn prepare_kind(&mut self, c: &GraphPatternConstraint, constructs: &[Construct], definitions: bool) -> Result<()> {
+        if definitions && c.wrapper == ast::GraphReferenceKind::Edge && Relation::named(&c.kind).is_some() {
+            return Ok(());
+        }
+        let kind = self
+            .model
+            .kind_names
+            .get(&c.kind)
+            .map(|id| self.model.kinds[id.0].def.clone())
+            .or_else(|| constructs.iter().find_map(|&category| kinds::named(category, &c.kind)))
+            .filter(|kind| constructs.contains(&kind.description().construct))
+            .ok_or_else(|| error(c.kind_range, format!("unknown pattern kind `{}` for this boundary", c.kind)))?;
+        self.pattern_kinds.insert((c.kind_range.source, c.kind_range.start), kind);
+        Ok(())
+    }
+
+    fn pattern_kind_matches(&self, actual: &KindDef, c: &GraphPatternConstraint) -> bool {
+        let Some(expected) = self.pattern_kinds.get(&(c.kind_range.source, c.kind_range.start)) else {
+            return false;
+        };
+        actual.description().construct == expected.description().construct
+            && if c.exact {
+                actual.name() == expected.name()
+            } else {
+                actual.derives_name(expected.name())
+            }
+    }
+
+    fn visible_from(&self, element: ElementId, owner: Option<ElementId>) -> bool {
+        if let Some(&home) = self.model.containers.get(&element) {
+            let mut reader = owner;
+            while reader != Some(ElementId::Node(home)) {
+                let Some(parent) = reader.and_then(|r| self.model.containers.get(&r)).copied() else {
+                    return false;
+                };
+                reader = Some(ElementId::Node(parent));
+            }
+        }
+        true
     }
 
     fn matches_constraint(
@@ -2115,33 +2254,8 @@ impl Modeler {
         constraint: &ast::GraphPatternConstraint,
         owner: Option<ElementId>,
     ) -> Result<bool> {
-        if let Some(&home) = self.model.containers.get(&element) {
-            let mut reader = owner;
-            while reader != Some(ElementId::Node(home)) {
-                let Some(parent) = reader.and_then(|r| self.model.containers.get(&r)).copied() else {
-                    return Ok(false);
-                };
-                reader = Some(ElementId::Node(parent));
-            }
-        }
-        let kind = match element {
-            ElementId::Node(id) => &self.model.nodes[id.0].kind,
-            ElementId::Edge(id) => &self.model.edges[id.0].kind,
-            _ => return Ok(false),
-        };
-        if kind != &constraint.kind {
-            let ElementId::Edge(id) = element else { return Ok(false) };
-            if constraint.kind != "hyperedge" {
-                return Ok(false);
-            }
-            self.resolve_edge(id)?;
-            let edge = &self.model.edges[id.0];
-            if ![edge.source, edge.target]
-                .iter()
-                .any(|end| self.model.kind_of(*end).derives(kinds::Set))
-            {
-                return Ok(false);
-            }
+        if !self.pattern_kind_matches(&self.model.kind_of(element), constraint) {
+            return Ok(false);
         }
         for prop in constraint.props.as_deref().unwrap_or(&[]) {
             let slot = Slot {
@@ -2170,48 +2284,128 @@ impl Modeler {
         Ok(true)
     }
 
-    fn match_node<'p>(
-        &mut self,
-        node: NodeId,
-        pattern: &'p ast::GraphPatternNode,
-        owner: Option<ElementId>,
-        names: &mut BTreeMap<&'p str, ElementId>,
-    ) -> Result<bool> {
-        let element = ElementId::Node(node);
-        match pattern {
-            ast::GraphPatternNode::Set(_, range) => Err(error(
-                *range,
-                "a vertex set matches a group of vertices at the start of a path",
-            )),
-            ast::GraphPatternNode::Reference(expr) => {
-                if let ast::ExprKind::GraphRef { target, .. } = &expr.kind
-                    && let ast::ExprKind::Ref { path } = &target.kind
-                    && let [name] = path.as_slice()
-                    && let Some(bound) = names.get(name.as_str())
-                {
-                    return Ok(*bound == element);
+    fn match_vertex(&self, id: MatchId) -> bool {
+        match id {
+            MatchId::Instance(id) => id.node().is_some(),
+            MatchId::Definition(id) => !matches!(self.model.definitions[id.0], DefinitionElement::Relationship { .. }),
+        }
+    }
+
+    fn definition_matches(&self, id: DefinitionId, c: &GraphPatternConstraint) -> bool {
+        if self.match_vertex(MatchId::Definition(id)) != (c.wrapper == ast::GraphReferenceKind::Node)
+            || c.props.as_ref().is_some_and(|props| !props.is_empty())
+        {
+            return false;
+        }
+        let kind = match &self.model.definitions[id.0] {
+            DefinitionElement::Kind(id) => &self.model.kinds[id.0].def,
+            DefinitionElement::Builtin(kind) => kind,
+            DefinitionElement::Schema(_) => return c.kind == "schema",
+            DefinitionElement::Context => return c.kind == "context",
+            DefinitionElement::Relationship { kind, .. } => return kind == &c.kind || !c.exact && c.kind == "edge",
+        };
+        self.pattern_kind_matches(kind, c)
+    }
+
+    fn definition_reference(&self, expr: &ast::Expr) -> Result<&[DefinitionId]> {
+        if let ast::ExprKind::GraphRef {
+            target,
+            kind: ast::GraphReferenceKind::Node,
+        } = &expr.kind
+            && let ast::ExprKind::Ref { path } = &target.kind
+            && let [name] = path.as_slice()
+        {
+            return self
+                .model
+                .definition_names
+                .get(name)
+                .map(Vec::as_slice)
+                .ok_or_else(|| error(target.range, format!("unknown definition `{name}`")));
+        }
+        Err(error(expr.range, "expected a definition name in parentheses"))
+    }
+
+    fn endpoint_references(&mut self, expr: &ast::Expr, owner: Option<ElementId>, trail: &Trail<'_>) -> Result<Vec<MatchId>> {
+        if trail.definitions {
+            if let ast::ExprKind::GraphRef { kind, target } = &expr.kind
+                && let ast::ExprKind::Ref { path } = &target.kind
+                && let [name] = path.as_slice()
+                && let Some(id) = trail.names.get(name.as_str())
+            {
+                if self.match_vertex(*id) != (*kind == ast::GraphReferenceKind::Node) {
+                    return Err(error(expr.range, "reference boundary does not match the capture"));
                 }
-                let cursor = self.cursor(expr, owner)?;
-                Ok(self.element(cursor, expr.range)? == element)
+                return Ok(vec![*id]);
             }
-            ast::GraphPatternNode::Constraint(constraint) => {
-                Ok(self.matches_constraint(element, constraint, owner)?
-                    && bind_match(names, constraint.name.as_deref(), element))
-            }
+            return Ok(self
+                .definition_reference(expr)?
+                .iter()
+                .copied()
+                .map(MatchId::Definition)
+                .collect());
+        }
+
+        let values = trail
+            .names
+            .iter()
+            .map(|(&name, id)| Ok((name.to_owned(), vec![id.instance(expr.range)?])))
+            .collect::<Result<_>>()?;
+        self.pattern_scopes.push(RuleBindings {
+            range: expr.range,
+            values: Rc::new(values),
+        });
+        let result = self.cursor(expr, owner).and_then(|cursor| self.element(cursor, expr.range));
+        self.pattern_scopes.pop();
+        Ok(vec![MatchId::Instance(result?)])
+    }
+
+    fn pattern_trails<'p>(&mut self, pattern: &'p GraphPattern, owner: Option<ElementId>) -> Result<Vec<Trail<'p>>> {
+        let definitions = match pattern.props.iter().find(|p| p.key == "from") {
+            None => false,
+            Some(prop) if matches!(&prop.value.kind, ast::ExprKind::Str(s) if s == "definitions") => true,
+            Some(prop) => return Err(error(prop.value.range, "from requires the string `definitions`")),
+        };
+        self.prepare_constraints(pattern, definitions, false)?;
+        validate_names(pattern, &mut BTreeSet::new(), false)?;
+        self.pattern_group(
+            pattern,
+            Trail {
+                definitions,
+                ..Trail::default()
+            },
+            owner,
+        )
+    }
+
+    fn match_value(&mut self, id: MatchId, range: SrcRange) -> Value {
+        match id {
+            MatchId::Instance(id) => self.graph_value(id, range).value,
+            MatchId::Definition(target) => Value::DefinitionRef { target, range },
         }
     }
 
     fn rule_matches(&mut self, pattern: &GraphPattern) -> Result<Vec<BTreeMap<String, Vec<ElementId>>>> {
-        validate_names(pattern, &mut BTreeSet::new(), false)?;
+        if let Some(prop) = pattern
+            .props
+            .iter()
+            .find(|p| !matches!(p.key.as_str(), "filter" | "shortest" | "from"))
+        {
+            return Err(error(prop.range, "a rewrite acts on its match bindings"));
+        }
         let mut matches = Vec::new();
         let mut seen = BTreeSet::new();
-        for trail in self.pattern_group(pattern, Trail::default(), None)? {
+        for trail in self.pattern_trails(pattern, None)? {
             let captures: BTreeMap<_, _> = trail
                 .captures
                 .into_iter()
                 .chain(trail.routes)
-                .map(|(n, v)| (n.to_owned(), v))
-                .collect();
+                .map(|(n, v)| {
+                    Ok((
+                        n.to_owned(),
+                        v.into_iter().map(|id| id.instance(pattern.range)).collect::<Result<_>>()?,
+                    ))
+                })
+                .collect::<Result<_>>()?;
             if seen.insert((trail.elements, captures.clone())) {
                 matches.push(captures);
             }
@@ -2219,27 +2413,54 @@ impl Modeler {
         Ok(matches)
     }
 
-    fn pattern_elements(&mut self, pattern: &GraphPattern, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
+    fn singular_pattern(&mut self, pattern: &GraphPattern, owner: Option<ElementId>) -> Result<Cursor> {
+        let found = self.pattern_ids(pattern, owner)?;
+        match found.as_slice() {
+            [MatchId::Instance(one)] => Ok(Cursor::Element(*one)),
+            [id] => {
+                let value = self.match_value(*id, pattern.range);
+                Ok(Cursor::Value(self.reference_value(value)))
+            }
+            _ => Err(error(
+                pattern.range,
+                format!(
+                    "pattern reference selects {} distinct graph elements, expected one",
+                    found.len()
+                ),
+            )),
+        }
+    }
+
+    fn pattern_ids(&mut self, pattern: &GraphPattern, owner: Option<ElementId>) -> Result<Vec<MatchId>> {
         if self.computing.is_some() {
             return Err(error(
                 pattern.range,
                 "a computed field reads self and context, a graph pattern is not available to a kind",
             ));
         }
-        validate_names(pattern, &mut BTreeSet::new(), false)?;
-        let mut found = BTreeSet::new();
-        for trail in self.pattern_group(pattern, Trail::default(), owner)? {
-            if let Some(name) = &pattern.access {
-                found.extend(trail.captures.get(name.as_str()).into_iter().flatten().copied());
-            } else {
-                found.extend(trail.elements);
-            }
+        if pattern.access.is_none() && !pattern.props.iter().any(|p| p.key == "select") {
+            return Err(error(
+                pattern.range,
+                "select a graph element with select or a pattern accessor",
+            ));
         }
-        let mut found: Vec<_> = found.into_iter().collect();
-        found.sort_by_key(|element| {
-            let range = self.element_range(*element);
-            (range.source, range.start)
-        });
+        let values = self.query_results(pattern, owner)?;
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::new();
+        for value in values {
+            let ids = match value {
+                Value::Array(array) if pattern.access.is_some() => array
+                    .elem
+                    .into_iter()
+                    .map(|item| match item {
+                        ArrayElem::Item(value) => self.selected_id(value, pattern.range),
+                        _ => Err(error(pattern.range, "expected a captured graph element")),
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                value => vec![self.selected_id(value, pattern.range)?],
+            };
+            found.extend(ids.into_iter().filter(|id| seen.insert(*id)));
+        }
         Ok(found)
     }
 
@@ -2289,25 +2510,55 @@ impl Modeler {
             depth += 1;
             frontier = next;
         }
-        self.shortest_trails(group, &seed, &mut found)?;
+        if group.count.is_some() {
+            let mut names = seed.names.keys().copied().collect();
+            validate_names(group, &mut names, false)?;
+            for trail in &mut found {
+                trail.repeated.extend(
+                    trail
+                        .captures
+                        .keys()
+                        .copied()
+                        .filter(|name| !seed.captures.contains_key(name)),
+                );
+                for &name in &names {
+                    if !group.names_path(name) && !seed.names.contains_key(name) {
+                        trail.repeated.insert(name);
+                        trail.captures.entry(name).or_default();
+                    }
+                }
+            }
+        }
         if let Some(name) = group.name.as_deref() {
             for trail in &mut found {
                 let route = trail.routes.entry(name).or_default();
-                route.extend(seed.end.map(ElementId::Node));
+                if group.paths.first().is_some_and(|path| path.start.is_none()) && route.last().copied() != seed.end {
+                    route.extend(seed.end);
+                }
                 route.extend_from_slice(&trail.elements[seed.elements.len()..]);
             }
         }
+        if let Some(filter) = group.props.iter().find(|p| p.key == "filter") {
+            let mut filtered = Vec::new();
+            for trail in found {
+                let row = self.match_row(&trail, filter.range);
+                let value = self.query_expr(&filter.value, &row, None, owner)?;
+                match value {
+                    Value::Bool(true) => filtered.push(trail),
+                    Value::Bool(false) => (),
+                    _ => return Err(error(filter.value.range, "filter requires a constant boolean")),
+                }
+            }
+            found = filtered;
+        }
+        self.shortest_trails(group, &seed, &mut found)?;
         Ok(found)
     }
 
     fn shortest_trails(&mut self, group: &GraphPattern, seed: &Trail<'_>, trails: &mut Vec<Trail<'_>>) -> Result<()> {
-        let Some(prop) = group.props.first() else { return Ok(()) };
-        if let Some(extra) = group.props.get(1) {
-            return Err(error(extra.range, "a pattern accepts only one shortest property"));
-        }
-        if prop.key != "shortest" {
-            return Err(error(prop.range, "unknown pattern property"));
-        }
+        let Some(prop) = group.props.iter().find(|p| p.key == "shortest") else {
+            return Ok(());
+        };
         let property = match &prop.value.kind {
             ast::ExprKind::Bool(true) => None,
             ast::ExprKind::Str(name) => Some(name),
@@ -2326,7 +2577,7 @@ impl Modeler {
                 let cost = if let Some(name) = property {
                     if let std::collections::btree_map::Entry::Vacant(entry) = costs.entry(*id) {
                         let slot = Slot {
-                            owner: ElementId::Edge(*id),
+                            owner: id.instance(prop.range)?,
                             property: true,
                             path: vec![name.clone()],
                         };
@@ -2406,13 +2657,12 @@ impl Modeler {
             for member in members {
                 let mut next = Vec::new();
                 for (trail, chosen) in assignments {
-                    for i in 0..self.model.nodes.len() {
-                        let id = NodeId(i);
-                        if chosen.contains(&id) {
+                    for id in self.pattern_candidates(member, &trail, owner)? {
+                        if !self.match_vertex(id) || chosen.contains(&id) {
                             continue;
                         }
                         let mut candidate = trail.clone();
-                        if self.pattern_vertex(id, member, &mut candidate, owner)? {
+                        if self.start_endpoint(id, member, &mut candidate, owner)? {
                             let mut vertices = chosen.clone();
                             vertices.insert(id);
                             next.push((candidate, vertices));
@@ -2429,22 +2679,10 @@ impl Modeler {
                 }
             }
         } else if let Some(start) = &path.start {
-            if path.parts.is_empty()
-                && let GraphPatternNode::Constraint(c) = start
-                && c.kind == "hyperedge"
-            {
-                for i in 0..self.model.edges.len() {
-                    let mut trail = seed.clone();
-                    let element = ElementId::Edge(EdgeId(i));
-                    if self.matches_constraint(element, c, owner)? && trail.capture(c.name.as_deref(), element) {
-                        trails.push(trail);
-                    }
-                }
-            }
-            for i in 0..self.model.nodes.len() {
+            let candidates = self.pattern_candidates(start, &seed, owner)?;
+            for id in candidates {
                 let mut trail = seed.clone();
-                let node = NodeId(i);
-                if seed.end.is_none_or(|end| end == node) && self.pattern_vertex(node, start, &mut trail, owner)? {
+                if seed.end.is_none_or(|end| end == id) && self.start_endpoint(id, start, &mut trail, owner)? {
                     trails.push(trail);
                 }
             }
@@ -2464,27 +2702,85 @@ impl Modeler {
         Ok(trails)
     }
 
-    fn pattern_vertex<'p>(
+    fn pattern_candidates(
         &mut self,
-        node: NodeId,
+        start: &GraphPatternNode,
+        seed: &Trail<'_>,
+        owner: Option<ElementId>,
+    ) -> Result<Vec<MatchId>> {
+        let c = match start {
+            GraphPatternNode::Constraint(c) => c,
+            GraphPatternNode::Set(_, range) => return Err(error(*range, "a set member must be a vertex")),
+            GraphPatternNode::Reference(expr) => return self.endpoint_references(expr, owner, seed),
+        };
+        if seed.definitions {
+            return Ok(self
+                .model
+                .definitions
+                .iter()
+                .enumerate()
+                .filter(|(_, def)| !matches!(def, DefinitionElement::Builtin(_) | DefinitionElement::Context))
+                .map(|(i, _)| MatchId::Definition(DefinitionId(i)))
+                .collect());
+        }
+        let construct = self.pattern_kinds[&(c.kind_range.source, c.kind_range.start)]
+            .description()
+            .construct;
+        let (count, element): (_, fn(usize) -> ElementId) = match construct {
+            Construct::Vertex => (self.model.nodes.len(), |i| ElementId::Node(NodeId(i))),
+            Construct::Edge => (self.model.edges.len(), |i| ElementId::Edge(EdgeId(i))),
+            Construct::Split => (self.model.splits.len(), |i| ElementId::Split(SplitId(i))),
+            Construct::Join => (self.model.joins.len(), |i| ElementId::Join(JoinId(i))),
+        };
+        Ok((0..count)
+            .map(element)
+            .filter(|id| self.visible_from(*id, owner))
+            .map(MatchId::Instance)
+            .collect())
+    }
+
+    fn start_endpoint<'p>(
+        &mut self,
+        id: MatchId,
+        pattern: &'p GraphPatternNode,
+        trail: &mut Trail<'p>,
+        owner: Option<ElementId>,
+    ) -> Result<bool> {
+        if matches!(pattern, GraphPatternNode::Reference(_)) {
+            trail.end = Some(id);
+            return Ok(trail.capture(None, id));
+        }
+        self.pattern_endpoint(id, pattern, trail, owner)
+    }
+
+    fn pattern_endpoint<'p>(
+        &mut self,
+        element: MatchId,
         pattern: &'p GraphPatternNode,
         trail: &mut Trail<'p>,
         owner: Option<ElementId>,
     ) -> Result<bool> {
         let name = match pattern {
+            GraphPatternNode::Set(_, range) => return Err(error(*range, "a vertex set matches at the start of a path")),
+            GraphPatternNode::Reference(expr) => {
+                if !self.endpoint_references(expr, owner, trail)?.contains(&element) {
+                    return Ok(false);
+                }
+                None
+            }
             GraphPatternNode::Constraint(c) => {
-                if let Some(count) = c.count {
-                    return Err(error(
-                        count.range,
-                        "repeat the connection or the group that leads to this vertex",
-                    ));
+                let matches = match element {
+                    MatchId::Instance(id) => self.matches_constraint(id, c, owner)?,
+                    MatchId::Definition(id) => self.definition_matches(id, c),
+                };
+                if !matches || !bind_match(&mut trail.names, c.name.as_deref(), element) {
+                    return Ok(false);
                 }
                 c.name.as_deref()
             }
-            _ => None,
         };
-        trail.end = Some(node);
-        Ok(self.match_node(node, pattern, owner, &mut trail.names)? && trail.capture(name, node.into()))
+        trail.end = Some(element);
+        Ok(trail.capture(name, element))
     }
 
     fn pattern_step<'p>(
@@ -2504,8 +2800,15 @@ impl Modeler {
                 && step.edges[index - 1].name.is_none()
                 && step.edges[index - 1].count.is_none()
                 && step.edges[index - 1].props.is_none()
-                && step.edges[index - 1].kind == header.kind;
+                && step.edges[index - 1].kind == header.kind
+                && step.edges[index - 1].exact == header.exact;
             for (mut trail, common_end, previous) in assignments {
+                if header.count.is_some()
+                    && let Some(name) = header.name.as_deref()
+                {
+                    trail.repeated.insert(name);
+                    trail.captures.entry(name).or_default();
+                }
                 trail.end = Some(origin);
                 let (min, max) = bounds(header.count);
                 let mut frontier = vec![(trail, None)];
@@ -2528,13 +2831,13 @@ impl Modeler {
                                 if header.count.is_none()
                                     && let Some(name) = header.name.as_deref()
                                 {
-                                    extended.names.insert(name, ElementId::Edge(id));
+                                    extended.names.insert(name, id);
                                 }
-                                if !extended.capture(header.name.as_deref(), ElementId::Edge(id)) {
+                                if !extended.capture(header.name.as_deref(), id) {
                                     continue;
                                 }
                                 extended.edges.insert(id);
-                                extended.elements.push(end.into());
+                                extended.elements.push(end);
                                 extended.end = Some(end);
                                 later.push((extended, Some(id)));
                             }
@@ -2549,7 +2852,7 @@ impl Modeler {
         let mut found = Vec::new();
         for (mut trail, target, _) in assignments {
             if let Some(node) = target
-                && self.pattern_vertex(node, &step.target, &mut trail, owner)?
+                && self.pattern_endpoint(node, &step.target, &mut trail, owner)?
             {
                 found.push(trail);
             }
@@ -2563,28 +2866,49 @@ impl Modeler {
         header: &GraphPatternConstraint,
         trail: &Trail<'_>,
         owner: Option<ElementId>,
-    ) -> Result<Vec<(EdgeId, NodeId)>> {
+    ) -> Result<Vec<(MatchId, MatchId)>> {
         let mut found = Vec::new();
+        if trail.definitions {
+            for (i, def) in self.model.definitions.iter().enumerate() {
+                let DefinitionElement::Relationship { source, target, .. } = def else {
+                    continue;
+                };
+                let id = DefinitionId(i);
+                if step.direction != Direction::Directed
+                    || trail.edges.contains(&MatchId::Definition(id))
+                    || !self.definition_matches(id, header)
+                {
+                    continue;
+                }
+                let (near, far) = if step.backward { (target, source) } else { (source, target) };
+                if trail.end == Some(MatchId::Definition(*near)) {
+                    found.push((MatchId::Definition(id), MatchId::Definition(*far)));
+                }
+            }
+            return Ok(found);
+        }
+        let Some(MatchId::Instance(origin)) = trail.end else {
+            return Ok(found);
+        };
         for i in 0..self.model.edges.len() {
             let edge = &self.model.edges[i];
             let id = EdgeId(i);
-            if edge.direction != step.direction || edge.kind != header.kind || trail.edges.contains(&id) {
+            if edge.direction != step.direction
+                || !(self.visible_from(ElementId::Edge(id), owner) || self.visible_from(ElementId::Edge(id), Some(origin)))
+                || !self.pattern_kind_matches(&edge.def, header)
+                || trail.edges.contains(&MatchId::Instance(ElementId::Edge(id)))
+            {
                 continue;
             }
             let raw = &self.raw_edges[i];
             let anchor = if step.backward { &raw.target } else { &raw.source }.clone();
-            let Some(left) = self.endpoint(&anchor)?.node() else {
-                continue;
-            };
+            let left = MatchId::Instance(self.endpoint(&anchor)?);
             if Some(left) != trail.end && step.direction != Direction::Undirected {
                 continue;
             }
             self.resolve_edge(id)?;
             let edge = &self.model.edges[i];
-            let far = if step.backward { edge.source } else { edge.target };
-            let Some(right) = far.node() else {
-                continue;
-            };
+            let right = MatchId::Instance(if step.backward { edge.source } else { edge.target });
             let target = if Some(left) == trail.end {
                 right
             } else if Some(right) == trail.end {
@@ -2593,7 +2917,7 @@ impl Modeler {
                 continue;
             };
             if self.matches_constraint(ElementId::Edge(id), header, owner)? {
-                found.push((id, target));
+                found.push((MatchId::Instance(ElementId::Edge(id)), target));
             }
         }
         Ok(found)
@@ -2601,7 +2925,11 @@ impl Modeler {
 
     fn matched_elements(&mut self, expr: &ast::Expr, owner: Option<ElementId>) -> Result<Vec<ElementId>> {
         if let ast::ExprKind::PatternRef(pattern) = &expr.kind {
-            return self.pattern_elements(pattern, owner);
+            return self
+                .pattern_ids(pattern, owner)?
+                .into_iter()
+                .map(|id| id.instance(pattern.range))
+                .collect();
         }
         let cursor = self.cursor(expr, owner)?;
         if let Cursor::Family(key, prefix) = cursor {
@@ -2646,14 +2974,11 @@ impl Modeler {
         Ok(nodes)
     }
 
-    fn hyperedge_members(&mut self, edge: EdgeId, accessor: &str, range: SrcRange) -> Result<Cursor> {
-        self.resolve_edge(edge)?;
-        let edge = &self.model.edges[edge.0];
+    fn hyperedge_members(&mut self, id: EdgeId, accessor: &str, range: SrcRange) -> Result<Cursor> {
+        self.resolve_edge(id)?;
+        let edge = &self.model.edges[id.0];
         let (source, target, direction) = (edge.source, edge.target, edge.direction);
-        if ![source, target]
-            .iter()
-            .any(|end| self.model.kind_of(*end).derives(kinds::Set))
-        {
+        if !self.model.is_hyperedge(id) {
             return Err(error(range, "this accessor requires a hyperedge"));
         }
         let ends = match (direction, accessor) {
@@ -4282,6 +4607,14 @@ fn define(kind: &Kind, base: KindDef) -> KindDef {
 }
 
 impl Model {
+    /// Whether either resolved endpoint is a vertex set.
+    pub fn is_hyperedge(&self, id: EdgeId) -> bool {
+        let edge = &self.edges[id.0];
+        [edge.source, edge.target]
+            .into_iter()
+            .any(|end| self.kind_of(end).derives(kinds::Set))
+    }
+
     /// The kind of an element, as the language reads it.
     ///
     /// An element whose kind failed to resolve reads as the root of its construct.
@@ -4417,18 +4750,35 @@ fn kind_direction(field: &ast::Attr, kind: &mut Kind) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchId {
+    Instance(ElementId),
+    Definition(DefinitionId),
+}
+
+impl MatchId {
+    fn instance(self, range: SrcRange) -> Result<ElementId> {
+        match self {
+            Self::Instance(id) => Ok(id),
+            Self::Definition(_) => Err(error(range, "this position requires a graph instance")),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Trail<'p> {
-    end: Option<NodeId>,
-    elements: Vec<ElementId>,
-    edges: BTreeSet<EdgeId>,
-    routes: BTreeMap<&'p str, Vec<ElementId>>,
-    names: BTreeMap<&'p str, ElementId>,
-    captures: BTreeMap<&'p str, Vec<ElementId>>,
+    definitions: bool,
+    end: Option<MatchId>,
+    elements: Vec<MatchId>,
+    edges: BTreeSet<MatchId>,
+    repeated: BTreeSet<&'p str>,
+    routes: BTreeMap<&'p str, Vec<MatchId>>,
+    names: BTreeMap<&'p str, MatchId>,
+    captures: BTreeMap<&'p str, Vec<MatchId>>,
 }
 
 impl<'p> Trail<'p> {
-    fn capture(&mut self, name: Option<&'p str>, element: ElementId) -> bool {
+    fn capture(&mut self, name: Option<&'p str>, element: MatchId) -> bool {
         if let Some(name) = name {
             if self
                 .captures
@@ -4443,6 +4793,450 @@ impl<'p> Trail<'p> {
             self.elements.push(element);
         }
         true
+    }
+}
+
+fn array(values: impl IntoIterator<Item = Value>) -> Value {
+    Value::Array(Array {
+        elem: values.into_iter().map(ArrayElem::Item).collect(),
+    })
+}
+
+fn field(key: &str, value: Value) -> ObjectField {
+    ObjectField {
+        key: key.to_owned(),
+        value,
+    }
+}
+
+fn query_field<'a>(row: &'a Object, name: &str) -> Option<&'a Value> {
+    row.elem.iter().rev().find(|f| f.key == name).map(|f| &f.value)
+}
+
+impl Modeler {
+    fn match_row(&mut self, trail: &Trail<'_>, range: SrcRange) -> Object {
+        let mut elem = Vec::new();
+        for (&name, ids) in &trail.captures {
+            let value = match ids.as_slice() {
+                [one] if !trail.repeated.contains(name) => self.match_value(*one, range),
+                ids => array(ids.iter().map(|id| self.match_value(*id, range))),
+            };
+            elem.push(field(name, value));
+        }
+        for (&name, ids) in &trail.routes {
+            elem.push(field(name, array(ids.iter().map(|id| self.match_value(*id, range)))));
+        }
+        Object { elem }
+    }
+
+    fn selected_id(&self, value: Value, range: SrcRange) -> Result<MatchId> {
+        match value {
+            Value::GraphRef { ref_id, .. } => Ok(MatchId::Instance(self.model.refs[ref_id.0].target)),
+            Value::DefinitionRef { target, .. } => Ok(MatchId::Definition(target)),
+            _ => Err(error(range, "this selection requires a graph element")),
+        }
+    }
+
+    fn query_expr(
+        &mut self,
+        expr: &ast::Expr,
+        row: &Object,
+        members: Option<&[Object]>,
+        owner: Option<ElementId>,
+    ) -> Result<Value> {
+        expr::lower_scoped(
+            expr.clone(),
+            &self.functions.clone(),
+            &mut |expr| {
+                let range = expr.range;
+                let value = match &expr.kind {
+                    ExprKind::Func { name, args } => {
+                        let members = members.ok_or_else(|| error(range, "an aggregate requires a group projection"))?;
+                        match (name.as_str(), args.as_slice()) {
+                            ("count", []) => Value::Num(Number::Int(members.len() as i64)),
+                            ("collect", [arg]) => array(
+                                members
+                                    .iter()
+                                    .map(|r| self.query_expr(arg, r, None, owner))
+                                    .collect::<Result<Vec<_>>>()?,
+                            ),
+                            _ => return Err(error(range, "use count() or collect(expression)")),
+                        }
+                    }
+                    ExprKind::Ref { path } if path.first().is_some_and(|name| query_field(row, name).is_some()) => {
+                        let mut cursor = Cursor::Value(self.reference_value(query_field(row, &path[0]).unwrap().clone()));
+                        for key in &path[1..] {
+                            cursor = self.member(cursor, key, range)?;
+                        }
+                        return self.finish(cursor, range);
+                    }
+                    ExprKind::GraphRef { kind, target } | ExprKind::GraphMember { kind, target, .. } => {
+                        let value = self.query_expr(target, row, members, owner)?;
+                        let cursor = Cursor::Value(self.reference_value(value));
+                        let cursor = if let ExprKind::GraphMember { name, .. } = &expr.kind {
+                            self.graph_member(cursor, name, *kind, range)?
+                        } else {
+                            self.graph_boundary(cursor, *kind, range)?
+                        };
+                        return self.finish(cursor, range);
+                    }
+                    ExprKind::Index { target, index } => {
+                        let value = self.query_expr(target, row, members, owner)?;
+                        let key = self.query_expr(index, row, members, owner)?;
+                        let value = self.reference_value(value);
+                        if let Value::Str(key) = key {
+                            let cursor = self.member(Cursor::Value(value), &key, range)?;
+                            return self.finish(cursor, range);
+                        }
+                        return expr::index(value, key, range);
+                    }
+                    ExprKind::Slice { target, start, end } => {
+                        let value = self.query_expr(target, row, members, owner)?;
+                        let mut bound = |e: &Option<Box<ast::Expr>>| {
+                            e.as_ref().map(|e| self.query_expr(e, row, members, owner)).transpose()
+                        };
+                        let (start, end) = (bound(start)?, bound(end)?);
+                        return expr::slice(self.reference_value(value), start, end, range);
+                    }
+                    _ => return self.resolve_value(expr, owner),
+                };
+                Ok(self.reference_value(value))
+            },
+            true,
+        )
+    }
+
+    fn pattern_values(&mut self, pattern: &GraphPattern, owner: Option<ElementId>) -> Result<Value> {
+        self.query_results(pattern, owner).map(array)
+    }
+
+    fn query_results(&mut self, pattern: &GraphPattern, owner: Option<ElementId>) -> Result<Vec<Value>> {
+        let prop = |name| pattern.props.iter().find(|p| p.key == name).map(|p| &p.value);
+        let accessor = pattern.access.as_ref().map(|name| {
+            ast::Expr::new(
+                ExprKind::Ref {
+                    path: vec![name.clone()],
+                },
+                pattern.range,
+            )
+        });
+        if accessor.is_some() && prop("select").is_some() {
+            return Err(error(pattern.range, "use a single projection for the pattern"));
+        }
+        let select = prop("select").or(accessor.as_ref());
+        let group = prop("group");
+        let keys = group.map(key_names).transpose()?.unwrap_or_default();
+        let mut guaranteed = BTreeSet::new();
+        validate_names(pattern, &mut guaranteed, false)?;
+        let projection = select.map(ProjectionReads::of).transpose()?.unwrap_or_default();
+        let grouped = group.is_some() || projection.aggregate;
+        projection.check(pattern, &guaranteed, grouped, &keys)?;
+        if let Some(expr) = group {
+            let reads = ProjectionReads::of(expr)?;
+            reads.check(pattern, &guaranteed, false, &[])?;
+            if reads.aggregate {
+                return Err(error(expr.range, "a group key cannot aggregate its members"));
+            }
+        }
+        let distinct = match prop("distinct") {
+            None => false,
+            Some(ast::Expr {
+                kind: ExprKind::Bool(b), ..
+            }) => *b,
+            Some(e) => return Err(error(e.range, "distinct requires a boolean")),
+        };
+        let limit = if let Some(e) = prop("limit") {
+            match self.query_expr(e, &Object::default(), None, owner)? {
+                Value::Num(Number::Int(n)) if n >= 0 => usize::try_from(n).unwrap_or(usize::MAX),
+                _ => return Err(error(e.range, "limit requires a nonnegative integer")),
+            }
+        } else {
+            usize::MAX
+        };
+        let order = order_keys(prop("order"))?;
+        let mut result_fields = keys.clone();
+        if let Some(ast::Expr {
+            kind: ExprKind::Object(items),
+            ..
+        }) = select
+        {
+            result_fields.extend(items.iter().filter_map(|item| match item {
+                ast::ObjectItem::Attr(attr) => Some(attr.key.clone()),
+                _ => None,
+            }));
+        }
+        for expr in prop("having").into_iter().chain(order.iter().map(|(expr, _)| *expr)) {
+            ProjectionReads::of(expr)?.check(pattern, &guaranteed, grouped, &result_fields)?;
+        }
+        let trails = self.pattern_trails(pattern, owner)?;
+        let mut groups = Vec::<(Object, Vec<Object>)>::new();
+        let mut indices = BTreeMap::new();
+        if group.is_none() && grouped {
+            groups.push((Object::default(), Vec::new()));
+        }
+        for trail in trails {
+            let row = self.match_row(&trail, pattern.range);
+            if let Some(e) = group {
+                let value = self.query_expr(e, &row, None, owner)?;
+                let key = self.query_key(&value, e.range)?;
+                let index = *indices.entry(key).or_insert_with(|| {
+                    let fields = match value {
+                        Value::Object(object) if matches!(e.kind, ExprKind::Object(_)) => object,
+                        value => Object {
+                            elem: vec![field(&keys[0], value)],
+                        },
+                    };
+                    groups.push((fields, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[index].1.push(row);
+            } else if grouped {
+                groups[0].1.push(row);
+            } else {
+                groups.push((row, Vec::new()));
+            }
+        }
+        let mut results = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (mut scope, rows) in groups {
+            let members = grouped.then_some(rows.as_slice());
+            let value = if let Some(e) = select {
+                self.query_expr(e, &scope, members, owner)?
+            } else {
+                if grouped {
+                    scope
+                        .elem
+                        .push(field("members", array(rows.iter().cloned().map(Value::Object))));
+                }
+                Value::Object(scope.clone())
+            };
+            if let Value::Object(object) = &value {
+                scope.elem.extend(object.elem.iter().cloned());
+            }
+            if let Some(e) = prop("having") {
+                match self.query_expr(e, &scope, members, owner)? {
+                    Value::Bool(true) => (),
+                    Value::Bool(false) => continue,
+                    _ => return Err(error(e.range, "having requires a constant boolean")),
+                }
+            }
+            if distinct && !seen.insert(self.query_key(&value, pattern.range)?) {
+                continue;
+            }
+            let mut sort = Vec::with_capacity(order.len());
+            for &(expr, _) in &order {
+                let value = self.query_expr(expr, &scope, members, owner)?;
+                sort.push(self.query_key(&value, expr.range)?);
+            }
+            results.push((sort, value));
+        }
+        if !order.is_empty() {
+            results.sort_by(|(a, _), (b, _)| {
+                a.iter()
+                    .zip(b)
+                    .zip(&order)
+                    .map(|((a, b), (_, desc))| if *desc { b.cmp(a) } else { a.cmp(b) })
+                    .find(|cmp| !cmp.is_eq())
+                    .unwrap_or(Ordering::Equal)
+            });
+        }
+        Ok(results.into_iter().take(limit).map(|(_, value)| value).collect())
+    }
+
+    fn query_key(&self, value: &Value, range: SrcRange) -> Result<QueryKey> {
+        Ok(match value {
+            Value::Null => QueryKey::Null,
+            Value::Bool(v) => QueryKey::Bool(*v),
+            Value::Str(v) => QueryKey::Text(v.clone()),
+            Value::Num(n) => QueryKey::Number(NumericKey(n.clone())),
+            Value::GraphRef { ref_id, .. } => QueryKey::Element(MatchId::Instance(self.model.refs[ref_id.0].target)),
+            Value::DefinitionRef { target, .. } => QueryKey::Element(MatchId::Definition(*target)),
+            Value::Array(a) => QueryKey::Array(
+                a.elem
+                    .iter()
+                    .map(|item| match item {
+                        ArrayElem::Item(value) => self.query_key(value, range),
+                        _ => Err(error(range, "a query key requires known array members")),
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+            Value::Object(o) => QueryKey::Object(
+                o.elem
+                    .iter()
+                    .map(|f| Ok((f.key.clone(), self.query_key(&f.value, range)?)))
+                    .collect::<Result<_>>()?,
+            ),
+            _ => return Err(error(range, "a query key requires a compile-time value")),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq, Ord, PartialOrd)]
+enum QueryKey {
+    Null,
+    Bool(bool),
+    Number(NumericKey),
+    Text(String),
+    Element(MatchId),
+    Array(Vec<QueryKey>),
+    Object(BTreeMap<String, QueryKey>),
+}
+
+struct NumericKey(Number);
+
+impl Ord for NumericKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        fn mixed(i: i64, f: f64) -> Ordering {
+            i128::from(i)
+                .cmp(&(f as i128))
+                .then_with(|| 0.0_f64.partial_cmp(&f.fract()).unwrap())
+        }
+        match (&self.0, &other.0) {
+            (Number::Int(a), Number::Int(b)) => a.cmp(b),
+            (Number::Float(a), Number::Float(b)) => a.partial_cmp(b).unwrap(),
+            (Number::Int(i), Number::Float(f)) => mixed(*i, *f),
+            (Number::Float(f), Number::Int(i)) => mixed(*i, *f).reverse(),
+        }
+    }
+}
+impl PartialOrd for NumericKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for NumericKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for NumericKey {}
+
+fn key_names(expr: &ast::Expr) -> Result<Vec<String>> {
+    let keys = match &expr.kind {
+        ExprKind::Object(items) => items
+            .iter()
+            .map(|item| match item {
+                ast::ObjectItem::Attr(attr) => Ok(attr.key.clone()),
+                _ => Err(error(expr.range, "name each field in a composite group key")),
+            })
+            .collect::<Result<Vec<_>>>()?,
+        ExprKind::Ref { path } => vec![path.last().unwrap().clone()],
+        _ => vec!["key".to_owned()],
+    };
+    if keys.iter().any(|k| k == "members") {
+        return Err(error(expr.range, "a group key collides with members"));
+    }
+    Ok(keys)
+}
+
+fn order_keys(order: Option<&ast::Expr>) -> Result<Vec<(&ast::Expr, bool)>> {
+    let Some(expr) = order else { return Ok(Vec::new()) };
+    let ExprKind::Array(entries) = &expr.kind else {
+        return Err(error(expr.range, "order requires an array"));
+    };
+    entries
+        .iter()
+        .map(|entry| {
+            if let ExprKind::Object(fields) = &entry.kind
+                && let [ast::ObjectItem::Attr(attr)] = fields.as_slice()
+                && matches!(attr.key.as_str(), "asc" | "desc")
+            {
+                return Ok((&attr.value, attr.key == "desc"));
+            }
+            Err(error(entry.range, "each order entry requires one asc or desc key"))
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct ProjectionReads {
+    aggregate: bool,
+    reads: Vec<(String, SrcRange, bool)>,
+}
+
+impl ProjectionReads {
+    fn of(expr: &ast::Expr) -> Result<Self> {
+        let mut reads = Self::default();
+        reads.visit(expr, false, &[])?;
+        Ok(reads)
+    }
+
+    fn check(&self, pattern: &GraphPattern, guaranteed: &BTreeSet<&str>, grouped: bool, keys: &[String]) -> Result<()> {
+        for (name, range, aggregated) in &self.reads {
+            if !aggregated && keys.contains(name) {
+                continue;
+            }
+            if pattern.declares(name, true) || pattern.declares(name, false) || pattern.names_path(name) {
+                if !guaranteed.contains(name.as_str()) {
+                    return Err(error(*range, format!("capture `{name}` may be absent from an alternative")));
+                }
+                if grouped && !aggregated {
+                    return Err(error(*range, format!("grouped capture `{name}` requires aggregation")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, e: &ast::Expr, inside: bool, locals: &[String]) -> Result<()> {
+        use ExprKind::*;
+        let mut children = Vec::new();
+        match &e.kind {
+            Ref { path } if !locals.contains(&path[0]) => self.reads.push((path[0].clone(), e.range, inside)),
+            Func { name, args } if matches!(name.as_str(), "count" | "collect") => {
+                if inside || args.len() != usize::from(name == "collect") {
+                    return Err(error(
+                        e.range,
+                        "use count() or collect(expression) without nested aggregation",
+                    ));
+                }
+                self.aggregate = true;
+                for arg in args {
+                    self.visit(arg, true, locals)?;
+                }
+            }
+            Array(args) | Func { args, .. } => children.extend(args),
+            Object(items) => children.extend(items.iter().map(|i| match i {
+                ast::ObjectItem::Attr(a) => &a.value,
+                ast::ObjectItem::Spread(e) => e,
+            })),
+            Template(parts) => children.extend(parts.iter().filter_map(|p| match p {
+                ast::TemplatePart::Ref { expr, .. } => Some(expr),
+                _ => None,
+            })),
+            Slice { target, start, end } => {
+                children.push(target.as_ref());
+                children.extend(start.as_deref());
+                children.extend(end.as_deref());
+            }
+            GraphRef { target, .. } | GraphMember { target, .. } | Spread(target) | Unary { operand: target, .. } => {
+                children.push(target)
+            }
+            Index { target, index }
+            | Binary {
+                lhs: target, rhs: index, ..
+            } => children.extend([target.as_ref(), index.as_ref()]),
+            Cond { cond, then, otherwise } => children.extend([cond.as_ref(), then.as_ref(), otherwise.as_ref()]),
+            For {
+                bindings,
+                collection,
+                key,
+                body,
+                cond,
+            } => {
+                children.push(collection);
+                let mut nested = locals.to_vec();
+                nested.extend_from_slice(bindings);
+                for e in key.iter().chain(cond).chain(std::iter::once(body)) {
+                    self.visit(e, inside, &nested)?;
+                }
+            }
+            _ => (),
+        }
+        for child in children {
+            self.visit(child, inside, locals)?;
+        }
+        Ok(())
     }
 }
 
@@ -4463,6 +5257,7 @@ fn validate_names<'p>(group: &'p GraphPattern, names: &mut BTreeSet<&'p str>, ne
     }
     let inherited = names.clone();
     bind(group.name.as_deref(), group.range, names, negative)?;
+    let mut common: Option<BTreeSet<&str>> = None;
     for path in &group.paths {
         let mut branch = if group.kind == ast::PatternKind::All {
             names.clone()
@@ -4497,7 +5292,17 @@ fn validate_names<'p>(group: &'p GraphPattern, names: &mut BTreeSet<&'p str>, ne
                 }
             }
         }
-        names.extend(branch);
+        if group.kind == ast::PatternKind::Any {
+            common = Some(match common {
+                None => branch,
+                Some(before) => before.intersection(&branch).copied().collect(),
+            });
+        } else if group.kind == ast::PatternKind::All {
+            names.extend(branch);
+        }
+    }
+    if let Some(common) = common {
+        names.extend(common);
     }
     Ok(())
 }
@@ -4532,7 +5337,7 @@ impl TrailCost {
 }
 
 // A name keeps its identity along a path. Distinct names bind distinct elements.
-fn bind_match<'p>(names: &mut BTreeMap<&'p str, ElementId>, name: Option<&'p str>, element: ElementId) -> bool {
+fn bind_match<'p>(names: &mut BTreeMap<&'p str, MatchId>, name: Option<&'p str>, element: MatchId) -> bool {
     let Some(name) = name else { return true };
     if let Some(bound) = names.get(name) {
         return *bound == element;
@@ -4743,13 +5548,8 @@ struct RuleBindings {
     values: Rc<BTreeMap<String, Vec<ElementId>>>,
 }
 
-impl Modeler {
-    fn rule_binding(&self, name: &str, owner: Option<ElementId>, range: SrcRange) -> Result<Option<ElementId>> {
-        let scopes = owner
-            .and_then(|id| self.rule_fields.get(&id))
-            .into_iter()
-            .flatten()
-            .chain(self.rule_scope.iter());
+impl RuleBindings {
+    fn lookup<'a>(scopes: impl Iterator<Item = &'a Self>, name: &str, range: SrcRange) -> Result<Option<ElementId>> {
         for scope in scopes {
             if scope.range.source == range.source
                 && range.start >= scope.range.start
@@ -4767,7 +5567,9 @@ impl Modeler {
         }
         Ok(None)
     }
+}
 
+impl Modeler {
     fn apply_rules(&mut self, rules: &[ast::RewriteRule]) {
         if rules.is_empty() {
             return;
@@ -5065,21 +5867,26 @@ impl Modeler {
                     attrs.retain(|a| a.key != *field);
                 }
             } else if inputs.iter().any(|e| removed.contains(&ElementId::Edge(*e))) {
-                let mut dead = BTreeSet::new();
-                for edge in inputs.iter().filter(|e| removed.contains(&ElementId::Edge(**e))) {
-                    let wire = &self.model.edges[edge.0];
-                    if let Some(name) = &wire.name {
-                        dead.insert(name.clone());
-                    }
-                }
-                if let Some(attr) = self
+                let owner = binding.owner;
+                let key = (owner, false);
+                let Some(index) = self
                     .fields
-                    .get_mut(&(binding.owner, false))
-                    .and_then(|fs| fs.iter_mut().find(|a| a.key == *field))
-                    && let ast::ExprKind::Port(port) = &mut attr.value.kind
+                    .get(&key)
+                    .and_then(|attrs| attrs.iter().position(|a| a.key == *field))
+                else {
+                    continue;
+                };
+                let mut value = self.fields[&key][index].value.clone();
+                if let ast::ExprKind::Port(port) = &mut value.kind
                     && let ast::PortDirection::Take(inputs) | ast::PortDirection::Relay(inputs) = &mut port.direction
                 {
-                    inputs.retain(|src| src.wire.as_ref().is_none_or(|n| !dead.contains(n)));
+                    inputs.retain(|source| {
+                        source.wire.as_ref().is_none_or(|reference| {
+                            self.wire_reference(reference, owner)
+                                .is_ok_and(|id| !removed.contains(&ElementId::Edge(id)))
+                        })
+                    });
+                    self.fields.get_mut(&key).unwrap()[index].value = value;
                 }
             }
         }
@@ -6866,6 +7673,7 @@ pub mod kinds {
             Set.into(),
             Subgraph.into(),
             Hyperedge.into(),
+            SetEdge.into(),
             Incidence.into(),
             Each.into(),
             Reduce.into(),

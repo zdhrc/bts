@@ -304,39 +304,48 @@ impl GraphPattern {
     }
 
     pub(crate) fn declares(&self, name: &str, vertex: bool) -> bool {
-        fn contains(n: &GraphPatternNode, name: &str) -> bool {
+        fn contains(n: &GraphPatternNode, name: &str, vertex: bool) -> bool {
             match n {
-                GraphPatternNode::Set(members, _) => members.iter().any(|m| contains(m, name)),
-                GraphPatternNode::Constraint(c) => c.name.as_deref() == Some(name),
+                GraphPatternNode::Set(members, _) => members.iter().any(|m| contains(m, name, vertex)),
+                GraphPatternNode::Constraint(c) => {
+                    (c.wrapper == GraphReferenceKind::Node) == vertex && c.name.as_deref() == Some(name)
+                }
                 GraphPatternNode::Reference(_) => false,
             }
         }
-        let node = |n: &GraphPatternNode| contains(n, name);
+        let node = |n: &GraphPatternNode| contains(n, name, vertex);
         self.paths.iter().any(|p| {
-            (vertex && p.start.as_ref().is_some_and(node))
+            p.start.as_ref().is_some_and(node)
                 || p.parts.iter().any(|part| match part {
                     PatternPart::Group(group) => group.declares(name, vertex),
-                    PatternPart::Step(step) if vertex => node(&step.target),
-                    PatternPart::Step(step) => step.edges.iter().any(|e| e.name.as_deref() == Some(name)),
+                    PatternPart::Step(step) => {
+                        node(&step.target) || !vertex && step.edges.iter().any(|e| e.name.as_deref() == Some(name))
+                    }
                 })
         })
     }
 }
 
-/// An existing node reference or a node constrained by kind and properties.
+/// An endpoint or unordered vertex set in a graph pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphPatternNode {
     /// An unordered set of distinct vertices.
     Set(Vec<GraphPatternNode>, SrcRange),
-    /// A node-valued reference, without creating a node.
+    /// A reference to an existing element.
     Reference(Expr),
-    /// A node match, optionally marked as the selected result.
+    /// An endpoint matched by its boundary, kind and properties.
     Constraint(GraphPatternConstraint),
 }
 
 /// A kind and optional properties that constrain an existing graph element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphPatternConstraint {
+    /// The boundary around this constraint.
+    pub wrapper: GraphReferenceKind,
+    /// Whether only the declared kind can match.
+    pub exact: bool,
+    /// The kind token, excluding the exact-match marker.
+    pub kind_range: SrcRange,
     /// Repetitions of this part of the pattern.
     pub count: Option<PatternCount>,
     /// The optional name bound to this matched element.
@@ -349,7 +358,7 @@ pub struct GraphPatternConstraint {
     pub range: SrcRange,
 }
 
-/// An control, data or other connection within a reference pattern.
+/// A connection within a reference pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphPatternStep {
     /// Traverse a directed edge from its target to its source.

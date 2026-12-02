@@ -142,6 +142,7 @@ pub(crate) struct ReferenceValue {
 }
 type Resolver<'a> = dyn FnMut(ast::Expr) -> Result<ReferenceValue, Diags> + 'a;
 struct ExpressionModeler<'a> {
+    query: bool,
     scopes: Vec<Scope>,
     vars: HashMap<BindingId, Folded>,
     types: HashMap<BindingId, FieldType>,
@@ -221,6 +222,9 @@ impl<'a> ExpressionModeler<'a> {
                         range,
                     })
                 }
+            }
+            ast::ExprKind::Func { ref name, .. } if self.query && matches!(name.as_str(), "count" | "collect") => {
+                self.resolve_expr(ast::Expr { kind, range })
             }
             ast::ExprKind::Func { name, args } => {
                 let mut folded = Vec::with_capacity(args.len());
@@ -1479,6 +1483,14 @@ impl<'a> ExpressionModeler<'a> {
         };
 
         match func {
+            "count" | "collect" => {
+                self.reference_errors.push(Diag {
+                    when: DiagPhase::Validation,
+                    what: format!("{func} requires a pattern aggregate scope"),
+                    r#where: range,
+                });
+                None
+            }
             "choice" => {
                 if args.is_empty() {
                     self.errors.push(Error::new(
@@ -3073,7 +3085,17 @@ fn folded_value(value: Value, range: SrcRange) -> Folded {
     }
 }
 pub(crate) fn lower(expr: ast::Expr, functions: &[FunctionDesc], resolve: &mut Resolver<'_>) -> Result<Value, Diags> {
+    lower_scoped(expr, functions, resolve, false)
+}
+
+pub(crate) fn lower_scoped(
+    expr: ast::Expr,
+    functions: &[FunctionDesc],
+    resolve: &mut Resolver<'_>,
+    query: bool,
+) -> Result<Value, Diags> {
     let mut modeler = ExpressionModeler {
+        query,
         scopes: Vec::new(),
         vars: HashMap::new(),
         types: HashMap::new(),
@@ -3096,7 +3118,8 @@ pub(crate) fn lower(expr: ast::Expr, functions: &[FunctionDesc], resolve: &mut R
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok(value.expect("folding failures produce diagnostics").into_value())
+    // A failed dependency may already have reported its diagnostic.
+    value.map(Folded::into_value).ok_or(errors)
 }
 pub(crate) fn constant(value: &Value) -> bool {
     value_is_constant(value)
@@ -3132,6 +3155,7 @@ fn with_value(
         }])
     };
     let mut modeler = ExpressionModeler {
+        query: false,
         scopes: Vec::new(),
         vars: HashMap::new(),
         types: HashMap::new(),

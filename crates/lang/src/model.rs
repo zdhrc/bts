@@ -869,6 +869,10 @@ impl KindDef {
         false
     }
 
+    pub(crate) fn derives_name(&self, name: &str) -> bool {
+        std::iter::successors(Some(self), |kind| kind.base()).any(|kind| kind.name() == name)
+    }
+
     /// The expression used to compute a field or a provided context key.
     pub fn expression(&self, field: &str, provided: bool) -> Option<&'static str> {
         self.0.expressions.get(&(provided, field.to_owned())).copied()

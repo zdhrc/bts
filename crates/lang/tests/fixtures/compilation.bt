@@ -326,7 +326,7 @@
     shortest: [.../:all {shortest: true} (collect)-|e:control[1..]|->(lookup)/.|e|],
     two_hops: [.../:all (collect)-|e:control[2]|->(:vertex)/.|e|],
     tool_node: /:all (collect)-|:control|->(matched:tool)/.(matched),
-    next_edge: /:all (collect)-|matched:control|->(lookup)/.|matched|,
+    next_edge: |/:all {select: matched} (collect)-|matched:control|->(lookup)/|,
 };
 # broader collection filtering remains deferred, no match/where clauses
 
