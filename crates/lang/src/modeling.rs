@@ -430,7 +430,7 @@ impl Modeler {
             match resolver.attach(kind, attached.iter().map(|name| (name.as_str(), range)), &mut origins) {
                 Ok(()) => {
                     if !attached.is_empty() {
-                        kind.def = define(kind, kind.def.clone());
+                        kind.def = define(kind, kind.def.clone(), &[], &[]);
                     }
                     resolver.registered.get_mut(&kind.name).unwrap().1 = kind.clone();
                     resolver.registered_origins.insert(kind.name.clone(), origins);
@@ -857,9 +857,11 @@ impl Modeler {
             self.unchecked.insert(owner);
             false
         });
-        if !property && !matches!(owner, ElementId::Node(_)) {
+        let action = matches!(owner, ElementId::Edge(_)) && self.model.kind_of(owner).derives(kinds::Action);
+        if !property && !matches!(owner, ElementId::Node(_)) && !action {
             if let Some(field) = fields.first() {
-                self.errors.extend(error(key_range(field), "only a vertex has body fields"));
+                self.errors
+                    .extend(error(key_range(field), "only a vertex and an action have body fields"));
                 self.unchecked.insert(owner);
             }
             return;
@@ -1112,6 +1114,7 @@ impl Modeler {
                     source: NodeId(usize::MAX).into(),
                     target: NodeId(usize::MAX).into(),
                     props: Vec::new(),
+                    fields: Vec::new(),
                     direction,
                     split,
                     range: header.range,
@@ -3587,6 +3590,7 @@ impl Modeler {
                         }
                     }
                     ElementId::Edge(id) if property => self.model.edges[id.0].props = ids,
+                    ElementId::Edge(id) => self.model.edges[id.0].fields = ids,
                     ElementId::Split(id) if property => self.model.splits[id.0].props = ids,
                     ElementId::Join(id) if property => self.model.joins[id.0].props = ids,
                     _ => {}
@@ -3755,6 +3759,18 @@ impl Modeler {
         for (owner, path, range) in &self.context_reads {
             let Some(key) = path.first() else { continue };
             let mut available: BTreeSet<String> = self.declared_context(*owner, false).into_iter().collect();
+            // the actions taken so far are defined by the language for a composition and everything inside one
+            let mut around = match *owner {
+                ElementId::Node(node) => Some(node),
+                other => model.containers.get(&other).copied(),
+            };
+            while let Some(node) = around {
+                if model.composes(node) {
+                    available.insert("actions".to_owned());
+                    break;
+                }
+                around = model.containers.get(&ElementId::Node(node)).copied();
+            }
             match *owner {
                 ElementId::Node(node) => {
                     available.extend(
@@ -4165,6 +4181,8 @@ enum Relation {
     On,
     Provides,
     Requires,
+    Emits,
+    Accepts,
 }
 
 impl Relation {
@@ -4175,13 +4193,23 @@ impl Relation {
             Self::On => "on",
             Self::Provides => "provides",
             Self::Requires => "requires",
+            Self::Emits => "emits",
+            Self::Accepts => "accepts",
         }
     }
 
     fn named(name: &str) -> Option<Self> {
-        [Self::Extends, Self::Has, Self::On, Self::Provides, Self::Requires]
-            .into_iter()
-            .find(|r| r.name() == name)
+        [
+            Self::Extends,
+            Self::Has,
+            Self::On,
+            Self::Provides,
+            Self::Requires,
+            Self::Emits,
+            Self::Accepts,
+        ]
+        .into_iter()
+        .find(|r| r.name() == name)
     }
 }
 
@@ -4305,6 +4333,9 @@ impl<'a> Definitions<'a> {
                     "a schema cannot have schemas, it may extend one schema",
                 )),
                 Relation::Provides | Relation::Requires => {}
+                Relation::Emits | Relation::Accepts => {
+                    errors.extend(error(relationship.range, "only a vertex kind emits and accepts actions"))
+                }
                 Relation::On => match construct_named(target) {
                     Some(construct) => {
                         if !on.iter().any(|(listed, _)| *listed == construct) {
@@ -4538,11 +4569,18 @@ impl<'a> Definitions<'a> {
         let mut base = None;
         let mut has = Vec::new();
         let mut context = Vec::new();
+        let mut emits = Vec::new();
+        let mut accepts = Vec::new();
         for relationship in &relationships {
             match relationship.relation {
                 Relation::On => errors.extend(error(relationship.range, "`on` belongs to a schema definition")),
                 Relation::Has => has.push(relationship),
                 Relation::Provides | Relation::Requires => context.push(relationship),
+                Relation::Emits | Relation::Accepts if construct != Construct::Vertex => {
+                    errors.extend(error(relationship.range, "only a vertex kind emits and accepts actions"))
+                }
+                Relation::Emits => emits.push(relationship.target.clone()),
+                Relation::Accepts => accepts.push(relationship.target.clone()),
                 Relation::Extends if base.is_some() => {
                     errors.extend(error(relationship.range, "a kind extends one base"));
                 }
@@ -4681,8 +4719,9 @@ impl<'a> Definitions<'a> {
             errors.extend(diags);
         }
         let body = head.body.as_deref().unwrap_or(&[]);
-        if construct != Construct::Vertex && !body.is_empty() {
-            errors.extend(error(body[0].range, "only vertex kinds have content fields"));
+        let action = construct == Construct::Edge && kind.def.derives(kinds::Action);
+        if construct != Construct::Vertex && !action && !body.is_empty() {
+            errors.extend(error(body[0].range, "only vertex kinds and action kinds have body fields"));
         } else if let Err(diags) = schema_attrs(body, &mut kind.fields, true, &mut self.over) {
             errors.extend(diags);
         }
@@ -4732,7 +4771,7 @@ impl<'a> Definitions<'a> {
         if errors.is_empty() {
             self.origins[index] = origins;
             // until here the kind held the definition of its base
-            kind.def = define(&kind, base);
+            kind.def = define(&kind, base, &emits, &accepts);
             Ok(kind)
         } else {
             Err(errors)
@@ -4741,7 +4780,7 @@ impl<'a> Definitions<'a> {
 }
 
 // makes an authored kind with the builders a provider uses: its base, and the schema it resolved to
-fn define(kind: &Kind, base: KindDef) -> KindDef {
+fn define(kind: &Kind, base: KindDef, emits: &[String], accepts: &[String]) -> KindDef {
     use crate::ext::{edge, join, split, vertex};
     // every building block takes the same schema entries
     macro_rules! schema {
@@ -4767,11 +4806,20 @@ fn define(kind: &Kind, base: KindDef) -> KindDef {
             for field in &kind.fields {
                 builder = builder.field_schema(field.clone());
             }
+            for action in emits {
+                builder = builder.emits(action);
+            }
+            for action in accepts {
+                builder = builder.accepts(action);
+            }
             let builder = if kind.open { builder.open() } else { builder.closed() };
             builder.build().into()
         }
         Construct::Edge => {
-            let builder = schema!(edge(&kind.name).extends(EdgeKind::try_from(base).expect(crossed)));
+            let mut builder = schema!(edge(&kind.name).extends(EdgeKind::try_from(base).expect(crossed)));
+            for field in &kind.fields {
+                builder = builder.field_schema(field.clone());
+            }
             let builder = match kind.direction {
                 Some(Directions::Directed) => builder.directed(),
                 Some(Directions::Undirected) => builder.undirected(),
@@ -4861,7 +4909,7 @@ fn relationship(step: &ast::GraphEdgeStep) -> Result<Relationship> {
         error(
             header.range,
             format!(
-                "unknown relationship `{}`, expected extends, has, on, provides or requires",
+                "unknown relationship `{}`, expected extends, has, on, provides, requires, emits or accepts",
                 header.kind
             ),
         )
@@ -6662,6 +6710,442 @@ fn check_kinds(model: &mut Model, unchecked: &HashSet<ElementId>, unresolved: &H
     if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
+// ---- composition ----
+
+// every action kind, by name
+fn action_kinds(model: &Model) -> BTreeSet<String> {
+    let mut all = BTreeSet::from(["action".to_owned()]);
+    all.extend(
+        (model.kinds.iter())
+            .filter(|kind| kind.def.derives(kinds::Action))
+            .map(|kind| kind.name.clone()),
+    );
+    all
+}
+
+// the action kinds a list of declared ones stands for: each one and whatever extends it
+fn action_closure(
+    model: &Model,
+    all: &BTreeSet<String>,
+    declared: &[String],
+    node: NodeId,
+    verb: &str,
+) -> Result<BTreeSet<String>> {
+    let mut errors = Vec::new();
+    let mut set = BTreeSet::new();
+    for name in declared {
+        if !all.contains(name) {
+            errors.extend(error(
+                model.nodes[node.0].range,
+                format!(
+                    "`{}` {verb} `{name}`, which is not an action kind, an action kind is an edge kind that extends action",
+                    model.nodes[node.0].kind
+                ),
+            ));
+        }
+        set.extend(all.iter().filter(|action| model.derives(action, name)).cloned());
+    }
+    if errors.is_empty() { Ok(set) } else { Err(errors) }
+}
+
+// one composition as it is written: its direct members with what each emits and accepts
+struct Level {
+    emits: BTreeSet<String>,
+    accepts: BTreeSet<String>,
+    // every action exchanged inside, which nothing outside may use
+    hidden: BTreeSet<String>,
+}
+
+struct Composer<'a> {
+    model: &'a Model,
+    all: BTreeSet<String>,
+    members: Vec<Member>,
+    errors: Diags,
+}
+
+impl Composer<'_> {
+    fn level(&mut self, composition: NodeId, holders: &[NodeId]) -> Level {
+        let model = self.model;
+        let mut holders = holders.to_vec();
+        holders.push(composition);
+        let inside = |element: &ElementId| model.containers.get(element) == Some(&composition);
+        for (index, edge) in model.edges.iter().enumerate() {
+            if inside(&ElementId::Edge(EdgeId(index))) {
+                self.errors.extend(error(
+                    edge.range,
+                    "the members of a composition are not joined by edges, they meet through the actions they emit and accept",
+                ));
+            }
+        }
+        let mut parts: Vec<(NodeId, Level, std::ops::Range<usize>)> = Vec::new();
+        for index in 0..model.nodes.len() {
+            let node = NodeId(index);
+            if !inside(&ElementId::Node(node)) {
+                continue;
+            }
+            let first = self.members.len();
+            let level = if model.composes(node) {
+                self.level(node, &holders)
+            } else if model.nodes[index].def.derives(kinds::Graph) {
+                match self.member(node, &holders) {
+                    Some(member) => {
+                        let level = Level {
+                            emits: member.emits.clone(),
+                            accepts: member.accepts.clone(),
+                            hidden: BTreeSet::new(),
+                        };
+                        self.members.push(member);
+                        level
+                    }
+                    None => continue,
+                }
+            } else {
+                self.errors.extend(error(
+                    model.nodes[index].range,
+                    format!(
+                        "a member of a composition is a graph, and `{}` is a `{}`",
+                        model.label(node),
+                        model.nodes[index].kind
+                    ),
+                ));
+                continue;
+            };
+            parts.push((node, level, first..self.members.len()));
+        }
+        if parts.is_empty() && self.errors.is_empty() {
+            self.errors
+                .extend(error(model.nodes[composition.0].range, "a composition needs a member"));
+        }
+        // composability: no action is emitted by two members or accepted by two, and what one exchanges inside is its own
+        for (position, (node, level, _)) in parts.iter().enumerate() {
+            for (other, theirs, _) in &parts[position + 1..] {
+                let names = (model.label(*node), model.label(*other));
+                let at = model.nodes[other.0].range;
+                if let Some(action) = level.emits.intersection(&theirs.emits).next() {
+                    let what = format!(
+                        "`{action}` is emitted by both `{}` and `{}`, one member emits an action",
+                        names.0, names.1
+                    );
+                    self.errors.extend(error(at, what));
+                }
+                if let Some(action) = level.accepts.intersection(&theirs.accepts).next() {
+                    let what = format!(
+                        "`{action}` is accepted by both `{}` and `{}`, one member accepts an action",
+                        names.0, names.1
+                    );
+                    self.errors.extend(error(at, what));
+                }
+                for (inner, outer, (holds, uses)) in [(level, theirs, names), (theirs, level, (names.1, names.0))] {
+                    let used = outer.emits.union(&outer.accepts).cloned().collect::<BTreeSet<_>>();
+                    if let Some(action) = inner.hidden.intersection(&used).next() {
+                        let what = format!("`{action}` is exchanged inside `{holds}`, so `{uses}` cannot emit or accept it");
+                        self.errors.extend(error(at, what));
+                    }
+                }
+            }
+        }
+        let mut shared = BTreeSet::new();
+        for (position, (_, level, emitters)) in parts.iter().enumerate() {
+            for (other, (_, theirs, acceptors)) in parts.iter().enumerate() {
+                if position == other {
+                    continue;
+                }
+                for action in level.emits.intersection(&theirs.accepts) {
+                    shared.insert(action.clone());
+                    let emitter = emitters.clone().find(|&member| self.members[member].emits.contains(action));
+                    let acceptor = acceptors
+                        .clone()
+                        .find(|&member| self.members[member].accepts.contains(action));
+                    if let (Some(emitter), Some(acceptor)) = (emitter, acceptor) {
+                        self.members[emitter].partners.insert(action.clone(), acceptor);
+                    }
+                }
+            }
+        }
+        let all = |pick: fn(&Level) -> &BTreeSet<String>| -> BTreeSet<String> {
+            (parts.iter().flat_map(|(_, level, _)| pick(level)))
+                .filter(|action| !shared.contains(*action))
+                .cloned()
+                .collect()
+        };
+        let mut hidden: BTreeSet<String> = parts.iter().flat_map(|(_, level, _)| level.hidden.iter().cloned()).collect();
+        hidden.extend(shared.iter().cloned());
+        Level {
+            emits: all(|level| &level.emits),
+            accepts: all(|level| &level.accepts),
+            hidden,
+        }
+    }
+
+    fn member(&mut self, graph: NodeId, holders: &[NodeId]) -> Option<Member> {
+        let model = self.model;
+        let name = model.label(graph);
+        let description = model.nodes[graph.0].def.description().clone();
+        let before = self.errors.len();
+        let mut interface = |declared: &[String], verb: &str| match action_closure(model, &self.all, declared, graph, verb) {
+            Ok(set) => set,
+            Err(diags) => {
+                self.errors.extend(diags);
+                BTreeSet::new()
+            }
+        };
+        let emits = interface(&description.emits, "emits");
+        let accepts = interface(&description.accepts, "accepts");
+        if let Some(action) = emits.intersection(&accepts).next() {
+            let what = format!("`{name}` both emits and accepts `{action}`, a member emits an action or accepts it");
+            self.errors.extend(error(model.nodes[graph.0].range, what));
+        }
+        let inside = |element: ElementId| model.containers.get(&element) == Some(&graph);
+        // what a state calls runs inside it, and is no state of the member
+        let mut called: BTreeSet<NodeId> = BTreeSet::new();
+        let mut pending: Vec<NodeId> = (model.edges.iter())
+            .filter(|edge| edge.def.call().is_some())
+            .filter_map(|edge| edge.target.node())
+            .collect();
+        while let Some(node) = pending.pop() {
+            if inside(ElementId::Node(node)) && called.insert(node) {
+                pending.extend(
+                    (model.edges.iter())
+                        .filter(|edge| edge.source == ElementId::Node(node) && edge.def.control().is_some())
+                        .filter_map(|edge| match edge.target {
+                            ElementId::Join(join) => model.joins[join.0].target.node(),
+                            other => other.node(),
+                        }),
+                );
+            }
+        }
+        let private = |element: ElementId| match element {
+            ElementId::Node(node) => called.contains(&node),
+            _ => false,
+        };
+        let states: Vec<NodeId> = (0..model.nodes.len())
+            .map(NodeId)
+            .filter(|node| inside(ElementId::Node(*node)) && !called.contains(node))
+            .collect();
+        let sequential = "a member of a composition is sequential: its states are vertices, joined one edge at a time";
+        for (index, join) in model.joins.iter().enumerate() {
+            if inside(ElementId::Join(JoinId(index))) && !private(join.target) {
+                self.errors.extend(error(join.range, format!("{sequential}, with no join")));
+            }
+        }
+        let mut choices: BTreeMap<NodeId, BTreeSet<Option<SplitId>>> = BTreeMap::new();
+        for (index, split) in model.splits.iter().enumerate() {
+            if !inside(ElementId::Split(SplitId(index))) || private(split.source) {
+                continue;
+            }
+            if !split.def.derives(kinds::Exclusive) || split.branches.iter().any(|branch| branch.len() != 1) {
+                let what = format!("{sequential}, so a member chooses among its own steps with an exclusive split");
+                self.errors.extend(error(split.range, what));
+            }
+        }
+        let mut entries = Vec::new();
+        let mut exits = BTreeSet::new();
+        let mut moves: BTreeMap<NodeId, Vec<Move>> = BTreeMap::new();
+        for (index, edge) in model.edges.iter().enumerate() {
+            let id = EdgeId(index);
+            if !inside(ElementId::Edge(id)) || edge.def.control().is_none() || edge.def.call().is_some() || private(edge.source)
+            {
+                continue;
+            }
+            if edge.source == ElementId::Node(graph) && edge.def.derives(kinds::Entry) {
+                match edge.target.node().filter(|node| states.contains(node)) {
+                    Some(start) => entries.push((id, start)),
+                    None => self
+                        .errors
+                        .extend(error(edge.range, format!("{sequential}, and an entry leads to one"))),
+                }
+                continue;
+            }
+            let Some(from) = edge.source.node().filter(|node| states.contains(node)) else {
+                self.errors.extend(error(edge.range, sequential));
+                continue;
+            };
+            if edge.target == ElementId::Node(graph) && edge.def.derives(kinds::Exit) {
+                exits.insert(from);
+                continue;
+            }
+            let Some(to) = edge.target.node().filter(|node| states.contains(node)) else {
+                self.errors.extend(error(edge.range, sequential));
+                continue;
+            };
+            let role = if !edge.def.derives(kinds::Action) {
+                Role::Internal
+            } else if emits.contains(&edge.kind) {
+                Role::Emit
+            } else if accepts.contains(&edge.kind) {
+                Role::Accept
+            } else {
+                let what = format!(
+                    "`{}` is an action `{name}` neither emits nor accepts, state it on the kind with -|:emits|->({}) or -|:accepts|->({})",
+                    edge.kind, edge.kind, edge.kind
+                );
+                self.errors.extend(error(edge.range, what));
+                continue;
+            };
+            if role == Role::Accept {
+                if edge.split.is_some() {
+                    let what = "an accepted action is not the member's choice, write it outside the split";
+                    self.errors.extend(error(edge.range, what));
+                }
+            } else {
+                choices.entry(from).or_default().insert(edge.split);
+                if model.edges.iter().take(index).any(|earlier| {
+                    earlier.source == edge.source
+                        && earlier.split.is_none()
+                        && edge.split.is_none()
+                        && earlier.def.control().is_some()
+                        && earlier.def.call().is_none()
+                        && !earlier.def.derives(kinds::Exit)
+                        && !(earlier.def.derives(kinds::Action) && accepts.contains(&earlier.kind))
+                }) {
+                    let what = format!(
+                        "`{}` has more than one step of its own to take, choose among them with an exclusive split",
+                        model.label(from)
+                    );
+                    self.errors.extend(error(edge.range, what));
+                }
+            }
+            moves.entry(from).or_default().push(Move { edge: id, role, to });
+        }
+        for (state, ways) in &choices {
+            if ways.len() > 1 {
+                let what = format!(
+                    "`{}` has more than one step of its own to take, choose among them with one exclusive split",
+                    model.label(*state)
+                );
+                self.errors.extend(error(model.nodes[state.0].range, what));
+            }
+            if exits.contains(state) {
+                let what = format!(
+                    "`{}` has an exit, so it accepts actions and takes no step of its own",
+                    model.label(*state)
+                );
+                self.errors.extend(error(model.nodes[state.0].range, what));
+            }
+        }
+        let &[(entry, start)] = entries.as_slice() else {
+            let what = format!("`{name}` is a member of a composition and needs one entry, the state it starts in");
+            self.errors.extend(error(model.nodes[graph.0].range, what));
+            return None;
+        };
+        (self.errors.len() == before).then(|| Member {
+            graph,
+            holders: holders.to_vec(),
+            entry,
+            start,
+            states,
+            moves,
+            exits,
+            emits,
+            accepts,
+            partners: BTreeMap::new(),
+        })
+    }
+}
+
+impl Model {
+    /// Lays a composition out as its members. A member that is a composition is replaced by its own members.
+    pub fn composition(&self, composition: NodeId) -> Result<Layout> {
+        let mut composer = Composer {
+            model: self,
+            all: action_kinds(self),
+            members: Vec::new(),
+            errors: Vec::new(),
+        };
+        let level = composer.level(composition, &[]);
+        if !composer.errors.is_empty() {
+            return Err(composer.errors);
+        }
+        Ok(Layout {
+            composition,
+            members: composer.members,
+            emits: level.emits,
+            accepts: level.accepts,
+        })
+    }
+}
+
+// a composition is checked up to this many states of its product
+const COMPOSITION_STATES: usize = 1 << 16;
+
+/// Checks a composition: its members compose, and from their start states they
+/// reach no illegal state and no state where they stop short of their exits.
+///
+/// A condition on an edge is taken to hold. A member that is a composition is
+/// checked with the composition around it.
+fn check_composition(model: &Model, composition: NodeId) -> Result<()> {
+    if model.composition_of(composition).is_some() {
+        return Ok(());
+    }
+    let layout = model.composition(composition)?;
+    let start: Vec<NodeId> = layout.members.iter().map(|member| member.start).collect();
+    let mut seen: HashMap<Vec<NodeId>, ()> = HashMap::from([(start.clone(), ())]);
+    let mut queue = std::collections::VecDeque::from([start]);
+    let place =
+        |member: usize, state: NodeId| format!("`{}` at `{}`", model.label(layout.members[member].graph), model.label(state));
+    while let Some(state) = queue.pop_front() {
+        let mut next = Vec::new();
+        let mut waits = false;
+        for (index, member) in layout.members.iter().enumerate() {
+            for step in member.moves.get(&state[index]).into_iter().flatten() {
+                let mut after = state.clone();
+                after[index] = step.to;
+                match step.role {
+                    Role::Accept => waits |= layout.open(model, step),
+                    Role::Internal => next.push(after),
+                    Role::Emit => {
+                        let action = &model.edges[step.edge.0].kind;
+                        let Some(partner) = layout.partner(index, action) else {
+                            next.push(after);
+                            continue;
+                        };
+                        let accepting = layout.accepting(model, partner, state[partner], action);
+                        if accepting.is_empty() {
+                            return Err(error(
+                                model.edges[step.edge.0].range,
+                                format!(
+                                    "{} emits `{action}`, which {} cannot accept",
+                                    place(index, state[index]),
+                                    place(partner, state[partner])
+                                ),
+                            ));
+                        }
+                        for accept in accepting {
+                            let mut both = after.clone();
+                            both[partner] = accept.to;
+                            next.push(both);
+                        }
+                    }
+                }
+            }
+        }
+        let short: Vec<usize> = (0..layout.members.len())
+            .filter(|&index| !layout.members[index].exits.contains(&state[index]))
+            .collect();
+        if next.is_empty() && !waits && !short.is_empty() {
+            let places: Vec<String> = (0..state.len()).map(|index| place(index, state[index])).collect();
+            let stuck: Vec<String> = (short.iter())
+                .map(|&index| format!("`{}`", model.label(layout.members[index].graph)))
+                .collect();
+            return Err(error(
+                model.nodes[composition.0].range,
+                format!(
+                    "the composition can stop with {}, where no member can move and {} {} not at an exit",
+                    places.join(" and "),
+                    stuck.join(" and "),
+                    if stuck.len() == 1 { "is" } else { "are" }
+                ),
+            ));
+        }
+        for after in next {
+            if seen.len() < COMPOSITION_STATES && seen.insert(after.clone(), ()).is_none() {
+                queue.push_back(after);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The built-in kinds.
 ///
 /// Each is a type that implements the [traits](crate::traits) it has and states the
@@ -6791,8 +7275,20 @@ pub mod kinds {
         Graph: Endpoint => VertexKind,
         graph_kind("graph")
             .summary("A vertex containing locally named paths and exposing fields in its body.")
+            .property("rate", FieldType::Number)
             .container(Graph)
             .element(Graph)
+            .build()
+    );
+
+    built_in!(
+        /// A vertex whose members are graphs that step together.
+        Composition: Endpoint => VertexKind,
+        vertex("composition")
+            .extends(Graph)
+            .summary("A vertex whose members are graphs walked together as one component, as in interface automata. An action one member emits and another accepts is taken by both at once. Every other edge moves one member. The composition ends when every member is at an exit.")
+            .container(Composition)
+            .element(Composition)
             .build()
     );
 
@@ -6990,6 +7486,15 @@ pub mod kinds {
             .summary("Directed progression from source to target. An eligible traversal advances behavior to the target. It does not imply copying source fields into the target.")
             .directed()
             .control(Control)
+            .build()
+    );
+
+    built_in!(
+        /// An edge of a member of a composition that the member emits or accepts.
+        Action: Element, Endpoint, Connector => EdgeKind,
+        edge("action")
+            .extends(Control)
+            .summary("A step a member of a composition takes with another member or with what is outside. The member's kind says whether it emits or accepts the action. An action kind declares body fields, the emitting edge writes them, and they are read through context.actions.")
             .build()
     );
 
@@ -7324,9 +7829,32 @@ pub mod kinds {
         }
     }
 
+    // the members of a composition start by themselves, so the composition has no entry and no exit of its own
+    impl traits::Container for Composition {
+        fn entries(&self, _: &Site<'_>) -> Vec<EdgeId> {
+            Vec::new()
+        }
+        fn composes(&self) -> bool {
+            true
+        }
+        fn exits(&self, _: &Site<'_>) -> Vec<EdgeId> {
+            Vec::new()
+        }
+    }
+
+    impl traits::Element for Composition {
+        fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
+            let ElementId::Node(node) = cx.element() else { return Ok(()) };
+            super::check_composition(cx.model(), node)
+        }
+    }
+
     impl traits::Element for Graph {
         fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
             let ElementId::Node(_) = cx.element() else { return Ok(()) };
+            if cx.kind().derives(Composition) {
+                return Ok(());
+            }
             let site = crate::walking::Site::new(cx.model(), cx.element());
             let container = cx.kind();
             let container = container.container().unwrap();
@@ -7997,6 +8525,7 @@ pub mod kinds {
             Split.into(),
             Join.into(),
             Graph.into(),
+            Composition.into(),
             Set.into(),
             Subgraph.into(),
             Hyperedge.into(),
@@ -8010,6 +8539,7 @@ pub mod kinds {
             Quorum.into(),
             Link.into(),
             Control.into(),
+            Action.into(),
             Calls.into(),
             Cancels.into(),
             Entry.into(),

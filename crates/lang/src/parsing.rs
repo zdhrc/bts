@@ -741,7 +741,7 @@ impl<'src> Parser<'src> {
             let mut paths = Vec::new();
             let mut members = Vec::new();
             while !self.check(token!(RParen)) {
-                if header.kind == "graph" {
+                if matches!(header.kind.as_str(), "graph" | "composition") {
                     paths.push(self.parse_path(false)?);
                 } else if header.kind == "set" {
                     vertices.push(self.parse_graph_node()?);

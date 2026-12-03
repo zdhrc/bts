@@ -3233,7 +3233,7 @@ fn locates_definition_relationship_errors() {
             "relationship edges only",
             "=|:parallel|=>[-|:control|->(:vertex)]",
         ),
-        ("+(k:split {label: {type: \"string\"}});".to_owned(), "only vertex kinds have content fields", "label: {type: \"string\"}"),
+        ("+(k:split {label: {type: \"string\"}});".to_owned(), "only vertex kinds and action kinds have body fields", "label: {type: \"string\"}"),
         ("+(k:vertex{direction: \"directed\"});".to_owned(), "schema descriptors must be objects", "\"directed\""),
     ] {
         let errors = located(&source);
@@ -3521,7 +3521,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
         ),
         (
             "+(a:vertex)-|:supplies{tenant: {}}|->(context);",
-            "unknown relationship `supplies`, expected extends, has, on, provides or requires",
+            "unknown relationship `supplies`, expected extends, has, on, provides, requires, emits or accepts",
             ":supplies{tenant: {}}",
         ),
         (
@@ -5084,7 +5084,7 @@ fn properties_hug_and_one_spaced_brace_group_is_the_body() {
         ),
         (
             "(a:vertex)-|:control {note: 1}|->(b:vertex);",
-            "only a vertex has body fields",
+            "only a vertex and an action have body fields",
             "note",
         ),
     ] {
@@ -5459,10 +5459,10 @@ fn complete_classes_check_orientation_loops_multiplicity_and_coverage() {
 
 #[test]
 fn supplied_parts_assign_kinds_and_only_coloring_requires_independence() {
-    let source = r#"+(place:vertex); +(leaf:vertex)-|:extends|->(place); +(action:vertex);
-        (g:graph{partition:["place","action"]} (a:leaf)<-|:link|-(b:place), (c:action),);"#;
+    let source = r#"+(place:vertex); +(leaf:vertex)-|:extends|->(place); +(activity:vertex);
+        (g:graph{partition:["place","activity"]} (a:leaf)<-|:link|-(b:place), (c:activity),);"#;
     compiled(source);
-    compiled(&source.replace(r#"partition:["place","action"]"#, r#"class:["bipartite"]"#));
+    compiled(&source.replace(r#"partition:["place","activity"]"#, r#"class:["bipartite"]"#));
     for class in [r#""bipartite""#, r#""multipartite""#, r#"{kind:"multipartite", k:2}"#] {
         let with_class = source.replace("partition:", &format!("class:[{class}], partition:"));
         assert!(
@@ -5471,19 +5471,19 @@ fn supplied_parts_assign_kinds_and_only_coloring_requires_independence() {
                 .iter()
                 .any(|d| d.what.contains("different groups"))
         );
-        compiled(&with_class.replace("b:place", "b:action"));
+        compiled(&with_class.replace("b:place", "b:activity"));
     }
-    for parts in [r#"["leaf","place","action"]"#, r#"["place"]"#] {
-        let invalid = source.replace(r#"["place","action"]"#, parts);
+    for parts in [r#"["leaf","place","activity"]"#, r#"["place"]"#] {
+        let invalid = source.replace(r#"["place","activity"]"#, parts);
         assert!(compile(&invalid).unwrap_err().iter().any(|d| d.what.contains("exactly one")));
     }
     for (property, message) in [
-        (r#"class:[{kind:"multipartite", k:3}], partition:["place","action"]"#, "agree"),
+        (r#"class:[{kind:"multipartite", k:3}], partition:["place","activity"]"#, "agree"),
         (r#"class:["multipartite"]"#, "requires k"),
         (r#"class:["bipartite"], partition:["place"]"#, "two supplied parts"),
     ] {
         assert!(
-            compile(&source.replace(r#"partition:["place","action"]"#, property))
+            compile(&source.replace(r#"partition:["place","activity"]"#, property))
                 .unwrap_err()
                 .iter()
                 .any(|d| d.what.contains(message))
@@ -5491,7 +5491,7 @@ fn supplied_parts_assign_kinds_and_only_coloring_requires_independence() {
     }
     for k in ["0", "-1", "1.5", r#""3""#, "true"] {
         let invalid = source.replace(
-            r#"partition:["place","action"]"#,
+            r#"partition:["place","activity"]"#,
             &format!(r#"class:[{{kind:"multipartite", k:{k}}}]"#),
         );
         assert!(

@@ -1272,3 +1272,469 @@ fn a_relay_delivers_each_payload_value() {
         );
     }
 }
+
+// ---- composition ----
+
+mod composition {
+    use super::*;
+    use bts_lang::semantics::compile_module;
+
+    // an environment that takes the first alternative, or the one a test names by the position of its move
+    struct Draws<F>(F);
+
+    impl<F: Fn(&Position, &[f64]) -> usize> Environment for Draws<F> {
+        fn draw(&self, at: &Position, draw: Draw<'_>) -> Result<Datum, String> {
+            match draw {
+                Draw::Weighted(weights) => Ok(Datum::Int((self.0)(at, weights) as i64)),
+                _ => Err("only weighted draws are expected".to_owned()),
+            }
+        }
+    }
+
+    fn first(_: &Position, weights: &[f64]) -> usize {
+        weights.iter().position(|weight| *weight > 0.0).unwrap()
+    }
+
+    // order support: a customer and an assistant
+    const ORDER: &str = r#"
++(user_act:edge {message: {type: "string"}})-|:extends|->(action);
++(agent_act:edge {message: {type: "string"}})-|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(thank:edge)-|:extends|->(user_act);
++(answer:edge)-|:extends|->(agent_act);
++(farewell:edge)-|:extends|->(agent_act);
+
++(customer:graph
+    -|:entry|->(opening:vertex)
+        -|:ask {message: "Where is my order A-1041?"}|->(awaiting:vertex)
+            -|:answer|->(satisfied:vertex {heard: context.actions[1].message})
+                -|:thank {message: "Thanks, that is all."}|->(leaving:vertex)
+                    -|:farewell|->(done:vertex)
+                        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
++(assistant:graph
+    -|:entry|->(listening:vertex)
+        -|:ask|->(looking:vertex {order: "A-1041"})
+            -|:control|->(found:vertex {status: "ships Thursday"})
+                -|:answer {message: "Your order ${found.status}."}|->(waiting:vertex)
+                    -|:thank|->(closing:vertex)
+                        -|:farewell {message: "Goodbye."}|->(finished:vertex)
+                            -|:exit|->,
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+(conversation:composition {turns: len(context.actions), status: (agent).(found).status}
+    (user:customer),
+    (agent:assistant),
+);
+"#;
+
+    fn compile(text: &str) -> Model {
+        compile_module(text, false).unwrap_or_else(|errors| panic!("{errors:#?}"))
+    }
+
+    fn errors(text: &str) -> Vec<String> {
+        match compile_module(text, false) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors.into_iter().map(|error| error.what).collect(),
+        }
+    }
+
+    fn ran_with(text: &str, root: &str, environment: &dyn Environment) -> (Model, Outcome) {
+        let model = compile(text);
+        let plan = unfold(&model, model.names[root]).unwrap_or_else(|errors| panic!("{errors:#?}"));
+        let outcome = run(&model, &plan, environment, 0);
+        (model, outcome)
+    }
+
+    fn ran(text: &str, root: &str) -> (Model, Outcome) {
+        ran_with(text, root, &Draws(first))
+    }
+
+    // each state arrived at, in order, as `member.state`
+    fn states(model: &Model, outcome: &Outcome) -> Vec<String> {
+        let name = |element: ElementId| match element {
+            ElementId::Node(node) => model.nodes[node.0].name.clone().unwrap_or_default(),
+            _ => String::new(),
+        };
+        (outcome.occurrences.iter())
+            .filter_map(|occurrence| {
+                let Occurred::Step { element, .. } = occurrence.what else {
+                    return None;
+                };
+                let moved = &outcome.occurrences[occurrence.parent?];
+                let Occurred::Move { .. } = moved.what else { return None };
+                let Occurred::Step { element: member, .. } = outcome.occurrences[moved.parent?].what else {
+                    return None;
+                };
+                Some(format!("{}.{}", name(member), name(element)))
+            })
+            .collect()
+    }
+
+    // each action taken, in order, as `member kind: message`
+    fn exchange(outcome: &Outcome) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut lines = Vec::new();
+        for occurrence in &outcome.occurrences {
+            let Occurred::Move {
+                index,
+                action: Some(action),
+                ..
+            } = &occurrence.what
+            else {
+                continue;
+            };
+            if seen.contains(index) {
+                continue;
+            }
+            seen.push(*index);
+            let text = |key: &str| match action.get(key) {
+                Some(Datum::Str(text)) => text.clone(),
+                _ => String::new(),
+            };
+            lines.push(format!("{} {}: {}", text("member"), text("kind"), text("message")));
+        }
+        lines
+    }
+
+    #[test]
+    fn two_members_walk_to_a_readable_exchange() {
+        let (model, outcome) = ran(ORDER, "conversation");
+        assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+        assert_eq!(
+            exchange(&outcome),
+            [
+                "user ask: Where is my order A-1041?",
+                "agent answer: Your order ships Thursday.",
+                "user thank: Thanks, that is all.",
+                "agent farewell: Goodbye.",
+            ]
+        );
+        assert_eq!(
+            states(&model, &outcome),
+            [
+                "user.opening",
+                "agent.listening",
+                "user.awaiting",
+                "agent.looking",
+                "agent.found",
+                "agent.waiting",
+                "user.satisfied",
+                "user.leaving",
+                "agent.closing",
+                "agent.finished",
+                "user.done",
+            ]
+        );
+    }
+
+    fn yielded(model: &Model, outcome: &Outcome, name: &str, field: &str) -> Vec<Datum> {
+        (outcome.occurrences.iter().enumerate())
+            .filter(|(_, occurrence)| {
+                matches!(occurrence.what, Occurred::Step { element: ElementId::Node(node), .. }
+                    | Occurred::Scope { holder: ElementId::Node(node), .. }
+                    if model.nodes[node.0].name.as_deref() == Some(name))
+            })
+            .filter_map(|(index, _)| outcome.yielded(index, field).cloned())
+            .collect()
+    }
+
+    #[test]
+    fn a_state_reads_the_actions_as_they_stood_when_it_was_reached() {
+        let (model, outcome) = ran(ORDER, "conversation");
+        assert_eq!(
+            yielded(&model, &outcome, "satisfied", "heard"),
+            [text("Your order ships Thursday.")]
+        );
+        // the composition itself sees every action
+        assert_eq!(yielded(&model, &outcome, "conversation", "turns"), [Datum::Int(4)]);
+        assert_eq!(yielded(&model, &outcome, "conversation", "status"), [text("ships Thursday")]);
+    }
+
+    #[test]
+    fn an_illegal_state_names_the_states_and_the_action() {
+        let source = ORDER.replace("-|:thank|->(closing:vertex)", "-|:ask|->(closing:vertex)");
+        assert_eq!(
+            errors(&source),
+            ["`user` at `satisfied` emits `thank`, which `agent` at `waiting` cannot accept"]
+        );
+    }
+
+    #[test]
+    fn members_that_stop_short_of_their_exits_are_a_deadlock() {
+        let source = ORDER.replace(
+            "-|:farewell {message: \"Goodbye.\"}|->(finished:vertex)\n                            -|:exit|->,",
+            "-|:exit|->,",
+        );
+        assert_eq!(
+            errors(&source),
+            [
+                "the composition can stop with `user` at `leaving` and `agent` at `closing`, where no member can move and `user` is not at an exit"
+            ]
+        );
+    }
+
+    const ACTS: &str = r#"
++(say:edge {message: {type: "string"}})-|:extends|->(action);
++(ping:edge)-|:extends|->(say);
++(pong:edge)-|:extends|->(say);
++(stop:edge)-|:extends|->(say);
+"#;
+
+    #[test]
+    fn members_must_compose() {
+        let both = format!(
+            r#"{ACTS}
++(mover:graph
+    -|:entry|->(a:vertex)
+        -|:ping {{message: "x"}}|->(b:vertex)
+            -|:exit|->,
+)
+    -|:emits|->(ping);
+(pair:composition
+    (one:mover),
+    (two:mover),
+);
+"#
+        );
+        assert_eq!(
+            errors(&both),
+            ["`ping` is emitted by both `one` and `two`, one member emits an action"]
+        );
+        let undeclared = format!(
+            r#"{ACTS}
++(mover:graph
+    -|:entry|->(a:vertex)
+        -|:ping {{message: "x"}}|->(b:vertex)
+            -|:exit|->,
+);
+(pair:composition
+    (one:mover),
+);
+"#
+        );
+        assert_eq!(
+            errors(&undeclared),
+            [
+                "`ping` is an action `one` neither emits nor accepts, state it on the kind with -|:emits|->(ping) or -|:accepts|->(ping)"
+            ]
+        );
+        let parallel = format!(
+            r#"{ACTS}
++(mover:graph
+    -|:entry|->(a:vertex)
+        -|:control|->(b:vertex)
+            -|:exit|->,
+    (a)-|:control|->(c:vertex)
+        -|:exit|->,
+);
+(pair:composition
+    (one:mover),
+);
+"#
+        );
+        assert_eq!(
+            errors(&parallel),
+            ["`a` has more than one step of its own to take, choose among them with an exclusive split"]
+        );
+        let vertex = "(pair:composition\n    (one:vertex),\n);\n";
+        assert_eq!(
+            errors(vertex),
+            ["a member of a composition is a graph, and `one` is a `vertex`"]
+        );
+        let unknown =
+            "+(mover:graph -|:entry|->(a:vertex)-|:exit|->,)-|:emits|->(control);\n(pair:composition\n    (one:mover),\n);\n";
+        assert_eq!(
+            errors(unknown),
+            ["`mover` emits `control`, which is not an action kind, an action kind is an edge kind that extends action"]
+        );
+    }
+
+    // a rally: the server chooses by weight to go on or to stop, and the receiver answers each ping
+    fn rally(rate: &str) -> String {
+        format!(
+            r#"{ACTS}
++(server:graph
+    -|:entry|->(serving:vertex {{round: len(context.actions)}})
+        =|:exclusive|=>[
+            -|:ping{{weight: 3}} {{message: "ping ${{serving.round}}"}}|->(waiting:vertex),
+            -|:stop{{weight: 1}} {{message: "enough"}}|->(done:vertex),
+        ],
+    (waiting)-|:pong|->(serving),
+    (done)-|:exit|->,
+)
+    -|:emits|->(ping)
+    -|:emits|->(stop)
+    -|:accepts|->(pong);
++(receiver:graph
+    -|:entry|->(ready:vertex)
+        -|:ping|->(thinking:vertex)
+            -|:control|->(replying:vertex)
+                -|:pong {{message: "pong"}}|->(ready),
+    (ready)-|:stop|->(resting:vertex)
+        -|:exit|->,
+)
+    -|:emits|->(pong)
+    -|:accepts|->(ping)
+    -|:accepts|->(stop);
+(game:composition
+    (a:server{rate}),
+    (b:receiver),
+);
+"#
+        )
+    }
+
+    #[test]
+    fn a_member_chooses_its_own_step_by_weight_and_a_cycle_goes_round() {
+        // the second weight on the third time the server chooses, the first before
+        let environment =
+            Draws(|at: &Position, weights: &[f64]| usize::from(weights == [3.0, 1.0] && at.rounds.last() >= Some(&7)));
+        let (model, outcome) = ran_with(&rally(""), "game", &environment);
+        assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+        assert_eq!(
+            exchange(&outcome),
+            [
+                "a ping: ping 0",
+                "b pong: pong",
+                "a ping: ping 2",
+                "b pong: pong",
+                "a stop: enough"
+            ]
+        );
+        // a state arrived at again is a new occurrence with its own values
+        assert_eq!(
+            yielded(&model, &outcome, "serving", "round"),
+            [Datum::Int(0), Datum::Int(2), Datum::Int(4)]
+        );
+    }
+
+    #[test]
+    fn the_member_that_moves_is_drawn_by_rate() {
+        // two members that never meet, each with one step of its own
+        let source = r#"
++(walker:graph
+    -|:entry|->(here:vertex)
+        -|:control|->(there:vertex)
+            -|:exit|->,
+);
+(race:composition
+    (slow:walker),
+    (fast:walker{rate: 3}),
+);
+"#;
+        let seen = std::sync::Mutex::new(Vec::new());
+        let environment = Draws(|_: &Position, weights: &[f64]| {
+            seen.lock().unwrap().push(weights.to_vec());
+            weights.len() - 1
+        });
+        let (model, outcome) = ran_with(source, "race", &environment);
+        assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+        assert_eq!(*seen.lock().unwrap(), [vec![1.0, 3.0]]);
+        assert_eq!(
+            states(&model, &outcome),
+            ["slow.here", "fast.here", "fast.there", "slow.there"]
+        );
+    }
+
+    #[test]
+    fn a_condition_that_leaves_an_action_unaccepted_is_an_illegal_state_of_the_run() {
+        let source = ORDER.replace(
+            "-|:thank|->(closing:vertex)",
+            "-|:thank{when: found.status == \"lost\"}|->(closing:vertex)",
+        );
+        let (_, outcome) = ran(&source, "conversation");
+        let failures: Vec<_> = (outcome.failures.iter())
+            .map(|failure| (failure.kind, failure.to_string()))
+            .collect();
+        assert_eq!(
+            failures,
+            [(
+                FailureKind::IllegalState,
+                "`user` at `satisfied` emits `thank`, which `agent` at `waiting` cannot accept".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_composition_is_a_member_and_hides_what_it_exchanges() {
+        let source = format!(
+            r#"{ACTS}
++(report:edge {{message: {{type: "string"}}}})-|:extends|->(action);
++(asker:graph
+    -|:entry|->(asking:vertex)
+        -|:ping {{message: "ready?"}}|->(hearing:vertex)
+            -|:pong|->(telling:vertex)
+                -|:report {{message: "they are ready"}}|->(told:vertex {{seen: len(context.actions)}})
+                    -|:exit|->,
+)
+    -|:emits|->(ping)
+    -|:emits|->(report)
+    -|:accepts|->(pong);
++(answerer:graph
+    -|:entry|->(idle:vertex)
+        -|:ping|->(answering:vertex)
+            -|:pong {{message: "yes"}}|->(answered:vertex)
+                -|:exit|->,
+)
+    -|:emits|->(pong)
+    -|:accepts|->(ping);
++(listener:graph
+    -|:entry|->(open:vertex)
+        -|:report|->(informed:vertex {{seen: len(context.actions), from: context.actions[0].member}})
+            -|:exit|->,
+)
+    -|:accepts|->(report);
+(outer:composition {{seen: len(context.actions)}}
+    (pair:composition
+        (p:asker),
+        (q:answerer),
+    ),
+    (r:listener),
+);
+"#
+        );
+        let (model, outcome) = ran(&source, "outer");
+        assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+        // the pair sees its own exchange and its report, the outer composition sees the report only
+        assert_eq!(yielded(&model, &outcome, "told", "seen"), [Datum::Int(3)]);
+        assert_eq!(yielded(&model, &outcome, "informed", "seen"), [Datum::Int(1)]);
+        assert_eq!(yielded(&model, &outcome, "informed", "from"), [text("pair")]);
+        assert_eq!(yielded(&model, &outcome, "outer", "seen"), [Datum::Int(1)]);
+        // an action exchanged inside the pair is the pair's own
+        let leaked = source.replace(
+            "    -|:accepts|->(report);",
+            "    -|:accepts|->(report)\n    -|:accepts|->(pong);",
+        );
+        assert_eq!(
+            errors(&leaked),
+            ["`pong` is exchanged inside `pair`, so `r` cannot emit or accept it"]
+        );
+    }
+
+    #[test]
+    fn control_goes_on_after_a_composition_and_a_state_runs_what_it_calls() {
+        let source = r#"
++(worker:graph
+    -|:entry|->(start:vertex)
+        -|:calls|->(inner:vertex {note: "inside"}),
+    (start)-|:control|->(end:vertex {saw: inner.note})
+        -|:exit|->,
+);
+(root:vertex)
+    -|:control|->(both:composition
+        (w:worker),
+    )
+        -|:control|->(after:vertex {saw: (both).(w).(end).saw});
+"#;
+        let (model, outcome) = ran(source, "root");
+        assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+        assert_eq!(yielded(&model, &outcome, "end", "saw"), [text("inside")]);
+        assert_eq!(yielded(&model, &outcome, "after", "saw"), [text("inside")]);
+    }
+}

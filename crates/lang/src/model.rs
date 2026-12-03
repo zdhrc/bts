@@ -1,5 +1,5 @@
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// A compiled graph with stable model-local identities and resolved references.
@@ -550,6 +550,10 @@ pub mod traits {
         fn entries(&self, site: &Site<'_>) -> Vec<super::EdgeId>;
         /// The boundary edges that permit the graph to continue.
         fn exits(&self, site: &Site<'_>) -> Vec<super::EdgeId>;
+        /// Whether the members are graphs that step together, as a composition, rather than paths started at entries.
+        fn composes(&self) -> bool {
+            false
+        }
         /// Combines member outputs in their occurrence order.
         fn gather(&self, outputs: Vec<walking::Datum>) -> walking::Datum {
             walking::Datum::Array(outputs)
@@ -624,6 +628,10 @@ pub struct Description {
     pub requires: Vec<FieldSchema>,
     /// The flows an element refuses when a connector of that flow points at it.
     pub rejects: Vec<Flow>,
+    /// The action kinds an element emits as a member of a composition.
+    pub emits: Vec<String>,
+    /// The action kinds an element accepts as a member of a composition.
+    pub accepts: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -721,6 +729,8 @@ impl KindParts {
                 provides: Vec::new(),
                 requires: Vec::new(),
                 rejects: Vec::new(),
+                emits: Vec::new(),
+                accepts: Vec::new(),
             },
             base: None,
             element: None,
@@ -1165,6 +1175,8 @@ pub struct Edge {
     pub target: ElementId,
     /// Configuration properties.
     pub props: Vec<BindingId>,
+    /// The fields of an action, written in the edge body.
+    pub fields: Vec<BindingId>,
     /// Owning split when declared in a split entry.
     pub split: Option<SplitId>,
     /// Source location of the edge header.
@@ -2078,5 +2090,138 @@ impl Model {
         }
         diags.sort_by_key(|diag| (diag.r#where.source, diag.r#where.start));
         diags
+    }
+}
+
+// ---- composition ----
+//
+// The model is interface automata (de Alfaro and Henzinger). A member of a
+// composition is a graph read as an automaton: its vertices are states, an edge
+// whose kind extends `action` is emitted or accepted as the member's kind says,
+// and every other edge of the control flow graph is a step of the member's own.
+// An action one member emits and another accepts is shared, and both take it at
+// once. A state where a member emits a shared action the other cannot accept is
+// illegal. A member that is itself a composition is laid out as its own members,
+// which composition being associative allows.
+
+/// What an edge of a member is to the composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// A step of the member's own.
+    Internal,
+    /// An action the member emits.
+    Emit,
+    /// An action the member accepts.
+    Accept,
+}
+
+/// One edge out of a state of a member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Move {
+    /// The edge.
+    pub edge: EdgeId,
+    /// What the edge is to the composition.
+    pub role: Role,
+    /// The state the edge leads to.
+    pub to: NodeId,
+}
+
+/// One member of a composition, read as an automaton.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// The member graph.
+    pub graph: NodeId,
+    /// The compositions the member sits in, the outermost first.
+    pub holders: Vec<NodeId>,
+    /// The entry edge.
+    pub entry: EdgeId,
+    /// The state the member starts in.
+    pub start: NodeId,
+    /// The states, in the order written.
+    pub states: Vec<NodeId>,
+    /// The edges out of each state, in the order written.
+    pub moves: BTreeMap<NodeId, Vec<Move>>,
+    /// The states the member can finish in.
+    pub exits: BTreeSet<NodeId>,
+    /// Every action kind the member emits.
+    pub emits: BTreeSet<String>,
+    /// Every action kind the member accepts.
+    pub accepts: BTreeSet<String>,
+    // for each action kind the member emits, the member that accepts it, or nothing when it leaves the composition
+    pub(crate) partners: BTreeMap<String, usize>,
+}
+
+/// A composition laid out as its members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// The composition.
+    pub composition: NodeId,
+    /// The members. A member that is a composition is replaced by its own members.
+    pub members: Vec<Member>,
+    /// The action kinds the composition emits to what is outside it.
+    pub emits: BTreeSet<String>,
+    /// The action kinds the composition accepts from what is outside it.
+    pub accepts: BTreeSet<String>,
+}
+
+impl Layout {
+    /// The member that accepts an action a member emits, or nothing when the action leaves the composition.
+    pub fn partner(&self, member: usize, action: &str) -> Option<usize> {
+        self.members[member].partners.get(action).copied()
+    }
+
+    /// The edges by which a member accepts an action from a state.
+    pub fn accepting(&self, model: &Model, member: usize, state: NodeId, action: &str) -> Vec<&Move> {
+        (self.members[member].moves.get(&state).into_iter().flatten())
+            .filter(|step| step.role == Role::Accept && model.derives(action, &model.edges[step.edge.0].kind))
+            .collect()
+    }
+
+    /// Whether an edge accepts an action that can come from outside the composition.
+    pub fn open(&self, model: &Model, step: &Move) -> bool {
+        step.role == Role::Accept && (self.accepts.iter()).any(|action| model.derives(action, &model.edges[step.edge.0].kind))
+    }
+
+    /// The compositions that see an action: those that hold its emitter or its
+    /// acceptor, from the innermost that holds both down. An action that leaves
+    /// is seen by every composition around its emitter.
+    pub fn witnesses(&self, emitter: usize, acceptor: Option<usize>) -> Vec<NodeId> {
+        let from = &self.members[emitter].holders;
+        let Some(acceptor) = acceptor else { return from.clone() };
+        let to = &self.members[acceptor].holders;
+        let shared = from.iter().zip(to).take_while(|(a, b)| a == b).count();
+        let mut seen: Vec<NodeId> = from[shared.saturating_sub(1)..].to_vec();
+        seen.extend(to[shared..].iter().copied());
+        seen
+    }
+
+    /// The direct member of a composition that holds a member of the layout.
+    pub fn within(&self, model: &Model, composition: NodeId, member: usize) -> NodeId {
+        let mut at = self.members[member].graph;
+        while let Some(&holder) = model.containers.get(&ElementId::Node(at)) {
+            if holder == composition {
+                break;
+            }
+            at = holder;
+        }
+        at
+    }
+}
+
+impl Model {
+    /// Whether a vertex is a composition.
+    pub fn composes(&self, node: NodeId) -> bool {
+        (self.nodes[node.0].def.container()).is_some_and(|container| container.composes())
+    }
+
+    /// The composition a vertex is a member of.
+    pub fn composition_of(&self, node: NodeId) -> Option<NodeId> {
+        (self.containers.get(&ElementId::Node(node)).copied()).filter(|&holder| self.composes(holder))
+    }
+
+    /// The name an author gave a vertex, or its kind.
+    pub fn label(&self, node: NodeId) -> &str {
+        let vertex = &self.nodes[node.0];
+        vertex.name.as_deref().unwrap_or(&vertex.kind)
     }
 }

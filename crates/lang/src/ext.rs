@@ -262,6 +262,22 @@ impl VertexBuilder {
         self
     }
 
+    /// Declares an action kind an element emits as a member of a composition.
+    pub fn emits(mut self, action: &str) -> Self {
+        if !self.0.description.emits.iter().any(|known| known == action) {
+            self.0.description.emits.push(action.to_owned());
+        }
+        self
+    }
+
+    /// Declares an action kind an element accepts as a member of a composition.
+    pub fn accepts(mut self, action: &str) -> Self {
+        if !self.0.description.accepts.iter().any(|known| known == action) {
+            self.0.description.accepts.push(action.to_owned());
+        }
+        self
+    }
+
     /// Lets an element carry content fields the kind does not declare.
     pub fn open(mut self) -> Self {
         self.0.description.open = true;
@@ -292,6 +308,18 @@ connector!(SplitBuilder);
 connector!(JoinBuilder);
 
 impl EdgeBuilder {
+    /// Declares a field of an action kind. One the base declared is replaced.
+    pub fn field(mut self, name: &str, ty: FieldType) -> Self {
+        self.0.field(name, ty);
+        self
+    }
+
+    /// Declares a field of an action kind from a whole schema entry, as an authored definition does.
+    pub fn field_schema(mut self, schema: FieldSchema) -> Self {
+        self.0.field_schema(schema);
+        self
+    }
+
     /// Permits only directed edges of this kind.
     pub fn directed(mut self) -> Self {
         self.0.description.direction = Some(Directions::Directed);

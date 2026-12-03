@@ -765,7 +765,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("kind.schemas"),
-        summary: "The braces that hug the kind in a definition head hold property descriptors and the spaced braces after them, its body, hold field descriptors, mirroring an instance's properties and content. Only vertex kinds and schemas on vertex have a body. One name cannot be declared as both a property and a field, on a kind or across what it inherits and attaches. On an edge kind the header key direction is reserved: it takes directed, undirected or either instead of a descriptor. Omitting direction inherits the base allowance. Extensions may narrow either but cannot widen or contradict an inherited allowance. On a vertex kind the header key open is reserved: it takes a literal boolean instead of a descriptor. A vertex kind is closed unless open is true, and a kind whose base is closed cannot set it. Each descriptor accepts type, required, default and role, and a field descriptor also accepts value. Types are any, string, number, boolean, array and object. Omitted type is any for a new field and inherited for an override. required is a literal boolean. Defaults are constant expressions without instance references or function evaluation. A value is an expression that computes the field for each instance that omits it. It is lowered once for each such instance as if that instance had written it, so self is the instance. It reads self and context only, and a graph name or a pattern in it is an error. It may sample and call functions. An object literal an instance writes over a value that is an object literal is merged with it, one level deep: the value's keys keep their order, a key the instance writes replaces the value's, and the instance's other keys follow. The keys left to the value stay the kind's expressions and the rest are the instance's. Any other written field, including <~ and an object with a spread, replaces the value whole. A descriptor takes a default or a value, not both, and a property descriptor takes no value. An error inside a value is reported at the instance, with the kind and the field named. A computed field affects nothing but itself. role does not install an operation. The input role preserves references to the field and its nested values as runtime reads, even when its authored fallback is constant. Consumers may supply a value at that boundary. Constant folding and branch proofs cannot assume the fallback is the supplied value. Output roles preserve field reference identity without installing evaluation behavior. Other roles remain descriptive metadata. Duplicate keys and unknown descriptors are errors. Nested object schemas and collection element schemas are not yet supported.",
+        summary: "The braces that hug the kind in a definition head hold property descriptors and the spaced braces after them, its body, hold field descriptors, mirroring an instance's properties and content. Only vertex kinds, action kinds and schemas on vertex have a body. An action kind is an edge kind that extends action, and its body declares the fields of the action. One name cannot be declared as both a property and a field, on a kind or across what it inherits and attaches. On an edge kind the header key direction is reserved: it takes directed, undirected or either instead of a descriptor. Omitting direction inherits the base allowance. Extensions may narrow either but cannot widen or contradict an inherited allowance. On a vertex kind the header key open is reserved: it takes a literal boolean instead of a descriptor. A vertex kind is closed unless open is true, and a kind whose base is closed cannot set it. Each descriptor accepts type, required, default and role, and a field descriptor also accepts value. Types are any, string, number, boolean, array and object. Omitted type is any for a new field and inherited for an override. required is a literal boolean. Defaults are constant expressions without instance references or function evaluation. A value is an expression that computes the field for each instance that omits it. It is lowered once for each such instance as if that instance had written it, so self is the instance. It reads self and context only, and a graph name or a pattern in it is an error. It may sample and call functions. An object literal an instance writes over a value that is an object literal is merged with it, one level deep: the value's keys keep their order, a key the instance writes replaces the value's, and the instance's other keys follow. The keys left to the value stay the kind's expressions and the rest are the instance's. Any other written field, including <~ and an object with a spread, replaces the value whole. A descriptor takes a default or a value, not both, and a property descriptor takes no value. An error inside a value is reported at the instance, with the kind and the field named. A computed field affects nothing but itself. role does not install an operation. The input role preserves references to the field and its nested values as runtime reads, even when its authored fallback is constant. Consumers may supply a value at that boundary. Constant folding and branch proofs cannot assume the fallback is the supplied value. Output roles preserve field reference identity without installing evaluation behavior. Other roles remain descriptive metadata. Duplicate keys and unknown descriptors are errors. Nested object schemas and collection element schemas are not yet supported.",
     },
     RuleDesc {
         tags: &[],
@@ -775,7 +775,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("kind.relationships"),
-        summary: "A relationship is one unnamed directed edge from the definition head to a name: -|:extends|->(base), -|:has|->(schema) or -|:on|->(construct). extends, has and on take no properties. Targets are references resolved in the kind namespace, never declarations. One relationship may follow the head on its line. Two or more are aligned continuation lines, so each starts at the head. A relationship that continues from another relationship's target, an edge list, a split, a leftward edge or an undirected edge is an error. Kinds accept extends and has. Schemas accept extends and on. provides and requires each take a brace list of context keys and target the reserved name context: -|:provides{key: {type: \"string\"}}|->(context). Each key takes a descriptor. A required key accepts type alone, any when omitted. A provided key accepts type and value, the expression its elements supply: -|:provides{key: {type: \"string\", value: self.props.name}}|->(context). Kinds and schemas on every construct accept both.",
+        summary: "A relationship is one unnamed directed edge from the definition head to a name: -|:extends|->(base), -|:has|->(schema) or -|:on|->(construct). extends, has and on take no properties. Targets are references resolved in the kind namespace, never declarations. One relationship may follow the head on its line. Two or more are aligned continuation lines, so each starts at the head. A relationship that continues from another relationship's target, an edge list, a split, a leftward edge or an undirected edge is an error. Kinds accept extends and has. Schemas accept extends and on. A vertex kind also accepts -|:emits|->(kind) and -|:accepts|->(kind), which name an action kind and take no properties. They state the actions an element of the kind emits and accepts as a member of a composition, and a kind inherits them from its base. provides and requires each take a brace list of context keys and target the reserved name context: -|:provides{key: {type: \"string\"}}|->(context). Each key takes a descriptor. A required key accepts type alone, any when omitted. A provided key accepts type and value, the expression its elements supply: -|:provides{key: {type: \"string\", value: self.props.name}}|->(context). Kinds and schemas on every construct accept both.",
     },
     RuleDesc {
         tags: &[],
@@ -950,6 +950,11 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     },
     RuleDesc {
         tags: &[],
+        id: Id::new("graph.composition"),
+        summary: "A composition is a vertex whose members are graphs walked together as one component, as interface automata are composed. Each member is one declaration inside the parentheses, an instance of a graph kind, and no edge joins two members. A member is sequential: its vertices are its states, its entry leads to the state it starts in, and a state with an exit is one it can finish in. An edge whose kind extends action is an action, and the member's kind states with emits and accepts which actions the member emits and which it accepts. Naming an action kind covers every kind that extends it. Every other edge that carries control is a step of the member's own. A state takes at most one step of its own or emits at most one action, unless an exclusive split chooses among them by when and weight. Accepted actions are written outside a split and are alternatives. A state with an exit takes no step of its own. What a state calls runs inside it. An action one member emits and another accepts is shared: both members move at once, and the action is hidden from whatever is outside the composition. The accepting edge matches when the emitted kind is its kind or extends it, and weight chooses among several that match. Members compose only if no action is emitted by two of them or accepted by two of them, and no member both emits and accepts one action. A composition is itself a member wherever a graph is: it emits and accepts what its members do less what they share, and an action exchanged inside it cannot be used by another member. Compilation walks the product of the members from their start states, taking every condition to hold. It rejects a reachable state where a member emits a shared action that the accepting member cannot accept there, naming both states and the action, and a reachable state where no member can move and some member is not at an exit. The check covers 65536 product states. When several members can move, the one that moves is drawn in proportion to the rate property of each, 1 when omitted. A composition ends when every member is at an exit and none can move, and control then continues from it. A condition that leaves an emitted action unaccepted during a run, or stops the members short of their exits, fails that run. An action edge writes the fields its kind declares in its body, computed where the emitter is. context.actions is available on a composition and everything inside one. It lists the actions its composition has seen in order, each an object with kind, member and the action's fields, as the list stood when the reading state was reached, so its last entry is the action that led there. A composition's own body sees the whole list. A value inside a composition that reads a state of a member reads the latest time that state was reached. An action kind cannot be named action, which is reserved.",
+    },
+    RuleDesc {
+        tags: &[],
         id: Id::new("graph.vertex-set"),
         summary: "A vertex set contains distinct vertex declarations or references. An edge incident to a set is one short hyperedge. Its hyperedge accessor is true. A binary edge between ordinary vertices has hyperedge false. The filter property can test e.hyperedge and select can return e. An edge retains its declared kind. The explicit edge kind hyperedge requires at least one set endpoint. A representative vertex in an incidence graph has its own identity and matches (h:hyperedge). Directed hyperedges expose tail and head lists. Undirected hyperedges expose a vertices list. Control arriving at a set reaches each member.",
     },
@@ -1026,7 +1031,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.context"),
-        summary: "A context read is context.key with any further path. It remains a residual value owned by its graph element. A consumer supplies the value, unless the definition that provides the key gives it one. Kinds and schemas declare the keys. requires lists the keys an element reads itself. provides lists the keys an element supplies to what it leads to, and the element does not read them itself. An element may read a key that its kind requires or that reaches it. The keys a split kind provides reach each branch edge and branch destination. The keys a join kind provides reach its target. The keys a vertex kind provides reach the edges and splits that leave the vertex. The keys an edge kind provides reach the edge's target, for any edge kind, and the edge does not read them itself. Keys that reach a vertex continue along every edge that carries control, including loop-backs, and through a join to its target. Other edges supply only their own keys. An edge or split reads what its source carries. An edge carries what its source carries together with the keys its own kind and its split provide, and a join reads what its input edges carry. A vertex reached by several paths may read a key that any of them carries. When one path holds several providers of a key, the nearest provider supplies it. On a single step an edge kind is nearer than its split, a split is nearer than its source vertex, and a join kind is nearer than its input edges. Models retain, for each vertex and each key that reaches it, the nearest supplier on every path. A consumer decides what several suppliers mean. A provided key may carry a value, written value: expression in its descriptor. The expression is lowered once for every element of that kind, as if written on that element. self is a providing vertex, source and target are a providing edge's endpoints, and the expression may read whatever that element may read. A supplied value is checked against the declared type. Models retain each supplied value with its element and key, and a reader takes the value of its nearest supplier. Any other key is an error at the reference, with the nearest available key and the list of available keys. Only the key is checked. Deeper paths are not checked, and declared types are recorded without being enforced. context.history is defined by the language on every vertex. Its next segment names a vertex in the document, and an unknown name is an error. The check is static and does not prove that a value exists at run time. A residual .scope read on an edge is not checked.",
+        summary: "A context read is context.key with any further path. It remains a residual value owned by its graph element. A consumer supplies the value, unless the definition that provides the key gives it one. Kinds and schemas declare the keys. requires lists the keys an element reads itself. provides lists the keys an element supplies to what it leads to, and the element does not read them itself. An element may read a key that its kind requires or that reaches it. The language supplies context.actions on a composition and everything inside one. The keys a split kind provides reach each branch edge and branch destination. The keys a join kind provides reach its target. The keys a vertex kind provides reach the edges and splits that leave the vertex. The keys an edge kind provides reach the edge's target, for any edge kind, and the edge does not read them itself. Keys that reach a vertex continue along every edge that carries control, including loop-backs, and through a join to its target. Other edges supply only their own keys. An edge or split reads what its source carries. An edge carries what its source carries together with the keys its own kind and its split provide, and a join reads what its input edges carry. A vertex reached by several paths may read a key that any of them carries. When one path holds several providers of a key, the nearest provider supplies it. On a single step an edge kind is nearer than its split, a split is nearer than its source vertex, and a join kind is nearer than its input edges. Models retain, for each vertex and each key that reaches it, the nearest supplier on every path. A consumer decides what several suppliers mean. A provided key may carry a value, written value: expression in its descriptor. The expression is lowered once for every element of that kind, as if written on that element. self is a providing vertex, source and target are a providing edge's endpoints, and the expression may read whatever that element may read. A supplied value is checked against the declared type. Models retain each supplied value with its element and key, and a reader takes the value of its nearest supplier. Any other key is an error at the reference, with the nearest available key and the list of available keys. Only the key is checked. Deeper paths are not checked, and declared types are recorded without being enforced. context.history is defined by the language on every vertex. Its next segment names a vertex in the document, and an unknown name is an error. The check is static and does not prove that a value exists at run time. A residual .scope read on an edge is not checked.",
     },
     RuleDesc {
         tags: &[],
@@ -1497,7 +1502,7 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.partition"),
         summary: "Check a two-part graph",
         note: "The two kinds identify the ends of each interior edge.",
-        source: "+(place:vertex); +(action:vertex); (net:graph{class:[\"tree\",\"bipartite\"], partition:[\"place\",\"action\"]} (ready:place)-|:control{order:1}|->(start:action),);",
+        source: "+(place:vertex); +(activity:vertex); (net:graph{class:[\"tree\",\"bipartite\"], partition:[\"place\",\"activity\"]} (ready:place)-|:control{order:1}|->(start:activity),);",
         valid: true,
     },
     Example {
@@ -1880,6 +1885,62 @@ const EXAMPLES: &[Example] = &[
     },
     Example {
         tags: &[],
+        id: Id::new("example.composition"),
+        summary: "A customer and an assistant take turns",
+        note: "ask and answer are shared, so both members move on each. The lookup is the assistant's own step. The customer reads the answer as the last action when it arrives.",
+        source: r#"+(turn:edge {message: {type: "string"}})-|:extends|->(action);
++(ask:edge)-|:extends|->(turn);
++(answer:edge)-|:extends|->(turn);
++(customer:graph
+    -|:entry|->(opening:vertex)
+        -|:ask {message: "Where is my order?"}|->(awaiting:vertex)
+            -|:answer|->(done:vertex {heard: context.actions[1].message})
+                -|:exit|->,
+)
+    -|:emits|->(ask)
+    -|:accepts|->(answer);
++(assistant:graph
+    -|:entry|->(listening:vertex)
+        -|:ask|->(lookup:vertex {status: "ships Thursday"})
+            -|:control|->(replying:vertex)
+                -|:answer {message: "It ${lookup.status}."}|->(finished:vertex)
+                    -|:exit|->,
+)
+    -|:emits|->(answer)
+    -|:accepts|->(ask);
+(conversation:composition {turns: len(context.actions)}
+    (user:customer),
+    (agent:assistant{rate: 2}),
+);"#,
+        valid: true,
+    },
+    Example {
+        tags: &[],
+        id: Id::new("example.composition-illegal-state"),
+        summary: "A member emits what the other cannot accept",
+        note: "The caller says hello while the desk is still closed, which is an illegal state.",
+        source: r#"+(hello:edge)-|:extends|->(action);
++(caller:graph
+    -|:entry|->(dialing:vertex)
+        -|:hello|->(talking:vertex)
+            -|:exit|->,
+)
+    -|:emits|->(hello);
++(desk:graph
+    -|:entry|->(closed:vertex)
+        -|:control|->(open:vertex)
+            -|:hello|->(serving:vertex)
+                -|:exit|->,
+)
+    -|:accepts|->(hello);
+(call:composition
+    (a:caller),
+    (b:desk),
+);"#,
+        valid: false,
+    },
+    Example {
+        tags: &[],
         id: Id::new("example.family"),
         summary: "Generate three workers",
         note: "Each worker has its own tier and label.",
@@ -1907,7 +1968,7 @@ pub static SPEC: std::sync::LazyLock<Spec> = std::sync::LazyLock::new(|| Spec {
 rewrite_rule = pattern_group, "=>", ("!", ("(", name, ")" | "|", name, "|" | "/", name, "/") | root_path | "(", name, [properties], [body], ")")
 definition = "+(", identifier, ":", construct, [properties], [body], [graph_path, {",", graph_path}, [","]], ")", {relationship}
 construct = "vertex" | "edge" | "split" | "join" | "graph" | "subgraph" | "schema"
-relationship = "-|:", ("extends" | "has" | "on"), "|->(", identifier, ")"
+relationship = "-|:", ("extends" | "has" | "on" | "emits" | "accepts"), "|->(", identifier, ")"
     | "-|:", ("provides" | "requires"), fields, "|->(context)"
 root_path = (endpoint | join | transition), steps
 endpoint = declaration | graph_reference | family_visit
@@ -1919,7 +1980,7 @@ steps = {edge}, [split | arms]
 arms = arm, {arm}
 arm = edge, steps | split
 vertex = "(", header, [body], [expression, {",", expression}, [","]], ")"  (* member lists belong to subgraph kinds *)
-graph = "(", [name, {index_binding}], ":graph", [properties], [body], [graph_path, {",", graph_path}, [","]], ")"
+graph = "(", [name, {index_binding}], (":graph" | ":composition"), [properties], [body], [graph_path, {",", graph_path}, [","]], ")"
 set = "(", [name, {index_binding}], ":set", [properties], vertex_operand, {",", vertex_operand}, [","], ")"
 vertex_operand = declaration | vertex_reference | family_visit  (* resolves to a vertex *)
 graph_path = ((endpoint | join | transition) | "-|", [name], ":entry", [properties], "|->", endpoint), steps, [graph_exit]

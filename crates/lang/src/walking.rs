@@ -18,8 +18,8 @@
 //! A plan is finite. A loop is marked and never unrolled.
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
 use crate::model::{
-    Array, ArrayElem, BinOp, BindingId, EdgeId, ElementId, FieldType, Func, JoinId, KindDef, KindParts, Model, NodeId, Number,
-    Part as Piece, Range, SplitId, Template, UnaryOp, Value,
+    Array, ArrayElem, BinOp, BindingId, EdgeId, ElementId, FieldType, Func, JoinId, KindDef, KindParts, Model, Move, NodeId,
+    Number, Part as Piece, Range, Role, SplitId, Template, UnaryOp, Value,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -836,6 +836,24 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
         }
     }
 
+    // a composition leads to every state of its members, and a state leads only to what runs inside it
+    for (i, _) in model.nodes.iter().enumerate() {
+        let id = NodeId(i);
+        if !model.composes(id) || model.composition_of(id).is_some() {
+            continue;
+        }
+        let Ok(layout) = model.composition(id) else { continue };
+        for state in layout.members.iter().flat_map(|member| &member.states) {
+            let entries = (model.kind_of((*state).into()).container())
+                .map(|container| container.entries(&Site::new(model, (*state).into())))
+                .unwrap_or_default();
+            outgoing[state.0].retain(|(_, edge)| {
+                edge.is_some_and(|edge| model.edges[edge.0].def.call().is_some() || entries.contains(&edge))
+            });
+            outgoing[i].push((*state, None));
+        }
+    }
+
     // Only a return to an active ancestor can be a natural-loop back edge.
     let mut state = vec![0u8; outgoing.len()];
     let mut stack = vec![(root, 0)];
@@ -972,6 +990,7 @@ pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) ->
         }
     }
     let mut unfolder = Unfolder {
+        states: BTreeSet::new(),
         deferred,
         returns: &returns,
         model,
@@ -982,7 +1001,11 @@ pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) ->
     unfolder.open.push(Open { node, backs: Vec::new() });
     let left = unfolder.leave(node)?;
     let backs = unfolder.open.pop().map(|open| open.backs).unwrap_or_default();
-    let mut parts = left.inside;
+    let mut parts = if model.composes(node) {
+        unfolder.members(node)?
+    } else {
+        left.inside
+    };
     parts.extend(left.after);
     if !backs.is_empty() {
         parts = vec![Part::Loop(Loop {
@@ -1131,6 +1154,8 @@ enum Departure {
 }
 
 struct Unfolder<'a> {
+    // the states of the members of the compositions laid out so far
+    states: BTreeSet<NodeId>,
     deferred: HashMap<NodeId, NodeId>,
     returns: &'a BTreeSet<EdgeId>,
     boundary: &'a dyn Fn(NodeId) -> bool,
@@ -1182,6 +1207,51 @@ impl Unfolder<'_> {
     }
 
     // the parts for arriving at an endpoint, and what they cover
+    // The states of the members of a composition, each a step with what runs inside
+    // it. The run moves among them as the members do, so they follow in no order.
+    fn members(&mut self, composition: NodeId) -> Result<Vec<Part>, Diags> {
+        let layout = self.model.composition(composition)?;
+        let states: Vec<NodeId> = layout.members.iter().flat_map(|member| member.states.clone()).collect();
+        self.states.extend(states.iter().copied());
+        let mut parts = Vec::new();
+        for state in states {
+            let to = ElementId::Node(state);
+            self.check_materialization(to)?;
+            self.open.push(Open {
+                node: state,
+                backs: Vec::new(),
+            });
+            let left = self.leave(state);
+            self.open.pop();
+            let left = left?;
+            let inside = if self.model.composes(state) {
+                self.members(state)?
+            } else {
+                left.inside
+            };
+            parts.push(Part::Step(Step {
+                address: Address::root(),
+                element: to,
+                via: None,
+                takes: self.takes(to),
+                inside: (!inside.is_empty()).then_some(Scope {
+                    address: Address::root(),
+                    holder: to,
+                    parts: inside,
+                }),
+            }));
+        }
+        Ok(parts)
+    }
+
+    // the edges of the data flow graph that point at an element
+    fn takes(&self, to: ElementId) -> Vec<EdgeId> {
+        (self.model.edges.iter().enumerate())
+            .filter(|(_, edge)| edge.target == to && edge.source.node().is_some() && edge.def.data().is_some())
+            .map(|(index, _)| EdgeId(index))
+            .collect()
+    }
+
     fn arrive(&mut self, to: ElementId, via: Option<EdgeId>) -> Result<(Vec<Part>, Reached), Diags> {
         self.check_materialization(to)?;
         let at = via.map_or(range(self.model, to), |edge| self.model.edges[edge.0].range);
@@ -1244,11 +1314,13 @@ impl Unfolder<'_> {
                 "control returns to a step it came through without a recognized return to its loop header",
             ));
         }
-        if self
-            .model
-            .kind_of(to)
-            .container()
-            .is_some_and(|c| c.entries(&self.site(to)).is_empty())
+        let composes = self.model.composes(node);
+        if !composes
+            && self
+                .model
+                .kind_of(to)
+                .container()
+                .is_some_and(|c| c.entries(&self.site(to)).is_empty())
         {
             return Err(fail(at, "a graph receiving control needs an entry"));
         }
@@ -1259,11 +1331,11 @@ impl Unfolder<'_> {
             self.leave(node)
         };
         let backs = self.open.pop().map(|open| open.backs).unwrap_or_default();
-        let left = left?;
-        let takes = (self.model.edges.iter().enumerate())
-            .filter(|(_, edge)| edge.target == to && edge.source.node().is_some() && edge.def.data().is_some())
-            .map(|(index, _)| EdgeId(index))
-            .collect();
+        let mut left = left?;
+        if composes {
+            left.inside = self.members(node)?;
+        }
+        let takes = self.takes(to);
         if self
             .model
             .kind_of(to)
@@ -1335,16 +1407,19 @@ impl Unfolder<'_> {
         let kind = self.model.kind_of(from);
         let entries = kind.container().map(|container| container.entries(&self.site(from)));
         let mut ways: Vec<(usize, Way)> = Vec::new();
+        // a state of a member is left as its member moves, so only what runs inside it follows here
+        let state = self.states.contains(&node);
         for (index, edge) in self.model.edges.iter().enumerate() {
             if edge.source == from
                 && edge.split.is_none()
+                && (!state || edge.def.call().is_some())
                 && !entries.as_ref().is_some_and(|entries| entries.contains(&EdgeId(index)))
             {
                 ways.push((index, Way::Edge(EdgeId(index))));
             }
         }
         for (index, split) in self.model.splits.iter().enumerate() {
-            if split.source == from {
+            if split.source == from && !state {
                 let first = split.branches.iter().flatten().map(|edge| edge.0).min();
                 ways.push((first.unwrap_or(usize::MAX), Way::Split(SplitId(index))));
             }
@@ -2673,6 +2748,10 @@ pub enum FailureKind {
     Ambiguous,
     /// A context key nothing supplies.
     Unsupplied,
+    /// A member of a composition emitted an action its partner could not accept where it was.
+    IllegalState,
+    /// The members of a composition stopped short of their exits with no member able to move.
+    Deadlock,
     /// Something the run stage gives no meaning to.
     Unsupported,
     /// The environment refused a draw or a call.
@@ -2708,6 +2787,8 @@ impl std::fmt::Display for FailureKind {
             Self::Shape => "a value has the wrong shape for where it is used",
             Self::Ambiguous => "a step that runs several times is read from outside the rounds it runs in",
             Self::Unsupplied => "nothing supplies this context key",
+            Self::IllegalState => "a member emitted an action its partner could not accept",
+            Self::Deadlock => "the members of a composition stopped short of their exits",
             Self::Unsupported => "the run gives no meaning to this",
             Self::Environment => "the environment refused",
         })
@@ -2790,6 +2871,16 @@ pub enum Occurred {
         index: usize,
         /// The number of rounds, or for a loop the number so far.
         count: usize,
+    },
+    /// One move of a member of a composition. The state it arrives at is a child.
+    Move {
+        /// The position of the move among the moves of its composition. Every member starts in move zero,
+        /// and the two members of a shared action have the same position.
+        index: usize,
+        /// The edge the member took, or its entry for the start.
+        via: EdgeId,
+        /// The action, for a member that emits or accepts one: an object with `kind`, `member` and the action's fields.
+        action: Option<Datum>,
     },
     /// A join was reached. Each time it went on is a child.
     Join,
@@ -2901,6 +2992,7 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
             .collect(),
         finished: HashMap::new(),
         folds: Vec::new(),
+        actions: HashMap::new(),
         cx: Cx {
             site: 0,
             binding: None,
@@ -2918,7 +3010,13 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
         Held::Nothing,
     );
     runner.finish(root, plan.root.holder);
-    runner.parts(&plan.root.parts, root);
+    match plan.root.holder.node().filter(|node| model.composes(*node)) {
+        Some(composition) => {
+            let states = runner.compose(composition, &plan.root.parts, root);
+            runner.parts(&plan.root.parts[states..], root);
+        }
+        None => runner.parts(&plan.root.parts, root),
+    }
     runner.settle(root);
     let halted = runner.failures.len();
     runner.yields();
@@ -2992,6 +3090,8 @@ struct Runner<'a> {
     finished: HashMap<usize, Duration>,
     // the running value and the arrival of each fold being computed, innermost last
     folds: Vec<(Datum, Datum)>,
+    // the actions each composition has seen, by its occurrence, each with the position of its move
+    actions: HashMap<usize, Vec<(usize, Datum)>>,
     cx: Cx,
 }
 
@@ -3069,7 +3169,9 @@ impl<'a> Runner<'a> {
         let mut at = Some(site);
         while let Some(index) = at {
             match self.occurrences[index].what {
-                Occurred::Round { index, .. } | Occurred::Firing { index, .. } => rounds.push(index),
+                Occurred::Round { index, .. } | Occurred::Firing { index, .. } | Occurred::Move { index, .. } => {
+                    rounds.push(index)
+                }
                 _ => {}
             }
             at = self.occurrences[index].parent;
@@ -3160,12 +3262,408 @@ impl<'a> Runner<'a> {
             });
         }
         if let Some(inside) = &step.inside {
-            self.parts(&inside.parts, occurrence);
+            match step.element.node().filter(|node| self.model.composes(*node)) {
+                Some(composition) => {
+                    self.compose(composition, &inside.parts, occurrence);
+                }
+                None => self.parts(&inside.parts, occurrence),
+            }
             if kind.container().is_none() {
                 self.settle(occurrence);
             }
         }
         self.finish(occurrence, step.element);
+    }
+
+    // ---- composition ----
+
+    // Walks the members of a composition together until every member is at an exit.
+    // The parts start with a step for each state of each member, and their number is returned.
+    fn compose(&mut self, composition: NodeId, parts: &'a [Part], occurrence: usize) -> usize {
+        let at = range(self.model, composition.into());
+        let address = self.occurrences[occurrence].address.clone();
+        let stop = |this: &mut Self, kind: FailureKind, range: SrcRange, detail: Option<String>| {
+            this.record(Failure {
+                kind,
+                range,
+                at: address.clone(),
+                owner: None,
+                detail,
+            });
+        };
+        let layout = match self.model.composition(composition) {
+            Ok(layout) => layout,
+            Err(_) => {
+                stop(self, FailureKind::Unsupported, at, None);
+                return 0;
+            }
+        };
+        let count: usize = layout.members.iter().map(|member| member.states.len()).sum();
+        let mut states: HashMap<NodeId, &'a Step> = HashMap::new();
+        for part in parts.iter().take(count) {
+            if let Part::Step(step) = part
+                && let ElementId::Node(node) = step.element
+            {
+                states.insert(node, step);
+            }
+        }
+        // an occurrence for each member, and for each composition that is a member
+        let mut holders: HashMap<NodeId, usize> = HashMap::from([(composition, occurrence)]);
+        let mut homes = Vec::new();
+        for member in &layout.members {
+            let mut parent = occurrence;
+            for holder in member.holders.iter().skip(1).chain([&member.graph]) {
+                parent = match holders.get(holder) {
+                    Some(known) => *known,
+                    None => {
+                        let what = Occurred::Step {
+                            element: (*holder).into(),
+                            yielded: Vec::new(),
+                        };
+                        let made = self.add(Some(parent), address.clone(), what, Held::Nothing);
+                        holders.insert(*holder, made);
+                        made
+                    }
+                };
+            }
+            homes.push(parent);
+        }
+        let name = |node: NodeId| self.model.label(node).to_owned();
+        // where each member is: its state, and the occurrence of its arrival there
+        let mut current: Vec<(NodeId, usize)> = Vec::new();
+        for (index, member) in layout.members.iter().enumerate() {
+            let arrived = self.arrive(
+                homes[index],
+                &address,
+                0,
+                member.entry,
+                None,
+                states.get(&member.start).copied(),
+            );
+            current.push((member.start, arrived));
+        }
+        let position = |this: &Self, index: usize, draw: usize| {
+            let mut rounds = this.rounds(occurrence);
+            rounds.push(index);
+            Position {
+                run: this.run,
+                address: address.clone(),
+                rounds,
+                binding: None,
+                draw,
+            }
+        };
+        let mut index = 0;
+        loop {
+            // the steps each member can take by itself, with their weights
+            let mut movers: Vec<(usize, Vec<(&Move, f64)>)> = Vec::new();
+            let mut waits = false;
+            for (member, automaton) in layout.members.iter().enumerate() {
+                let (state, site) = current[member];
+                let steps: Vec<&Move> = automaton.moves.get(&state).into_iter().flatten().collect();
+                waits |= steps.iter().any(|step| layout.open(self.model, step));
+                let own: Vec<_> = steps.into_iter().filter(|step| step.role != Role::Accept).collect();
+                match self.eligible(site, &own, 0.0) {
+                    Ok(eligible) if eligible.is_empty() => {}
+                    Ok(eligible) => movers.push((member, eligible)),
+                    Err(failure) => {
+                        self.record(failure);
+                        return count;
+                    }
+                }
+            }
+            if movers.is_empty() {
+                let short: Vec<String> = (0..current.len())
+                    .filter(|member| !layout.members[*member].exits.contains(&current[*member].0))
+                    .map(|member| format!("`{}` at `{}`", name(layout.members[member].graph), name(current[member].0)))
+                    .collect();
+                if short.is_empty() {
+                    self.exited.insert(occurrence);
+                } else if !waits {
+                    let detail = format!("no member can move and {} is not at an exit", short.join(" and "));
+                    stop(self, FailureKind::Deadlock, at, Some(detail));
+                }
+                return count;
+            }
+            index += 1;
+            if index > LOOP_BUDGET {
+                stop(self, FailureKind::LoopBudget, at, None);
+                return count;
+            }
+            // the member that moves is drawn by rate, and it chooses its own step by weight
+            let mut rates = Vec::new();
+            for (member, _) in &movers {
+                let graph = layout.members[*member].graph;
+                let rate = match Site::new(self.model, graph.into()).property("rate") {
+                    Some(binding) => self.force(homes[*member], binding).map(|rate| rate.number()),
+                    None => Ok(Some(1.0)),
+                };
+                match rate {
+                    Ok(Some(rate)) if rate.is_finite() && rate >= 0.0 => rates.push(rate),
+                    Ok(_) => {
+                        stop(self, FailureKind::InvalidWeight, range(self.model, graph.into()), None);
+                        return count;
+                    }
+                    Err(failure) => {
+                        self.record(failure);
+                        return count;
+                    }
+                }
+            }
+            let drawn = (self.pick(&rates, position(self, index, 0), at))
+                .and_then(|mover| Ok((mover, self.pick_step(&movers[mover].1, position(self, index, 1), at)?)));
+            let (member, step) = match drawn {
+                Ok((mover, step)) => (movers[mover].0, step),
+                Err(failure) => {
+                    self.record(failure);
+                    return count;
+                }
+            };
+            let (from, site) = current[member];
+            let edge = &self.model.edges[step.edge.0];
+            if step.role == Role::Internal {
+                let arrived = self.arrive(homes[member], &address, index, step.edge, None, states.get(&step.to).copied());
+                current[member] = (step.to, arrived);
+                continue;
+            }
+            // an action: its fields are computed where the emitter is
+            let mut fields = Vec::new();
+            for binding in &edge.fields {
+                let [key] = self.model.bindings[binding.0].path.as_slice() else {
+                    continue;
+                };
+                match self.force(site, *binding) {
+                    Ok(value) => fields.push((key.clone(), value)),
+                    Err(failure) => self.record(failure),
+                }
+            }
+            let entry = |emitter: NodeId| {
+                let mut entry = vec![
+                    ("kind".to_owned(), Datum::Str(edge.kind.clone())),
+                    ("member".to_owned(), Datum::Str(name(emitter))),
+                ];
+                entry.extend(fields.iter().cloned());
+                Datum::Object(entry)
+            };
+            let partner = layout.partner(member, &edge.kind);
+            let mut accepted = None;
+            if let Some(partner) = partner {
+                let (state, there) = current[partner];
+                let accepting = layout.accepting(self.model, partner, state, &edge.kind);
+                let chosen = (self.eligible(there, &accepting, 1.0)).and_then(|eligible| match eligible.is_empty() {
+                    true => Ok(None),
+                    false => self.pick_step(&eligible, position(self, index, 2), at).map(Some),
+                });
+                match chosen {
+                    Ok(Some(accept)) => accepted = Some((partner, accept)),
+                    Ok(None) => {
+                        let detail = format!(
+                            "`{}` at `{}` emits `{}`, which `{}` at `{}` cannot accept",
+                            name(layout.members[member].graph),
+                            name(from),
+                            edge.kind,
+                            name(layout.members[partner].graph),
+                            name(state)
+                        );
+                        stop(self, FailureKind::IllegalState, edge.range, Some(detail));
+                        return count;
+                    }
+                    Err(failure) => {
+                        self.record(failure);
+                        return count;
+                    }
+                }
+            }
+            for witness in layout.witnesses(member, partner) {
+                let emitter = layout.within(self.model, witness, member);
+                (self.actions.entry(holders[&witness]).or_default()).push((index, entry(emitter)));
+            }
+            let action = entry(layout.members[member].graph);
+            let arrived = self.arrive(
+                homes[member],
+                &address,
+                index,
+                step.edge,
+                Some(action.clone()),
+                states.get(&step.to).copied(),
+            );
+            current[member] = (step.to, arrived);
+            if let Some((partner, accept)) = accepted {
+                let arrived = self.arrive(
+                    homes[partner],
+                    &address,
+                    index,
+                    accept.edge,
+                    Some(action),
+                    states.get(&accept.to).copied(),
+                );
+                current[partner] = (accept.to, arrived);
+            }
+        }
+    }
+
+    // one move of a member: the move, and inside it the state arrived at
+    fn arrive(
+        &mut self,
+        home: usize,
+        address: &Address,
+        index: usize,
+        via: EdgeId,
+        action: Option<Datum>,
+        state: Option<&'a Step>,
+    ) -> usize {
+        let moved = self.add(
+            Some(home),
+            address.clone(),
+            Occurred::Move { index, via, action },
+            Held::Nothing,
+        );
+        let arrived = self.occurrences.len();
+        match state {
+            Some(step) => self.step(step, moved),
+            None => return moved,
+        }
+        arrived
+    }
+
+    // the steps among some whose conditions hold where a member is, each with its weight
+    fn eligible<'m>(&mut self, site: usize, steps: &[&'m Move], unweighted: f64) -> Computed<Vec<(&'m Move, f64)>> {
+        let weighted =
+            (steps.iter()).any(|step| Site::new(self.model, ElementId::Edge(step.edge)).property("weight").is_some());
+        let mut eligible = Vec::new();
+        for step in steps {
+            let edge = Site::new(self.model, ElementId::Edge(step.edge));
+            let at = self.model.edges[step.edge.0].range;
+            if let Some(when) = edge.property("when") {
+                match self.force(site, when)? {
+                    Datum::Bool(true) => {}
+                    Datum::Bool(false) => continue,
+                    _ => return Err(self.at(site, at, |this| this.failure(FailureKind::Shape, at))),
+                }
+            }
+            let weight = match edge.property("weight") {
+                Some(weight) => match self.force(site, weight)?.number() {
+                    Some(weight) if weight.is_finite() && weight >= 0.0 => weight,
+                    _ => return Err(self.at(site, at, |this| this.failure(FailureKind::InvalidWeight, at))),
+                },
+                // as in an exclusive split, a step with no weight among weighted ones is never drawn
+                None if weighted => unweighted,
+                None => 1.0,
+            };
+            if weight > 0.0 {
+                eligible.push((*step, weight));
+            }
+        }
+        Ok(eligible)
+    }
+
+    // one position by weight, drawn only when there is a choice
+    fn pick(&mut self, weights: &[f64], position: Position, range: SrcRange) -> Computed<usize> {
+        if weights.len() == 1 {
+            return Ok(0);
+        }
+        if !weights.iter().any(|weight| *weight > 0.0) {
+            return Err(self.failure(FailureKind::InvalidWeight, range));
+        }
+        let drawn =
+            (self.environment.draw(&position, Draw::Weighted(weights))).map_err(|detail| self.refused(detail, range))?;
+        match drawn {
+            Datum::Int(index) if usize::try_from(index).is_ok_and(|index| index < weights.len()) => Ok(index as usize),
+            _ => Err(self.refused("a weighted draw answers with a position".to_owned(), range)),
+        }
+    }
+
+    fn pick_step<'m>(&mut self, steps: &[(&'m Move, f64)], position: Position, range: SrcRange) -> Computed<&'m Move> {
+        let weights: Vec<f64> = steps.iter().map(|(_, weight)| *weight).collect();
+        Ok(steps[self.pick(&weights, position, range)?].0)
+    }
+
+    // The occurrence of a vertex inside a composition, as an occurrence sees it: the
+    // latest at or before the reader for one inside the composition, and the last
+    // for one outside. Nothing means the ordinary rule of the plan applies.
+    fn composed(&mut self, reader: usize, node: NodeId) -> Computed<Option<Option<usize>>> {
+        let mut composition = self.model.containers.get(&ElementId::Node(node)).copied();
+        while let Some(holder) = composition.filter(|holder| !self.model.composes(*holder)) {
+            composition = self.model.containers.get(&ElementId::Node(holder)).copied();
+        }
+        let Some(composition) = composition else {
+            return Ok(None);
+        };
+        // up from the reader to the composition, noting the state the reader is in
+        let mut at = Some(reader);
+        let mut step = None;
+        let mut state = None;
+        let mut found = None;
+        while let Some(index) = at {
+            match &self.occurrences[index].what {
+                Occurred::Step { element, .. } | Occurred::Scope { holder: element, .. }
+                    if *element == ElementId::Node(composition) =>
+                {
+                    found = Some(index);
+                    break;
+                }
+                Occurred::Step { element, .. } => step = element.node(),
+                Occurred::Move { .. } => state = step,
+                _ => {}
+            }
+            at = self.occurrences[index].parent;
+        }
+        let (holder, bound) = match found {
+            Some(holder) => {
+                // a vertex inside the state the reader is in is found as the plan says
+                let mut around = self.model.containers.get(&ElementId::Node(node)).copied();
+                while let Some(outer) = around.filter(|outer| *outer != composition) {
+                    if state == Some(outer) {
+                        return Ok(None);
+                    }
+                    around = self.model.containers.get(&ElementId::Node(outer)).copied();
+                }
+                (holder, if state.is_some() { reader } else { usize::MAX })
+            }
+            None => match self.occurrence_of(reader, composition.into())? {
+                Some(holder) => (holder, usize::MAX),
+                None => return Ok(Some(None)),
+            },
+        };
+        let last = bound.min(self.occurrences.len() - 1);
+        for index in (holder + 1..=last).rev() {
+            if matches!(self.occurrences[index].what, Occurred::Step { element, .. } if element == ElementId::Node(node))
+                && self.inside(index, holder)
+            {
+                return Ok(Some(Some(index)));
+            }
+        }
+        Ok(Some(None))
+    }
+
+    // the actions the composition around an occurrence has seen, up to the move the occurrence is in
+    fn actions_at(&self, site: usize) -> Option<Datum> {
+        let mut at = Some(site);
+        let mut bound = None;
+        while let Some(index) = at {
+            match &self.occurrences[index].what {
+                Occurred::Move { index: moved, .. } => bound = Some(*moved),
+                Occurred::Step {
+                    element: ElementId::Node(node),
+                    ..
+                }
+                | Occurred::Scope {
+                    holder: ElementId::Node(node),
+                    ..
+                } if self.model.composes(*node) => {
+                    let seen = self.actions.get(&index).map(Vec::as_slice).unwrap_or_default();
+                    return Some(Datum::Array(
+                        (seen.iter())
+                            .filter(|(moved, _)| bound.is_none_or(|bound| *moved <= bound))
+                            .map(|(_, action)| action.clone())
+                            .collect(),
+                    ));
+                }
+                _ => {}
+            }
+            at = self.occurrences[index].parent;
+        }
+        None
     }
 
     fn finish(&mut self, occurrence: usize, element: ElementId) {
@@ -4028,6 +4526,11 @@ impl<'a> Runner<'a> {
 
     // the occurrence of an element that an occurrence can see, where the plan says the read resolves
     fn occurrence_of(&mut self, reader: usize, element: ElementId) -> Computed<Option<usize>> {
+        if let ElementId::Node(node) = element
+            && let Some(found) = self.composed(reader, node)?
+        {
+            return Ok(found);
+        }
         let address = &self.occurrences[reader].address;
         let known = self.reaches.get(&element).and_then(|reaches| reaches.get(address));
         let reach = match known {
@@ -4195,6 +4698,10 @@ impl<'a> Runner<'a> {
             self.read(site, binding)?
         } else {
             match (owner, key.as_str()) {
+                (_, "actions") => match self.actions_at(site) {
+                    Some(actions) => actions,
+                    None => return Err(self.failure(FailureKind::Unsupplied, at)),
+                },
                 (ElementId::Join(_), "accumulator") => match self.folds.last() {
                     Some((accumulator, _)) => accumulator.clone(),
                     None => return Err(self.failure(FailureKind::Unsupplied, at)),
