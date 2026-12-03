@@ -10,25 +10,25 @@ use std::{
 };
 
 const SOURCE: &str = r#"# shared mock data and mock code case
-+(intake_request:vertex) {patient_id: {type: "any"}}-|:extends|->(task);
-+(patient_lookup:vertex) {patient_id: {type: "string"}}-|:extends|->(tool);
++(intake_request:vertex {patient_id: {type: "any"}})-|:extends|->(task);
++(patient_lookup:vertex {patient_id: {type: "string"}})-|:extends|->(tool);
 
-(intake:agent) {
+(intake:agent {
     input: {patient_id: "p-123"},
     output: request.output,
-};
+});
 
-(intake)-|:control|->(request:intake_request) {
-    patient_id: ~|:data {} {self.input.patient_id}|~>,
+(intake)-|:control|->(request:intake_request {
+    patient_id: ~|:data {self.input.patient_id}|~>,
     input: intake.input,
     output: lookup.output,
-};
+});
 
-(request)-|:calls|->(lookup:patient_lookup) {
+(request)-|:calls|->(lookup:patient_lookup {
     patient_id: <~,
     input: {patient_id: self.patient_id},
     output: {patient_id: self.patient_id, found: true},
-};
+});
 "#;
 
 // the providers a host selects: braintrust lowers, world adds its kinds and functions
@@ -123,7 +123,7 @@ fn graph_agent_preserves_sibling_progression_and_inherited_kinds() {
     let source = format!(
         r#"+(intake_kind:vertex)-|:extends|->(agent); +(lookup_kind:vertex)-|:extends|->(patient_lookup);
 {source}
-(lookup)-|:control|->(finish:tool) {{input: intake.input, output: {{patient_id: self.input.patient_id, found: true}}}};
+(lookup)-|:control|->(finish:tool {{input: intake.input, output: {{patient_id: self.input.patient_id, found: true}}}});
 "#
     );
     check_agent(&source, true);
@@ -256,7 +256,7 @@ fn execute_generated(model: &bts_core::mocking::Model, lang: ScorerLang, program
 #[test]
 fn graph_agent_rejects_invalid_parenting_and_unsupported_flow() {
     let missing = SOURCE.replace(
-        "patient_id: ~|:data {} {self.input.patient_id}|~>",
+        "patient_id: ~|:data {self.input.patient_id}|~>",
         "patient_id: self.input.patient_id",
     );
     let errors = Bundle.compile_module(&missing, false).unwrap_err();
@@ -269,7 +269,7 @@ fn graph_agent_rejects_invalid_parenting_and_unsupported_flow() {
         ),
         (
             format!(
-                "{SOURCE}\n(request)-|:calls|->(other:intake_request) {{patient_id: ~|:data {{}} {{request.patient_id}}|~>, output: 1}}; (other)-|:calls|->(lookup);"
+                "{SOURCE}\n(request)-|:calls|->(other:intake_request {{patient_id: ~|:data {{request.patient_id}}|~>, output: 1}}); (other)-|:calls|->(lookup);"
             ),
             "`lookup` is reached under different parent spans, `request` and `other`",
         ),
@@ -279,8 +279,8 @@ fn graph_agent_rejects_invalid_parenting_and_unsupported_flow() {
         ),
         (
             SOURCE.replace(
-                "(intake)-|:control|->(request:intake_request)",
-                "(intake)-|:calls|->(request:intake_request)",
+                "(intake)-|:control|->(request:intake_request ",
+                "(intake)-|:calls|->(request:intake_request ",
             ),
             "an agent emits no span, enter its first step with a `control` edge",
         ),
@@ -341,7 +341,7 @@ fn typed_propagation_is_checked_by_data_and_generated_code() {
         for valid in [true, false] {
             let value = if valid { value } else { "null" };
             let source = format!(
-                "+(checked_tool:vertex) {{patient_id: {{type: \"{ty}\"}}}}-|:extends|->(tool);\n{}",
+                "+(checked_tool:vertex {{patient_id: {{type: \"{ty}\"}}}})-|:extends|->(tool);\n{}",
                 SOURCE
                     .replace("lookup:patient_lookup", "lookup:checked_tool")
                     .replace("\"p-123\"", value)
@@ -439,14 +439,14 @@ fn agent_result_does_not_overwrite_span_output() {
 #[test]
 fn guarded_splits_select_the_same_spans_in_data_and_code() {
     let source = r#"
-(intake:agent) {input: {route: "lookup"}, output: request.output};
-(intake)-|:control|->(request:task) {
+(intake:agent {input: {route: "lookup"}, output: request.output});
+(intake)-|:control|->(request:task {
     input: intake.input,
     output: self.input.route == "lookup" ? lookup.output: self.input.route == "fallback" ? fallback.output: "none",
-}
+})
     =|:exclusive|=>[
-        -|:calls {when: source.input.route == "lookup"}|->(lookup:tool) {output: "found"},
-        -|:calls {when: source.input.route == "fallback"}|->(fallback:tool) {output: "deferred"},
+        -|:calls{when: source.input.route == "lookup"}|->(lookup:tool {output: "found"}),
+        -|:calls{when: source.input.route == "fallback"}|->(fallback:tool {output: "deferred"}),
     ];
 "#;
     for (route, result, count) in [("lookup", "found", 2), ("fallback", "deferred", 2), ("other", "none", 1)] {
@@ -500,12 +500,12 @@ fn scorer_node_supports_span_and_callable_behaviors() {
     use bts_core::mocking::ScorerKind;
     use code::Emitter;
     let source = r#"
-(checker:agent) {input: "yes", output: root.output};
-(checker)-|:control|->(root:task) {input: checker.input, output: self.input, expected: "yes"};
-(root)-|:calls {when: source.input != "skip"}|->(quality:scorer {file: "checks"}) {
+(checker:agent {input: "yes", output: root.output});
+(checker)-|:control|->(root:task {input: checker.input, output: self.input, expected: "yes"});
+(root)-|:calls{when: source.input != "skip"}|->(quality:scorer{file: "checks"} {
     score: context.output == context.expected ? 1: 0,
     reason: "compared output to expected",
-};
+});
 "#;
     let model = lower(source).unwrap();
     let batch = data::generate(
@@ -583,7 +583,7 @@ fn scorer_node_supports_span_and_callable_behaviors() {
         assert_eq!(value["spans"][1]["output"]["score"], 1);
         assert_eq!(value["spans"][1]["metadata"]["reason"], "compared output to expected");
     }
-    let standalone = lower("(quality:scorer) {score: context.output == context.expected ? 1 : 0};").unwrap();
+    let standalone = lower("(quality:scorer {score: context.output == context.expected ? 1 : 0});").unwrap();
     assert!(standalone.agents.is_empty());
     assert_eq!(standalone.scorers.len(), 1);
 }
@@ -591,14 +591,14 @@ fn scorer_node_supports_span_and_callable_behaviors() {
 #[test]
 fn accumulate_groups_results_and_rejects_missing_inputs() {
     let source = r#"
-(joined:agent) {input: true, output: finish.output};
-(joined)-|:control|->(root:task) {input: joined.input};
+(joined:agent {input: true, output: finish.output});
+(joined)-|:control|->(root:task {input: joined.input});
 (root)
     =|:inclusive|=>[
-        -|first:calls {when: source.input}|->(left_task:tool) {output: "first"},
-        -|second:calls|->(right_task:tool) {output: "second"},
+        -|first:calls{when: source.input}|->(left_task:tool {output: "first"}),
+        -|second:calls|->(right_task:tool {output: "second"}),
     ]
-        [|second|, |first|]=|:synchronize {observe: "result"}|=>(finish:task) {output: context.arrivals};
+        [|second|, |first|]=|:synchronize{observe: "result"}|=>(finish:task {output: context.arrivals});
 "#;
     let expected = json!([{"edge": "second", "value": "second"}, {"edge": "first", "value": "first"}]);
     let model = lower(source).unwrap();
@@ -661,11 +661,11 @@ console.log(JSON.stringify(ok));
 #[test]
 fn each_materializes_distinct_occurrences() {
     let source = r#"
-(batch:agent) {input: ["a", "b", "c"], output: "done"};
-(batch)-|:control|->(root:task) {input: batch.input};
+(batch:agent {input: ["a", "b", "c"], output: "done"});
+(batch)-|:control|->(root:task {input: batch.input});
 (root)
-    =|:each {items: source.input}|=>[
-        -|:calls|->(work:tool) {input: context.item, output: {value: self.input, index: context.index}},
+    =|:each{items: source.input}|=>[
+        -|:calls|->(work:tool {input: context.item, output: {value: self.input, index: context.index}}),
     ];
 "#;
     let model = lower(source).unwrap();
@@ -713,14 +713,14 @@ fn each_materializes_distinct_occurrences() {
 #[test]
 fn repeat_preserves_iteration_scope_and_empty_groups() {
     let source = r#"
-(batch:agent) {input: 3, output: "done"};
-(batch)-|:control|->(root:task) {input: batch.input};
+(batch:agent {input: 3, output: "done"});
+(batch)-|:control|->(root:task {input: batch.input});
 (root)
-    =|:each {items: 0..source.input - 1}|=>[
-        -|:calls|->(work:tool) {
+    =|:each{items: 0..source.input - 1}|=>[
+        -|:calls|->(work:tool {
             local: {token: hex(8)},
             output: {index: context.index, count: context.count, first: self.local.token, second: self.local.token},
-        },
+        }),
     ];
 "#;
     let model = lower(source).unwrap();
@@ -775,21 +775,21 @@ fn repeat_preserves_iteration_scope_and_empty_groups() {
 #[test]
 fn repeat_history_contains_only_completed_earlier_occurrences() {
     let source = r#"
-(history_agent:agent) {input: 3, output: "done"};
-(history_agent)-|:control|->(root:task) {input: history_agent.input};
+(history_agent:agent {input: 3, output: "done"});
+(history_agent)-|:control|->(root:task {input: history_agent.input});
 (root)
-    =|:each {items: 0..source.input - 1}|=>[
-        -|:calls|->(turn:task) {
+    =|:each{items: 0..source.input - 1}|=>[
+        -|:calls|->(turn:task {
             input: context.history.turn,
             output: context.index,
-        },
+        }),
     ];
 "#;
     for nested in [false, true] {
         let source = if nested {
             source.replace(
                 "(root)\n    =|:each",
-                "(root)=|:each {items: 0..1}|=>[-|:calls|->(group:task) {input: root.input}];\n(group)\n    =|:each",
+                "(root)=|:each{items: 0..1}|=>[-|:calls|->(group:task {input: root.input})];\n(group)\n    =|:each",
             )
         } else {
             source.to_owned()
@@ -853,11 +853,11 @@ fn repeat_history_contains_only_completed_earlier_occurrences() {
 #[test]
 fn weighted_splits_select_once_and_allow_no_selection() {
     let source = r#"
-(router:agent) {input: {enabled: true, weight: 8}, output: root.output};
-(router)-|:control|->(root:task) {input: router.input, output: "done"};
+(router:agent {input: {enabled: true, weight: 8}, output: root.output});
+(router)-|:control|->(root:task {input: router.input, output: "done"});
 (root) =|:exclusive|=>[
-    -|:calls {weight: source.input.weight, when: source.input.enabled}|->(a:tool) {output: "a"},
-    -|:calls {weight: 2, when: source.input.enabled}|->(b:tool) {output: "b"},
+    -|:calls{weight: source.input.weight, when: source.input.enabled}|->(a:tool {output: "a"}),
+    -|:calls{weight: 2, when: source.input.enabled}|->(b:tool {output: "b"}),
 ];
 "#;
     let model = lower(source).unwrap();
@@ -940,12 +940,12 @@ console.log(JSON.stringify(selected.output));
 #[test]
 fn weighted_splits_resample_in_each_repetition_scope() {
     let source = r#"
-(router:agent) {input: true, output: "done"};
-(router)-|:control|->(root:task) {input: router.input};
-(root) =|:each {items: 0..2}|=>[-|:calls|->(turn:task) {input: context.index}];
+(router:agent {input: true, output: "done"});
+(router)-|:control|->(root:task {input: router.input});
+(root) =|:each{items: 0..2}|=>[-|:calls|->(turn:task {input: context.index})];
 (turn) =|:exclusive|=>[
-    -|:calls {weight: source.input == 0 ? 1 : 0}|->(a:tool) {output: "a"},
-    -|:calls {weight: source.input == 0 ? 0 : 1}|->(b:tool) {output: "b"},
+    -|:calls{weight: source.input == 0 ? 1 : 0}|->(a:tool {output: "a"}),
+    -|:calls{weight: source.input == 0 ? 0 : 1}|->(b:tool {output: "b"}),
 ];
 "#;
     let model = lower(source).unwrap();
@@ -983,16 +983,16 @@ fn weighted_splits_resample_in_each_repetition_scope() {
 }
 
 const CYCLE_SOURCE: &str = r#"
-(retrying:agent) {input: {attempt: 0}, output: finish.output};
-(retrying)-|:control|->(root:task) {input: ~|:data {} {retrying.input}|~>, output: finish.output};
-(root)-|:calls|->(lookup:tool) {
+(retrying:agent {input: {attempt: 0}, output: finish.output});
+(retrying)-|:control|->(root:task {input: ~|:data {retrying.input}|~>, output: finish.output});
+(root)-|:calls|->(lookup:tool {
     input: <~,
     output: {attempt: self.input.attempt, earlier: len(context.history.lookup)},
-};
-(lookup)-|:control|->(check:task) {input: ~|:data {} {self.output.next_input}|~>, output: {retry: lookup.output.attempt < 2, next_input: {attempt: lookup.output.attempt + 1}}};
+});
+(lookup)-|:control|->(check:task {input: ~|:data {self.output.next_input}|~>, output: {retry: lookup.output.attempt < 2, next_input: {attempt: lookup.output.attempt + 1}}});
 (check) =|:exclusive|=>[
-    -|:control {when: source.output.retry, max_traversals: 3}, :data {when: source.output.retry}|->(lookup),
-    -|:control {when: !source.output.retry}|->(finish:task) {output: lookup.output},
+    -|:control{when: source.output.retry, max_traversals: 3}, :data{when: source.output.retry}|->(lookup),
+    -|:control{when: !source.output.retry}|->(finish:task {output: lookup.output}),
 ];
 "#;
 
@@ -1094,11 +1094,11 @@ fn cycles_create_fresh_occurrences_carry_inputs_and_preserve_history() {
 fn drawing_the_return_in_either_direction_preserves_rounds_and_bounds() {
     let (prefix, _) = CYCLE_SOURCE.split_once("(check) =|:exclusive").unwrap();
     for back in [
-        "(check)-|retry:control {when: source.output.retry, max_traversals: 2}, :data|->(lookup);",
-        "(lookup)<-|retry:control {when: source.output.retry, max_traversals: 2}, :data|-(check);",
+        "(check)-|retry:control{when: source.output.retry, max_traversals: 2}, :data|->(lookup);",
+        "(lookup)<-|retry:control{when: source.output.retry, max_traversals: 2}, :data|-(check);",
     ] {
         let text = format!(
-            "{prefix}{back} (check)-|:control {{when: !source.output.retry}}|->(finish:task) {{output: lookup.output}};"
+            "{prefix}{back} (check)-|:control{{when: !source.output.retry}}|->(finish:task {{output: lookup.output}});"
         );
         let batch = one_trace(&text);
         let expected: Vec<_> = batch
@@ -1132,8 +1132,8 @@ fn drawing_the_return_in_either_direction_preserves_rounds_and_bounds() {
 #[test]
 fn an_agent_reports_the_shared_multiple_entry_diagnostic() {
     let text = r#"
-(agent_root:agent) {input: 0, output: 0};
-(agent_root)-|:control|->(root:task) {input: agent_root.input};
+(agent_root:agent {input: 0, output: 0});
+(agent_root)-|:control|->(root:task {input: agent_root.input});
 (root)-|entry_a:calls|->(a:tool);
 (root)-|entry_b:calls|->(b:tool);
 (a)-|:control|->(b)-|:control|->(a);
@@ -1178,10 +1178,10 @@ fn a_loop_tests_each_guard_at_its_visit_and_allows_the_last_exit() {
 #[test]
 fn inline_join_arcs_fire_once_after_both_sources_in_both_languages() {
     let source = r#"
-(joined:agent) {input: true, output: "done"};
-(joined)-|:control|->(root:task) {input: joined.input};
+(joined:agent {input: true, output: "done"});
+(joined)-|:control|->(root:task {input: joined.input});
 (root)=|:parallel|=>[-|:calls|->(grill:tool), -|:calls|->(salad:tool)];
-[(salad)-|cold:control|->, (grill)-|hot:control|->]=|service:synchronize|=>(plate:task) {output: context.arrivals};
+[(salad)-|cold:control|->, (grill)-|hot:control|->]=|service:synchronize|=>(plate:task {output: context.arrivals});
 "#;
     for (kind, expected) in [
         (
@@ -1210,13 +1210,13 @@ fn inline_join_arcs_fire_once_after_both_sources_in_both_languages() {
 #[test]
 fn a_relay_gives_the_value_from_the_arriving_wire() {
     let source = r#"
-(joined:agent) {input: true, output: "done"};
-(joined)-|:control|->(root:task) {input: joined.input};
-(root)=|:parallel|=>[-|:calls|->(grill:tool) {output: ~|dish:data {} {temperature: "hot"}|~>}, -|:calls|->(salad:tool) {output: ~|:data {} {"cold"}|~>}];
-[(salad)-|cold:control|->, (grill)-|hot:control|->]=|:discriminator|=>(plate:task) {
+(joined:agent {input: true, output: "done"});
+(joined)-|:control|->(root:task {input: joined.input});
+(root)=|:parallel|=>[-|:calls|->(grill:tool {output: ~|dish:data {temperature: "hot"}|~>}), -|:calls|->(salad:tool {output: ~|:data {"cold"}|~>})];
+[(salad)-|cold:control|->, (grill)-|hot:control|->]=|:discriminator|=>(plate:task {
     input: <~|inputs: [{from: (salad).output}, {from: (grill).output, wire: |dish|}]|~>,
-};
-(plate)-|:control|->(serve:task) {output: <~|input|~};
+});
+(plate)-|:control|->(serve:task {output: <~|input|~});
 "#;
     for (kind, expected) in [
         ("discriminator", vec![json!({"temperature": "hot"})]),
@@ -1248,13 +1248,13 @@ fn a_relay_gives_the_value_from_the_arriving_wire() {
 #[test]
 fn join_strategies_execute_in_native_python_and_typescript() {
     let source = r#"
-(joined:agent) {input: true, output: "done"};
-(joined)-|:control|->(root:task) {input: joined.input};
+(joined:agent {input: true, output: "done"});
+(joined)-|:control|->(root:task {input: joined.input});
 (root) =|:parallel|=>[
-    -|a:calls|->(left_task:tool) {output: 2},
-    -|b:calls|->(right_task:tool) {output: 3},
+    -|a:calls|->(left_task:tool {output: 2}),
+    -|b:calls|->(right_task:tool {output: 3}),
 ]
-    [|b|, |a|]=|:STRATEGY {observe: "result" CONFIG}|=>(finish:task) {output: RESULT};
+    [|b|, |a|]=|:STRATEGY{observe: "result" CONFIG}|=>(finish:task {output: RESULT});
 "#;
     for (kind, config, result, expected) in [
         (
@@ -1337,13 +1337,13 @@ fn generated_failure(model: &bts_core::mocking::Model, name: &str, message: &str
 }
 
 const QUEUED_SOURCE: &str = r#"
-(joined:agent) {input: true, output: "done"};
-(joined)-|:control|->(root:task) {input: joined.input};
-(root) =|:each {items: 0..2}|=>[
-    -|a:calls|->(left_task:tool) {output: context.index + 1},
-    -|b:calls|->(right_task:tool) {output: context.index + 10},
+(joined:agent {input: true, output: "done"});
+(joined)-|:control|->(root:task {input: joined.input});
+(root) =|:each{items: 0..2}|=>[
+    -|a:calls|->(left_task:tool {output: context.index + 1}),
+    -|b:calls|->(right_task:tool {output: context.index + 10}),
 ]
-    [|b|, |a|]=|:synchronize {observe: "result"}|=>(finish:task) {output: context.arrivals};
+    [|b|, |a|]=|:synchronize{observe: "result"}|=>(finish:task {output: context.arrivals});
 "#;
 
 #[test]
@@ -1360,8 +1360,8 @@ fn join_queues_consume_repeated_inputs_and_reduce_at_closure() {
         (
             QUEUED_SOURCE
                 .replace(
-                    ":synchronize {observe: \"result\"}",
-                    ":reduce {observe: \"result\", initial: 0, combine: context.accumulator + context.arrival.value}",
+                    ":synchronize{observe: \"result\"}",
+                    ":reduce{observe: \"result\", initial: 0, combine: context.accumulator + context.arrival.value}",
                 )
                 .replace("output: context.arrivals", "output: context.accumulator"),
             json!([39]),
@@ -1370,27 +1370,27 @@ fn join_queues_consume_repeated_inputs_and_reduce_at_closure() {
             QUEUED_SOURCE
                 .replace("items: 0..2", "items: 0..-1")
                 .replace(
-                    ":synchronize {observe: \"result\"}",
-                    ":reduce {observe: \"result\", initial: 7, combine: context.accumulator + context.arrival.value}",
+                    ":synchronize{observe: \"result\"}",
+                    ":reduce{observe: \"result\", initial: 7, combine: context.accumulator + context.arrival.value}",
                 )
                 .replace("output: context.arrivals", "output: context.accumulator"),
             json!([7]),
         ),
         (
             QUEUED_SOURCE
-                .replace(":each {items: 0..2}", ":each {items: [{a: 1, b: 2}, {b: 2, a: 1}]}")
+                .replace(":each{items: 0..2}", ":each{items: [{a: 1, b: 2}, {b: 2, a: 1}]}")
                 .replace(
-                    ":synchronize {observe: \"result\"}",
-                    ":discriminator {observe: \"result\", correlate: context.item}",
+                    ":synchronize{observe: \"result\"}",
+                    ":discriminator{observe: \"result\", correlate: context.item}",
                 ),
             json!([[{"edge":"a","value":1}]]),
         ),
         (
             QUEUED_SOURCE
-                .replace(":each {items: 0..2}", ":each {items: [\"a\", \"b\"]}")
+                .replace(":each{items: 0..2}", ":each{items: [\"a\", \"b\"]}")
                 .replace(
-                    ":synchronize {observe: \"result\"}",
-                    ":synchronize {observe: \"result\", correlate: context.item}",
+                    ":synchronize{observe: \"result\"}",
+                    ":synchronize{observe: \"result\", correlate: context.item}",
                 ),
             json!([
                 [{"edge":"b","value":10},{"edge":"a","value":1}],
@@ -1432,11 +1432,11 @@ fn join_queues_consume_repeated_inputs_and_reduce_at_closure() {
 fn cycles_and_joins_fail_explicitly_without_partial_success() {
     // one step reached along two edges would run twice, which is refused before anything runs
     let ambiguous = r#"
-(joined:agent) {input: true, output: finish.output};
-(joined)-|:control|->(root:task) {input: joined.input};
-(shared:tool) {output: 1};
+(joined:agent {input: true, output: finish.output});
+(joined)-|:control|->(root:task {input: joined.input});
+(shared:tool {output: 1});
 (root) =|:parallel|=>[-|a:calls|->(shared), -|b:calls|->(shared)]
-    [|a|, |b|]=|:synchronize {observe: "result"}|=>(finish:task) {output: shared.output};
+    [|a|, |b|]=|:synchronize{observe: "result"}|=>(finish:task {output: shared.output});
 "#;
     let error = lower(ambiguous).unwrap_err();
     assert!(error.contains("multiple control edges to one target"), "{error}");
@@ -1453,8 +1453,8 @@ fn cycles_and_joins_fail_explicitly_without_partial_success() {
         ),
         (
             QUEUED_SOURCE
-                .replace(":each {items: 0..2}", ":inclusive")
-                .replace("|a:calls|", "|a:calls {when: false}|")
+                .replace(":each{items: 0..2}", ":inclusive")
+                .replace("|a:calls|", "|a:calls{when: false}|")
                 .replace("context.index + 1", "1")
                 .replace("context.index + 10", "10")
                 .replace(":synchronize", ":quorum")
@@ -1484,8 +1484,8 @@ fn cycle_groups_keep_limits_and_values_separate_inside_repetition() {
     let source = CYCLE_SOURCE
         .replace("output: finish.output", "output: \"done\"")
         .replace(
-            "(root)-|:calls|->(lookup:tool)",
-            "(root) =|:each {items: 0..1}|=>[-|:calls|->(turn:task) {input: ~|:data {} {root.input}|~>}]; (turn)-|:calls|->(lookup:tool)",
+            "(root)-|:calls|->(lookup:tool ",
+            "(root) =|:each{items: 0..1}|=>[-|:calls|->(turn:task {input: ~|:data {root.input}|~>})]; (turn)-|:calls|->(lookup:tool ",
         )
         .replace("max_traversals: 3", "max_traversals: 2");
     let batch = one_trace(&source);
@@ -1518,7 +1518,7 @@ fn weighted_cycles_preserve_named_history_and_budget_failures() {
     let source = CYCLE_SOURCE
         .replace("when: source.output.retry", "weight: 1, when: source.output.retry")
         .replace("when: !source.output.retry", "weight: 1, when: !source.output.retry")
-        .replace("(lookup:tool)", "(lookup:tool {name: \"patient_lookup\"})");
+        .replace("(lookup:tool ", "(lookup:tool{name: \"patient_lookup\"} ");
     let batch = one_trace(&source);
     assert_eq!(
         batch.events.last().unwrap().output.as_ref().unwrap().project(&()).unwrap(),
@@ -1548,10 +1548,10 @@ fn weighted_cycles_preserve_named_history_and_budget_failures() {
 #[test]
 fn join_results_wait_for_destination_payload_dependencies() {
     let source = QUEUED_SOURCE
-        .replace("=|:each {items: 0..2}|", "=|:parallel|")
+        .replace("=|:each{items: 0..2}|", "=|:parallel|")
         .replace("output: context.index + 10", "output: 10")
         .replace("output: context.index + 1", "output: child.output");
-    let source = format!("{source}\n(left_task)-|:calls|->(child:tool) {{output: 1}};");
+    let source = format!("{source}\n(left_task)-|:calls|->(child:tool {{output: 1}});");
     let expected = json!([{ "edge":"b", "value":10 },{ "edge":"a", "value":1 }]);
     let batch = one_trace(&source);
     assert_eq!(
@@ -1584,13 +1584,13 @@ fn join_results_wait_for_destination_payload_dependencies() {
 #[test]
 fn consumer_rejections_point_at_the_offending_element() {
     let split = r#"
-(route:agent) {input: "question", output: request.output};
-(route)-|:control|->(request:task) {input: route.input, output: "done"};
+(route:agent {input: "question", output: request.output});
+(route)-|:control|->(request:task {input: route.input, output: "done"});
 (request)=|:split|=>[-|:calls|->(answer:tool)];
 "#;
     for (source, located, message) in [
         (
-            format!("{SOURCE}\n(lookup)-|:control {{weight: 2}}|->(finish:tool) {{output: 1}};"),
+            format!("{SOURCE}\n(lookup)-|:control{{weight: 2}}|->(finish:tool {{output: 1}});"),
             "2",
             "configured control edges are not supported by mocking yet",
         ),
@@ -1615,12 +1615,12 @@ fn consumer_rejections_point_at_the_offending_element() {
     // the probe misspellings from the graph contracts plan never reach the consumer
     for (source, located, message) in [
         (
-            format!("{SOURCE}\n(lookup)-|:control {{whne: true}}|->(finish:tool) {{output: 1}};"),
+            format!("{SOURCE}\n(lookup)-|:control{{whne: true}}|->(finish:tool {{output: 1}});"),
             "whne",
             "unknown property `whne` for built-in kind `control`, did you mean `when`?",
         ),
         (
-            format!("{SOURCE}\n(lookup)-|:contorl|->(finish:tool) {{output: 1}};"),
+            format!("{SOURCE}\n(lookup)-|:contorl|->(finish:tool {{output: 1}});"),
             "contorl",
             "unknown edge kind `contorl`, did you mean `control`?",
         ),
@@ -1635,7 +1635,7 @@ fn consumer_rejections_point_at_the_offending_element() {
             "unknown field `outptu` for kind `intake_request`, did you mean `output`?",
         ),
         (
-            SOURCE.replace("(request:intake_request)", "(request:tsak)"),
+            SOURCE.replace("(request:intake_request ", "(request:tsak "),
             "tsak",
             "unknown vertex kind `tsak`, did you mean `task`?",
         ),
@@ -1648,13 +1648,13 @@ fn consumer_rejections_point_at_the_offending_element() {
         assert_eq!(&source[found.r#where.start..found.r#where.end], located);
     }
     // a misspelled context key is a compile error at the read, with the keys available there
-    let source = r#"(probe:agent) {input: null, output: null};
-(probe)-|:control|->(a:task {name: "a"})
+    let source = r#"(probe:agent {input: null, output: null});
+(probe)-|:control|->(a:task{name: "a"})
     =|:parallel|=>[
-        -|one:control|->(b:task {name: "b"}),
-        -|two:control|->(c:task {name: "c"}),
+        -|one:control|->(b:task{name: "b"}),
+        -|two:control|->(c:task{name: "c"}),
     ]
-        [|one|, |two|]=|:synchronize|=>(joined:task {name: "joined"}) {input: context.arivals};"#;
+        [|one|, |two|]=|:synchronize|=>(joined:task{name: "joined"} {input: context.arivals});"#;
     let errors = Bundle.compile_module(source, false).unwrap_err();
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(
@@ -1699,13 +1699,13 @@ fn names(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 fn calls_parents_each_occurrence_of_a_repeated_step() {
     // a static plan: every reply sits under the turn of its own iteration
     let repeated = r#"
-(chat:agent) {input: "hi", output: request.output};
-(chat)-|:control|->(request:task) {input: chat.input, output: "done"};
+(chat:agent {input: "hi", output: request.output});
+(chat)-|:control|->(request:task {input: chat.input, output: "done"});
 (request)
-    =|:each {items: 0..2}|=>[
-        -|:calls|->(turn:task) {input: context.index, output: "turn"},
+    =|:each{items: 0..2}|=>[
+        -|:calls|->(turn:task {input: context.index, output: "turn"}),
     ]
-        ->(turn)-|:calls|->(reply:llm) {input: turn.input, output: "reply"};
+        ->(turn)-|:calls|->(reply:llm {input: turn.input, output: "reply"});
 "#;
     let spans = span_parents(&one_trace(repeated));
     assert_eq!(spans.len(), 7);
@@ -1715,13 +1715,13 @@ fn calls_parents_each_occurrence_of_a_repeated_step() {
     }
     // each iterates over items the same way
     let iterated = r#"
-(chat:agent) {input: "hi", output: request.output};
-(chat)-|:control|->(request:task) {input: chat.input, output: "done", local: {files: ["a.txt", "b.txt"]}};
+(chat:agent {input: "hi", output: request.output});
+(chat)-|:control|->(request:task {input: chat.input, output: "done", local: {files: ["a.txt", "b.txt"]}});
 (request)
-    =|:each {items: request.local.files}|=>[
-        -|:calls|->(file:task) {input: context.item, output: "read"},
+    =|:each{items: request.local.files}|=>[
+        -|:calls|->(file:task {input: context.item, output: "read"}),
     ]
-        ->(file)-|:calls|->(parse:tool) {input: file.input, output: "parsed"};
+        ->(file)-|:calls|->(parse:tool {input: file.input, output: "parsed"});
 "#;
     let spans = span_parents(&one_trace(iterated));
     assert_eq!(spans.len(), 5);
@@ -1731,17 +1731,17 @@ fn calls_parents_each_occurrence_of_a_repeated_step() {
     }
     // a reduce join on the rounds: each probe sits under its own round and the fold follows the loop
     let flowing = r#"
-(chat:agent) {input: "hi", output: closing.output};
-(chat)-|:control|->(request:task) {input: chat.input, output: closing.output};
+(chat:agent {input: "hi", output: closing.output});
+(chat)-|:control|->(request:task {input: chat.input, output: closing.output});
 (request)
-    =|:each {items: 0..2}|=>[
-        -|rounds:calls|->(inspect:task) {input: context.index, output: context.index},
+    =|:each{items: 0..2}|=>[
+        -|rounds:calls|->(inspect:task {input: context.index, output: context.index}),
     ]
-        ->(inspect)-|:calls|->(probe:tool) {input: inspect.input, output: "probed"}
-        [|rounds|]=|:reduce {observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(closing:llm) {
+        ->(inspect)-|:calls|->(probe:tool {input: inspect.input, output: "probed"})
+        [|rounds|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(closing:llm {
             input: context.accumulator,
             output: "summary",
-        };
+        });
 "#;
     let model = lower(flowing).unwrap();
     let spans = span_parents(&one_trace(flowing));
@@ -1767,13 +1767,13 @@ fn calls_parents_each_occurrence_of_a_repeated_step() {
 #[test]
 fn next_from_a_nested_task_returns_to_its_level() {
     let source = r#"
-(chat:agent) {input: "hi", output: request.output};
-(chat)-|:control|->(request:task) {input: chat.input, output: summary.output};
-(request)-|:calls|->(plan:llm) {input: request.input, output: "plan"}
-    -|:control|->(research:task) {input: plan.output, output: read.output}
-        -|:calls|->(search:tool) {input: research.input, output: "hits"}
-            -|:control|->(read:tool) {input: search.output, output: "notes"};
-(research)-|:control|->(summary:llm) {input: read.output, output: "summary"};
+(chat:agent {input: "hi", output: request.output});
+(chat)-|:control|->(request:task {input: chat.input, output: summary.output});
+(request)-|:calls|->(plan:llm {input: request.input, output: "plan"})
+    -|:control|->(research:task {input: plan.output, output: read.output})
+        -|:calls|->(search:tool {input: research.input, output: "hits"})
+            -|:control|->(read:tool {input: search.output, output: "notes"});
+(research)-|:control|->(summary:llm {input: read.output, output: "summary"});
 "#;
     assert_eq!(
         parent_names(&one_trace(source)),
@@ -1788,12 +1788,12 @@ fn next_from_a_nested_task_returns_to_its_level() {
     );
     // the steps inside a task are declared before the step that follows it
     let reordered = source.replace(
-        "(chat)-|:control|->(request:task) {input: chat.input, output: summary.output};",
-        "(chat)-|:control|->(request:task) {input: chat.input, output: summary.output};\n(research)-|:control|->(summary);",
+        "(chat)-|:control|->(request:task {input: chat.input, output: summary.output});",
+        "(chat)-|:control|->(request:task {input: chat.input, output: summary.output});\n(research)-|:control|->(summary);",
     );
     let reordered = reordered.replace(
-        "(research)-|:control|->(summary:llm) {input: read.output, output: \"summary\"};",
-        "(summary:llm) {input: read.output, output: \"summary\"};",
+        "(research)-|:control|->(summary:llm {input: read.output, output: \"summary\"});",
+        "(summary:llm {input: read.output, output: \"summary\"});",
     );
     assert!(
         lower(&reordered)
@@ -1805,16 +1805,16 @@ fn next_from_a_nested_task_returns_to_its_level() {
 #[test]
 fn a_join_target_takes_the_parent_its_inputs_carry() {
     let source = r#"
-(chat:agent) {input: "hi", output: synthesis.output};
-(chat)-|:control|->(request:task) {input: chat.input, output: synthesis.output};
-(request)-|:calls|->(delegate:llm) {input: request.input, output: "split"}
+(chat:agent {input: "hi", output: synthesis.output});
+(chat)-|:control|->(request:task {input: chat.input, output: synthesis.output});
+(request)-|:calls|->(delegate:llm {input: request.input, output: "split"})
     =|:parallel|=>[
-        -|a:control|->(metrics:task) {input: "pull metrics", output: metrics_reply.output},
-        -|b:control|->(diff:task) {input: "diff releases", output: diff_reply.output},
+        -|a:control|->(metrics:task {input: "pull metrics", output: metrics_reply.output}),
+        -|b:control|->(diff:task {input: "diff releases", output: diff_reply.output}),
     ]
-        ->(metrics)-|:calls|->(metrics_reply:llm) {input: metrics.input, output: "p95 up"}
-        ->(diff)-|:calls|->(diff_reply:llm) {input: diff.input, output: "new check"}
-        [|a|, |b|]=|:synchronize {observe: "result"}|=>(synthesis:llm) {input: context.arrivals, output: "answer"};
+        ->(metrics)-|:calls|->(metrics_reply:llm {input: metrics.input, output: "p95 up"})
+        ->(diff)-|:calls|->(diff_reply:llm {input: diff.input, output: "new check"})
+        [|a|, |b|]=|:synchronize{observe: "result"}|=>(synthesis:llm {input: context.arrivals, output: "answer"});
 "#;
     assert_eq!(
         parent_names(&one_trace(source)),
@@ -1846,11 +1846,11 @@ fn a_join_target_takes_the_parent_its_inputs_carry() {
 #[test]
 fn agents_share_a_step_under_their_own_parents() {
     let source = r#"
-(first:agent) {input: "one", output: first_request.output};
-(second:agent) {input: "two", output: second_request.output};
-(first)-|:control|->(first_request:task) {input: first.input, output: "first done"};
-(second)-|:control|->(second_request:task) {input: second.input, output: "second done"};
-(first_request)-|:calls|->(lookup:tool) {input: "key", output: "value"};
+(first:agent {input: "one", output: first_request.output});
+(second:agent {input: "two", output: second_request.output});
+(first)-|:control|->(first_request:task {input: first.input, output: "first done"});
+(second)-|:control|->(second_request:task {input: second.input, output: "second done"});
+(first_request)-|:calls|->(lookup:tool {input: "key", output: "value"});
 (second_request)-|:calls|->(lookup);
 "#;
     let model = lower(source).unwrap();
@@ -1880,13 +1880,13 @@ fn agents_share_a_step_under_their_own_parents() {
 #[test]
 fn a_step_after_a_rounds_step_runs_in_every_round() {
     // act follows think on its level, so each round runs both and act can read the round
-    let source = r#"(loop:agent) {input: "x", output: request.output};
-(loop)-|:control|->(request:task) {input: loop.input, output: "done"};
+    let source = r#"(loop:agent {input: "x", output: request.output});
+(loop)-|:control|->(request:task {input: loop.input, output: "done"});
 (request)
-    =|:each {items: 0..1}|=>[
-        -|:calls|->(think:llm) {input: context.index, output: "thought"},
+    =|:each{items: 0..1}|=>[
+        -|:calls|->(think:llm {input: context.index, output: "thought"}),
     ]
-        ->(think)-|:control|->(act:tool) {input: {round: context.index, thought: think.input}, output: "acted"};
+        ->(think)-|:control|->(act:tool {input: {round: context.index, thought: think.input}, output: "acted"});
 "#;
     let expected = [
         ("request", json!("x")),
@@ -1919,26 +1919,26 @@ fn a_step_after_a_rounds_step_runs_in_every_round() {
 fn definitions_supply_context_values_to_data_and_code() {
     // the agent supplies its tenant to every step, and each turn supplies its own ticket to its reply
     let source = r#"
-+(tenant_scoped:schema {tenant: {type: "string", required: true}})
++(tenant_scoped:schema{tenant: {type: "string", required: true}})
     -|:on|->(vertex)
-    -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context);
+    -|:provides{tenant: {type: "string", value: self.props.tenant}}|->(context);
 +(scoped_agent:vertex)
     -|:extends|->(agent)
     -|:has|->(tenant_scoped);
 +(ticketed:schema)
     -|:on|->(vertex)
-    -|:provides {ticket: {type: "object", value: {id: self.input, round: context.index}}}|->(context);
+    -|:provides{ticket: {type: "object", value: {id: self.input, round: context.index}}}|->(context);
 +(ticket_task:vertex)
     -|:extends|->(task)
     -|:has|->(ticketed);
 
-(support:scoped_agent {tenant: "acme"}) {input: "refund", output: request.output};
-(support)-|:control|->(request:task) {input: support.input, output: context.tenant};
+(support:scoped_agent{tenant: "acme"} {input: "refund", output: request.output});
+(support)-|:control|->(request:task {input: support.input, output: context.tenant});
 (request)
-    =|:each {items: 0..1}|=>[
-        -|:calls|->(turn:ticket_task) {input: "T-${context.index}", output: "handled"},
+    =|:each{items: 0..1}|=>[
+        -|:calls|->(turn:ticket_task {input: "T-${context.index}", output: "handled"}),
     ]
-        ->(turn)-|:calls|->(reply:llm) {input: {tenant: context.tenant, ticket: context.ticket}, output: "ok"};
+        ->(turn)-|:calls|->(reply:llm {input: {tenant: context.tenant, ticket: context.ticket}, output: "ok"});
 "#;
     let reply = |round: i64| json!({"tenant": "acme", "ticket": {"id": format!("T-{round}"), "round": round}});
     let expected = [
@@ -1979,17 +1979,17 @@ fn definitions_supply_context_values_to_data_and_code() {
     );
     // two suppliers on two paths leave the reader without one value
     let ambiguous = r#"
-+(assigned:edge {direction: "directed"})
++(assigned:edge{direction: "directed"})
     -|:extends|->(calls)
-    -|:provides {owner: {type: "string", value: target.input}}|->(context);
-(pair:agent) {input: "x", output: request.output};
-(pair)-|:control|->(request:task) {input: pair.input, output: "done"};
+    -|:provides{owner: {type: "string", value: target.input}}|->(context);
+(pair:agent {input: "x", output: request.output});
+(pair)-|:control|->(request:task {input: pair.input, output: "done"});
 (request)
     =|:parallel|=>[
-        -|a:assigned|->(first_owner:task) {input: "ann", output: "l"},
-        -|b:assigned|->(second_owner:task) {input: "bo", output: "r"},
+        -|a:assigned|->(first_owner:task {input: "ann", output: "l"}),
+        -|b:assigned|->(second_owner:task {input: "bo", output: "r"}),
     ]
-        [|a|, |b|]=|:synchronize {observe: "result"}|=>(finish:task) {input: context.owner, output: "f"};
+        [|a|, |b|]=|:synchronize{observe: "result"}|=>(finish:task {input: context.owner, output: "f"});
 "#;
     assert_eq!(
         lower(ambiguous).unwrap_err(),
@@ -2002,16 +2002,16 @@ fn definitions_supply_context_values_to_data_and_code() {
 fn kinds_compute_fields_for_data_and_code() {
     // a kind states its output once, an extension restates it, and the last step writes its own
     let source = r#"
-+(clean_query:vertex) {output: {type: "string", value: lower(trim(self.input))}}
++(clean_query:vertex {output: {type: "string", value: lower(trim(self.input))}})
     -|:extends|->(tool);
-+(shout_query:vertex) {output: {value: upper(trim(self.input))}}
++(shout_query:vertex {output: {value: upper(trim(self.input))}})
     -|:extends|->(clean_query);
 
-(help:agent) {input: "  Rotate MY Keys ", output: request.output};
-(help)-|:control|->(request:task) {input: help.input, output: last.output};
-(request)-|:calls|->(clean:clean_query) {input: request.input}
-    -|:control|->(loud:shout_query) {input: request.input}
-        -|:control|->(last:clean_query) {input: loud.output, output: "written"};
+(help:agent {input: "  Rotate MY Keys ", output: request.output});
+(help)-|:control|->(request:task {input: help.input, output: last.output});
+(request)-|:calls|->(clean:clean_query {input: request.input})
+    -|:control|->(loud:shout_query {input: request.input})
+        -|:control|->(last:clean_query {input: loud.output, output: "written"});
 "#;
     let spans = |question: &str| {
         [
@@ -2066,8 +2066,8 @@ fn kinds_compute_fields_for_data_and_code() {
     // no step function shows that a value came from its kind
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let written = source.replace(
-            "(clean:clean_query) {input: request.input}",
-            "(clean:clean_query) {input: request.input, output: lower(trim(self.input))}",
+            "(clean:clean_query {input: request.input})",
+            "(clean:clean_query {input: request.input, output: lower(trim(self.input))})",
         );
         assert_ne!(written, source);
         let files = |source: &str| -> Vec<_> {
@@ -2081,11 +2081,11 @@ fn kinds_compute_fields_for_data_and_code() {
 #[test]
 fn generated_agents_count_the_tokens_of_their_llm_steps() {
     // the tokenizer stand-in counts words, so these are not real token counts
-    let source = r#"(chat:agent) {input: "one two three", output: cached.output};
-(chat)-|:control|->(request:task) {input: chat.input, output: cached.output};
+    let source = r#"(chat:agent {input: "one two three", output: cached.output});
+(chat)-|:control|->(request:task {input: chat.input, output: cached.output});
 (request)-|:calls|->(bare:llm)
-    -|:control|->(timed:llm) {input: request.input, output: "four five", metrics: {time_to_first_token: 0.25}}
-        -|:control|->(cached:llm) {input: request.input, output: "four five", metrics: {prompt_tokens: 0}};
+    -|:control|->(timed:llm {input: request.input, output: "four five", metrics: {time_to_first_token: 0.25}})
+        -|:control|->(cached:llm {input: request.input, output: "four five", metrics: {prompt_tokens: 0}});
 "#;
     let model = lower(source).unwrap();
     for details in generated_runs(&model, "chat") {
@@ -2116,31 +2116,31 @@ fn outputs(batch: &data::EventBatch) -> Vec<Value> {
 fn loops_rounds_and_keyed_joins_agree_in_data_and_code() {
     // a loop holds a split that repeats, and each round of the loop runs every round of the split
     let rounds_in_a_loop = r#"
-(looping:agent) {input: 0, output: last.output};
-(looping)-|:control|->(root:task) {input: looping.input};
-(root)-|:calls|->(turn:task) {output: len(context.history.turn)}
-    =|:each {items: 0..1}|=>[-|:calls|->(work:tool) {output: context.index + turn.output * 10}];
-(turn)-|:control {when: source.output < 2, max_traversals: 5}|->(turn);
-(turn)-|:control {when: source.output >= 2}|->(last:task) {output: turn.output};
+(looping:agent {input: 0, output: last.output});
+(looping)-|:control|->(root:task {input: looping.input});
+(root)-|:calls|->(turn:task {output: len(context.history.turn)})
+    =|:each{items: 0..1}|=>[-|:calls|->(work:tool {output: context.index + turn.output * 10})];
+(turn)-|:control{when: source.output < 2, max_traversals: 5}|->(turn);
+(turn)-|:control{when: source.output >= 2}|->(last:task {output: turn.output});
 "#;
     // a correlated reduce closes one group for each key, in the order the keys first arrive
     let keyed_reduce = r#"
-(looping:agent) {input: 0, output: "done"};
-(looping)-|:control|->(root:task) {input: looping.input};
-(root) =|:each {items: ["x", "y", "x"]}|=>[
-    -|a:calls|->(part:tool) {output: context.index + 1},
+(looping:agent {input: 0, output: "done"});
+(looping)-|:control|->(root:task {input: looping.input});
+(root) =|:each{items: ["x", "y", "x"]}|=>[
+    -|a:calls|->(part:tool {output: context.index + 1}),
 ]
-    [|a|]=|:reduce {observe: "result", correlate: context.item, initial: 0, combine: context.accumulator + context.arrival.value}|=>(finish:task) {
+    [|a|]=|:reduce{observe: "result", correlate: context.item, initial: 0, combine: context.accumulator + context.arrival.value}|=>(finish:task {
         output: {total: context.accumulator, arrivals: context.arrivals},
-    };
+    });
 "#;
     // a join without a split joins the edges that leave one step
     let joined_edges = r#"
-(looping:agent) {input: 0, output: finish.output};
-(looping)-|:control|->(root:task) {input: looping.input};
-(root)-|x:calls|->(one:tool) {output: 1};
-(root)-|y:calls|->(two:tool) {output: 2};
-[|x|, |y|]=|:synchronize {observe: "result"}|=>(finish:task) {output: context.arrivals};
+(looping:agent {input: 0, output: finish.output});
+(looping)-|:control|->(root:task {input: looping.input});
+(root)-|x:calls|->(one:tool {output: 1});
+(root)-|y:calls|->(two:tool {output: 2});
+[|x|, |y|]=|:synchronize{observe: "result"}|=>(finish:task {output: context.arrivals});
 "#;
     for (source, expected) in [
         (
@@ -2192,33 +2192,33 @@ fn loops_rounds_and_keyed_joins_agree_in_data_and_code() {
 #[test]
 fn shapes_without_a_nested_form_are_refused_with_a_location() {
     let base = r#"
-(looping:agent) {input: 0, output: "done"};
-(looping)-|:control|->(root:task) {input: looping.input};
-(root)-|:calls|->(first:tool) {output: 1};
-(first)-|:control|->(second:tool) {output: 2};
+(looping:agent {input: 0, output: "done"});
+(looping)-|:control|->(root:task {input: looping.input});
+(root)-|:calls|->(first:tool {output: 1});
+(first)-|:control|->(second:tool {output: 2});
 "#;
     for (source, located, message) in [
         (
-            format!("{base}(root)-|:calls|->(other:tool) {{output: 3}};\n(other)-|:control {{when: false}}|->(first);"),
-            "(first:tool) {output: 1}",
+            format!("{base}(root)-|:calls|->(other:tool {{output: 3}});\n(other)-|:control{{when: false}}|->(first);"),
+            "(first:tool {output: 1})",
             "repeated arrivals require a join or an occurrence policy",
         ),
         (
-            format!("{base}(second)-|:control {{when: false}}|->(first);\n(second)-|retry:control {{when: false}}|->(first);"),
-            "retry:control {when: false}",
+            format!("{base}(second)-|:control{{when: false}}|->(first);\n(second)-|retry:control{{when: false}}|->(first);"),
+            "retry:control{when: false}",
             "more than one loop-back to one step is not supported by mocking yet",
         ),
         (
-            format!("{base}(second)-|:control {{when: false}}|->(root);"),
-            ":control {when: false}",
+            format!("{base}(second)-|:control{{when: false}}|->(root);"),
+            ":control{when: false}",
             "cycle edges cannot target the trace entry span",
         ),
         (
             base.replace(
-                "(first)-|:control|->(second:tool) {output: 2};",
-                "(root) =|:each {items: 0..1}|=>[-|:calls|->(second:tool) {output: 2}];\n(root)-|:calls|->(reader:tool) {output: second.output};",
+                "(first)-|:control|->(second:tool {output: 2});",
+                "(root) =|:each{items: 0..1}|=>[-|:calls|->(second:tool {output: 2})];\n(root)-|:calls|->(reader:tool {output: second.output});",
             ),
-            "(second:tool) {output: 2}",
+            "(second:tool {output: 2})",
             "`second` runs once for each round of its split, read it from a step in the round or through a join",
         ),
     ] {
@@ -2388,22 +2388,22 @@ fn the_world_example_agrees_in_data_and_code() {
 #[test]
 fn a_walk_drawn_for_more_than_a_trace_agrees_in_data_and_code() {
     // the desk is drawn once for the run and the mood once for every three traces
-    let source = r#"(desk:sentence {per: "run"})
-    -|:control|->(:part {subject: "the desk"})
+    let source = r#"(desk:sentence{per: "run"})
+    -|:control|->(:part{subject: "the desk"})
     =|:exclusive|=>[
-        -|:control {weight: 1}|->(:part {verb: "open", complement: "at nine"}),
-        -|:control {weight: 1}|->(:part {verb: "open", complement: "at ten"}),
-        -|:control {weight: 1}|->(:part {verb: "close", complement: "at noon"}),
+        -|:control{weight: 1}|->(:part{verb: "open", complement: "at nine"}),
+        -|:control{weight: 1}|->(:part{verb: "open", complement: "at ten"}),
+        -|:control{weight: 1}|->(:part{verb: "close", complement: "at noon"}),
     ];
-(mood:sentence {per: floor(context.trace_index / 3)})
-    -|:control|->(:part {subject: "I", person: "first"})
+(mood:sentence{per: floor(context.trace_index / 3)})
+    -|:control|->(:part{subject: "I", person: "first"})
     =|:exclusive|=>[
-        -|:control {weight: 1}|->(:part {verb: "wait"}),
-        -|:control {weight: 1}|->(:part {verb: "leave"}),
-        -|:control {weight: 1}|->(:part {verb: "stay"}),
+        -|:control{weight: 1}|->(:part{verb: "wait"}),
+        -|:control{weight: 1}|->(:part{verb: "leave"}),
+        -|:control{weight: 1}|->(:part{verb: "stay"}),
     ];
-(desk_hours:agent) {input: "hi", output: t.output};
-(desk_hours)-|:control|->(t:task {name: "t"}) {input: desk_hours.input, output: [desk.text, mood.text]};
+(desk_hours:agent {input: "hi", output: t.output});
+(desk_hours)-|:control|->(t:task{name: "t"} {input: desk_hours.input, output: [desk.text, mood.text]});
 "#;
     let model = lower(source).unwrap();
     for seed in [1u64, 2, 3, 4, 5, 6] {
@@ -2522,17 +2522,17 @@ fn a_way_of_talking_that_samples_agrees_in_data_and_code() {
     // typos and a wording that may or may not apply are drawn by the seed, like a split
     let source = r#"+(sloppy:schema)
     -|:on|->(vertex)
-    -|:provides {speaker: {type: "object", value: {wording: {style: "text_message", probability: 0.6, typos: {probability: 0.7, max_errors: 2}}}}}|->(context);
-+(texter:vertex) {said: {type: "array", value: context.steps}, gives: {type: "array", value: self.said}}
+    -|:provides{speaker: {type: "object", value: {wording: {style: "text_message", probability: 0.6, typos: {probability: 0.7, max_errors: 2}}}}}|->(context);
++(texter:vertex {said: {type: "array", value: context.steps}, gives: {type: "array", value: self.said}})
     -|:extends|->(walk)
     -|:has|->(sloppy);
 (maya:texter)
     -|:control|->(one:sentence)
-        -|:control|->(:part {subject: "I", person: "first", modal: "can", form: "question", verb: "change", complement: "my flight because the meeting moved"})
+        -|:control|->(:part{subject: "I", person: "first", modal: "can", form: "question", verb: "change", complement: "my flight because the meeting moved"})
     -|:control|->(two:sentence)
-        -|:control|->(:part {subject: "the people", number: "plural", verb: "think", complement: "that the ticket was really expensive"});
-(texts:agent) {input: "hi", output: t.output};
-(texts)-|:control|->(t:task {name: "t"}) {input: texts.input, output: maya.said};
+        -|:control|->(:part{subject: "the people", number: "plural", verb: "think", complement: "that the ticket was really expensive"});
+(texts:agent {input: "hi", output: t.output});
+(texts)-|:control|->(t:task{name: "t"} {input: texts.input, output: maya.said});
 "#;
     let model = lower(source).unwrap();
     let seeds: Vec<u64> = (1..=16).collect();
@@ -2579,20 +2579,20 @@ fn a_series_agrees_in_data_and_code() {
     // an agent given the seed and a trace is that trace of the run, so it can be any turn of any conversation
     // each conversation runs for two to five turns
     // short conversations are the likeliest
-    let source = r#"(chat:series {turns: 2, up_to: 5, weights: [4, 3, 2, 1]});
-(mood:sentence {per: chat.number})
-    -|:control|->(:part {subject: "I", person: "first"})
+    let source = r#"(chat:series{turns: 2, up_to: 5, weights: [4, 3, 2, 1]});
+(mood:sentence{per: chat.number})
+    -|:control|->(:part{subject: "I", person: "first"})
     =|:exclusive|=>[
-        -|:control {weight: 1}|->(:part {verb: "wait"}),
-        -|:control {weight: 1}|->(:part {verb: "leave"}),
-        -|:control {weight: 1}|->(:part {verb: "stay"}),
+        -|:control{weight: 1}|->(:part{verb: "wait"}),
+        -|:control{weight: 1}|->(:part{verb: "leave"}),
+        -|:control{weight: 1}|->(:part{verb: "stay"}),
     ];
-(desk:agent) {input: "hi", output: t.output};
-(desk)-|:control|->(t:task {name: "turn"}) {
+(desk:agent {input: "hi", output: t.output});
+(desk)-|:control|->(t:task{name: "turn"} {
     input: desk.input,
     output: {id: chat.id, turn: chat.turn, length: chat.length, first: chat.first, last: chat.last, mood: mood.text},
     metadata: {conversation_id: chat.id},
-};
+});
 "#;
     let model = lower(source).unwrap();
     let mut lengths = std::collections::BTreeSet::new();
@@ -2660,19 +2660,19 @@ fn a_series_agrees_in_data_and_code() {
 fn an_agent_input_that_reads_a_series_agrees_in_data_and_code() {
     // what the caller would say is part of the world, so the authored input reads the turn and a walk drawn for the series
     // the entry reads the series again after its input, which is where the series is sure to be read
-    let source = r#"(chat:series {turns: 2, up_to: 4});
-(caller:entity {per: chat.number})
+    let source = r#"(chat:series{turns: 2, up_to: 4});
+(caller:entity{per: chat.number})
     =|:exclusive|=>[
-        -|:control {weight: 1}|->(:given {value: {name: "Ada"}}),
-        -|:control {weight: 1}|->(:given {value: {name: "Bo"}}),
-        -|:control {weight: 1}|->(:given {value: {name: "Cy"}}),
+        -|:control{weight: 1}|->(:given{value: {name: "Ada"}}),
+        -|:control{weight: 1}|->(:given{value: {name: "Bo"}}),
+        -|:control{weight: 1}|->(:given{value: {name: "Cy"}}),
     ];
-(desk:agent) {input: {name: caller.attributes.name, turn: chat.turn}, output: t.output};
-(desk)-|:control|->(t:task {name: "turn"}) {
+(desk:agent {input: {name: caller.attributes.name, turn: chat.turn}, output: t.output});
+(desk)-|:control|->(t:task{name: "turn"} {
     input: desk.input,
     output: t.input.name,
     metadata: {conversation_id: chat.id, name: caller.attributes.name},
-};
+});
 "#;
     let model = lower(source).unwrap();
     for seed in [1u64, 2] {
@@ -2721,22 +2721,22 @@ fn an_agent_input_that_reads_a_series_agrees_in_data_and_code() {
 #[test]
 fn a_conversation_is_the_messages_up_to_a_turn() {
     // the lists are as long as the series, which is not known until a trace is drawn
-    let world = r#"(chat:series {turns: 3});
-(customer:persona {per: chat.number})
-    -|:control|->(:statement {subject: "I", person: "first", verb: "need", complement: "a refund"})
-    -|:control|->(:statement {subject: "the order", verb: "be", complement: "late"})
-    -|:control|->(:statement {subject: "that", verb: "work"});
-(helper:persona {per: chat.number})
-    -|:control|->(:statement {subject: "I", person: "first", modal: "can", verb: "help"})
-    -|:control|->(:statement {subject: "I", person: "first", verb: "see", complement: "the order"})
-    -|:control|->(:statement {subject: "the refund", verb: "be", complement: "on its way"});
-(lookups:list {per: chat.number})
-    -|:control|->(:given {value: [{role: "assistant", content: null, tool_calls: [{id: "call_1", name: "find_order"}]}, {role: "tool", tool_call_id: "call_1", content: {status: "late"}}]})
-    -|:control|->(:given {value: []})
-    -|:control|->(:given {value: []});"#;
+    let world = r#"(chat:series{turns: 3});
+(customer:persona{per: chat.number})
+    -|:control|->(:statement{subject: "I", person: "first", verb: "need", complement: "a refund"})
+    -|:control|->(:statement{subject: "the order", verb: "be", complement: "late"})
+    -|:control|->(:statement{subject: "that", verb: "work"});
+(helper:persona{per: chat.number})
+    -|:control|->(:statement{subject: "I", person: "first", modal: "can", verb: "help"})
+    -|:control|->(:statement{subject: "I", person: "first", verb: "see", complement: "the order"})
+    -|:control|->(:statement{subject: "the refund", verb: "be", complement: "on its way"});
+(lookups:list{per: chat.number})
+    -|:control|->(:given{value: [{role: "assistant", content: null, tool_calls: [{id: "call_1", name: "find_order"}]}, {role: "tool", tool_call_id: "call_1", content: {status: "late"}}]})
+    -|:control|->(:given{value: []})
+    -|:control|->(:given{value: []});"#;
     let traces = |read: &str| {
         let source = format!(
-            "{world}\n(a:agent) {{input: \"hi\", output: t.output}};\n(a)-|:control|->(t:task {{name: \"t\"}}) {{input: a.input, output: {read}}};\n"
+            "{world}\n(a:agent {{input: \"hi\", output: t.output}});\n(a)-|:control|->(t:task{{name: \"t\"}} {{input: a.input, output: {read}}});\n"
         );
         let model = lower(&source).unwrap_or_else(|errors| panic!("{errors}"));
         let generated = data::generate(
@@ -2844,8 +2844,8 @@ fn a_conversation_is_the_messages_up_to_a_turn() {
 
 #[test]
 fn json_text_and_decimal_places_agree_in_data_and_code() {
-    let source = r#"(desk:agent) {input: "hi", output: answer.output};
-(desk)-|:control|->(answer:task {name: "answer"}) {
+    let source = r#"(desk:agent {input: "hi", output: answer.output});
+(desk)-|:control|->(answer:task{name: "answer"} {
     input: desk.input,
     output: {
         arguments: json({claim_id: "CLM-1", amount: 12.5, whole: 1.0, count: 3, tags: ["a", true, null], nested: {z: 1, a: 2}}),
@@ -2856,7 +2856,7 @@ fn json_text_and_decimal_places_agree_in_data_and_code() {
         kept: decimal(3, 2),
         below: decimal(0.004, 2),
     },
-};
+});
 "#;
     let model = lower(source).unwrap_or_else(|errors| panic!("{errors}"));
     let batch = data::generate(
@@ -2913,33 +2913,33 @@ fn json_text_and_decimal_places_agree_in_data_and_code() {
 #[test]
 fn a_conversation_agrees_in_data_and_code() {
     // both sides of a chat are in the world, so any turn has the messages before it
-    let source = r#"(chat:series {turns: 2, up_to: 4});
-(customer:persona {style: "text_message", per: chat.number})
+    let source = r#"(chat:series{turns: 2, up_to: 4});
+(customer:persona{style: "text_message", per: chat.number})
     -|:control|->(:sentence)
-        -|:control|->(:part {subject: "I", person: "first", verb: "need"})
+        -|:control|->(:part{subject: "I", person: "first", verb: "need"})
         =|:exclusive|=>[
-            -|:control {weight: 1}|->(:part {complement: "a refund"}),
-            -|:control {weight: 1}|->(:part {complement: "a receipt"}),
+            -|:control{weight: 1}|->(:part{complement: "a refund"}),
+            -|:control{weight: 1}|->(:part{complement: "a receipt"}),
         ]
-    -|:control|->(:statement {subject: "the order", verb: "be", complement: "late"})
-    -|:control|->(:statement {subject: "that", verb: "work"})
-    -|:control|->(:statement {subject: "I", person: "first", verb: "like", complement: "it"});
-(helper:persona {per: chat.number})
-    -|:control|->(:statement {subject: "I", person: "first", modal: "can", verb: "help"})
-    -|:control|->(:statement {subject: "I", person: "first", verb: "see", complement: "the order"})
-    -|:control|->(:statement {subject: "the refund", verb: "be", complement: "on its way"})
-    -|:control|->(:statement {subject: "you", person: "second", verb: "be", complement: "welcome"});
-(lookups:list {per: chat.number})
-    -|:control|->(:given {value: [{role: "assistant", content: null, tool_calls: [{id: "call_1", name: "find_order"}]}, {role: "tool", tool_call_id: "call_1", content: {status: "late"}}]})
-    -|:control|->(:given {value: []})
-    -|:control|->(:given {value: []})
-    -|:control|->(:given {value: []});
-(desk:agent) {input: customer.said[chat.turn], output: answer.output};
-(desk)-|:control|->(answer:task {name: "answer"}) {input: desk.input, output: reply.output.content}
-    -|:calls|->(reply:llm {name: "chat_completion"}) {
+    -|:control|->(:statement{subject: "the order", verb: "be", complement: "late"})
+    -|:control|->(:statement{subject: "that", verb: "work"})
+    -|:control|->(:statement{subject: "I", person: "first", verb: "like", complement: "it"});
+(helper:persona{per: chat.number})
+    -|:control|->(:statement{subject: "I", person: "first", modal: "can", verb: "help"})
+    -|:control|->(:statement{subject: "I", person: "first", verb: "see", complement: "the order"})
+    -|:control|->(:statement{subject: "the refund", verb: "be", complement: "on its way"})
+    -|:control|->(:statement{subject: "you", person: "second", verb: "be", complement: "welcome"});
+(lookups:list{per: chat.number})
+    -|:control|->(:given{value: [{role: "assistant", content: null, tool_calls: [{id: "call_1", name: "find_order"}]}, {role: "tool", tool_call_id: "call_1", content: {status: "late"}}]})
+    -|:control|->(:given{value: []})
+    -|:control|->(:given{value: []})
+    -|:control|->(:given{value: []});
+(desk:agent {input: customer.said[chat.turn], output: answer.output});
+(desk)-|:control|->(answer:task{name: "answer"} {input: desk.input, output: reply.output.content})
+    -|:calls|->(reply:llm{name: "chat_completion"} {
         input: conversation({system: "Be brief.", user: customer.said, assistant: helper.said, between: lookups.items, turn: chat.turn}),
         output: {role: "assistant", content: helper.said[chat.turn]},
-    };
+    });
 "#;
     let model = lower(source).unwrap();
     let mut longest = 0;
@@ -3059,12 +3059,12 @@ fn an_entry_that_reads_its_sibling_takes_a_name_no_value_has() {
     // name, so the entry is told apart by a number and the loop still prints in the order it runs
     let source = CYCLE_SOURCE
         .replace(
-            "input: ~|:data {} {retrying.input}|~>, output: finish.output};",
-            "input: ~|:data {} {retrying.input}|~>, output: finish.output, local: {metrics_prompt_tokens: 1}};",
+            "input: ~|:data {retrying.input}|~>, output: finish.output});",
+            "input: ~|:data {retrying.input}|~>, output: finish.output, local: {metrics_prompt_tokens: 1}});",
         )
         .replace(
-            "earlier: len(context.history.lookup)},\n};",
-            "earlier: len(context.history.lookup)},\n    metrics: {prompt_tokens: len(context.history.lookup) + 5, tokens: self.metrics.prompt_tokens + 1},\n};",
+            "earlier: len(context.history.lookup)},\n});",
+            "earlier: len(context.history.lookup)},\n    metrics: {prompt_tokens: len(context.history.lookup) + 5, tokens: self.metrics.prompt_tokens + 1},\n});",
         );
     assert_ne!(source, CYCLE_SOURCE);
     let model = lower(&source).unwrap();
@@ -3098,10 +3098,10 @@ fn an_entry_that_reads_its_sibling_takes_a_name_no_value_has() {
 fn a_step_that_reads_a_later_step_runs_in_the_deferred_form() {
     // the first step reads the one after it, so no order of statements computes each before it is
     // read, and every value is computed when it is first read instead
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task) {input: a.input, output: first.input};
-(t)-|:calls|->(first:tool) {input: second.output, output: 1};
-(first)-|:control|->(second:tool) {output: 2};
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task {input: a.input, output: first.input});
+(t)-|:calls|->(first:tool {input: second.output, output: 1});
+(first)-|:control|->(second:tool {output: 2});
 "#;
     let model = lower(source).unwrap();
     let batch = one_trace(source);
@@ -3115,10 +3115,10 @@ fn a_step_that_reads_a_later_step_runs_in_the_deferred_form() {
         assert_eq!(details["output"], json!(2), "{details}");
         assert_eq!(step(&details, "first")["input"], json!(2), "{details}");
     }
-    let rounds = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task) {input: a.input, output: "ok"};
-(t)=|:each {items: [0,1,2]}|=>[-|:calls|->(first:tool) {input: [second.output, second.output], output: context.index}];
-(first)-|:control {when: context.index != 1}|->(second:tool) {output: context.index + 7};
+    let rounds = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task {input: a.input, output: "ok"});
+(t)=|:each{items: [0,1,2]}|=>[-|:calls|->(first:tool {input: [second.output, second.output], output: context.index})];
+(first)-|:control{when: context.index != 1}|->(second:tool {output: context.index + 7});
 "#;
     for (items, expected) in [
         ("[0,1,2]", vec![json!([7, 7]), json!([null, null]), json!([9, 9])]),
@@ -3166,13 +3166,13 @@ fn a_step_that_reads_a_later_step_runs_in_the_deferred_form() {
 #[test]
 fn a_duration_reaches_the_step_that_logs_it() {
     // one branch of a split draws its duration and the other writes it, as a float or from a local
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "turn"}) {input: a.input, output: "ok", local: {slow: a.input == "hi"}};
-(t)-|:calls|->(plan:llm {name: "plan"}) {input: t.input, output: "go"};
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {input: a.input, output: "ok", local: {slow: a.input == "hi"}});
+(t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: "go"});
 (plan)
     =|:exclusive|=>[
-        -|:control {when: !t.local.slow}|->(quick:tool {name: "lookup"}) {input: t.input, output: {found: true}, duration: range(0.1, 0.2)},
-        -|:control {when: t.local.slow}|->(slow:tool {name: "lookup"}) {input: t.input, output: {found: false}, duration: 3.0},
+        -|:control{when: !t.local.slow}|->(quick:tool{name: "lookup"} {input: t.input, output: {found: true}, duration: range(0.1, 0.2)}),
+        -|:control{when: t.local.slow}|->(slow:tool{name: "lookup"} {input: t.input, output: {found: false}, duration: 3.0}),
     ];
 "#;
     for (written, seconds) in [("3.0", 3.0), ("t.local.slow ? 1.5 : 2", 1.5)] {
@@ -3212,12 +3212,12 @@ fn a_duration_reaches_the_step_that_logs_it() {
 
 #[test]
 fn a_result_that_may_be_null_has_one_named_type() {
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "turn"}) {input: a.input, output: "ok", local: {sent: chance(0.5)}}
-    -|:calls|->(mail:tool {name: "send_summary"}) {
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {input: a.input, output: "ok", local: {sent: chance(0.5)}})
+    -|:calls|->(mail:tool{name: "send_summary"} {
         input: t.input,
         output: t.local.sent ? {delivered: true} : null,
-    };
+    });
 "#;
     let model = lower(source).unwrap();
     for (lang, declared, returned, held) in [
@@ -3294,11 +3294,11 @@ fn step<'a>(details: &'a Value, name: &str) -> &'a Value {
 #[test]
 fn a_format_adds_no_empty_text() {
     // a template that starts or ends with a value has no text before or after it
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "turn"}) {
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {
     input: a.input,
     output: {id: format("msg_{}", hex(12)), cost: format("{} dollars", 5), both: format("{}{}", a.input, 5), only: format("{}", 7)},
-};
+});
 "#;
     let model = lower(source).unwrap();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
@@ -3319,13 +3319,13 @@ fn a_format_adds_no_empty_text() {
 
 #[test]
 fn an_error_and_a_result_are_set_only_where_they_have_a_value() {
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "turn"}) {input: a.input, output: "ok", local: {sent: a.input == "hi"}}
-    -|:calls|->(mail:tool {name: "send_summary"}) {
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {input: a.input, output: "ok", local: {sent: a.input == "hi"}})
+    -|:calls|->(mail:tool{name: "send_summary"} {
         input: t.input,
         output: t.local.sent ? {delivered: true} : null,
         error: t.local.sent ? null : "550 mailbox unavailable",
-    };
+    });
 "#;
     for (written, output, error) in [
         ("==", json!({"delivered": true}), None),
@@ -3353,13 +3353,13 @@ fn an_error_and_a_result_are_set_only_where_they_have_a_value() {
 
 #[test]
 fn a_step_that_returns_nothing_has_no_result_type() {
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "turn"}) {input: a.input, output: "ok", local: {down: a.input == "hi"}};
-(t)-|:calls|->(plan:llm {name: "plan"}) {input: t.input, output: "go"};
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {input: a.input, output: "ok", local: {down: a.input == "hi"}});
+(t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: "go"});
 (plan)
     =|:exclusive|=>[
-        -|:control {when: !t.local.down}|->(found:tool {name: "lookup"}) {input: t.input, output: {found: true}},
-        -|:control {when: t.local.down}|->(failed:tool {name: "lookup"}) {input: t.input, output: null, error: "upstream did not respond"},
+        -|:control{when: !t.local.down}|->(found:tool{name: "lookup"} {input: t.input, output: {found: true}}),
+        -|:control{when: t.local.down}|->(failed:tool{name: "lookup"} {input: t.input, output: null, error: "upstream did not respond"}),
     ];
 "#;
     let model = lower(source).unwrap();
@@ -3395,16 +3395,16 @@ fn a_step_that_returns_nothing_has_no_result_type() {
 
 #[test]
 fn a_duration_is_drawn_by_the_step_it_belongs_to() {
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "turn"}) {input: a.input, output: "ok", local: {known: a.input == "hi"}};
-(t)-|:calls|->(plan:llm {name: "plan"}) {input: t.input, output: "go"};
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {input: a.input, output: "ok", local: {known: a.input == "hi"}});
+(t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: "go"});
 (plan)
     =|:exclusive|=>[
-        -|:control {when: !t.local.known}|->(greet:tool {name: "greet"}) {input: t.input, output: "hello", duration: range(0.5, 0.6)},
-        -|:control {when: t.local.known}|->(screen:task {name: "screen"}) {input: t.input, output: assess.output},
+        -|:control{when: !t.local.known}|->(greet:tool{name: "greet"} {input: t.input, output: "hello", duration: range(0.5, 0.6)}),
+        -|:control{when: t.local.known}|->(screen:task{name: "screen"} {input: t.input, output: assess.output}),
     ];
-(screen)-|:calls|->(history:tool {name: "history"}) {input: t.input, output: {prior: 0}, duration: range(0.1, 0.2)}
-    -|:control|->(assess:tool {name: "assess"}) {input: history.output, output: "low", duration: range(0.3, 0.4)};
+(screen)-|:calls|->(history:tool{name: "history"} {input: t.input, output: {prior: 0}, duration: range(0.1, 0.2)})
+    -|:control|->(assess:tool{name: "assess"} {input: history.output, output: "low", duration: range(0.3, 0.4)});
 "#;
     let model = lower(source).unwrap();
     for (lang, drawn) in [
@@ -3437,16 +3437,16 @@ fn a_duration_is_drawn_by_the_step_it_belongs_to() {
 fn a_draw_that_cannot_fail_is_a_plain_value() {
     // text around a draw is computed where it is declared, so the steps that read it take a string,
     // and a draw held within bounds is a plain value of the step it belongs to
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "turn"}) {input: a.input, output: "ok", local: {known: a.input == "hi", call_id: format("call_{}", alphanum(24))}};
-(t)-|:calls|->(plan:llm {name: "plan"}) {input: t.input, output: {id: t.local.call_id}};
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {input: a.input, output: "ok", local: {known: a.input == "hi", call_id: format("call_{}", alphanum(24))}});
+(t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: {id: t.local.call_id}});
 (plan)
     =|:exclusive|=>[
-        -|:control {when: !t.local.known}|->(greet:tool {name: "greet"}) {input: t.input, output: "hello"},
-        -|:control {when: t.local.known}|->(screen:task {name: "screen"}) {input: {id: t.local.call_id}, output: assess.output},
+        -|:control{when: !t.local.known}|->(greet:tool{name: "greet"} {input: t.input, output: "hello"}),
+        -|:control{when: t.local.known}|->(screen:task{name: "screen"} {input: {id: t.local.call_id}, output: assess.output}),
     ];
-(screen)-|:calls|->(history:tool {name: "history"}) {input: t.input, output: {prior: 0}, duration: range(0.1, 0.2)}
-    -|:control|->(assess:llm {name: "assess"}) {input: history.output, output: "low", duration: clamp(lognormal(0.6, 0.3), 0.3, 2.5)};
+(screen)-|:calls|->(history:tool{name: "history"} {input: t.input, output: {prior: 0}, duration: range(0.1, 0.2)})
+    -|:control|->(assess:llm{name: "assess"} {input: history.output, output: "low", duration: clamp(lognormal(0.6, 0.3), 0.3, 2.5)});
 "#;
     let model = lower(source).unwrap();
     for (lang, typed) in [
@@ -3473,32 +3473,32 @@ fn a_draw_that_cannot_fail_is_a_plain_value() {
 fn a_step_reads_the_steps_inside_an_earlier_turn() {
     // each turn after the first reads the reply of the turn before it, which sits inside that turn,
     // and the last step reads a reply that is only there on one branch
-    let source = r#"(desk:agent) {input: "hi", output: conv.output};
-(desk)-|:control|->(conv:task {name: "conversation"}) {
+    let source = r#"(desk:agent {input: "hi", output: conv.output});
+(desk)-|:control|->(conv:task{name: "conversation"} {
     input: desk.input,
     output: "done",
     local: {kind: weighted(["a", 1], ["b", 1])},
-};
+});
 (conv)
     =|:exclusive|=>[
-        -|:calls {when: conv.local.kind == "a"}|->(a1:task {name: "turn"}) {input: "first a", output: a1_reply.output},
-        -|:calls {when: conv.local.kind == "b"}|->(b1:task {name: "turn"}) {input: "first b", output: "ok"},
+        -|:calls{when: conv.local.kind == "a"}|->(a1:task{name: "turn"} {input: "first a", output: a1_reply.output}),
+        -|:calls{when: conv.local.kind == "b"}|->(b1:task{name: "turn"} {input: "first b", output: "ok"}),
     ];
-(a1)-|:calls|->(a1_reply:llm {name: "chat"}) {
+(a1)-|:calls|->(a1_reply:llm{name: "chat"} {
         input: [{role: "user", content: a1.input}],
         output: {role: "assistant", content: "reply one"},
-    };
-(a1)-|:control|->(a2:task {name: "turn"}) {input: "second a", output: a2_reply.output};
-(a2)-|:calls|->(a2_reply:llm {name: "chat"}) {
+    });
+(a1)-|:control|->(a2:task{name: "turn"} {input: "second a", output: a2_reply.output});
+(a2)-|:calls|->(a2_reply:llm{name: "chat"} {
         input: [...a1_reply.input, a1_reply.output, {role: "user", content: a2.input}],
         output: {role: "assistant", content: "reply two"},
-    };
-(a2)-|:control|->(a3:task {name: "turn"}) {input: "third a", output: a3_reply.output};
-(a3)-|:calls|->(a3_reply:llm {name: "chat"}) {
+    });
+(a2)-|:control|->(a3:task{name: "turn"} {input: "third a", output: a3_reply.output});
+(a3)-|:calls|->(a3_reply:llm{name: "chat"} {
         input: [...a2_reply.input, a2_reply.output, {role: "user", content: a3.input}],
         output: {role: "assistant", content: "reply three"},
-    };
-(conv)-|:calls|->(after:task {name: "after"}) {input: a1.input, output: a3_reply.output};
+    });
+(conv)-|:calls|->(after:task{name: "after"} {input: a1.input, output: a3_reply.output});
 "#;
     let model = lower(source).unwrap();
     let second = json!([
@@ -3586,10 +3586,10 @@ fn a_scorer_divides_two_integers_as_the_data_does() {
     use code::Emitter;
     // 900 characters over 400 is 2, and a hundred short of a thousand over 30 is 3 short with 10 left over
     let source = r#"
-(checker:agent) {input: "go", output: root.output};
-(checker)-|:control|->(root:task) {input: checker.input, output: "OUTPUT"};
-(root)-|:calls|->(length:scorer) {score: clamp(len(context.output) / 400, 0, 5) / 10.0};
-(root)-|:calls|->(short:scorer) {score: ${${len(context.output) - 1000} / 30 + ${len(context.output) - 1000} % 30} / -100.0};
+(checker:agent {input: "go", output: root.output});
+(checker)-|:control|->(root:task {input: checker.input, output: "OUTPUT"});
+(root)-|:calls|->(length:scorer {score: clamp(len(context.output) / 400, 0, 5) / 10.0});
+(root)-|:calls|->(short:scorer {score: ${${len(context.output) - 1000} / 30 + ${len(context.output) - 1000} % 30} / -100.0});
 "#
     .replace("OUTPUT", &"x".repeat(900));
     let model = lower(&source).unwrap();
@@ -3727,37 +3727,37 @@ fn run_records(details: &Value) -> Vec<String> {
 #[test]
 fn a_world_is_computed_once_as_typed_values() {
     // a series, a fact, an entity and a persona with a split, read by the agent's input and by two steps
-    let source = r#"(chat:series {turns: 2, up_to: 4, weights: [3, 2, 1]});
-(tone:fact {per: chat.number})
+    let source = r#"(chat:series{turns: 2, up_to: 4, weights: [3, 2, 1]});
+(tone:fact{per: chat.number})
     =|:exclusive|=>[
-        -|:control {weight: 2}|->(:given {value: "conversational"}),
-        -|:control {weight: 1}|->(:given {value: "professional"}),
+        -|:control{weight: 2}|->(:given{value: "conversational"}),
+        -|:control{weight: 1}|->(:given{value: "professional"}),
     ];
-(person:entity {per: chat.number})
+(person:entity{per: chat.number})
     =|:exclusive|=>[
-        -|:control {weight: 1}|->(:given {value: {name: "Renee Castillo", customer_id: "cus_48121"}}),
-        -|:control {weight: 1}|->(:given {value: {name: "Owen Brandt", customer_id: "cus_50977"}}),
+        -|:control{weight: 1}|->(:given{value: {name: "Renee Castillo", customer_id: "cus_48121"}}),
+        -|:control{weight: 1}|->(:given{value: {name: "Owen Brandt", customer_id: "cus_50977"}}),
     ];
-(customer:persona {style: tone.value, per: chat.number})
+(customer:persona{style: tone.value, per: chat.number})
     -|:control|->(:sentence)
-        -|:control|->(:part {subject: "I", person: "first"})
+        -|:control|->(:part{subject: "I", person: "first"})
         =|:exclusive|=>[
-            -|:control {weight: 2}|->(:part {verb: "need", complement: "to file a claim"}),
-            -|:control {weight: 1}|->(:part {verb: "want", complement: "to open a claim"}),
+            -|:control{weight: 2}|->(:part{verb: "need", complement: "to file a claim"}),
+            -|:control{weight: 1}|->(:part{verb: "want", complement: "to open a claim"}),
         ]
-    -|:control|->(:sentence) {defaults: {form: "question"}}
-        -|:control|->(:part {subject: "my deductible", verb: "apply", complement: "to this claim"})
-    -|:control|->(:sentence) {defaults: {form: "question"}}
-        -|:control|->(:part {subject: "I", person: "first", modal: "can", verb: "upload", complement: "the photos"})
+    -|:control|->(:sentence {defaults: {form: "question"}})
+        -|:control|->(:part{subject: "my deductible", verb: "apply", complement: "to this claim"})
+    -|:control|->(:sentence {defaults: {form: "question"}})
+        -|:control|->(:part{subject: "I", person: "first", modal: "can", verb: "upload", complement: "the photos"})
     -|:control|->(:sentence)
-        -|:control|->(:part {subject: "that", verb: "help", complement: "a lot"});
-(desk:agent) {input: {message: customer.said[chat.turn], customer_id: person.attributes.customer_id}, output: t.output};
-(desk)-|:control|->(t:task {name: "turn"}) {
+        -|:control|->(:part{subject: "that", verb: "help", complement: "a lot"});
+(desk:agent {input: {message: customer.said[chat.turn], customer_id: person.attributes.customer_id}, output: t.output});
+(desk)-|:control|->(t:task{name: "turn"} {
     input: desk.input,
     output: {id: chat.id, turn: chat.turn, tone: tone.value, name: person.attributes.name, reply: reply.output},
-};
-(t)-|:calls|->(lookup:tool {name: "lookup"}) {input: {customer_id: person.attributes.customer_id}, output: {holder: person.attributes.name, tone: tone.value}}
-    -|:control|->(reply:llm {name: "reply"}) {input: conversation({user: customer.said, turn: chat.turn}), output: format("Thanks {}", person.attributes.name)};
+});
+(t)-|:calls|->(lookup:tool{name: "lookup"} {input: {customer_id: person.attributes.customer_id}, output: {holder: person.attributes.name, tone: tone.value}})
+    -|:control|->(reply:llm{name: "reply"} {input: conversation({user: customer.said, turn: chat.turn}), output: format("Thanks {}", person.attributes.name)});
 "#;
     let model = lower(source).unwrap();
     for (lang, typed) in [
@@ -3843,17 +3843,17 @@ fn a_world_is_computed_once_as_typed_values() {
 fn a_value_that_can_fail_is_computed_on_the_branch_that_reads_it() {
     // the history asks for a turn nobody wrote, so computing it raises, and only the step that
     // does not run for this input reads it
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "turn"}) {
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {
     input: a.input,
     output: "ok",
     local: {known: a.input == "hi", history: conversation({user: ["one"], turn: 3})},
-};
-(t)-|:calls|->(plan:llm {name: "plan"}) {input: t.input, output: "go"};
+});
+(t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: "go"});
 (plan)
     =|:exclusive|=>[
-        -|:control {when: t.local.known}|->(greet:tool {name: "greet"}) {input: t.input, output: "hello"},
-        -|:control {when: !t.local.known}|->(recall:tool {name: "recall"}) {input: t.local.history, output: "none"},
+        -|:control{when: t.local.known}|->(greet:tool{name: "greet"} {input: t.input, output: "hello"}),
+        -|:control{when: !t.local.known}|->(recall:tool{name: "recall"} {input: t.local.history, output: "none"}),
     ];
 "#;
     let model = lower(source).unwrap();
@@ -3909,25 +3909,25 @@ fn a_value_that_can_fail_is_computed_on_the_branch_that_reads_it() {
 #[test]
 fn values_are_named_for_what_owns_them() {
     // two steps keep a value under one name that no local may take, and a walk has two sentences without names
-    let source = r#"(customer:persona {style: "text_message"})
+    let source = r#"(customer:persona{style: "text_message"})
     -|:control|->(:sentence)
-        -|:control|->(:part {subject: "I", person: "first", verb: "need", complement: "to file a claim"})
+        -|:control|->(:part{subject: "I", person: "first", verb: "need", complement: "to file a claim"})
     -|:control|->(:sentence)
-        -|:control|->(:part {subject: "that", verb: "help", complement: "a lot"});
-(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "turn"}) {input: a.input, output: customer.said};
-(t)-|:calls|->(first:llm {name: "plan"}) {
+        -|:control|->(:part{subject: "that", verb: "help", complement: "a lot"});
+(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {input: a.input, output: customer.said});
+(t)-|:calls|->(first:llm{name: "plan"} {
     local: {arguments: {customer_id: t.input}},
     input: t.input,
     output: {name: "lookup", arguments: self.local.arguments},
-}
-    -|:control|->(lookup:tool {name: "lookup"}) {input: first.local.arguments, output: "found"}
-    -|:control|->(second:llm {name: "plan"}) {
+})
+    -|:control|->(lookup:tool{name: "lookup"} {input: first.local.arguments, output: "found"})
+    -|:control|->(second:llm{name: "plan"} {
         local: {arguments: {claim_id: lookup.output}},
         input: lookup.output,
         output: {name: "update", arguments: self.local.arguments},
-    }
-    -|:control|->(update:tool {name: "update"}) {input: second.local.arguments, output: "done"};
+    })
+    -|:control|->(update:tool{name: "update"} {input: second.local.arguments, output: "done"});
 "#;
     let model = lower(source).unwrap();
     for (lang, owned) in [
@@ -3977,8 +3977,8 @@ fn values_are_named_for_what_owns_them() {
 fn a_value_that_can_fail_on_two_branches_is_computed_on_each() {
     // two steps that never run together read a history that raises, a ticket that is drawn,
     // and a note that both draws and may raise for what the agent is given
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "turn"}) {
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {
     input: a.input,
     output: "ok",
     local: {
@@ -3986,14 +3986,14 @@ fn a_value_that_can_fail_on_two_branches_is_computed_on_each() {
         ticket: format("T-{}", range(100, 999)),
         note: paragraph([format("N-{}", range(100, 999)), a.input]),
     },
-};
-(t)-|:calls|->(plan:llm {name: "plan"}) {input: t.input, output: "go"};
+});
+(t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: "go"});
 (plan)
     =|:exclusive|=>[
-        -|:control {when: t.input == "hi"}|->(greet:tool {name: "greet"}) {input: t.input, output: "hello"},
-        -|:control {when: t.input == "a"}|->(recall:tool {name: "recall"}) {input: {history: t.local.history, ticket: t.local.ticket}, output: "none"},
-        -|:control {when: t.input == "b"}|->(review:tool {name: "review"}) {input: {note: t.local.note, ticket: t.local.ticket}, output: "some"},
-        -|:control {when: t.input == "c"}|->(revise:tool {name: "revise"}) {input: {note: t.local.note, ticket: t.local.ticket}, output: "more"},
+        -|:control{when: t.input == "hi"}|->(greet:tool{name: "greet"} {input: t.input, output: "hello"}),
+        -|:control{when: t.input == "a"}|->(recall:tool{name: "recall"} {input: {history: t.local.history, ticket: t.local.ticket}, output: "none"}),
+        -|:control{when: t.input == "b"}|->(review:tool{name: "review"} {input: {note: t.local.note, ticket: t.local.ticket}, output: "some"}),
+        -|:control{when: t.input == "c"}|->(revise:tool{name: "revise"} {input: {note: t.local.note, ticket: t.local.ticket}, output: "more"}),
     ];
 "#;
     let model = lower(source).unwrap();
@@ -4093,14 +4093,14 @@ fn span_names(source: &str, agent: &str) -> (Vec<String>, Vec<Vec<String>>) {
 #[test]
 fn a_step_after_a_join_target_runs_only_when_the_join_went_on() {
     let source = r#"
-(waiting:agent) {input: true, output: "done"};
-(waiting)-|:control|->(root:task) {input: waiting.input, local: {on: true}};
+(waiting:agent {input: true, output: "done"});
+(waiting)-|:control|->(root:task {input: waiting.input, local: {on: true}});
 (root) =|:inclusive|=>[
-    -|a:calls {when: source.local.on}|->(west:tool) {output: 1},
-    -|b:calls {when: source.local.on}|->(east:tool) {output: 2},
+    -|a:calls{when: source.local.on}|->(west:tool {output: 1}),
+    -|b:calls{when: source.local.on}|->(east:tool {output: 2}),
 ]
-    [|a|, |b|]=|:discriminator|=>(finish:task) {output: "joined"};
-(finish)-|:control|->(after:task) {output: "after"};
+    [|a|, |b|]=|:discriminator|=>(finish:task {output: "joined"});
+(finish)-|:control|->(after:task {output: "after"});
 "#;
     // the join goes on, so its target runs and so does the step after it
     let (data, code) = span_names(source, "waiting");
@@ -4119,18 +4119,18 @@ fn a_step_after_a_join_target_runs_only_when_the_join_went_on() {
 #[test]
 fn a_join_inside_a_weighted_branch_is_decided_by_the_pick() {
     let source = r#"
-(picking:agent) {input: true, output: "done"};
-(picking)-|:control|->(root:task) {input: picking.input};
-(root)-|:calls|->(start:tool) {output: 0};
+(picking:agent {input: true, output: "done"});
+(picking)-|:control|->(root:task {input: picking.input});
+(root)-|:calls|->(start:tool {output: 0});
 (start) =|:exclusive|=>[
-    -|:control {weight: 1}|->(plain:tool) {output: 1},
-    -|:control {weight: 0}|->(fan:tool) {output: 2},
+    -|:control{weight: 1}|->(plain:tool {output: 1}),
+    -|:control{weight: 0}|->(fan:tool {output: 2}),
 ];
 (fan) =|:parallel|=>[
-    -|c:control|->(one:tool) {output: 1},
-    -|d:control|->(two:tool) {output: 2},
+    -|c:control|->(one:tool {output: 1}),
+    -|d:control|->(two:tool {output: 2}),
 ]
-    [|c|, |d|]=|:reduce {initial: 0, combine: context.accumulator + 1}|=>(total:task) {output: context.accumulator};
+    [|c|, |d|]=|:reduce{initial: 0, combine: context.accumulator + 1}|=>(total:task {output: context.accumulator});
 "#;
     // the branch with the join is never picked, so the join's target does not run, though a reduce always goes on
     let (data, code) = span_names(source, "picking");
@@ -4155,8 +4155,8 @@ fn a_join_inside_a_weighted_branch_is_decided_by_the_pick() {
 #[test]
 fn structural_edge_sources_can_share_a_module_with_an_agent() {
     let source = r#"
-        (test:agent) {input: null, output: request.output};
-        (test)-|:control|->(request:task) {input: test.input, output: "done"};
+        (test:agent {input: null, output: request.output});
+        (test)-|:control|->(request:task {input: test.input, output: "done"});
         (policy:vertex)-|rule:link|->|route:control|->(review:vertex);
         |route|-|:data|->(audit:vertex);
         [(audit)-|ready:control|->]=|gate:multimerge|=>|send:data|->(review);
@@ -4167,8 +4167,8 @@ fn structural_edge_sources_can_share_a_module_with_an_agent() {
         assert_eq!(spans, data);
     }
     let message = lower(&source.replace(
-        "(test)-|:control|->(request:task)",
-        "(test)-|:control|->|entry|; (other:vertex)-|entry:control|->(request:task)",
+        "(test)-|:control|->(request:task ",
+        "(test)-|:control|->|entry|; (other:vertex)-|entry:control|->(request:task ",
     ))
     .unwrap_err();
     assert!(message.contains("reach a span directly"), "{message}");
@@ -4177,13 +4177,13 @@ fn structural_edge_sources_can_share_a_module_with_an_agent() {
 #[test]
 fn edge_order_interleaves_a_split_and_its_sibling() {
     let source = r#"
-(ordering:agent) {input: true, output: "done"};
-(ordering)-|:control|->(root:task) {input: ordering.input};
+(ordering:agent {input: true, output: "done"});
+(ordering)-|:control|->(root:task {input: ordering.input});
 (root)=|:parallel|=>[
-    -|:calls {order: 2}|->(last:tool) {output: 2},
-    -|:calls {order: 0}|->(first:tool) {output: 0},
+    -|:calls{order: 2}|->(last:tool {output: 2}),
+    -|:calls{order: 0}|->(first:tool {output: 0}),
 ];
-(root)-|:calls {order: 1}|->(middle:tool) {output: 1};
+(root)-|:calls{order: 1}|->(middle:tool {output: 1});
 "#;
     let weighted = source
         .replace(":parallel", ":exclusive")

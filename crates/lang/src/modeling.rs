@@ -831,6 +831,39 @@ impl Modeler {
         let (name, construct) = self.element_kind(owner);
         let name = name.to_owned();
         let schema = self.kind_schema(owner).cloned();
+        // a name sits where its kind declares it, so a slipped space never changes what it means
+        let elsewhere: Vec<String> = match &schema {
+            Some(kind) => (if property { &kind.fields } else { &kind.props })
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect(),
+            None if property => Vec::new(),
+            None => (kinds::named(construct, &name).into_iter())
+                .flat_map(|kind| kind.description().properties.clone())
+                .map(|entry| entry.name)
+                .collect(),
+        };
+        fields.retain(|field| {
+            if !elsewhere.contains(&field.key) {
+                return true;
+            }
+            let key = &field.key;
+            let message = if property {
+                format!("`{key}` is a field of `{name}`, write it in the body, as in `{name} {{{key}: ...}}`")
+            } else {
+                format!("`{key}` is a property of `{name}`, write `{name}{{{key}: ...}}`")
+            };
+            self.errors.extend(error(key_range(field), message));
+            self.unchecked.insert(owner);
+            false
+        });
+        if !property && !matches!(owner, ElementId::Node(_)) {
+            if let Some(field) = fields.first() {
+                self.errors.extend(error(key_range(field), "only a vertex has body fields"));
+                self.unchecked.insert(owner);
+            }
+            return;
+        }
         if property && self.model.kind_of(owner).data().is_some() {
             fields.retain(|field| {
                 if matches!(field.key.as_str(), "value" | "into") {
@@ -1091,6 +1124,7 @@ impl Modeler {
                 self.model.edges[id.0].name = self.instance_name(header, element);
                 self.kind(element, header.kind_range);
                 self.fields(element, true, header.props.as_deref().unwrap_or(&[]));
+                self.fields(element, false, header.body.as_deref().map_or(&[][..], |body| body));
                 id
             })
             .collect()
@@ -1171,6 +1205,7 @@ impl Modeler {
         self.name(&join.name, ElementId::Join(id), join.name_range.unwrap_or(join.range));
         self.kind(ElementId::Join(id), join.kind_range);
         self.fields(ElementId::Join(id), true, &props);
+        self.fields(ElementId::Join(id), false, join.body.as_deref().unwrap_or(&[]));
         if outputs.is_some() {
             // Keep the written header available through the named transition.
             let fields = self.fields.entry((ElementId::Join(id), true)).or_default();
@@ -1312,6 +1347,7 @@ impl Modeler {
         );
         self.kind(element, split.header.kind_range);
         self.fields(element, true, split.header.props.as_deref().unwrap_or(&[]));
+        self.fields(element, false, split.header.body.as_deref().map_or(&[][..], |body| body));
         let mut branches = Vec::new();
         for entry in &split.entries {
             let bindings = self.edge_indices(entry);
@@ -3314,6 +3350,7 @@ impl Modeler {
                 kind: "data".to_owned(),
                 kind_range: range,
                 props: None,
+                body: None,
                 range,
             });
             let range = reference.as_ref().map_or(range, |reference| reference.range);
@@ -4345,6 +4382,12 @@ impl<'a> Definitions<'a> {
         if let Err(diags) = schema_attrs(body, &mut resolved.fields, true, &mut self.over) {
             errors.extend(diags);
         }
+        if let Some(field) = (resolved.fields.iter()).find(|field| resolved.props.iter().any(|prop| prop.name == field.name)) {
+            let message = format!("`{}` is declared as both a property and a field", field.name);
+            let mut at = field.range;
+            at.end = at.start + field.name.len();
+            errors.extend(error(at, message));
+        }
         for relationship in &relationships {
             let keys = match relationship.relation {
                 Relation::Provides => &mut resolved.provides,
@@ -4643,6 +4686,16 @@ impl<'a> Definitions<'a> {
         } else if let Err(diags) = schema_attrs(body, &mut kind.fields, true, &mut self.over) {
             errors.extend(diags);
         }
+        if let Some(field) = kind
+            .fields
+            .iter()
+            .find(|field| kind.props.iter().any(|prop| prop.name == field.name))
+        {
+            let message = format!("`{}` is declared as both a property and a field", field.name);
+            let mut at = field.range;
+            at.end = at.start + field.name.len();
+            errors.extend(error(at, message));
+        }
         if kind.fields.iter().any(|field| field.name == "kind") {
             errors.extend(error(kind.range, "kind is reserved for the kind of a vertex"));
         }
@@ -4849,7 +4902,7 @@ fn relationship(step: &ast::GraphEdgeStep) -> Result<Relationship> {
         return Err(error(
             step.range,
             format!(
-                "`{}` lists context keys and targets context, written -|:{} {{key: {{type: \"any\"}}}}|->(context)",
+                "`{}` lists context keys and targets context, written -|:{}{{key: {{type: \"any\"}}}}|->(context)",
                 header.kind, header.kind
             ),
         ));
@@ -8058,10 +8111,10 @@ mod tests {
 
     #[test]
     fn an_authored_kind_is_made_from_its_base() {
-        let source = "+(task:vertex {priority: {type: \"number\"}}) {title: {type: \"string\"}};\n\
+        let source = "+(task:vertex{priority: {type: \"number\"}} {title: {type: \"string\"}});\n\
                       +(urgent:vertex)-|:extends|->(task);\n\
-                      +(hands:edge {direction: \"directed\"})-|:extends|->(control);\n\
-                      (a:urgent {priority: 1}) {title: \"x\"}-|:hands|->(b:vars);";
+                      +(hands:edge{direction: \"directed\"})-|:extends|->(control);\n\
+                      (a:urgent{priority: 1} {title: \"x\"})-|:hands|->(b:vars);";
         let model = crate::semantics::compile(source).unwrap();
         let urgent = model.kind_of(ElementId::Node(NodeId(0)));
         let task = model.kinds[model.kind_names["task"].0].def.clone();

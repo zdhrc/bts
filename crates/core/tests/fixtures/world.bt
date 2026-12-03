@@ -2,50 +2,50 @@
 # a persona, a repeat, and a world that reads the agent's input
 (policies:list)
     -|:control|->(fee:sentence)
-        -|:control|->(:part {subject: "a same-day change", verb: "cost"})
+        -|:control|->(:part{subject: "a same-day change", verb: "cost"})
         =|:exclusive|=>[
-            -|:control {weight: 1}|->(:part {complement: "75 USD"}),
-            -|:control {weight: 1}|->(:part {complement: "50 USD"}),
+            -|:control{weight: 1}|->(:part{complement: "75 USD"}),
+            -|:control{weight: 1}|->(:part{complement: "50 USD"}),
         ]
-    -|:control|->(window:policy {subject: "the change window", verb: "close", complement: "two hours before departure"});
+    -|:control|->(window:policy{subject: "the change window", verb: "close", complement: "two hours before departure"});
 
 # a fact with a value, and an entity whose attributes add up
 (fare:fact)
     =|:exclusive|=>[
-        -|:control {weight: 1}|->(:given {value: 1240.5}),
-        -|:control {weight: 1}|->(:given {value: 980}),
+        -|:control{weight: 1}|->(:given{value: 1240.5}),
+        -|:control{weight: 1}|->(:given{value: 980}),
     ];
 (flight:entity)
-    -|:control|->(:given {value: {date: "2026-11-20"}})
+    -|:control|->(:given{value: {date: "2026-11-20"}})
     =|:exclusive|=>[
-        -|:control {weight: 1}|->(:given {value: {departs: "17:30"}}),
-        -|:control {weight: 1}|->(:given {value: {departs: "19:05"}}),
+        -|:control{weight: 1}|->(:given{value: {departs: "17:30"}}),
+        -|:control{weight: 1}|->(:given{value: {departs: "19:05"}}),
     ];
 (traveler:entity)
-    -|:control|->(:given {value: {name: desk.input.name}});
+    -|:control|->(:given{value: {name: desk.input.name}});
 (holds:hyperedge);
 (holds)-|:incidence|-(traveler);
 (holds)-|:incidence|-(flight);
 
 # someone who talks in text messages
-(maya:persona {style: "text_message"})
+(maya:persona{style: "text_message"})
     -|:control|->(ask:sentence)
-        -|:control|->(:part {subject: "I", person: "first", modal: "can", form: "question", verb: "change", complement: "my flight"});
+        -|:control|->(:part{subject: "I", person: "first", modal: "can", form: "question", verb: "change", complement: "my flight"});
 
 # three reasons, each drawn for itself
 (reasons:list)
-    =|:each {items: 0..2}|=>[
+    =|:each{items: 0..2}|=>[
         -|:control|->(reason:either),
     ];
 (reason)
     =|:exclusive|=>[
-        -|:control {weight: 1}|->(:policy {subject: "the flight", verb: "leave", complement: "late"}),
-        -|:control {weight: 1}|->(:policy {subject: "the flight", verb: "close", complement: "early"}),
-        -|:control {weight: 1}|->(:policy {subject: "the flight", verb: "change"}),
+        -|:control{weight: 1}|->(:policy{subject: "the flight", verb: "leave", complement: "late"}),
+        -|:control{weight: 1}|->(:policy{subject: "the flight", verb: "close", complement: "early"}),
+        -|:control{weight: 1}|->(:policy{subject: "the flight", verb: "change"}),
     ];
 
-(desk:agent) {input: {name: "Maya"}, output: t.output};
-(desk)-|:control|->(t:task {name: "t"}) {
+(desk:agent {input: {name: "Maya"}, output: t.output});
+(desk)-|:control|->(t:task{name: "t"} {
     input: desk.input,
     output: {policies: policies.text, fee: fee.text, fare: fare.value, flight: flight.attributes, holds: traveler.related.holds, who: traveler.attributes.name, ask: ask.text, said: maya.said, reasons: reasons.items},
-};
+});

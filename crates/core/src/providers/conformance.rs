@@ -57,6 +57,18 @@ pub fn check<P: Contributor>(provider: &P) -> Vec<String> {
         }
     };
 
+    // a name is either a property or a field, so a body is never read as properties
+    for kind in &model.kinds {
+        for field in &kind.fields {
+            if kind.props.iter().any(|prop| prop.name == field.name) {
+                problems.push(format!(
+                    "kind `{}` declares `{}` as both a property and a field",
+                    kind.name, field.name
+                ));
+            }
+        }
+    }
+
     let listed = [
         (Construct::Vertex, schema.nodes),
         (Construct::Edge, schema.edges),

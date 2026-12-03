@@ -1117,11 +1117,11 @@ mod tests {
     fn grouped_sources_keep_order_and_have_distinct_native_trace_references() {
         let config = Braintrust::new("test".to_owned(), uuid::Uuid::nil());
         let model = crate::providers::braintrust::mocking::compile(
-            r#"(one_root:task {name: "one"}) {input: one.input};
-(one:agent) {input: "question", output: null};
+            r#"(one_root:task{name: "one"} {input: one.input});
+(one:agent {input: "question", output: null});
 (one)-|:control|->(one_root);
-(dataset_cases_group:case {name: "group"}) {traces: [(one_root) , (one_root)]};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_group)]};"#,
+(dataset_cases_group:case{name: "group"} {traces: [(one_root) , (one_root)]});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_group)]});"#,
         )
         .unwrap();
         let mut plans = prepare(
@@ -1145,8 +1145,8 @@ mod tests {
     }
     fn inline_plan(client: &Client) -> (Dataset, Vec<Case>) {
         let model = crate::providers::braintrust::mocking::compile(
-            r#"(dataset_cases_one:case {name: "one"}) {input: "new"};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};"#,
+            r#"(dataset_cases_one:case{name: "one"} {input: "new"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});"#,
         )
         .unwrap();
         let plans = prepare(
@@ -1231,11 +1231,11 @@ mod tests {
     #[test]
     fn failed_enrichment_repairs_do_not_delete_their_authored_parents() {
         let model = crate::providers::braintrust::mocking::compile(
-            r#"(one_root:task {name: "one"}) {input: one.input};
-(one:agent) {input: null, output: null};
+            r#"(one_root:task{name: "one"} {input: one.input});
+(one:agent {input: null, output: null});
 (one)-|:control|->(one_root);
-(dataset_cases_one:case {name: "one"}) {source: (one_root)};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};"#,
+(dataset_cases_one:case{name: "one"} {source: (one_root)});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});"#,
         )
         .unwrap();
         let config = Braintrust::new("test".to_owned(), uuid::Uuid::nil());

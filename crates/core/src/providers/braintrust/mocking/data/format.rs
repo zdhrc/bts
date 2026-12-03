@@ -193,9 +193,9 @@ mod tests {
     #[test]
     fn preserves_event_order_timestamps_and_optional_wire_fields() {
         let batch = generate(
-            r#"(example_root:task {name: "example"}) {duration: 2, expected: "4", error: {message: "timeout"}, tags: ["chat", "prod"], input: example.input};
-(step:task {name: "step"}) {input: "question", duration: 1};
-(example:agent) {input: null, output: null};
+            r#"(example_root:task{name: "example"} {duration: 2, expected: "4", error: {message: "timeout"}, tags: ["chat", "prod"], input: example.input});
+(step:task{name: "step"} {input: "question", duration: 1});
+(example:agent {input: null, output: null});
 (example)-|:control|->(example_root)-|:calls|->(step);"#,
         );
         let encoded = Format.encode(&batch).unwrap();
@@ -224,8 +224,8 @@ mod tests {
     #[test]
     fn projects_attachment_fields_and_token_counts_with_braintrust_encoding() {
         let batch = generate(
-            r#"(example_root:task {name: "example"}) {input: example.input, output: self.input ["type"], metrics: {count: tokens([self.input])}};
-(example:agent) {input: attachment("report.txt", "text/plain"), output: example_root.output};
+            r#"(example_root:task{name: "example"} {input: example.input, output: self.input ["type"], metrics: {count: tokens([self.input])}});
+(example:agent {input: attachment("report.txt", "text/plain"), output: example_root.output});
 (example)-|:control|->(example_root);"#,
         );
         let attachment = Format.attachment(&batch.attachments[0]).unwrap();
@@ -246,8 +246,8 @@ mod tests {
     #[test]
     fn attachment_reuse_does_not_rewrite_ordinary_json_with_the_same_marker_and_key() {
         let mut batch = generate(
-            r#"(example_root:task {name: "example"}) {input: example.input, output: {type: "braintrust_attachment", filename: "report.txt", content_type: "text/plain", key: self.input ["key"]}};
-(example:agent) {input: attachment("report.txt", "text/plain"), output: example_root.output};
+            r#"(example_root:task{name: "example"} {input: example.input, output: {type: "braintrust_attachment", filename: "report.txt", content_type: "text/plain", key: self.input ["key"]}});
+(example:agent {input: attachment("report.txt", "text/plain"), output: example_root.output});
 (example)-|:control|->(example_root);"#,
         );
         let original = batch.attachments[0].key.clone();

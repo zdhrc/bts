@@ -1441,7 +1441,7 @@ mod parity {
                 .join(",")
         );
         let source = format!(
-            "(corpus_root:task {{name: \"corpus\"}}) {{input: corpus.input, output: {call}}};\n(corpus:agent) {{input: {{args: []}}, output: corpus_root.output}};\n(corpus)-|:control|->(corpus_root);\n(one:case) {{input: null}};\n(rows:dataset) {{cases: [(one)]}};\n(judge:scorer) {{score: 1}};\n(parity:experiment) {{dataset: (rows), task: (corpus_root), scorers: [(judge)]}};"
+            "(corpus_root:task{{name: \"corpus\"}} {{input: corpus.input, output: {call}}});\n(corpus:agent {{input: {{args: []}}, output: corpus_root.output}});\n(corpus)-|:control|->(corpus_root);\n(one:case {{input: null}});\n(rows:dataset {{cases: [(one)]}});\n(judge:scorer {{score: 1}});\n(parity:experiment {{dataset: (rows), task: (corpus_root), scorers: [(judge)]}});"
         );
         let model = compile(&source).unwrap_or_else(|errors| panic!("{} did not compile: {errors:?}\n{source}", case.name));
         let mut results = BTreeSet::new();
@@ -1614,9 +1614,9 @@ mod parity {
         let (replays, expected_replays) = style_replays();
         let (expressions, expected_expressions) = expression_replays();
         let payload = json!({"cases":payload,"replays":replays,"expressions":expressions});
-        let model = compile(r#"("corpus":scorer) {score: len(realize(context.output))};
-("styled":scorer) {score: len(vary(context.output, {style: "text_message", max_changes: 6}))};
-("procedural":scorer) {score: len(express(context.output)) + len(expression_candidates(context.output)) + len(expression(context.output) ["text"])};"#).unwrap();
+        let model = compile(r#"("corpus":scorer {score: len(realize(context.output))});
+("styled":scorer {score: len(vary(context.output, {style: "text_message", max_changes: 6}))});
+("procedural":scorer {score: len(express(context.output)) + len(expression_candidates(context.output)) + len(expression(context.output) ["text"])});"#).unwrap();
         let ScorerKind::Code { score, steps } = &model.scorers[0].kind else {
             panic!("code scorer")
         };

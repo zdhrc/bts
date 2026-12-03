@@ -138,7 +138,7 @@ impl ExistingFiles for MemoryFiles {
 
 #[test]
 fn external_emitter_and_target_build_without_a_provider_dependency() {
-    let model = compile(r#"("Answer Quality":scorer) {score: 0.5};"#).unwrap();
+    let model = compile(r#"("Answer Quality":scorer {score: 0.5});"#).unwrap();
     let assembly = code::assemble(&model, &model.scorers, None, &ConstantEmitter, &PlainTarget).unwrap();
     assert_eq!(assembly.files[0].slugs, ["answer_quality"]);
     let out = std::env::temp_dir().join(format!("bts-code-target-{}", uuid::Uuid::new_v4()));
@@ -183,8 +183,8 @@ fn external_target_errors_keep_their_concrete_cause() {
 #[test]
 fn braintrust_target_accepts_an_external_emitters_source_and_exports() {
     let model = compile(
-        r#"("Quality":scorer {file: "packed"}) {score: 0.5};
-("Coverage":scorer {file: "packed"}) {score: 0.9};"#,
+        r#"("Quality":scorer{file: "packed"} {score: 0.5});
+("Coverage":scorer{file: "packed"} {score: 0.9});"#,
     )
     .unwrap();
     let target = bts_core::providers::braintrust::mocking::code::CodeTarget::new("test-project");
@@ -272,8 +272,8 @@ fn built_in_emitters_preserve_existing_function_names() {
 #[test]
 fn built_in_emitters_reject_custom_slugs_that_would_collide() {
     let model = compile(
-        r#"("foo-bar":scorer {file: "packed"}) {score: 0.1};
-("foo_bar":scorer {file: "packed"}) {score: 0.9};"#,
+        r#"("foo-bar":scorer{file: "packed"} {score: 0.1});
+("foo_bar":scorer{file: "packed"} {score: 0.9});"#,
     )
     .unwrap();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
@@ -296,8 +296,8 @@ fn built_in_emitters_reject_custom_slugs_that_would_collide() {
 #[test]
 fn assembly_rejects_invalid_exports_before_invoking_the_target() {
     let model = compile(
-        r#"("first":scorer {file: "packed"}) {score: 0.1};
-("second":scorer {file: "packed"}) {score: 0.9};"#,
+        r#"("first":scorer{file: "packed"} {score: 0.1});
+("second":scorer{file: "packed"} {score: 0.9});"#,
     )
     .unwrap();
     let assemble = |functions: &[&str]| {
@@ -381,8 +381,8 @@ fn alternate_agent_target_assembles_and_plans_without_sdk_or_filesystem_access()
     use code::AgentTarget;
 
     let model = compile(
-        r#"(request_root:task {name: "request"}) {output: "hello", input: support.input};
-(support:agent) {input: null, output: request_root.output};
+        r#"(request_root:task{name: "request"} {output: "hello", input: support.input});
+(support:agent {input: null, output: request_root.output});
 (support)-|:control|->(request_root);"#,
     )
     .unwrap();
@@ -427,8 +427,8 @@ fn alternate_agent_target_assembles_and_plans_without_sdk_or_filesystem_access()
 #[test]
 fn language_functions_execute_in_generated_agents() {
     let model = compile(
-        r#"(language_root:task {name: "language"}) {input: language.input, output: {text: render(self.input.template, {name: "Zoë", n: 6.0, ok: true}), composed: compose(self.input.parts), selected: language_root.local.selected, reused: language_root.local.selected, all: sample(["same", "same"], 2), empty: sample([], 0), nested: compose(["Details:", compose(sample(["one", "two"], 2), ", ")])}, local: {selected: sample([0, 1, 2, 3, 4], self.input.count)}};
-(language:agent) {input: {template: "{{{name}}}: {n} {ok}", count: 2, parts: [null, "", "Hi!", "there"]}, output: language_root.output};
+        r#"(language_root:task{name: "language"} {input: language.input, output: {text: render(self.input.template, {name: "Zoë", n: 6.0, ok: true}), composed: compose(self.input.parts), selected: language_root.local.selected, reused: language_root.local.selected, all: sample(["same", "same"], 2), empty: sample([], 0), nested: compose(["Details:", compose(sample(["one", "two"], 2), ", ")])}, local: {selected: sample([0, 1, 2, 3, 4], self.input.count)}});
+(language:agent {input: {template: "{{{name}}}: {n} {ok}", count: 2, parts: [null, "", "Hi!", "there"]}, output: language_root.output});
 (language)-|:control|->(language_root);"#,
     )
     .unwrap();
@@ -663,7 +663,7 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
         )
     };
     let source = format!(
-        "(numeric_root:task {{name: \"numeric\"}}) {{input: numeric.input, output: [{}]}};\n(numeric:agent) {{input: {{n: 2}}, output: numeric_root.output}};\n(numeric)-|:control|->(numeric_root);",
+        "(numeric_root:task{{name: \"numeric\"}} {{input: numeric.input, output: [{}]}});\n(numeric:agent {{input: {{n: 2}}, output: numeric_root.output}});\n(numeric)-|:control|->(numeric_root);",
         cases
             .iter()
             .map(|(expression, _)| render(expression))
@@ -688,7 +688,7 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
     for expression in invalid {
         assert!(
             generate(&format!(
-                "(t_root:task {{name: \"t\"}}) {{input: t.input, output: sample ([1 , 2] , {expression})}};\n(t:agent) {{input: {{n: 2}}, output: t_root.output}};\n(t)-|:control|->(t_root);"
+                "(t_root:task{{name: \"t\"}} {{input: t.input, output: sample ([1 , 2] , {expression})}});\n(t:agent {{input: {{n: 2}}, output: t_root.output}});\n(t)-|:control|->(t_root);"
             ))
             .is_err(),
             "{expression}"
@@ -699,7 +699,7 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
         .enumerate()
         .map(|(index, (expression, expected))| {
             format!(
-                "(\"render{index}\":scorer) {{score: {} == {} ? 1 : 0}};",
+                "(\"render{index}\":scorer {{score: {} == {} ? 1 : 0}});",
                 render(&expression.replace("self.input", "context.input")),
                 serde_json::to_string(expected).unwrap()
             )
@@ -707,11 +707,11 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
         .collect::<Vec<_>>();
     for (index, expression) in invalid.iter().enumerate() {
         scorers.push(format!(
-            "(\"sample{index}\":scorer) {{score: len (sample ([1 , 2] , {}))}};",
+            "(\"sample{index}\":scorer {{score: len (sample ([1 , 2] , {}))}});",
             expression.replace("self.input", "context.input")
         ));
     }
-    scorers.push("(\"integer\":scorer) {score: len (sample ([1 , 2] , context.input.n / 2))};".into());
+    scorers.push("(\"integer\":scorer {score: len (sample ([1 , 2] , context.input.n / 2))});".into());
     let scorer_model = compile(&scorers.join("\n")).unwrap();
     let items = scorer_model
         .scorers

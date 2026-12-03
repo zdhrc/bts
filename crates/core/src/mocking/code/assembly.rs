@@ -423,11 +423,11 @@ mod agent_tests {
     #[test]
     fn selected_agents_keep_independent_runtimes() {
         let model = compile(
-            r#"(count_root:task {name: "count"}) {output: tokens("hello"), input: count.input};
-(count:agent) {input: null, output: count_root.output};
+            r#"(count_root:task{name: "count"} {output: tokens("hello"), input: count.input});
+(count:agent {input: null, output: count_root.output});
 (count)-|:control|->(count_root);
-(plain_root:task {name: "plain"}) {output: "hello", input: plain.input};
-(plain:agent) {input: null, output: plain_root.output};
+(plain_root:task{name: "plain"} {output: "hello", input: plain.input});
+(plain:agent {input: null, output: plain_root.output});
 (plain)-|:control|->(plain_root);"#,
         )
         .unwrap();
@@ -468,19 +468,19 @@ mod agent_tests {
     fn validates_agent_names_and_language_integer_limits() {
         let target = CodeTarget::new("");
         for source in [
-            r#"(first:agent {name: "a-b"}) {input: null, output: "ok"};
-(first)-|:control|->(first_root:task) {input: first.input};
-(second:agent {name: "a_b"}) {input: null, output: "ok"};
-(second)-|:control|->(second_root:task) {input: second.input};"#,
-            "(quality:scorer) {score: 1};",
+            r#"(first:agent{name: "a-b"} {input: null, output: "ok"});
+(first)-|:control|->(first_root:task {input: first.input});
+(second:agent{name: "a_b"} {input: null, output: "ok"});
+(second)-|:control|->(second_root:task {input: second.input});"#,
+            "(quality:scorer {score: 1});",
         ] {
             for lang in [ScorerLang::Python, ScorerLang::Typescript] {
                 assert!(assemble_agents(&compile(source).unwrap(), lang, &target).is_err());
             }
         }
         let model = compile(
-            r#"(t_root:task {name: "t"}) {output: 9007199254740993, input: a.input};
-(a:agent) {input: null, output: t_root.output};
+            r#"(t_root:task{name: "t"} {output: 9007199254740993, input: a.input});
+(a:agent {input: null, output: t_root.output});
 (a)-|:control|->(t_root);"#,
         )
         .unwrap();

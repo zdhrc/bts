@@ -1,5 +1,5 @@
 # Each chat follows one customer. The two parcels share an account but have different counters.
-(account:entity)-|:control|->(:given {value:{
+(account:entity)-|:control|->(:given{value:{
     second_notice:chance(0.36), desk_open:chance(0.66), can_extend:chance(0.72),
     primary:choice({item:"lamp",counter:"The Paper Mill",street:"Birch Street",close:"six"},
                    {item:"picture frame",counter:"Field Books",street:"Mason Lane",close:"five"}),
@@ -7,12 +7,12 @@
                  {item:"headphones",counter:"Station News",street:"Depot Road",close:"seven"}),
 }});
 (customer:entity)=|:exclusive|=>[
-    -|:control {weight:40}|->(:given {value:{questions:2,uncertainty:16,human:3,patience:8}}),
-    -|:control {weight:33}|->(:given {value:{questions:3,uncertainty:35,human:6,patience:12}}),
-    -|:control {weight:20}|->(:given {value:{questions:4,uncertainty:52,human:10,patience:15}}),
-    -|:control {weight:7}|->(:given {value:{questions:2,uncertainty:25,human:48,patience:6}}),
+    -|:control{weight:40}|->(:given{value:{questions:2,uncertainty:16,human:3,patience:8}}),
+    -|:control{weight:33}|->(:given{value:{questions:3,uncertainty:35,human:6,patience:12}}),
+    -|:control{weight:20}|->(:given{value:{questions:4,uncertainty:52,human:10,patience:15}}),
+    -|:control{weight:7}|->(:given{value:{questions:2,uncertainty:25,human:48,patience:6}}),
 ];
-(visit:entity)-|:control|->(:given {value:{
+(visit:entity)-|:control|->(:given{value:{
     proxy:chance(0.32), missing_slip:chance(0.45), away_tomorrow:chance(0.38), release:choice("3.1","3.2"),
     opening:expression({intent:"collect_parcel",
         constructions:[{id:"collect",predicate:{verb:"collect",complement:"my parcel"}},
@@ -21,12 +21,12 @@
             {id:"notice",kind:"authored",text:"I got a text saying it's at a shop. Which shop?"},
             {id:"box",kind:"authored",text:"Sorry, is this where I ask about the box they couldn't deliver?"}]})
 }});
-(assistant:agent) {input:visit.attributes.opening.text,output:finish.output};
-(assistant)-|:control|->(chat:task {name:"pickup_conversation"}) {
+(assistant:agent {input:visit.attributes.opening.text,output:finish.output});
+(assistant)-|:control|->(chat:task{name:"pickup_conversation"} {
     input:assistant.input,output:finish.output,metadata:{assistant_version:visit.attributes.release},
-};
+});
 # The loop reads only completed turns. Correcting the parcel starts a fresh set of answers.
-(chat)-|:calls|->(state:vars) {
+(chat)-|:calls|->(state:vars {
     index:len(context.history.turn),
     previous:self.index == 0 ? {parcel:0,topics:[],human:0,waiting:false,code:false,hold:"original",last:""}
         : context.history.turn[self.index-1].output.session,
@@ -68,8 +68,8 @@
     terminal:self.resolved || self.index >= 23,
     observed:contains(["where","hours","id","proxy","code","deadline"],self.act),
     next_topics:self.act == "correct" ? ["where"] : self.observed && !self.repeated ? [...self.topics,self.act] : self.topics,
-};
-(state)-|:control|->(speech:vars) {
+});
+(state)-|:control|->(speech:vars {
     customer:state.act == "open" ? assistant.input :
         state.act == "correct" ? format("Wait, wrong text. That was for my {}. I meant the delivery with the {}.",account.attributes.primary.item,account.attributes.other.item) :
         state.act == "where" ? state.repeated ? choice("Sorry, which street did you say?","I'm writing this down now. Where exactly?") :
@@ -110,34 +110,34 @@
         state.waiting ? state.previous.waiting ? "Nobody is on the line right now. I can still arrange a call back if you'd like one." : "Nobody is available for a live call. Would you like the desk to call the number on the order?" :
         state.act == "callback" ? "You're on the callback list. The desk has the parcel details and what we've discussed." :
         state.act == "leave" ? "Of course. Your parcel will stay at the counter for now." : "You're welcome. Your pickup information is in the text if you need it again.",
-};
-(speech)-|:control|->(turn:task {name:"turn"}) {
+});
+(speech)-|:control|->(turn:task{name:"turn"} {
     input:speech.customer, output:{message:speech.agent,session:{
         parcel:state.parcel,topics:state.next_topics,human:state.act == "human" ? state.previous.human + 1 : state.previous.human,
         waiting:state.waiting, code:state.act == "correct" ? false : state.act == "send" || state.previous.code,
         hold:state.act == "correct" ? "original" : state.act == "extend" ? account.attributes.can_extend ? "extended" : "refused" : state.previous.hold,
         last:state.deferred ? "deflected" : state.act,
     }},
-};
-(turn)-|:calls {when:state.act == "open" || state.act == "correct" || state.act == "where" || state.act == "hours"}|->(lookup:tool {name:"lookup_pickup"}) {
+});
+(turn)-|:calls{when:state.act == "open" || state.act == "correct" || state.act == "where" || state.act == "hours"}|->(lookup:tool{name:"lookup_pickup"} {
     input:{item:state.record.item},output:state.record,
-};
-(turn)-|:calls {when:state.act == "id" || state.act == "proxy"}|->(policy:tool {name:"read_collection_policy"}) {
+});
+(turn)-|:calls{when:state.act == "id" || state.act == "proxy"}|->(policy:tool{name:"read_collection_policy"} {
     input:{item:state.record.item},output:{recipient_only:true,photo_id:true,pickup_code:true},
-};
-(turn)-|:calls {when:state.act == "send"}|->(send:tool {name:"replace_pickup_code"}) {
+});
+(turn)-|:calls{when:state.act == "send"}|->(send:tool{name:"replace_pickup_code"} {
     input:{item:state.record.item,channel:"phone_on_order"},output:{status:"sent",old_code_valid:false},
-};
-(turn)-|:calls {when:state.act == "extend"}|->(extend:tool {name:"request_hold_extension"}) {
+});
+(turn)-|:calls{when:state.act == "extend"}|->(extend:tool{name:"request_hold_extension"} {
     input:{item:state.record.item,days:1},output:{status:account.attributes.can_extend ? "extended" : "refused"},
-};
-(turn)-|:calls {when:state.connected || state.waiting}|->(desk:tool {name:"contact_desk"}) {
+});
+(turn)-|:calls{when:state.connected || state.waiting}|->(desk:tool{name:"contact_desk"} {
     input:{item:state.record.item,counter:state.record.counter},output:{status:state.connected ? "connected" : "unavailable"},
-};
-(turn)-|:calls {when:state.act == "callback"}|->(callback:tool {name:"schedule_callback"}) {
+});
+(turn)-|:calls{when:state.act == "callback"}|->(callback:tool{name:"schedule_callback"} {
     input:{item:state.record.item,channel:"phone_on_order"},output:{status:"queued"},
-};
-(turn)-|:calls|->(reply:llm {name:"chat_completion"}) {
+});
+(turn)-|:calls|->(reply:llm{name:"chat_completion"} {
     local:{history:state.index == 0 ? [{role:"system",content:"Help the caller collect their parcel. Transfer to the desk when requested."}]
             : [...context.history.reply[state.index-1].input,context.history.reply[state.index-1].output],
         evidence:state.act == "open" || state.act == "correct" || state.act == "where" || state.act == "hours" ? {name:"lookup_pickup",args:lookup.input,result:lookup.output}
@@ -150,11 +150,11 @@
         {role:"assistant",tool_calls:[{id:format("call_{}",state.index),type:"function",function:{name:self.local.evidence.name,arguments:json(self.local.evidence.args)}}]},
         {role:"tool",tool_call_id:format("call_{}",state.index),content:json(self.local.evidence.result)}]}],
     output:{role:"assistant",content:turn.output.message},metadata:{model:"gpt-4o-mini"},duration:range(0.4,1.3),
-};
+});
 (turn)=|:exclusive|=>[
-    -|:control {when:!state.terminal,max_traversals:24}|->(state),
-    -|:control {when:state.terminal}|->(finish:task {name:"close_session"}) {
+    -|:control{when:!state.terminal,max_traversals:24}|->(state),
+    -|:control{when:state.terminal}|->(finish:task{name:"close_session"} {
         output:{status:!state.resolved ? "open_at_preview_limit" : state.connected ? "transferred" : state.act == "callback" ? "callback_queued" : state.act == "leave" ? "left" : "answered",
             item:state.record.item,turns:state.index+1,message:turn.output.message},
-    },
+    }),
 ];

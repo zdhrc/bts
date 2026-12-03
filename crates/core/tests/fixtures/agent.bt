@@ -1,21 +1,21 @@
-+(intake_request:vertex) {patient_id: {type: "string"}}-|:extends|->(task);
-+(patient_lookup:vertex) {patient_id: {type: "string"}}-|:extends|->(tool);
++(intake_request:vertex {patient_id: {type: "string"}})-|:extends|->(task);
++(patient_lookup:vertex {patient_id: {type: "string"}})-|:extends|->(tool);
 
 # a behavior graph for scheduling intake, with two possible patient journeys
-(intake:agent) {
+(intake:agent {
     input: {patient_id: "p-123", reason: "Schedule a follow-up appointment"},
     output: reply.output,
-};
+});
 
-(intake)-|:control|->(request:intake_request) {
-    patient_id: ~|:data {} {self.input.patient_id}|~>,
+(intake)-|:control|->(request:intake_request {
+    patient_id: ~|:data {self.input.patient_id}|~>,
     input: intake.input,
     output: reply.output,
     metadata: {workflow: "hospital-intake"},
-};
+});
 
 # going down a level and data transfer are separate edges between the same nodes
-(request)-|:calls|->(lookup:patient_lookup) {
+(request)-|:calls|->(lookup:patient_lookup {
     patient_id: <~,
     input: {patient_id: self.patient_id},
     output: {
@@ -23,22 +23,22 @@
         found: self.patient_id == "p-123",
     },
     metadata: {operation: "patient_lookup"},
-};
+});
 
 # only the selected route emits a span
 (lookup)
     =|:exclusive|=>[
-        -|:control {when: source.output.found}|->(schedule:task) {
+        -|:control{when: source.output.found}|->(schedule:task {
             input: {patient_id: lookup.output.patient_id, reason: request.input.reason},
             output: {department: "scheduling", next_step: "choose_appointment", slot: "Tuesday at 10:30"},
-        },
-        -|:control {when: !source.output.found}|->(register:task) {
+        }),
+        -|:control{when: !source.output.found}|->(register:task {
             input: {patient_id: lookup.output.patient_id},
             output: {department: "registration", next_step: "verify_patient_details"},
-        },
+        }),
     ];
 
-(lookup)-|:control|->(reply:llm) {
+(lookup)-|:control|->(reply:llm {
     input: {
         request: request.input,
         route: lookup.output.found ? schedule.output : register.output,
@@ -51,4 +51,4 @@
             : "I couldn't find that patient record. Registration can help verify your details.",
     },
     metadata: {operation: "compose_intake_response"},
-};
+});

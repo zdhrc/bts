@@ -97,7 +97,7 @@ fn braintrust_agent_keeps_entry_and_dataflow_separate() {
             && edge.target.node_end().0 == node("lookup")
             && edge.kind == kind));
     }
-    compile_braintrust("+(special_agent:vertex)-|:extends|->(agent); (a:special_agent) {input: 1, output: self.input};")
+    compile_braintrust("+(special_agent:vertex)-|:extends|->(agent); (a:special_agent {input: 1, output: self.input});")
         .unwrap();
 }
 
@@ -137,33 +137,33 @@ fn braintrust_calls_supplies_parents_and_keeps_its_direction() {
     for edge in ["(parent)-|:calls|-(child);", "(parent)-|:nested|-(child);"] {
         assert!(compile_braintrust(&format!("{declarations} {edge}")).is_err());
     }
-    assert!(compile_braintrust("+(nested:edge {direction: \"either\"})-|:extends|->(calls); (a:task);").is_err());
+    assert!(compile_braintrust("+(nested:edge{direction: \"either\"})-|:extends|->(calls); (a:task);").is_err());
 }
 
 #[test]
 fn braintrust_provider_schemas_reject_invalid_known_fields_and_properties() {
     for source in [
-        "(a:agent {name: 42});",
-        "(a:agent {description: false});",
-        "(a:agent {entrypoint: \"request\"});",
-        "(a:agent) {metadata: false};",
-        "(a:tool {typo: true});",
-        "(a:span {name: 42});",
-        "(a:task) {metadata: false};",
-        "(a:llm) {metrics: 1};",
-        "(a:function) {tags: \"tag\"};",
-        "(a:tool) {duration: \"slow\"};",
-        "(a:span) {scores: false};",
-        "(a:scorer) {score: \"good\"};",
-        "(a:scorer) {score: 1, reason: false};",
+        "(a:agent{name: 42});",
+        "(a:agent{description: false});",
+        "(a:agent{entrypoint: \"request\"});",
+        "(a:agent {metadata: false});",
+        "(a:tool{typo: true});",
+        "(a:span{name: 42});",
+        "(a:task {metadata: false});",
+        "(a:llm {metrics: 1});",
+        "(a:function {tags: \"tag\"});",
+        "(a:tool {duration: \"slow\"});",
+        "(a:span {scores: false});",
+        "(a:scorer {score: \"good\"});",
+        "(a:scorer {score: 1, reason: false});",
     ] {
         let errors = compile_braintrust(source).expect_err(source);
         assert!(errors.iter().all(|error| error.r#where.source == 0), "{errors:#?}");
     }
-    assert!(compile_braintrust("(a:tool) {custom: {anything: true}};").is_err());
-    compile_braintrust("(a:tool) {local: {anything: true}};").unwrap();
+    assert!(compile_braintrust("(a:tool {custom: {anything: true}});").is_err());
+    compile_braintrust("(a:tool {local: {anything: true}});").unwrap();
     compile_braintrust(
-        "+(custom_tool:vertex) {custom: {type: \"string\", required: true}}-|:extends|->(tool); (a:custom_tool) {custom: \"value\"};",
+        "+(custom_tool:vertex {custom: {type: \"string\", required: true}})-|:extends|->(tool); (a:custom_tool {custom: \"value\"});",
     )
     .unwrap();
     assert!(compile_braintrust("+(tool:vertex); (a:tool);").is_err());
@@ -171,29 +171,29 @@ fn braintrust_provider_schemas_reject_invalid_known_fields_and_properties() {
 
 // illustrative provider definitions, not the final Braintrust schema
 const PROVIDER_SOURCE: &str = r#"
-+(span:vertex {name: {type: "string", required: true}}) {
++(span:vertex{name: {type: "string", required: true}} {
     patient_id: {type: "string"},
     patient: {type: "object"},
     description: {type: "string"},
     output: {type: "object", role: "output"},
     metadata: {type: "object", default: {}},
-}
-    -|:requires {patient_id: {type: "string"}}|->(context);
+})
+    -|:requires{patient_id: {type: "string"}}|->(context);
 
 +(tool_span:vertex)-|:extends|->(span);
 
 # the fixture's working kinds take any content field
-+(step:vertex {open: true, name: {type: "string"}});
-+(task:vertex {open: true, accumulate: {type: "any"}})-|:extends|->(step);
-+(tool:vertex {open: true})-|:extends|->(step);
-+(llm:vertex {open: true, model: {type: "string"}})-|:extends|->(step);
-+(function:vertex {open: true})-|:extends|->(step);
-+(agent:vertex {open: true, label: {type: "string"}, scope: {type: "any"}});
-+(scorer:vertex {open: true, lang: {type: "string"}})
-    -|:requires {output: {type: "any"}, expected: {type: "any"}}|->(context);
-+(dataset:vertex {open: true});
-+(case:vertex {open: true});
-+(experiment:vertex {open: true});
++(step:vertex{open: true, name: {type: "string"}});
++(task:vertex{open: true, accumulate: {type: "any"}})-|:extends|->(step);
++(tool:vertex{open: true})-|:extends|->(step);
++(llm:vertex{open: true, model: {type: "string"}})-|:extends|->(step);
++(function:vertex{open: true})-|:extends|->(step);
++(agent:vertex{open: true, label: {type: "string"}, scope: {type: "any"}});
++(scorer:vertex{open: true, lang: {type: "string"}})
+    -|:requires{output: {type: "any"}, expected: {type: "any"}}|->(context);
++(dataset:vertex{open: true});
++(case:vertex{open: true});
++(experiment:vertex{open: true});
 "#;
 
 // the functions a provider contributes, with every check a descriptor can ask for
@@ -341,7 +341,7 @@ fn compile_fixture() -> bts_lang::Model {
 }
 
 fn provided(expression: &str) -> Result<Value, String> {
-    let model = compile_provided(&format!("(values:vars) {{settings: context.history, value: {expression}}};"))
+    let model = compile_provided(&format!("(values:vars {{settings: context.history, value: {expression}}});"))
         .map_err(|errors| errors.into_iter().map(|error| error.what).collect::<Vec<_>>().join("\n"))?;
     Ok(binding(&model, "values", "value").value.clone())
 }
@@ -428,7 +428,7 @@ fn provider_functions_take_optional_arguments_and_describe_their_results() {
         "len(survey(1).parts)",
         r#"upper(survey(1)["title"])"#,
     ] {
-        let source = format!("(values:vars) {{flag: context.history, value: {valid}}};");
+        let source = format!("(values:vars {{flag: context.history, value: {valid}}});");
         compile_provided(&source).unwrap_or_else(|errors| panic!("{valid}: {errors:?}"));
     }
     for (invalid, message) in [
@@ -467,22 +467,22 @@ fn provider_functions_take_optional_arguments_and_describe_their_results() {
 
 #[test]
 fn unknown_and_ambiguous_function_names_are_located_at_the_call() {
-    let source = "(values:vars) {value: tokns(\"a\")};";
+    let source = "(values:vars {value: tokns(\"a\")});";
     let errors = compile_provided(source).unwrap_err();
     assert_eq!(errors.len(), 1);
     assert!(errors[0].what.starts_with("unknown function `tokns`, did you mean `tokens`?"));
     assert_eq!(&source[errors[0].r#where.start..errors[0].r#where.end], "tokns(\"a\")");
     // a built-in is suggested the same way, and a distant name gets no suggestion
-    let errors = compile("(values:vars) {value: uper(\"a\")};").unwrap_err();
+    let errors = compile("(values:vars {value: uper(\"a\")});").unwrap_err();
     assert!(errors[0].what.starts_with("unknown function `uper`, did you mean `upper`?"));
-    let errors = compile("(values:vars) {value: unrelated_name(1)};").unwrap_err();
+    let errors = compile("(values:vars {value: unrelated_name(1)});").unwrap_err();
     assert!(errors[0].what.starts_with("unknown function `unrelated_name`;"));
     // a parameter that takes null says so, and the others still reject it
     assert!(provided("tokens(null)").is_ok());
     assert!(provided("tokens(1)").unwrap_err().contains("string, array, object, or null"));
     assert!(provided("noise(null)").is_err());
     // without the provider its functions are unknown
-    assert!(compile("(values:vars) {value: tokens(\"a\")};").is_err());
+    assert!(compile("(values:vars {value: tokens(\"a\")});").is_err());
 
     // a provider cannot redefine a built-in or define one name twice
     let clashing = [
@@ -499,7 +499,7 @@ fn unknown_and_ambiguous_function_names_are_located_at_the_call() {
         ..PROVIDER
     };
     for call in ["tokens(\"a\")", "upper(\"a\")"] {
-        let source = format!("(values:vars) {{value: {call}}};");
+        let source = format!("(values:vars {{value: {call}}});");
         let source = Source {
             name: "user.bt",
             text: &source,
@@ -513,14 +513,14 @@ fn unknown_and_ambiguous_function_names_are_located_at_the_call() {
 #[test]
 fn a_model_lists_its_provider_calls_with_their_owners() {
     let model = compile_provided(
-        r#"(a:vars) {size: tokens("a"), nested: {inner: [noise(tokens("b"))]}};
-        (b:vars) {text: "${noise(1)}", plain: upper("x")};"#,
+        r#"(a:vars {size: tokens("a"), nested: {inner: [noise(tokens("b"))]}});
+        (b:vars {text: "${noise(1)}", plain: upper("x")});"#,
     )
     .unwrap();
     let calls: Vec<(bts_lang::ElementId, &str)> = model.calls().iter().map(|call| (call.owner, call.function)).collect();
     let (a, b) = (model.names["a"], model.names["b"]);
     assert_eq!(calls, [(a, "tokens"), (a, "noise"), (a, "tokens"), (b, "noise")]);
-    assert!(compiled("(a:vars) {plain: upper(\"x\")};").calls().is_empty());
+    assert!(compiled("(a:vars {plain: upper(\"x\")});").calls().is_empty());
 }
 
 fn named_fixture_node<'a>(ast: &'a bts_lang::syntax::Ast, name: &str) -> &'a GraphNodeDecl {
@@ -574,13 +574,13 @@ fn parses_agent_fields_references_and_source_ranges() {
 #[test]
 fn separates_graph_syntax_from_semantic_resolution() {
     for source in [
-        "(run:agent) {output: missing.output};",
-        "(run:agent) {metadata: true};",
+        "(run:agent {output: missing.output});",
+        "(run:agent {metadata: true});",
         "(block:unknown);",
     ] {
         assert!(bts_lang::syntax::parse(source).is_ok(), "{source}");
     }
-    let errors = bts_lang::syntax::parse("(run:agent) {input: };").unwrap_err();
+    let errors = bts_lang::syntax::parse("(run:agent {input: });").unwrap_err();
     assert!(errors.iter().any(|error| error.when == DiagPhase::Parsing));
     assert!(bts_lang::syntax::parse("").unwrap().paths.is_empty());
     assert!(compile("").is_err());
@@ -701,8 +701,8 @@ fn field<'a>(node: &'a GraphNodeDecl, key: &str) -> &'a Expr {
 
 #[test]
 fn separates_declarations_references_properties_and_bodies() {
-    let source = r#"(lookup:vertex {name: "patient_lookup"}) {output: {found: true}};
-        (:vertex); ("patient lookup":vertex) {}; ("patient lookup"); (lookup);"#;
+    let source = r#"(lookup:vertex{name: "patient_lookup"} {output: {found: true}});
+        (:vertex); ("patient lookup":vertex {}); ("patient lookup"); (lookup);"#;
     let graph = parse(source).unwrap();
     assert_eq!(graph.paths.len(), 5);
     let lookup = declaration(&graph.paths[0].start);
@@ -726,7 +726,7 @@ fn separates_declarations_references_properties_and_bodies() {
 
 #[test]
 fn preserves_edge_lists_cycles_and_complete_source_ranges() {
-    let source = "(a:vertex)-|advance:control {when: source.ready}, :data|->(b:vertex)-|retry:control|->(a);";
+    let source = "(a:vertex)-|advance:control{when: source.ready}, :data|->(b:vertex)-|retry:control|->(a);";
     let graph = parse(source).unwrap();
     let path = &graph.paths[0];
     assert_eq!(path.range, SrcRange::new(0, source.len()));
@@ -744,7 +744,7 @@ fn preserves_edge_lists_cycles_and_complete_source_ranges() {
 
 #[test]
 fn keeps_graph_qualification_distinct_from_value_indexing() {
-    let graph = parse("(refs:vars) {node: (lookup), edge: |found|, selected: |checks|.|coverage|, indexed: |checks|.paths[0][0]}; (|checks|.|coverage|.target)-|:control|->(done);").unwrap();
+    let graph = parse("(refs:vars {node: (lookup), edge: |found|, selected: |checks|.|coverage|, indexed: |checks|.paths[0][0]}); (|checks|.|coverage|.target)-|:control|->(done);").unwrap();
     let node = declaration(&graph.paths[0].start);
     assert!(matches!(
         field(node, "node").kind,
@@ -777,7 +777,7 @@ fn keeps_graph_qualification_distinct_from_value_indexing() {
 
 #[test]
 fn reuses_precedence_with_explicit_expression_grouping() {
-    let graph = parse("(values:vars) {grouped: ${1 + 2} * 3, plain: 1 + 2 * 3, reference: (x), empty: uuid()};").unwrap();
+    let graph = parse("(values:vars {grouped: ${1 + 2} * 3, plain: 1 + 2 * 3, reference: (x), empty: uuid()});").unwrap();
     let node = declaration(&graph.paths[0].start);
     let ExprKind::Binary { op: BinOp::Mul, lhs, .. } = &field(node, "grouped").kind else {
         panic!("expected multiply")
@@ -793,7 +793,7 @@ fn reuses_precedence_with_explicit_expression_grouping() {
 
 #[test]
 fn parses_arrays_comprehensions_spreads_and_full_expression_interpolation() {
-    let source = r#"(values:vars) {
+    let source = r#"(values:vars {
         empty: [], one: [1], refs: [|found|, (lookup),],
         spread: [1, ...settings.values],
         list: [for x in settings.values: x + 1 if x > 0],
@@ -801,7 +801,7 @@ fn parses_arrays_comprehensions_spreads_and_full_expression_interpolation() {
         object: {...settings, enabled: true},
         slice: settings.values[1:],
         text: "Mode ${ready ? "yes" : hex(8)}",
-    };"#;
+    });"#;
     let graph = parse(source).unwrap();
     let node = declaration(&graph.paths[0].start);
     assert!(matches!(&field(node, "empty").kind, ExprKind::Array(items) if items.is_empty()));
@@ -830,13 +830,13 @@ fn rejects_declarations_in_values_and_content_on_references() {
     for source in [
         "(a) {output: true};",
         "(a {when: true});",
-        "(a:vertex) {(b:vertex)};",
-        "(a:vertex {value: (b:vertex)});",
-        "(a:vertex {value: {nested: [(:vertex)]}});",
-        "(a:vertex) {value: (:vertex)};",
-        "(a:vertex) {value: [edge:control]};",
-        "(a:vertex) {value: |checks|.[edge:control]};",
-        "(a:vertex) {value: (b)-|:control|->(c)};",
+        "(a:vertex {(b:vertex)});",
+        "(a:vertex{value: (b:vertex)});",
+        "(a:vertex{value: {nested: [(:vertex)]}});",
+        "(a:vertex {value: (:vertex)});",
+        "(a:vertex {value: [edge:control]});",
+        "(a:vertex {value: |checks|.[edge:control]});",
+        "(a:vertex {value: (b)-|:control|->(c)});",
         "(a:vertex)-|:control|->();",
     ] {
         assert!(parse(source).is_err(), "unexpectedly accepted {source}");
@@ -849,12 +849,12 @@ fn requires_separators_and_typed_connections() {
         "(a:vertex)",
         "(a:vertex),",
         "(a:vertex) (b:vertex);",
-        "(a:vertex) {one: 1 two: 2};",
-        "(a:vertex) {one: 1\ntwo: 2};",
-        "(a:vertex) {nested: {one: 1\ntwo: 2}};",
+        "(a:vertex {one: 1 two: 2});",
         "(a:vertex {one: 1\ntwo: 2});",
-        "(a:vertex) {one = 1};",
-        "(a:vertex) {items: [1 2]};",
+        "(a:vertex {nested: {one: 1\ntwo: 2}});",
+        "(a:vertex{one: 1\ntwo: 2});",
+        "(a:vertex {one = 1});",
+        "(a:vertex {items: [1 2]});",
         "(a)-|next|->(b);",
         "(a)-|:control|~>(b);",
         "(a)~|:control|->(b);",
@@ -866,13 +866,13 @@ fn requires_separators_and_typed_connections() {
 
 #[test]
 fn leaves_resolution_and_kind_contracts_for_semantic_validation() {
-    let graph = parse("(unknown)-|:custom|->(:custom {anything: 1}); (same:vertex); (same:vertex);").unwrap();
+    let graph = parse("(unknown)-|:custom|->(:custom{anything: 1}); (same:vertex); (same:vertex);").unwrap();
     assert_eq!(graph.paths.len(), 3);
 }
 
 #[test]
 fn points_missing_commas_at_the_next_field() {
-    let source = "(a:vars) {one: 1\n two: 2};";
+    let source = "(a:vars {one: 1\n two: 2});";
     let errors = parse(source).unwrap_err();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].what, "expected `,` between fields");
@@ -882,7 +882,7 @@ fn points_missing_commas_at_the_next_field() {
 
 #[test]
 fn handles_truncated_graph_input_without_panicking() {
-    let source = r#"(a:vertex {name: "lookup"}) {text: "Value ${hex(8)}", items: [for x in xs: x]}-|next:control|->(b);"#;
+    let source = r#"(a:vertex{name: "lookup"} {text: "Value ${hex(8)}", items: [for x in xs: x]})-|next:control|->(b);"#;
     for (end, _) in source.char_indices() {
         let _ = parse(&source[..end]);
     }
@@ -933,7 +933,7 @@ fn attaches_overlapping_joins_as_siblings() {
 #[test]
 fn parses_root_joins_with_qualified_inputs_and_following_edges() {
     let source =
-        "[|checks|.|coverage|, |records|,]=|:synchronize|=>(ready:vertex) {input: |records|.scope}\n    -|:control|->(finish);";
+        "[|checks|.|coverage|, |records|,]=|:synchronize|=>(ready:vertex {input: |records|.scope})\n    -|:control|->(finish);";
     let graph = parse(source).unwrap();
     let GraphOrigin::Join(join) = &graph.paths[0].start else {
         panic!("expected join")
@@ -980,7 +980,7 @@ fn allows_one_inline_selector_or_join() {
 
 #[test]
 fn anchors_graph_layout_to_declarations_not_body_contents() {
-    let source = "(a:vertex) {\n    text: \"\"\"\n        ->(not_a_selector)\n    \"\"\",\n}\n  =|:parallel|=>[\n    -|to_b:control|->(b:vertex) {\n        nested: {items: [1, 2]},\n    },\n  ]\n    # this comment does not affect attachment\n    ->(b)-|:control|->(done);";
+    let source = "(a:vertex {\n    text: \"\"\"\n        ->(not_a_selector)\n    \"\"\",\n})\n  =|:parallel|=>[\n    -|to_b:control|->(b:vertex {\n        nested: {items: [1, 2]},\n    }),\n  ]\n    # this comment does not affect attachment\n    ->(b)-|:control|->(done);";
     let graph = parse(source).unwrap();
     let split = split(&graph.paths[0].steps[0]);
     assert_eq!(split.continuations.len(), 1);
@@ -1058,14 +1058,14 @@ fn a_single_continuation_line_attaches_to_the_last_node_above() {
 
 #[test]
 fn mixes_fan_out_chains_bodies_and_loop_backs() {
-    let source = "(a:vertex)\n    -|:control|->(b:vertex)-|:control|->(c:vertex)\n        -|:control|->(d:vertex)\n        -|:control|->(a)\n    -|:control|->(e:vertex) {\n        note: 1,\n    }\n    -|:control|->(f:vertex);";
+    let source = "(a:vertex)\n    -|:control|->(b:vertex)-|:control|->(c:vertex)\n        -|:control|->(d:vertex)\n        -|:control|->(a)\n    -|:control|->(e:vertex {\n        note: 1,\n    })\n    -|:control|->(f:vertex);";
     assert_eq!(
         endpoints(source),
         pairs(&[("a", "b"), ("b", "c"), ("c", "d"), ("c", "a"), ("a", "e"), ("a", "f")])
     );
     // a step after a body on its closing line chains, and the body sets no level
     let source =
-        "(a:vertex) {\n        n: 1,\n}-|:control|->(b:vertex)\n    -|:control|->(c:vertex)\n    -|:control|->(d:vertex);";
+        "(a:vertex {\n        n: 1,\n})-|:control|->(b:vertex)\n    -|:control|->(c:vertex)\n    -|:control|->(d:vertex);";
     assert_eq!(endpoints(source), pairs(&[("a", "b"), ("b", "c"), ("b", "d")]));
 }
 
@@ -1156,8 +1156,7 @@ fn requires_single_steps_and_typed_splits_and_exact_join_inputs() {
 #[test]
 fn preserves_split_contracts_without_enforcing_runtime_policies() {
     for kind in ["parallel", "inclusive", "exclusive", "custom"] {
-        let source =
-            format!("(a)=|choice:{kind} {{policy: true}}|=>[-|one:control {{when: ready}}|->(b), -|two:control|->(c)];");
+        let source = format!("(a)=|choice:{kind}{{policy: true}}|=>[-|one:control{{when: ready}}|->(b), -|two:control|->(c)];");
         let graph = parse(&source).unwrap();
         let split = split(&graph.paths[0].steps[0]);
         assert_eq!(split.header.kind, kind);
@@ -1189,7 +1188,7 @@ fn public_expressions_use_the_same_syntax_as_node_fields() {
         "\"Result ${hex(8)}\"",
     ] {
         let expression = bts_lang::syntax::parse_expression(source).unwrap();
-        let graph = parse(&format!("(values:vars) {{value: {source}}};")).unwrap();
+        let graph = parse(&format!("(values:vars {{value: {source}}});")).unwrap();
         assert_eq!(
             std::mem::discriminant(&expression.kind),
             std::mem::discriminant(&field(declaration(&graph.paths[0].start), "value").kind),
@@ -1225,7 +1224,7 @@ fn pattern_step(pattern: &bts_lang::syntax::GraphPattern, index: usize) -> &bts_
 #[test]
 fn pattern_references_select_nodes_or_edges_without_declarations() {
     use bts_lang::syntax::GraphPatternNode;
-    let source = "(refs:vars) {node: /:all (collect)-|:control|->(matched:vertex)/.(matched), edge: /:all (collect)-|matched:control|->(lookup)/.|matched|};";
+    let source = "(refs:vars {node: /:all (collect)-|:control|->(matched:vertex)/.(matched), edge: /:all (collect)-|matched:control|->(lookup)/.|matched|});";
     let graph = parse(source).unwrap();
     let refs = declaration(&graph.paths[0].start);
     let ExprKind::PatternRef(node) = &field(refs, "node").kind else {
@@ -1253,7 +1252,7 @@ fn pattern_references_select_nodes_or_edges_without_declarations() {
 #[test]
 fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
     use bts_lang::syntax::GraphPatternNode;
-    let source = "/:all (matched:vertex {name: \"start\"})-|:control {when: score > 1}, :data|->(:vertex {tags: [\"a\"]})-|:data|->(start)/.(matched)";
+    let source = "/:all (matched:vertex{name: \"start\"})-|:control{when: score > 1}, :data|->(:vertex{tags: [\"a\"]})-|:data|->(start)/.(matched)";
     let expr = bts_lang::syntax::parse_expression(source).unwrap();
     let ExprKind::PatternRef(pattern) = expr.kind else {
         panic!("expected pattern")
@@ -1269,7 +1268,7 @@ fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
 
 #[test]
 fn pattern_references_work_in_endpoints_joins_and_accessors() {
-    let source = "(a)-|:control|->(/:all (b)-|:control|->(matched:vertex)/.(matched)); [/:all (a)-|matched:control|->(b)/.|matched|, |other|]=|:synchronize|=>(done); (values:vars) {name: /:all (a)-|:control|->(matched:vertex)/.(matched).props.name, text: \"Found ${/:all (matched:vertex)/.(matched).props.name}\"};";
+    let source = "(a)-|:control|->(/:all (b)-|:control|->(matched:vertex)/.(matched)); [/:all (a)-|matched:control|->(b)/.|matched|, |other|]=|:synchronize|=>(done); (values:vars {name: /:all (a)-|:control|->(matched:vertex)/.(matched).props.name, text: \"Found ${/:all (matched:vertex)/.(matched).props.name}\"});";
     let graph = parse(source).unwrap();
     let GraphNode::Reference(expr) = &edge(&graph.paths[0].steps[0]).target else {
         panic!("expected reference")
@@ -1303,7 +1302,7 @@ fn separates_pattern_closers_from_adjacent_expression_operators() {
     }
     assert!(
         bts_lang::syntax::parse_expression(
-            "/:all (matched:vertex {text: \"> -> ~>\", nested: [{ready: score >= 2}]})/.(matched)"
+            "/:all (matched:vertex{text: \"> -> ~>\", nested: [{ready: score >= 2}]})/.(matched)"
         )
         .is_ok()
     );
@@ -1325,7 +1324,7 @@ fn rejects_malformed_pattern_steps_and_the_old_spelling() {
     for source in [
         "?<(a)-|:control|->(@:vertex)>",
         "/:all (a) {output: true}/",
-        "/:all (:vertex {value: (created:vertex)})/",
+        "/:all (:vertex{value: (created:vertex)})/",
         "/:all (a)-|@control|->(b)/",
         "/:all (a)-|:control|~>(b)/",
         "/:all (a)~|:control|->(b)/",
@@ -1337,7 +1336,7 @@ fn rejects_malformed_pattern_steps_and_the_old_spelling() {
 
 #[test]
 fn handles_truncated_pattern_references_without_panicking() {
-    let source = "/:all (matched:vertex {values: [1, 2], text: \"${hex(8)}\"})-|:control|->(done)/.(matched)";
+    let source = "/:all (matched:vertex{values: [1, 2], text: \"${hex(8)}\"})-|:control|->(done)/.(matched)";
     for (end, _) in source.char_indices() {
         let _ = bts_lang::syntax::parse_expression(&source[..end]);
     }
@@ -1378,9 +1377,9 @@ fn lowers_the_compilation_fixture_to_a_domain_neutral_graph() {
 // a vertex kind for tests that need a value only a consumer can supply
 // it reads these keys itself and passes them to its edges, splits and joins
 const SUPPLIED: &str = r#"
-+(supplied:vertex {open: true})
-    -|:requires {member: {}, route: {}, flag: {}, decision: {}}|->(context)
-    -|:provides {request_id: {}, route: {}, count: {}, weight: {}, items: {}, limit: {}, records: {}}|->(context);
++(supplied:vertex{open: true})
+    -|:requires{member: {}, route: {}, flag: {}, decision: {}}|->(context)
+    -|:provides{request_id: {}, route: {}, count: {}, weight: {}, items: {}, limit: {}, records: {}}|->(context);
 "#;
 
 fn compiled(source: &str) -> bts_lang::Model {
@@ -1397,14 +1396,14 @@ fn binding<'a>(model: &'a bts_lang::Model, node: &str, field: &str) -> &'a bts_l
 }
 
 fn expression(source: &str) -> Value {
-    let model = compiled(&format!("(values:vars) {{value: {source}}};"));
+    let model = compiled(&format!("(values:vars {{value: {source}}});"));
     binding(&model, "values", "value").value.clone()
 }
 
 #[test]
 fn lowers_open_kinds_forward_references_and_identity_aliases() {
     let model =
-        compiled("(a:vertex {custom: true}) {destination: (b)} -|advance:link|->(a.destination); (b:vertex) {value: 42};");
+        compiled("(a:vertex{custom: true} {destination: (b)}) -|advance:link|->(a.destination); (b:vertex {value: 42});");
     let bts_lang::ElementId::Node(a) = model.names["a"] else {
         panic!()
     };
@@ -1424,21 +1423,21 @@ fn reports_semantic_errors_at_valid_source_ranges() {
     for (source, message) in [
         ("(a:vertex); (a:vertex);", "duplicate graph name"),
         ("(a:vertex)-|a:control|->(:vertex);", "duplicate graph name"),
-        ("(a:vertex) {value: 1, value: 2};", "duplicate field"),
-        ("(a:vertex) {props: 1};", "reserved"),
+        ("(a:vertex {value: 1, value: 2});", "duplicate field"),
+        ("(a:vertex {props: 1});", "reserved"),
         ("(missing);", "unresolved"),
         ("(a:vertex)-|e:control|->(:vertex); (e);", "boundary"),
-        ("(a:vertex) {value: |a|};", "boundary"),
-        ("(a:vertex) {value: self.missing};", "unknown field"),
-        ("(a:vertex) {value: self.value};", "circular field dependency"),
+        ("(a:vertex {value: |a|});", "boundary"),
+        ("(a:vertex {value: self.missing});", "unknown field"),
+        ("(a:vertex {value: self.value});", "circular field dependency"),
         (
-            "(a:vertex) {value: b.value}; (b:vertex) {value: a.value};",
+            "(a:vertex {value: b.value}); (b:vertex {value: a.value});",
             "circular field dependency",
         ),
-        ("(a:vertex) {value: source.value};", "endpoint"),
-        ("(a:vars {evaluate: \"sometimes\"});", "evaluate"),
-        ("(a:vertex)-|:control {when: 1}|->(:vertex);", "boolean"),
-        ("(a:vertex); (b:vertex) {value: a.output};", "unknown field"),
+        ("(a:vertex {value: source.value});", "endpoint"),
+        ("(a:vars{evaluate: \"sometimes\"});", "evaluate"),
+        ("(a:vertex)-|:control{when: 1}|->(:vertex);", "boolean"),
+        ("(a:vertex); (b:vertex {value: a.output});", "unknown field"),
     ] {
         let errors = compile(source).expect_err(source);
         assert!(
@@ -1465,7 +1464,7 @@ fn reports_semantic_errors_at_valid_source_ranges() {
 #[test]
 fn retains_explicit_cycles_and_independent_field_dependencies() {
     let model =
-        compiled("(a:vertex) {metrics: {base: 3, total: self.metrics.base + 2}} -|:control|->(b:vertex) -|:control|->(a);");
+        compiled("(a:vertex {metrics: {base: 3, total: self.metrics.base + 2}}) -|:control|->(b:vertex) -|:control|->(a);");
     assert_eq!(model.edges[1].target, model.edges[0].source);
     let Value::Object(object) = &binding(&model, "a", "metrics").value else {
         panic!()
@@ -1476,13 +1475,13 @@ fn retains_explicit_cycles_and_independent_field_dependencies() {
 #[test]
 fn preserves_dynamic_binding_identity_through_aliases() {
     let model =
-        compiled("(v:vars) {draw: range(1, 9), alias: self.draw, result: self.alias + 1, text: \"draw ${self.alias}\"};");
+        compiled("(v:vars {draw: range(1, 9), alias: self.draw, result: self.alias + 1, text: \"draw ${self.alias}\"});");
     let draw = model.bindings.iter().position(|item| item.path == ["draw"]).unwrap();
     assert!(matches!(binding(&model,"v","alias").value, Value::BindingRef(id, _) if id.0 == draw));
     assert!(matches!(binding(&model, "v", "result").value, Value::Binary { .. }));
     assert!(matches!(binding(&model, "v", "text").value, Value::Template(_)));
     compiled(
-        "(v:vars) {draws: [range(1,9), range(2,5)], alias: self.draws, result: [for x in self.alias: x + 1], selected: self.alias[0] + 1};",
+        "(v:vars {draws: [range(1,9), range(2,5)], alias: self.draws, result: [for x in self.alias: x + 1], selected: self.alias[0] + 1});",
     );
 }
 
@@ -1490,7 +1489,7 @@ fn preserves_dynamic_binding_identity_through_aliases() {
 fn resolves_edge_context_against_explicit_endpoints() {
     let model = compiled(
         &[
-            "+(summed:edge {sum: {type: \"number\"}})-|:extends|->(control); (:vertex) {value: 2} -|e:summed {sum: source.value + target.value}|->(:vertex) {value: 3}; (v:supplied) {scope: |e|.scope.member, external: context.member};",
+            "+(summed:edge{sum: {type: \"number\"}})-|:extends|->(control); (:vertex {value: 2}) -|e:summed{sum: source.value + target.value}|->(:vertex {value: 3}); (v:supplied {scope: |e|.scope.member, external: context.member});",
             SUPPLIED,
         ]
         .concat(),
@@ -1530,7 +1529,7 @@ fn named_joins_resolve_their_own_input_edges() {
     let source = r#"
         (a:vertex)-|input:control|->(b:vertex);
         [|input|,]=|gate:synchronize|=>(c:vertex);
-        (refs:vars) {gate: |gate|, input: |gate|.|input|};
+        (refs:vars {gate: |gate|, input: |gate|.|input|});
     "#;
     let model = compiled(source);
     assert_eq!(model.joins[0].name.as_deref(), Some("gate"));
@@ -1563,7 +1562,7 @@ fn enforces_split_membership() {
     for source in [
         "(a:vertex) =|f:parallel|=>[-|eb:control|->(b:vertex)] ->(c); (c:vertex);",
         "(a:vertex) =|f:parallel|=>[-|eb:control|->(b:vertex)] [|ec|]=|:synchronize|=>(d:vertex); (c:vertex)-|ec:control|->(b);",
-        "(a:vertex) =|f:parallel|=>[-|eb:control|->(b:vertex)]; (c:vertex)-|ec:control|->(b); (v:vars) {value: |f|.|ec|};",
+        "(a:vertex) =|f:parallel|=>[-|eb:control|->(b:vertex)]; (c:vertex)-|ec:control|->(b); (v:vars {value: |f|.|ec|});",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -1574,30 +1573,30 @@ fn enforces_split_membership() {
 fn validates_graph_primitives_without_demanding_defaults() {
     for (kind, guards, valid) in [
         ("parallel", "-|:control|->(:vertex), -|:control|->(:vertex)", true),
-        ("parallel", "-|:control {when: true}|->(:vertex)", false),
+        ("parallel", "-|:control{when: true}|->(:vertex)", false),
         (
             "inclusive",
-            "-|:control {when: true}|->(:vertex), -|:control {when: true}|->(:vertex)",
+            "-|:control{when: true}|->(:vertex), -|:control{when: true}|->(:vertex)",
             true,
         ),
         (
             "exclusive",
-            "-|:control {when: false}|->(:vertex), -|:control {when: false}|->(:vertex)",
+            "-|:control{when: false}|->(:vertex), -|:control{when: false}|->(:vertex)",
             true,
         ),
         ("exclusive", "-|:control|->(:vertex), -|:control|->(:vertex)", false),
         (
             "exclusive",
-            "-|:control {when: source.flag}|->(:vertex), -|:control {when: !source.flag}|->(:vertex)",
+            "-|:control{when: source.flag}|->(:vertex), -|:control{when: !source.flag}|->(:vertex)",
             true,
         ),
         (
             "exclusive",
-            "-|:control {when: chance(0.5)}|->(:vertex), -|:control {when: !chance(0.5)}|->(:vertex)",
+            "-|:control{when: chance(0.5)}|->(:vertex), -|:control{when: !chance(0.5)}|->(:vertex)",
             false,
         ),
     ] {
-        let source = format!("(a:vertex) {{flag: chance(0.5)}} =|:{kind}|=>[{guards}];");
+        let source = format!("(a:vertex {{flag: chance(0.5)}}) =|:{kind}|=>[{guards}];");
         assert_eq!(compile(&source).is_ok(), valid, "{source}\n{:?}", compile(&source));
     }
 }
@@ -1607,19 +1606,19 @@ fn patterns_collect_in_spreads_subgraphs_and_join_inputs() {
     let source = r#"
         (a:vertex)-|one:control|->(b:vertex);
         (a)-|two:control|->(c:vertex);
-        (refs:vars) {
+        (refs:vars {
             nodes: [.../:all (a)-|:control|->(t:vertex)/.(t)],
             none: [.../:all (b)-|:control|->(t:vertex)/.(t)],
             whole: [(a), .../:all (a)-|r:control|->(:vertex)/.|r|, ...self.nodes],
             single: /:all (a)-|chosen:control|->(b)/.|chosen|,
             ratio: 12 / 3 / 2,
-        };
+        });
         (region:subgraph (a), /:all (a)-|:control|->(t:vertex)/.(t), /:all {select: r} (a)-|r:control|->(:vertex)/);
         [/:all (a)-|wire:control|->(:vertex)/.|wire|]=|gate:synchronize|=>(finished:vertex);
     "#;
     let model = compiled(source);
     let closed = compiled(
-        "(a:vertex)-|e:control|->(a); (v:vars) {same: /:all (n:vertex)-|:control|->(n)/.(n), different: [.../:all (n:vertex)-|:control|->(m:vertex)/.(m)]};",
+        "(a:vertex)-|e:control|->(a); (v:vars {same: /:all (n:vertex)-|:control|->(n)/.(n), different: [.../:all (n:vertex)-|:control|->(m:vertex)/.(m)]});",
     );
     assert!(matches!(&binding(&closed, "v", "same").value, Value::GraphRef { .. }));
     assert!(matches!(&binding(&closed, "v", "different").value, Value::Array(a) if a.elem.is_empty()));
@@ -1638,15 +1637,15 @@ fn patterns_collect_in_spreads_subgraphs_and_join_inputs() {
 #[test]
 fn resolves_patterns_by_distinct_identity() {
     let model = compiled(
-        "+(marked:edge {selected: {type: \"boolean\"}})-|:extends|->(control); (a:vertex)-|e:marked {selected: true}|->(b:vertex {selected: true}); (a)-|:control|->(b); (v:vars) {node: /:all (a)-|:control|->(matched:vertex {selected: true})/.(matched), edge: /:all (a)-|matched:marked {selected: true}|->(b)/.|matched|};",
+        "+(marked:edge{selected: {type: \"boolean\"}})-|:extends|->(control); (a:vertex)-|e:marked{selected: true}|->(b:vertex{selected: true}); (a)-|:control|->(b); (v:vars {node: /:all (a)-|:control|->(matched:vertex{selected: true})/.(matched), edge: /:all (a)-|matched:marked{selected: true}|->(b)/.|matched|});",
     );
     let Value::GraphRef { ref_id, .. } = binding(&model, "v", "node").value else {
         panic!()
     };
     assert_eq!(model.refs[ref_id.0].target, model.names["b"]);
     for source in [
-        "(a:vertex); (v:vars) {value: /:all (a)-|:control|->(matched:vertex)/.(matched)};",
-        "(a:vertex)-|:control|->(b:vertex); (a)-|:control|->(c:vertex); (v:vars) {value: /:all (a)-|:control|->(matched:vertex)/.(matched)};",
+        "(a:vertex); (v:vars {value: /:all (a)-|:control|->(matched:vertex)/.(matched)});",
+        "(a:vertex)-|:control|->(b:vertex); (a)-|:control|->(c:vertex); (v:vars {value: /:all (a)-|:control|->(matched:vertex)/.(matched)});",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -1701,7 +1700,7 @@ fn retains_expression_validation_and_checked_arithmetic() {
         "1 + true",
         "\"${[1]}\"",
     ] {
-        let module = format!("(v:vars) {{value: {source}}};");
+        let module = format!("(v:vars {{value: {source}}});");
         assert!(compile(&module).is_err(), "{source}");
     }
 }
@@ -1711,12 +1710,12 @@ fn compiles_spec_examples_and_parses_function_examples() {
     for example in bts_lang::spec::SPEC.examples {
         assert_eq!(compile(example.source).is_ok(), example.valid, "{}", example.id.as_str());
     }
-    let settings = r#"(settings:vars) {
+    let settings = r#"(settings:vars {
         model: "example", path: "a/b", tags: ["prod"], models: ["example"],
         prompt: "hello", temperature: 0.5, score: 0.5, limit: 10,
         intent: {}, speaker: {}, previous: {context: {}}, arrival: {},
         availability: {}, guest: {}, context: {},
-    };"#;
+    });"#;
     for function in bts_lang::spec::SPEC.functions {
         for example in function.examples {
             assert!(
@@ -1724,14 +1723,14 @@ fn compiles_spec_examples_and_parses_function_examples() {
                 "{}: {example}",
                 function.name
             );
-            compiled(&format!("{settings} (example:vars) {{value: {example}}};"));
+            compiled(&format!("{settings} (example:vars {{value: {example}}});"));
         }
     }
 }
 
 #[test]
 fn shares_nested_dynamic_fields_without_resampling() {
-    let model = compiled("(v:vars) {metrics: {base: range(1, 9), total: self.metrics.base + 2}, alias: self.metrics};");
+    let model = compiled("(v:vars {metrics: {base: range(1, 9), total: self.metrics.base + 2}, alias: self.metrics});");
     let calls = model
         .bindings
         .iter()
@@ -1746,9 +1745,9 @@ fn shares_nested_dynamic_fields_without_resampling() {
 
 #[test]
 fn checks_known_dynamic_collection_indices_without_inlining_draws() {
-    compiled(r#"(v:vars) {mixed: [range(1,9), "text"], value: self.mixed[0] + 1};"#);
+    compiled(r#"(v:vars {mixed: [range(1,9), "text"], value: self.mixed[0] + 1});"#);
     for index in ["3", "-1", "0.5"] {
-        let source = format!("(v:vars) {{items: [range(1,9)], selected: self.items[{index}]}};");
+        let source = format!("(v:vars {{items: [range(1,9)], selected: self.items[{index}]}});");
         assert!(compile(&source).is_err(), "{source}");
     }
 }
@@ -1757,17 +1756,17 @@ fn checks_known_dynamic_collection_indices_without_inlining_draws() {
 fn preserves_function_result_types_and_argument_checks() {
     // a described result keeps its field types through bindings and aliases
     compile_provided(
-        r#"(v:vars) {
+        r#"(v:vars {
         result: survey({}), alias: self.result,
         text: upper(self.alias.title), count: len(self.alias.parts),
         selected: upper(self.alias.parts[0].name),
-    };"#,
+    });"#,
     )
     .unwrap_or_else(|errors| panic!("{errors:#?}"));
     for function in bts_lang::spec::SPEC.functions {
         if function.name != "uuid" {
             assert!(
-                compile(&format!("(v:vars) {{value: {}()}};", function.name)).is_err(),
+                compile(&format!("(v:vars {{value: {}()}});", function.name)).is_err(),
                 "{}",
                 function.name
             );
@@ -1783,7 +1782,7 @@ fn preserves_function_result_types_and_argument_checks() {
         r#"format("{} {}", 1)"#,
         "uuid(1)",
     ] {
-        assert!(compile(&format!("(v:vars) {{value: {value}}};")).is_err(), "{value}");
+        assert!(compile(&format!("(v:vars {{value: {value}}});")).is_err(), "{value}");
     }
 }
 
@@ -1797,7 +1796,7 @@ fn resolves_pattern_endpoints_without_unrelated_dependency_cycles() {
 #[test]
 fn proves_complementary_comparisons_without_conflating_calls() {
     compiled(
-        "(a:vertex) {n: range(1, 9)} =|:exclusive|=>[-|:control {when: source.n > 5}|->(:vertex), -|:control {when: !${source.n > 5}}|->(:vertex)];",
+        "(a:vertex {n: range(1, 9)}) =|:exclusive|=>[-|:control{when: source.n > 5}|->(:vertex), -|:control{when: !${source.n > 5}}|->(:vertex)];",
     );
 }
 
@@ -1828,9 +1827,9 @@ fn preserves_generic_compilation_policy_and_rule_inventory() {
 #[test]
 fn retains_dependencies_of_dynamic_indices_and_slice_bounds() {
     compiled(
-        "(v:vars) {items: [10, 20, 30], index: range(0, 1), selected: self.items[self.index] + 1, slice: self.items[self.index:2]};",
+        "(v:vars {items: [10, 20, 30], index: range(0, 1), selected: self.items[self.index] + 1, slice: self.items[self.index:2]});",
     );
-    assert!(compile(r#"(v:vars) {items: [1, 2], index: choice("a", "b"), selected: self.items[self.index]};"#).is_err());
+    assert!(compile(r#"(v:vars {items: [1, 2], index: choice("a", "b"), selected: self.items[self.index]});"#).is_err());
 }
 
 #[test]
@@ -1847,23 +1846,23 @@ fn reserves_contextual_names_without_reserving_field_keys() {
         }
     }
     for name in ["self", "source", "target", "context"] {
-        assert!(compile(&format!("(a:vars) {{values: [for {name} in [1]: {name}]}};")).is_err());
+        assert!(compile(&format!("(a:vars {{values: [for {name} in [1]: {name}]}});")).is_err());
     }
-    compiled("(a:vertex) {source: 1, target: 2, context: 3, self: 4};");
+    compiled("(a:vertex {source: 1, target: 2, context: 3, self: 4});");
 }
 
 #[test]
 fn resolves_graph_identities_through_collections_and_static_expressions() {
     let model = compiled(
-        r#"(a:vertex) {value: 7}; (b:vertex);
-        (refs:vars) {
+        r#"(a:vertex {value: 7}); (b:vertex);
+        (refs:vars {
             nodes: [(a), (b)],
             alias: self.nodes,
             mixed: [(a), range(1, 9)],
             nested: [[(a), range(1, 9)]],
             selected: self.alias[0].value,
             nested_value: self.nested[0][0].value,
-        };
+        });
         (refs.alias[0])-|:control|->(refs.mixed[0]);
         (true ? refs.nodes[0] : refs.nodes[1])-|:control|->([(b)][0]);"#,
     );
@@ -1880,16 +1879,16 @@ fn resolves_graph_identities_through_collections_and_static_expressions() {
         binding(&model, "refs", "nested_value").value,
         Value::Num(bts_lang::Number::Int(7))
     ));
-    assert!(compile("(a:vertex); (v:vars) {nodes: [(a)], index: range(0, 1)}; (v.nodes[v.index]);").is_err());
+    assert!(compile("(a:vertex); (v:vars {nodes: [(a)], index: range(0, 1)}); (v.nodes[v.index]);").is_err());
 }
 
 #[test]
 fn resolves_edge_expressions_and_stored_split_paths() {
     let model = compiled(
-        r#"+(limited:edge {limit: {type: "number"}})-|:extends|->(control);
-        (a:vertex) =|split:parallel|=>[-|input_left:limited {limit: 3}|->(:vertex), -|input_right:control|->(:vertex)];
-        (refs:vars) {paths: |split|.paths, edges: [|input_left|, |input_right|], alias: self.edges[0]};
-        (refs.paths[0][0].target)-|follow:limited {limit: |refs.alias|.props.limit}|->(b:vertex);
+        r#"+(limited:edge{limit: {type: "number"}})-|:extends|->(control);
+        (a:vertex) =|split:parallel|=>[-|input_left:limited{limit: 3}|->(:vertex), -|input_right:control|->(:vertex)];
+        (refs:vars {paths: |split|.paths, edges: [|input_left|, |input_right|], alias: self.edges[0]});
+        (refs.paths[0][0].target)-|follow:limited{limit: |refs.alias|.props.limit}|->(b:vertex);
         [|refs.alias|, |refs.edges[1]|]=|:synchronize|=>(b);"#,
     );
     assert_eq!(model.edges[2].source, model.edges[0].target);
@@ -1899,8 +1898,8 @@ fn resolves_edge_expressions_and_stored_split_paths() {
         Value::Num(bts_lang::Number::Int(3))
     ));
     for source in [
-        "(a:vertex); (v:vars) {node: (a), wrong: |self.node|};",
-        "(a:vertex)-|edge:control|->(b:vertex); (v:vars) {edge: |edge|}; (v.edge);",
+        "(a:vertex); (v:vars {node: (a), wrong: |self.node|});",
+        "(a:vertex)-|edge:control|->(b:vertex); (v:vars {edge: |edge|}); (v.edge);",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -1909,12 +1908,12 @@ fn resolves_edge_expressions_and_stored_split_paths() {
 #[test]
 fn keeps_join_properties_separate_from_destination_properties() {
     let source = &[
-        r#"(config:vars) {policy: "all"};
+        r#"(config:vars {policy: "all"});
         (a:supplied) =|f:parallel|=>[-|input_left:control|->(b:vertex), -|input_right:control|->(c:vertex)]
-            [|input_left|, |input_right|]=|:gathered {mode: config.policy, correlate: context.request_id}|=>(d:vertex {accumulate: "each"});
-        [|input_left|]=|:custom {custom: |input_right|.target}|=>(d);
-        +(gathered:join {mode: {type: "string"}})-|:extends|->(synchronize);
-        +(custom:join {custom: {type: "any"}});"#,
+            [|input_left|, |input_right|]=|:gathered{mode: config.policy, correlate: context.request_id}|=>(d:vertex{accumulate: "each"});
+        [|input_left|]=|:custom{custom: |input_right|.target}|=>(d);
+        +(gathered:join{mode: {type: "string"}})-|:extends|->(synchronize);
+        +(custom:join{custom: {type: "any"}});"#,
         SUPPLIED,
     ]
     .concat();
@@ -1945,7 +1944,7 @@ fn keeps_join_properties_separate_from_destination_properties() {
         "{limit: upper(2)}",
         "{limit: (bad:vertex)}",
     ] {
-        let source = format!("(a:vertex)-|edge:control|->(b:vertex); [|edge|]=|:synchronize {props}|=>(c:vertex);");
+        let source = format!("(a:vertex)-|edge:control|->(b:vertex); [|edge|]=|:synchronize{props}|=>(c:vertex);");
         assert!(compile(&source).is_err(), "{source}");
     }
 }
@@ -1953,11 +1952,11 @@ fn keeps_join_properties_separate_from_destination_properties() {
 #[test]
 fn cycle_edges_keep_independent_kinds_properties_and_references() {
     let model = compiled(
-        r#"+(attempted:edge {max_attempts: {type: "number"}})-|:extends|->(control);
-        (settings:vars) {limit: 3};
+        r#"+(attempted:edge{max_attempts: {type: "number"}})-|:extends|->(control);
+        (settings:vars {limit: 3});
         (a:vertex)-|advance:control|->(b:vertex)
-            -|retry:attempted {max_attempts: settings.limit}, feedback:data|->(a);
-        (refs:vars) {retry_edge: |retry|, limit: |retry|.props.max_attempts};"#,
+            -|retry:attempted{max_attempts: settings.limit}, feedback:data|->(a);
+        (refs:vars {retry_edge: |retry|, limit: |retry|.props.max_attempts});"#,
     );
     assert_eq!(model.edges.len(), 3);
     assert_eq!(model.edges[1].kind, "attempted");
@@ -1974,7 +1973,7 @@ fn matches_parallel_edges_without_enumerating_permutations() {
     let headers = (0..16).map(|i| format!("edge_{i}:link")).collect::<Vec<_>>().join(",");
     let constraints = vec![":link"; 16].join(",");
     let source = format!(
-        "(a:vertex)-|{headers}|->(b:vertex); (refs:vars) {{selected: /:all (a)-|{constraints}|->(matched:vertex)/.(matched)}};"
+        "(a:vertex)-|{headers}|->(b:vertex); (refs:vars {{selected: /:all (a)-|{constraints}|->(matched:vertex)/.(matched)}});"
     );
     let model = compiled(&source);
     let Value::GraphRef { ref_id, .. } = binding(&model, "refs", "selected").value else {
@@ -1983,12 +1982,12 @@ fn matches_parallel_edges_without_enumerating_permutations() {
     assert_eq!(model.refs[ref_id.0].target, model.names["b"]);
 
     compiled(
-        "+(tagged:edge {special: {type: \"boolean\"}})-|:extends|->(link); (a:vertex)-|one:tagged {special: true}, two:link|->(b:vertex); (v:vars) {selected: /:all (a)-|:link, matched:tagged {special: true}|->(b)/.|matched|};",
+        "+(tagged:edge{special: {type: \"boolean\"}})-|:extends|->(link); (a:vertex)-|one:tagged{special: true}, two:link|->(b:vertex); (v:vars {selected: /:all (a)-|:link, matched:tagged{special: true}|->(b)/.|matched|});",
     );
     for source in [
-        "(a:vertex)-|one:link, two:link|->(b:vertex); (v:vars) {selected: /:all (a)-|matched:link, :link|->(b)/.|matched|};",
-        "(a:vertex)-|one:link|->(b:vertex); (v:vars) {selected: /:all (a)-|:link, :link|->(matched:vertex)/.(matched)};",
-        "(a:vertex)-|one:link {p: true}, two:link, three:link|->(b:vertex); (v:vars) {selected: /:all (a)-|:link {p: true}, :link {p: true}, :link|->(matched:vertex)/.(matched)};",
+        "(a:vertex)-|one:link, two:link|->(b:vertex); (v:vars {selected: /:all (a)-|matched:link, :link|->(b)/.|matched|});",
+        "(a:vertex)-|one:link|->(b:vertex); (v:vars {selected: /:all (a)-|:link, :link|->(matched:vertex)/.(matched)});",
+        "(a:vertex)-|one:link{p: true}, two:link, three:link|->(b:vertex); (v:vars {selected: /:all (a)-|:link{p: true}, :link{p: true}, :link|->(matched:vertex)/.(matched)});",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -2016,8 +2015,8 @@ fn proves_common_exclusive_conditions_and_preserves_independent_draws() {
         ("context.route == \"billing\"", "context.route == \"appointments\"", false),
     ] {
         let source = format!(
-            r#"(a:supplied) {{flag: chance(0.5), alias: self.flag, route: context.route, n: range(0, 10), draw: range(1, 2), other_draw: range(1, 2)}}
-            =|:exclusive|=>[-|:control {{when: {left}}}|->(:vertex), -|:control {{when: {right}}}|->(:vertex)];
+            r#"(a:supplied {{flag: chance(0.5), alias: self.flag, route: context.route, n: range(0, 10), draw: range(1, 2), other_draw: range(1, 2)}})
+            =|:exclusive|=>[-|:control{{when: {left}}}|->(:vertex), -|:control{{when: {right}}}|->(:vertex)];
             {SUPPLIED}"#
         );
         assert_eq!(compile(&source).is_ok(), valid, "{source}\n{:?}", compile(&source));
@@ -2030,12 +2029,12 @@ fn requires_typed_joins_with_enclosed_properties() {
         ">[[input_left], [input_right]|>>(target);",
         ">[[input_left], [input_right]] {mode: \"all\"}->(target);",
         ">|:synchronize |input_left|, |input_right|] {mode: \"all\"}->(target);",
-        ">|:synchronize {}|>>(target);",
+        ">|:synchronize{}|>>(target);",
     ] {
         assert!(parse(source).is_err(), "{source}");
     }
     let model = compiled(
-        "+(custom:join {policy: {type: \"number\"}}); (a:vertex)-|edge:link|->(b:vertex); [|edge|]=|:custom {policy: 1}|=>(b);",
+        "+(custom:join{policy: {type: \"number\"}}); (a:vertex)-|edge:link|->(b:vertex); [|edge|]=|:custom{policy: 1}|=>(b);",
     );
     assert_eq!(model.joins[0].kind, "custom");
     assert_eq!(model.joins[0].props.len(), 1);
@@ -2050,9 +2049,9 @@ fn registers_edge_primitives_and_requires_defined_consumer_kinds() {
         assert_eq!(model.edges[0].kind, kind);
     }
     assert!(bts_lang::spec::SPEC.primitive("edge", "parallel").is_none());
-    let consumer = "(a:vertex)-|:consumer_kind {custom: 1}|->(b:vertex);";
+    let consumer = "(a:vertex)-|:consumer_kind{custom: 1}|->(b:vertex);";
     assert!(compile(consumer).is_err());
-    compiled(&format!("+(consumer_kind:edge {{custom: {{type: \"number\"}}}}); {consumer}"));
+    compiled(&format!("+(consumer_kind:edge{{custom: {{type: \"number\"}}}}); {consumer}"));
 }
 
 #[test]
@@ -2062,12 +2061,12 @@ fn validates_builtin_join_configuration() {
         assert!(bts_lang::spec::SPEC.primitive("join", kind).is_some());
         let props = if kind == "quorum" { "{count: 2}" } else { "{}" };
         let model = compiled(&format!(
-            "{definitions} [|input_left|, |input_right|]=|:{kind} {props}|=>(d:vertex);"
+            "{definitions} [|input_left|, |input_right|]=|:{kind}{props}|=>(d:vertex);"
         ));
         assert_eq!(model.joins[0].kind, kind);
         assert!(
             compile(&format!(
-                "{definitions} [|input_left|, |input_left|]=|:{kind} {props}|=>(d:vertex);"
+                "{definitions} [|input_left|, |input_left|]=|:{kind}{props}|=>(d:vertex);"
             ))
             .is_err()
         );
@@ -2082,13 +2081,13 @@ fn validates_builtin_join_configuration() {
     ] {
         assert!(
             compile(&format!(
-                "{definitions} [|input_left|, |input_right|]=|:quorum {props}|=>(d:vertex);"
+                "{definitions} [|input_left|, |input_right|]=|:quorum{props}|=>(d:vertex);"
             ))
             .is_err()
         );
     }
     compiled(&format!(
-        "{definitions} (config:vars) {{count: 1 + 1}}; [|input_left|, |input_right|]=|:quorum {{count: config.count}}|=>(d:vertex);"
+        "{definitions} (config:vars {{count: 1 + 1}}); [|input_left|, |input_right|]=|:quorum{{count: config.count}}|=>(d:vertex);"
     ));
 }
 
@@ -2150,9 +2149,9 @@ fn fixture_lowers_kind_schemas_upstream_inputs_and_destinations() {
 #[test]
 fn resolves_forward_kind_bases_and_validates_specialization() {
     let model = compiled(
-        r#"+(child:vertex) {value: {required: true}}-|:extends|->(base);
-        +(base:vertex {name: {type: "string", default: "example"}}) {value: {type: "number"}};
-        (a:child) {value: 2};"#,
+        r#"+(child:vertex {value: {required: true}})-|:extends|->(base);
+        +(base:vertex{name: {type: "string", default: "example"}} {value: {type: "number"}});
+        (a:child {value: 2});"#,
     );
     assert_eq!(model.kinds[0].base_kind, Some(model.kind_names["base"]));
     assert!(
@@ -2171,9 +2170,9 @@ fn resolves_forward_kind_bases_and_validates_specialization() {
         "+(a:vertex)-|:extends|->(data);",
         "+(a:edge)-|:extends|->(vertex);",
         "+(base:vertex); (:base)-|:base|->(:vertex);",
-        "+(base:vertex) {v: {type: \"string\", required: true}}; +(child:vertex) {v: {required: false}}-|:extends|->(base);",
-        "+(base:vertex) {v: {type: \"string\"}}; +(child:vertex) {v: {type: \"number\"}}-|:extends|->(base);",
-        "+(base:vertex) {v: {type: \"any\", default: \"text\"}}; +(child:vertex) {v: {type: \"number\"}}-|:extends|->(base);",
+        "+(base:vertex {v: {type: \"string\", required: true}}); +(child:vertex {v: {required: false}})-|:extends|->(base);",
+        "+(base:vertex {v: {type: \"string\"}}); +(child:vertex {v: {type: \"number\"}})-|:extends|->(base);",
+        "+(base:vertex {v: {type: \"any\", default: \"text\"}}); +(child:vertex {v: {type: \"number\"}})-|:extends|->(base);",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -2181,26 +2180,26 @@ fn resolves_forward_kind_bases_and_validates_specialization() {
 
 #[test]
 fn keeps_properties_strict_and_fields_open_with_typed_defaults() {
-    let schema = r#"+(record:vertex {open: true, name: {type: "string", required: true}, enabled: {type: "boolean", default: true}}) {value: {type: "number", required: true}, fallback: {type: "object", default: {}}};"#;
+    let schema = r#"+(record:vertex{open: true, name: {type: "string", required: true}, enabled: {type: "boolean", default: true}} {value: {type: "number", required: true}, fallback: {type: "object", default: {}}});"#;
     compiled(&format!(
-        "{schema} (a:record {{name: \"a\"}}) {{value: 2, arbitrary: [1, 2]}};"
+        "{schema} (a:record{{name: \"a\"}} {{value: 2, arbitrary: [1, 2]}});"
     ));
     for instance in [
-        "(a:record) {value: 2};",
-        "(a:record {name: 2}) {value: 2};",
-        "(a:record {name: \"a\", typo: true}) {value: 2};",
-        "(a:record {name: \"a\"});",
-        "(a:record {name: \"a\"}) {value: \"wrong\"};",
-        "(a:record {name: \"a\"}) {value: choice(\"wrong\")};",
+        "(a:record {value: 2});",
+        "(a:record{name: 2} {value: 2});",
+        "(a:record{name: \"a\", typo: true} {value: 2});",
+        "(a:record{name: \"a\"});",
+        "(a:record{name: \"a\"} {value: \"wrong\"});",
+        "(a:record{name: \"a\"} {value: choice(\"wrong\")});",
     ] {
         assert!(compile(&format!("{schema} {instance}")).is_err(), "{instance}");
     }
     for schema in [
-        "+(bad:vertex {v: {type: \"imaginary\"}});",
-        "+(bad:vertex {v: {type: \"number\", default: \"wrong\"}});",
-        "+(bad:vertex) {v: {default: range(1, 2)}};",
-        "+(bad:vertex) {props: {}};",
-        "+(bad:vertex) {v: {typo: true}};",
+        "+(bad:vertex{v: {type: \"imaginary\"}});",
+        "+(bad:vertex{v: {type: \"number\", default: \"wrong\"}});",
+        "+(bad:vertex {v: {default: range(1, 2)}});",
+        "+(bad:vertex {props: {}});",
+        "+(bad:vertex {v: {typo: true}});",
     ] {
         assert!(compile(schema).is_err(), "{schema}");
     }
@@ -2208,21 +2207,21 @@ fn keeps_properties_strict_and_fields_open_with_typed_defaults() {
 
 #[test]
 fn feeds_references_input_destinations_without_reading_them() {
-    let schema = "+(receiver:vertex) {id: {type: \"string\", required: true}, upper: {type: \"string\"}};";
+    let schema = "+(receiver:vertex {id: {type: \"string\", required: true}, upper: {type: \"string\"}});";
     let model = compiled(&format!(
-        "{schema} (a:vertex) {{id: ~|:data {{}} {{\"p-1\"}}|~>}} -|:control|->(b:receiver) {{id: <~, upper: upper(self.id)}};"
+        "{schema} (a:vertex {{id: ~|:data {{\"p-1\"}}|~>}}) -|:control|->(b:receiver {{id: <~, upper: upper(self.id)}});"
     ));
     assert!(matches!(binding(&model, "b", "upper").value, Value::Func { .. }));
     for path in [
-        "(a:vertex)-|:data {value: 1, into: target.id}|->(b:receiver) {id: <~};",
-        "(a:vertex)-|:data {value: \"p-1\", into: target.id}|->(b:receiver) {id: \"fixed\"};",
-        "(a:vertex)-|:data {value: \"p-1\", into: target.missing}|->(b:receiver) {id: <~};",
-        "(a:vertex) {id: <~} -|:data {value: \"p-1\", into: source.id}|->(b:receiver) {id: <~};",
-        "(a:vertex)-|:data {into: target.id}|->(b:receiver) {id: <~};",
-        "(a:vertex)-|:data {value: \"p-1\", into: \"id\"}|->(b:receiver) {id: <~};",
-        "(b:receiver) {id: <~, wrong: self.id + 1};",
-        "(a:vertex {config: <~});",
-        "(a:vertex) {nested: {input: <~}};",
+        "(a:vertex)-|:data{value: 1, into: target.id}|->(b:receiver {id: <~});",
+        "(a:vertex)-|:data{value: \"p-1\", into: target.id}|->(b:receiver {id: \"fixed\"});",
+        "(a:vertex)-|:data{value: \"p-1\", into: target.missing}|->(b:receiver {id: <~});",
+        "(a:vertex {id: <~}) -|:data{value: \"p-1\", into: source.id}|->(b:receiver {id: <~});",
+        "(a:vertex)-|:data{into: target.id}|->(b:receiver {id: <~});",
+        "(a:vertex)-|:data{value: \"p-1\", into: \"id\"}|->(b:receiver {id: <~});",
+        "(b:receiver {id: <~, wrong: self.id + 1});",
+        "(a:vertex{config: <~});",
+        "(a:vertex {nested: {input: <~}});",
     ] {
         assert!(compile(&format!("{schema} {path}")).is_err(), "{path}");
     }
@@ -2232,9 +2231,9 @@ fn feeds_references_input_destinations_without_reading_them() {
 #[test]
 fn each_wire_connects_one_pair_of_ports() {
     let source = r#"
-(a:vertex) {id: ~|:data {} {7}|~>, total: ~|:data {} {42}|~>}
-    -|:control, handoff:data|->(b:vertex) {total: <~, id: <~|inputs: [{from: (a).id, wire: |handoff|}]|~};
-(refs:vars) {wire: |handoff|};
+(a:vertex {id: ~|:data {7}|~>, total: ~|:data {42}|~>})
+    -|:control, handoff:data|->(b:vertex {total: <~, id: <~|inputs: [{from: (a).id, wire: |handoff|}]|~});
+(refs:vars {wire: |handoff|});
 "#;
     let model = compiled(source);
     let wires: Vec<_> = model
@@ -2249,7 +2248,7 @@ fn each_wire_connects_one_pair_of_ports() {
         assert_eq!(model.bindings[wire.take.0].path, [field]);
     }
     assert!(compile(&source.replace("<~|inputs: [{from: (a).id, wire: |handoff|}]|~", "<~")).is_err());
-    let single = compiled("(a:vertex) {id: ~|:data {} {1}|~>} -|:control, handoff:data|->(b:vertex) {id: <~};");
+    let single = compiled("(a:vertex {id: ~|:data {1}|~>}) -|:control, handoff:data|->(b:vertex {id: <~});");
     assert_eq!(single.edges.len(), 2);
     assert!(single.edges[1].wire.is_some());
 }
@@ -2258,9 +2257,9 @@ fn each_wire_connects_one_pair_of_ports() {
 fn specialized_primitives_keep_their_builtin_validation() {
     for source in [
         "+(choice:split)-|:extends|->(exclusive); (:vertex)=|:choice|=>[-|:control|->(:vertex), -|:control|->(:vertex)];",
-        "+(all:split)-|:extends|->(parallel); (:vertex)=|:all|=>[-|:control {when: true}|->(:vertex)];",
-        "+(some:join)-|:extends|->(quorum); (:vertex)-|e:link|->(:vertex); [|e|]=|:some {count: 2}|=>(:vertex);",
-        "+(values:vertex)-|:extends|->(vars); (:values {evaluate: \"sometimes\"});",
+        "+(all:split)-|:extends|->(parallel); (:vertex)=|:all|=>[-|:control{when: true}|->(:vertex)];",
+        "+(some:join)-|:extends|->(quorum); (:vertex)-|e:link|->(:vertex); [|e|]=|:some{count: 2}|=>(:vertex);",
+        "+(values:vertex)-|:extends|->(vars); (:values{evaluate: \"sometimes\"});",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -2270,11 +2269,11 @@ fn specialized_primitives_keep_their_builtin_validation() {
 #[test]
 fn rejects_invalid_kind_placements_and_handles_truncated_declarations() {
     let sources = [
-        "+(span:vertex) {input: {type: \"string\"}};",
-        "+(payload:edge {label: {type: \"string\"}})-|:extends|->(data);",
+        "+(span:vertex {input: {type: \"string\"}});",
+        "+(payload:edge{label: {type: \"string\"}})-|:extends|->(data);",
         "+(dispatch:split)-|:extends|->(parallel);",
         "+(joined:join)-|:extends|->(synchronize);",
-        "(a:vertex) {id: <~};",
+        "(a:vertex {id: <~});",
     ];
     for source in sources {
         for end in source.char_indices().map(|(index, _)| index) {
@@ -2283,13 +2282,13 @@ fn rejects_invalid_kind_placements_and_handles_truncated_declarations() {
         }
     }
     for source in [
-        "(a:vertex) {kind: +(span:vertex)};",
-        "+(span:vertex); (a:span {name: <~});",
-        "+(span:vertex) {input: {default: <~}};",
+        "(a:vertex {kind: +(span:vertex)});",
+        "+(span:vertex); (a:span{name: <~});",
+        "+(span:vertex {input: {default: <~}});",
         "+(span: :vertex {});",
-        "+(span:vertex) {extra: 1};",
-        "+(span:vertex); (a:span) {values: [<~]};",
-        "+(span:vertex); (a:span) {input: <~ + 1};",
+        "+(span:vertex {extra: 1});",
+        "+(span:vertex); (a:span {values: [<~]});",
+        "+(span:vertex); (a:span {input: <~ + 1});",
         ">>|:synchronize |e||->(a);",
     ] {
         assert!(compile(source).is_err(), "{source}");
@@ -2299,10 +2298,10 @@ fn rejects_invalid_kind_placements_and_handles_truncated_declarations() {
 #[test]
 fn upstream_requirements_suppress_defaults_and_allow_alternative_suppliers() {
     let model = compiled(
-        r#"+(receiver:vertex {open: true}) {id: {type: "string", default: "fallback"}};
-        (b:receiver) {id: <~, text: "Patient ${self.id}"};
-        (a:vertex) {id: ~|:data {} {"first"}|~>}-|:control|->(b);
-        (c:vertex) {id: ~|:data {} {"second"}|~>}-|:control|->(b);
+        r#"+(receiver:vertex{open: true} {id: {type: "string", default: "fallback"}});
+        (b:receiver {id: <~, text: "Patient ${self.id}"});
+        (a:vertex {id: ~|:data {"first"}|~>})-|:control|->(b);
+        (c:vertex {id: ~|:data {"second"}|~>})-|:control|->(b);
         (d:receiver);"#,
     );
     assert!(matches!(&binding(&model, "d", "id").value, Value::Str(value) if value == "fallback"));
@@ -2319,15 +2318,15 @@ fn upstream_requirements_suppress_defaults_and_allow_alternative_suppliers() {
 
 #[test]
 fn preserves_schema_types_through_context_and_aliases() {
-    let schema = r#"+(record:vertex {open: true, label: {type: "string"}}) {id: {type: "string"}}-|:requires {label: {}, id: {}, flag: {}}|->(context);"#;
+    let schema = r#"+(record:vertex{open: true, label: {type: "string"}} {id: {type: "string"}})-|:requires{label: {}, id: {}, flag: {}}|->(context);"#;
     let model = compiled(&format!(
-        r#"{schema} (a:record {{label: context.label}}) {{id: context.id, alias: self.id, text: "${{self.alias}} ${{self.props.label}}"}};"#
+        r#"{schema} (a:record{{label: context.label}} {{id: context.id, alias: self.id, text: "${{self.alias}} ${{self.props.label}}"}});"#
     ));
     assert_eq!(binding(&model, "a", "id").ty, bts_lang::FieldType::String);
     assert!(matches!(binding(&model, "a", "id").value, Value::Context { .. }));
     for expression in ["self.id + 1", "self.alias + 1", "self.props.label + 1"] {
         let source =
-            format!("{schema} (a:record {{label: context.label}}) {{id: context.id, alias: self.id, bad: {expression}}};");
+            format!("{schema} (a:record{{label: context.label}} {{id: context.id, alias: self.id, bad: {expression}}});");
         let errors = compile(&source).unwrap_err();
         assert!(
             errors.iter().any(|error| error.what.contains("number operands")),
@@ -2335,8 +2334,8 @@ fn preserves_schema_types_through_context_and_aliases() {
         );
     }
     let source = format!(
-        r#"{schema} +(receiver:vertex) {{id: {{type: "number"}}}};
-        (a:record) {{id: ~|:data {{}} {{context.id}}|~>}} -|:control|->(b:receiver) {{id: <~}};"#
+        r#"{schema} +(receiver:vertex {{id: {{type: "number"}}}});
+        (a:record {{id: ~|:data {{context.id}}|~>}}) -|:control|->(b:receiver {{id: <~}});"#
     );
     assert!(
         compile(&source)
@@ -2348,14 +2347,14 @@ fn preserves_schema_types_through_context_and_aliases() {
 
 #[test]
 fn checks_every_possible_conditional_type() {
-    let schema = r#"+(record:vertex) {id: {type: "string"}}-|:requires {flag: {}, value: {}, other: {}, id: {}}|->(context);"#;
+    let schema = r#"+(record:vertex {id: {type: "string"}})-|:requires{flag: {}, value: {}, other: {}, id: {}}|->(context);"#;
     for value in [
         "context.flag ? \"yes\" : 42",
         "context.flag ? 42 : \"yes\"",
         "context.flag ? context.value : 42",
         "context.flag ? \"yes\" : context.other ? \"no\" : 42",
     ] {
-        let errors = compile(&format!("{schema} (a:record) {{id: {value}}};")).unwrap_err();
+        let errors = compile(&format!("{schema} (a:record {{id: {value}}});")).unwrap_err();
         assert!(
             errors.iter().any(|error| error.what.contains("string operands")),
             "{errors:?}"
@@ -2363,7 +2362,7 @@ fn checks_every_possible_conditional_type() {
     }
     for guard in ["context.flag ? true : 1", "source.guard"] {
         let source = format!(
-            "(a:supplied) {{guard: context.flag ? true : 1}} =|:inclusive|=>[-|:control {{when: {guard}}}|->(b:vertex)]; {SUPPLIED}"
+            "(a:supplied {{guard: context.flag ? true : 1}}) =|:inclusive|=>[-|:control{{when: {guard}}}|->(b:vertex)]; {SUPPLIED}"
         );
         assert!(
             compile(&source)
@@ -2372,8 +2371,8 @@ fn checks_every_possible_conditional_type() {
                 .any(|error| error.what.contains("boolean operands"))
         );
     }
-    compiled(&format!("{schema} (a:record) {{id: context.flag ? \"yes\" : context.id}};"));
-    compiled(&format!("{schema} (a:record) {{id: true ? \"yes\" : 42}};"));
+    compiled(&format!("{schema} (a:record {{id: context.flag ? \"yes\" : context.id}});"));
+    compiled(&format!("{schema} (a:record {{id: true ? \"yes\" : 42}});"));
 }
 
 #[test]
@@ -2402,10 +2401,10 @@ fn requires_identifier_kind_names_for_every_construct() {
 fn undirected_edges_match_in_reverse_without_changing_endpoint_identity() {
     use bts_lang::{Direction, ElementId};
     let source = r#"
-        (a:vertex) {value: 2}; (b:vertex) {value: 3};
-        (a)-|ab:summed {sum: left.value + right.value}|-(b);
-        +(summed:edge {sum: {type: "number"}})-|:extends|->(link);
-        (refs:vertex) {edge: /:all (b)-|matched:summed|-(a)/.|matched|, l: |ab|.left, r: |ab|.right};
+        (a:vertex {value: 2}); (b:vertex {value: 3});
+        (a)-|ab:summed{sum: left.value + right.value}|-(b);
+        +(summed:edge{sum: {type: "number"}})-|:extends|->(link);
+        (refs:vertex {edge: /:all (b)-|matched:summed|-(a)/.|matched|, l: |ab|.left, r: |ab|.right});
     "#;
     let ast = parse(source).unwrap();
     assert_eq!(edge(&ast.paths[2].steps[0]).direction, Direction::Undirected);
@@ -2423,18 +2422,18 @@ fn undirected_edges_match_in_reverse_without_changing_endpoint_identity() {
     }
     assert_eq!(model.names["ab"], ElementId::Edge(bts_lang::EdgeId(0)));
     for wrong in ["[ab].source", "[ab].target"] {
-        assert!(compile(&format!("{source} (bad:vertex) {{value: {wrong}}};")).is_err());
+        assert!(compile(&format!("{source} (bad:vertex {{value: {wrong}}});")).is_err());
     }
     assert!(
         compile(&format!(
-            "{source} (bad:vertex) {{value: /:all (a)-|matched:link|->(b)/.|matched|}};"
+            "{source} (bad:vertex {{value: /:all (a)-|matched:link|->(b)/.|matched|}});"
         ))
         .is_err()
     );
     compiled("(a:vertex)-|:link|-(a); (a)-|:link|->(a);");
     assert!(parse("(a:vertex)-|:link]~(a);").is_err());
-    assert!(compile("(a:vertex)-|:link {value: source} |-(b:vertex);").is_err());
-    assert!(compile("(a:vertex)-|:link {value: left} |->(b:vertex);").is_err());
+    assert!(compile("(a:vertex)-|:link{value: source} |-(b:vertex);").is_err());
+    assert!(compile("(a:vertex)-|:link{value: left} |->(b:vertex);").is_err());
 }
 
 #[test]
@@ -2442,7 +2441,7 @@ fn inherits_and_narrows_edge_direction_allowances() {
     use bts_lang::Directions;
     let model = compiled(
         r#"
-        +(friendship:edge {direction: "undirected"})-|:extends|->(link);
+        +(friendship:edge{direction: "undirected"})-|:extends|->(link);
         +(close_friend:edge)-|:extends|->(friendship);
         (a:vertex)-|:close_friend|-(b:vertex);
         (a)-|:link|-(b); (a)-|:link|->(b);
@@ -2453,13 +2452,13 @@ fn inherits_and_narrows_edge_direction_allowances() {
         Some(Directions::Undirected)
     );
     for source in [
-        "+(bad:edge {direction: \"either\"})-|:extends|->(control);",
-        "+(base:edge {direction: \"undirected\"})-|:extends|->(link); +(bad:edge {direction: \"directed\"})-|:extends|->(base);",
-        "+(bad:vertex {direction: \"either\"});",
-        "+(bad:edge {direction: \"sideways\"})-|:extends|->(link);",
+        "+(bad:edge{direction: \"either\"})-|:extends|->(control);",
+        "+(base:edge{direction: \"undirected\"})-|:extends|->(link); +(bad:edge{direction: \"directed\"})-|:extends|->(base);",
+        "+(bad:vertex{direction: \"either\"});",
+        "+(bad:edge{direction: \"sideways\"})-|:extends|->(link);",
         "(a:vertex)-|:control|-(b:vertex);",
         "(a:vertex)-|:data|-(b:vertex);",
-        "+(friendship:edge {direction: \"undirected\"})-|:extends|->(link); (a:vertex)-|:friendship|->(a);",
+        "+(friendship:edge{direction: \"undirected\"})-|:extends|->(link); (a:vertex)-|:friendship|->(a);",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -2472,15 +2471,15 @@ fn validates_explicit_subgraph_membership_and_preserves_runtime_obligations() {
     use bts_lang::ValidationStage;
     let definitions = "(a:vertex)-|ab:link|->(b:vertex); (c:vertex);";
     for contents in [
-        "(a), |ab|",
-        "(a), (b), (a), |ab|",
-        "(a), (b), |ab|, |ab|",
-        "(ab)",
-        "|a|",
-        "(missing)",
-        "(a:vertex)",
-        "(a) (b)",
-        "(a); (b)",
+        " (a), |ab|",
+        " (a), (b), (a), |ab|",
+        " (a), (b), |ab|, |ab|",
+        " (ab)",
+        " |a|",
+        " (missing)",
+        " (a:vertex)",
+        " (a) (b)",
+        " (a); (b)",
         "{nodes: [(a)], edges: []}",
         "{connected: \"maybe\"} (a)",
         "{incoming: {max: 1}} (a)",
@@ -2493,11 +2492,11 @@ fn validates_explicit_subgraph_membership_and_preserves_runtime_obligations() {
         "{max_parallel: 1.5} (a)",
         "{unknown: true} (a)",
     ] {
-        let source = format!("{definitions} (g:subgraph {contents});");
+        let source = format!("{definitions} (g:subgraph{contents});");
         assert!(compile(&source).is_err(), "{source}");
     }
     for (stage, valid) in [("definition", false), ("both", false), ("materialized", true)] {
-        let source = format!("{definitions} (g:subgraph {{connected: \"weak\", validate: \"{stage}\"}} (a), |ab|, (b), (c),);");
+        let source = format!("{definitions} (g:subgraph{{connected: \"weak\", validate: \"{stage}\"}} (a), |ab|, (b), (c),);");
         let result = compile(&source);
         assert_eq!(result.is_ok(), valid, "{result:?}");
         if let Ok(model) = result {
@@ -2505,7 +2504,7 @@ fn validates_explicit_subgraph_membership_and_preserves_runtime_obligations() {
         }
     }
     let model = compiled(&format!("(g:subgraph (a), (b), (c), |ab|); {definitions}"));
-    let old = compile("(g:network {nodes: [], edges: []});").unwrap_err();
+    let old = compile("(g:network{nodes: [], edges: []});").unwrap_err();
     assert!(old.iter().any(|error| error.what.contains("use subgraph")));
     assert_eq!(model.subgraphs[0].nodes.len(), 3);
     assert_eq!(model.subgraphs[0].edges.len(), 1);
@@ -2543,26 +2542,26 @@ fn checks_subgraph_cycles_connectivity_and_multigraph_counts() {
             true,
         ),
     ] {
-        let source = format!("(a:vertex); (b:vertex); (c:vertex); {edges} (g:subgraph {{{rule}}} (a), (b), (c), |ab|, |bc|);");
+        let source = format!("(a:vertex); (b:vertex); (c:vertex); {edges} (g:subgraph{{{rule}}} (a), (b), (c), |ab|, |bc|);");
         assert_eq!(compile(&source).is_ok(), valid, "{source}");
     }
     for connected in ["weak", "strong"] {
-        assert!(compile(&format!("(g:subgraph {{connected: \"{connected}\"}});")).is_err());
-        compiled(&format!("(a:vertex); (g:subgraph {{connected: \"{connected}\"}} (a));"));
+        assert!(compile(&format!("(g:subgraph{{connected: \"{connected}\"}});")).is_err());
+        compiled(&format!("(a:vertex); (g:subgraph{{connected: \"{connected}\"}} (a));"));
     }
-    compiled("(a:vertex)-|ab:contains|->(b:vertex)-|:control|->(a); (g:subgraph {acyclic: \"directed\"} (a), (b), |ab|);");
+    compiled("(a:vertex)-|ab:contains|->(b:vertex)-|:control|->(a); (g:subgraph{acyclic: \"directed\"} (a), (b), |ab|);");
 }
 
 #[test]
 fn relation_incidence_roles_preserve_hyperedge_identity() {
     compiled(
         r#"
-        +(conversion:vertex {label: {type: "string"}})-|:extends|->(hyperedge);
+        +(conversion:vertex{label: {type: "string"}})-|:extends|->(hyperedge);
         +(participant:edge)-|:extends|->(incidence);
-        (r:conversion {label: "convert", inputs: {min: 2}, outputs: {min: 1}, participants: {max: 3}});
-        (a:vertex)-|:participant {role: "input"}|-(r);
-        (r)-|:participant {role: "input"}|-(b:vertex);
-        (r)-|:participant {role: "output"}|-(c:vertex);
+        (r:conversion{label: "convert", inputs: {min: 2}, outputs: {min: 1}, participants: {max: 3}});
+        (a:vertex)-|:participant{role: "input"}|-(r);
+        (r)-|:participant{role: "input"}|-(b:vertex);
+        (r)-|:participant{role: "output"}|-(c:vertex);
     "#,
     );
     compiled("(r:hyperedge); (r)-|:incidence|-(a:vertex); (s:hyperedge); (s)-|:incidence|-(a);");
@@ -2570,14 +2569,14 @@ fn relation_incidence_roles_preserve_hyperedge_identity() {
         "(a:vertex)-|:incidence|-(b:vertex);",
         "(a:hyperedge)-|:incidence|-(b:hyperedge);",
         "(r:hyperedge)-|:incidence|->(a:vertex);",
-        "(r:hyperedge)-|:incidence {role: \"input\"}|-(a:vertex);",
-        "(r:hyperedge)-|:incidence {role: \"bad\"}|-(a:vertex);",
+        "(r:hyperedge)-|:incidence{role: \"input\"}|-(a:vertex);",
+        "(r:hyperedge)-|:incidence{role: \"bad\"}|-(a:vertex);",
         "(r:hyperedge)-|:incidence|-(a:vertex); (r)-|:incidence|-(a);",
-        "(r:hyperedge {participants: {min: 1}});",
+        "(r:hyperedge{participants: {min: 1}});",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
-    compiled("(r:hyperedge {unique: false})-|:incidence|-(a:vertex); (r)-|:incidence|-(a);");
+    compiled("(r:hyperedge{unique: false})-|:incidence|-(a:vertex); (r)-|:incidence|-(a);");
 }
 
 #[test]
@@ -2592,31 +2591,31 @@ fn weighted_each_and_reduce_validate_configuration_without_executing() {
         ("", "context.weight", true),
     ] {
         let source = format!(
-            "(a:supplied) =|:exclusive {{{props}}}|=>[-|:control {{weight: {weights}}}|->(b:vertex), -|:control {{weight: 1}}|->(c:vertex)]; {SUPPLIED}"
+            "(a:supplied) =|:exclusive{{{props}}}|=>[-|:control{{weight: {weights}}}|->(b:vertex), -|:control{{weight: 1}}|->(c:vertex)]; {SUPPLIED}"
         );
         assert_eq!(compile(&source).is_ok(), valid, "{source}");
     }
-    compiled("(a:vertex) =|:exclusive|=>[-|:link {weight: 2}, :link {weight: 2}|-(b:vertex)];");
-    compiled("(a:vertex) =|:exclusive|=>[-|:control {weight: 0, when: false}|->(b:vertex)];");
+    compiled("(a:vertex) =|:exclusive|=>[-|:link{weight: 2}, :link{weight: 2}|-(b:vertex)];");
+    compiled("(a:vertex) =|:exclusive|=>[-|:control{weight: 0, when: false}|->(b:vertex)];");
     compiled(&format!(
-        "(a:supplied) =|:each {{items: context.items, concurrency: context.limit}}|=>[-|:control|->(b:vertex)]; {SUPPLIED}"
+        "(a:supplied) =|:each{{items: context.items, concurrency: context.limit}}|=>[-|:control|->(b:vertex)]; {SUPPLIED}"
     ));
-    assert!(compile("(a:vertex) =|:exclusive|=>[-|:control {weight: 1}|->(b:vertex), -|:control|->(c:vertex)];").is_err());
+    assert!(compile("(a:vertex) =|:exclusive|=>[-|:control{weight: 1}|->(b:vertex), -|:control|->(c:vertex)];").is_err());
     assert!(
         compile("(a:vertex) =|:weighted|=>[-|:control|->(b:vertex)];")
             .unwrap_err()
             .iter()
             .any(|d| d.what.contains("exclusive split with branch weights"))
     );
-    assert!(compile("(a:vertex) =|:exclusive|=>[-|:link {weight: 1}, :link {weight: 2}|-(b:vertex)];").is_err());
+    assert!(compile("(a:vertex) =|:exclusive|=>[-|:link{weight: 1}, :link{weight: 2}|-(b:vertex)];").is_err());
     for props in ["", "{items: 1}", "{items: [], concurrency: 0}"] {
-        assert!(compile(&format!("(a:vertex) =|:each {props}|=>[-|:control|->(b:vertex)];")).is_err());
+        assert!(compile(&format!("(a:vertex) =|:each{props}|=>[-|:control|->(b:vertex)];")).is_err());
     }
     let source = &[
         r#"
         +(batch:split)-|:extends|->(each); +(sum:join)-|:extends|->(reduce);
-        (a:supplied) =|work:batch {items: context.records}|=>[-|done:control|->(b:vertex) {item: context.item, index: context.index}]
-            [|done|]=|:sum {observe: "result", initial: 0, combine: context.accumulator + context.arrival.value, on_failure: "skip"}|=>(c:vertex);
+        (a:supplied) =|work:batch{items: context.records}|=>[-|done:control|->(b:vertex {item: context.item, index: context.index})]
+            [|done|]=|:sum{observe: "result", initial: 0, combine: context.accumulator + context.arrival.value, on_failure: "skip"}|=>(c:vertex);
     "#,
         SUPPLIED,
     ]
@@ -2632,7 +2631,7 @@ fn weighted_each_and_reduce_validate_configuration_without_executing() {
         "initial: 0, combine: 1, on_failure: \"ignore\"",
         "initial: 0, combine: 1, order: \"random\"",
     ] {
-        let source = format!("(a:vertex)-|ab:control|->(b:vertex); [|ab|]=|:reduce {{{props}}}|=>(c:vertex);");
+        let source = format!("(a:vertex)-|ab:control|->(b:vertex); [|ab|]=|:reduce{{{props}}}|=>(c:vertex);");
         assert!(compile(&source).is_err(), "{source}");
     }
 }
@@ -2689,16 +2688,16 @@ fn supplied_kinds_cover_every_construct_and_cross_source_forward_inheritance() {
         },
         Source {
             name: "base.bt",
-            text: "+(span:vertex) {id: {type: \"string\"}};",
+            text: "+(span:vertex {id: {type: \"string\"}});",
         },
     ];
     let source = Source {
         name: "user.bt",
         text: r#"
         +(special:vertex)-|:extends|->(tool_span);
-        (a:special) {id: ~|:delivery {} {"p-1"}|~>}
+        (a:special {id: ~|:delivery {"p-1"}|~>})
             =|branches:dispatch|=>[
-                -|one:delivery|->(b:tool_span) {id: <~|(a).id|~},
+                -|one:delivery|->(b:tool_span {id: <~|(a).id|~}),
                 -|two:control|->(c:span)
             ]
                 [|one|, |two|]=|:gather|=>(d:span);
@@ -2739,8 +2738,8 @@ fn provider_conflicts_and_inheritance_errors_use_the_existing_rules() {
             1,
         ),
         (
-            "+(local:vertex {name: {required: false}})-|:extends|->(span);",
-            "+(span:vertex {name: {type: \"string\", required: true}});",
+            "+(local:vertex{name: {required: false}})-|:extends|->(span);",
+            "+(span:vertex{name: {type: \"string\", required: true}});",
             "",
             "required",
             0,
@@ -2773,7 +2772,7 @@ fn supplied_sources_report_local_ranges_in_every_phase() {
     for (text, phase) in [
         ("# é\n`", DiagPhase::Lexing),
         ("# é\n+(span:vertex {", DiagPhase::Parsing),
-        ("# é\n+(span:vertex) {id: {type: \"unknown\"}};", DiagPhase::Validation),
+        ("# é\n+(span:vertex {id: {type: \"unknown\"}});", DiagPhase::Validation),
         ("# é\n(a:vertex);", DiagPhase::Validation),
     ] {
         let error = compile_with_definitions(
@@ -2793,7 +2792,7 @@ fn supplied_sources_report_local_ranges_in_every_phase() {
         assert!(error.r#where.end <= text.len());
         assert!(error.render("provider.bt", text).starts_with("provider.bt:2:"));
     }
-    for text in ["(a:span);", "(a:span {name: 1});", "(a:span {name: \"ok\", extra: true});"] {
+    for text in ["(a:span);", "(a:span{name: 1});", "(a:span{name: \"ok\", extra: true});"] {
         let error = compile_with_definitions(
             Source { name: "user.bt", text },
             &[Source {
@@ -2869,8 +2868,8 @@ fn input_roles_preserve_fallbacks_without_folding_caller_reads() {
     assert!(matches!(binding("selected").value, Value::Cond { .. }));
 
     let source = r#"
-+(payload:vertex {open: true}) {input: {type: "number", role: "input"}};
-(a:payload) {input: 1, first: a.input, second: a.input};
++(payload:vertex{open: true} {input: {type: "number", role: "input"}});
+(a:payload {input: 1, first: a.input, second: a.input});
 "#;
     let model = bts_lang::semantics::compile(source).unwrap();
     let reads: Vec<_> = model
@@ -2893,11 +2892,11 @@ fn input_roles_preserve_fallbacks_without_folding_caller_reads() {
     }
 
     let source = r#"
-+(flags:vertex) {first: {type: "boolean", role: "input"}, second: {type: "boolean", role: "input"}};
-(a:flags) {first: true, second: false}
++(flags:vertex {first: {type: "boolean", role: "input"}, second: {type: "boolean", role: "input"}});
+(a:flags {first: true, second: false})
     =|:exclusive|=>[
-        -|:control {when: a.first}|->(b:vertex),
-        -|:control {when: a.second}|->(c:vertex),
+        -|:control{when: a.first}|->(b:vertex),
+        -|:control{when: a.second}|->(c:vertex),
     ];
 "#;
     assert!(compile(source).is_err(), "fallbacks cannot prove caller inputs disjoint");
@@ -2906,16 +2905,16 @@ fn input_roles_preserve_fallbacks_without_folding_caller_reads() {
 #[test]
 fn each_intervals_require_integer_endpoints() {
     for source in [
-        "(a:vertex)=|:each {items: 0..-1}|=>[-|:control|->(b:vertex)];",
-        "(a:supplied)=|:each {items: 0..context.count - 1}|=>[-|:control|->(b:vertex)];",
+        "(a:vertex)=|:each{items: 0..-1}|=>[-|:control|->(b:vertex)];",
+        "(a:supplied)=|:each{items: 0..context.count - 1}|=>[-|:control|->(b:vertex)];",
     ] {
         compiled(&[source, SUPPLIED].concat());
     }
     for source in [
         "(a:vertex)=|:repeat|=>[-|:control|->(b:vertex)];",
-        "(a:vertex)=|:each {items: 0..1.5 - 1}|=>[-|:control|->(b:vertex)];",
-        "(a:vertex)=|:each {items: 0..true - 1}|=>[-|:control|->(b:vertex)];",
-        "(a:vertex)=|:each {items: 0..1}|=>[-|:control {when: true}|->(b:vertex)];",
+        "(a:vertex)=|:each{items: 0..1.5 - 1}|=>[-|:control|->(b:vertex)];",
+        "(a:vertex)=|:each{items: 0..true - 1}|=>[-|:control|->(b:vertex)];",
+        "(a:vertex)=|:each{items: 0..1}|=>[-|:control{when: true}|->(b:vertex)];",
     ] {
         assert!(bts_lang::semantics::compile(source).is_err(), "{source}");
     }
@@ -2925,13 +2924,13 @@ fn each_intervals_require_integer_endpoints() {
 fn cycle_traversal_limits_belong_to_cycle_edges() {
     for limit in ["0", "3", "context.limit"] {
         compiled(&format!(
-            "(a:supplied)-|:control {{max_traversals: {limit}}}|->(a); {SUPPLIED}"
+            "(a:supplied)-|:control{{max_traversals: {limit}}}|->(a); {SUPPLIED}"
         ));
     }
     for limit in ["-1", "1.5", "true", "\"three\""] {
-        assert!(compile(&format!("(a:vertex)-|:control {{max_traversals: {limit}}}|->(a);")).is_err());
+        assert!(compile(&format!("(a:vertex)-|:control{{max_traversals: {limit}}}|->(a);")).is_err());
     }
-    let model = compiled("(a:vertex)-|:control {max_traversals: 3}|->(b:vertex);");
+    let model = compiled("(a:vertex)-|:control{max_traversals: 3}|->(b:vertex);");
     assert!(bts_lang::walking::unfold(&model, model.names["a"]).is_err());
 }
 
@@ -2940,12 +2939,12 @@ fn split_branches_preserve_cycle_identity_and_bundle_configuration() {
     let model = compiled(
         &[
             r#"
-(a:supplied) {input: ~|:data {} {self.output.value}|~>, output: context.decision};
-(b:vertex) {input: <~};
+(a:supplied {input: ~|:data {self.output.value}|~>, output: context.decision});
+(b:vertex {input: <~});
 (a) =|:exclusive|=>[
-    -|retry:control {when: source.output.retry, max_traversals: 3},
-      carried:data {when: source.output.retry}|->(b),
-    -|done:control {when: !source.output.retry}|->(finish:vertex),
+    -|retry:control{when: source.output.retry, max_traversals: 3},
+      carried:data{when: source.output.retry}|->(b),
+    -|done:control{when: !source.output.retry}|->(finish:vertex),
 ];
 "#,
             SUPPLIED,
@@ -2963,13 +2962,13 @@ fn split_branches_preserve_cycle_identity_and_bundle_configuration() {
 #[test]
 fn reports_every_independent_mistake_at_its_own_location_without_cascades() {
     let source = r#"
-(start:vertex) {value: 1};
-(start:vertex) {value: 2};
-(start)-|:control|->(a:vertex) {seen: missing.value, again: self.seen};
-(a)-|:control {when: 5}|->(b:vertex);
+(start:vertex {value: 1});
+(start:vertex {value: 2});
+(start)-|:control|->(a:vertex {seen: missing.value, again: self.seen});
+(a)-|:control{when: 5}|->(b:vertex);
 (b)-|:control|->(nowhere)-|:control|->(c:vertex);
 (c)=|:parallel|=>[-|one:control|->(d:vertex), -|two:control|->(e:vertex)]
-    [|one|, |ghost|]=|:quorum {count: 9}|=>(f:vertex);
+    [|one|, |ghost|]=|:quorum{count: 9}|=>(f:vertex);
 "#;
     let errors = compile(source).unwrap_err();
     let reported: Vec<_> = errors
@@ -3001,10 +3000,10 @@ fn reports_every_independent_mistake_at_its_own_location_without_cascades() {
 fn reports_every_broken_kind_declaration_without_checking_its_instances() {
     let source = r#"
 +(orphan:vertex)-|:extends|->(nothing);
-+(typo:vertex {a: {type: "strin"}, b: {required: 1}});
++(typo:vertex{a: {type: "strin"}, b: {required: 1}});
 +(derived:vertex)-|:extends|->(orphan);
-(x:derived {anything: 1});
-(y:typo {anything: 1});
+(x:derived{anything: 1});
+(y:typo{anything: 1});
 "#;
     let errors = compile(source).unwrap_err();
     let reported: Vec<_> = errors.iter().map(|error| error.what.as_str()).collect();
@@ -3031,22 +3030,22 @@ fn a_kind_has_its_traits_and_those_of_its_base() {
     use bts_lang::{Construct, FieldType};
     let model = compiled(
         r#"
-        +(metered:schema {unit: {type: "string", default: "ms"}}) {metrics: {type: "object"}}
+        +(metered:schema{unit: {type: "string", default: "ms"}} {metrics: {type: "object"}})
             -|:on|->(vertex);
-        +(audited:schema {auditor: {type: "string"}})
+        +(audited:schema{auditor: {type: "string"}})
             -|:on|->(vertex)
             -|:on|->(edge);
-        +(span:vertex) {input: {type: "any"}}
+        +(span:vertex {input: {type: "any"}})
             -|:has|->(metered);
-        +(tool:vertex {service: {type: "string"}}) {metrics: {required: true}, shown: {type: "string"}}
+        +(tool:vertex{service: {type: "string"}} {metrics: {required: true}, shown: {type: "string"}})
             -|:extends|->(span)
             -|:has|->(audited)
             -|:has|->(metered);
         +(reviewed:edge)
             -|:extends|->(link)
             -|:has|->(audited);
-        (a:tool {service: "billing", auditor: "ops"}) {metrics: {tokens: 3}, shown: self.props.unit}
-            -|:reviewed {auditor: "ops"}|->(b:span);
+        (a:tool{service: "billing", auditor: "ops"} {metrics: {tokens: 3}, shown: self.props.unit})
+            -|:reviewed{auditor: "ops"}|->(b:span);
         "#,
     );
     let names = |kind: &str| -> Vec<&str> {
@@ -3070,8 +3069,8 @@ fn a_kind_has_its_traits_and_those_of_its_base() {
     assert!(matches!(&binding(&model, "a", "shown").value, Value::Str(unit) if unit == "ms"));
     // trait properties are strict like any declared property, and trait fields are typed
     for source in [
-        "+(m:schema {unit: {type: \"string\"}})-|:on|->(vertex); +(k:vertex)-|:has|->(m); (a:k {typo: 1});",
-        "+(m:schema) {metrics: {type: \"object\"}}-|:on|->(vertex); +(k:vertex)-|:has|->(m); (a:k) {metrics: 1};",
+        "+(m:schema{unit: {type: \"string\"}})-|:on|->(vertex); +(k:vertex)-|:has|->(m); (a:k{typo: 1});",
+        "+(m:schema {metrics: {type: \"object\"}})-|:on|->(vertex); +(k:vertex)-|:has|->(m); (a:k {metrics: 1});",
     ] {
         assert!(compile(source).is_err(), "{source}");
     }
@@ -3082,10 +3081,10 @@ fn a_trait_extends_one_trait_and_narrows_where_it_applies() {
     use bts_lang::Construct;
     let model = compiled(
         r#"
-        +(metered:schema {unit: {type: "string"}})
+        +(metered:schema{unit: {type: "string"}})
             -|:on|->(vertex)
             -|:on|->(edge);
-        +(billed:schema {unit: {required: true}}) {cost: {type: "number"}}
+        +(billed:schema{unit: {required: true}} {cost: {type: "number"}})
             -|:extends|->(metered)
             -|:on|->(vertex);
         +(timed:schema)-|:extends|->(metered);
@@ -3093,7 +3092,7 @@ fn a_trait_extends_one_trait_and_narrows_where_it_applies() {
         +(priced:vertex)
             -|:extends|->(base)
             -|:has|->(billed);
-        (a:priced {unit: "usd"}) {cost: 2};
+        (a:priced{unit: "usd"} {cost: 2});
         "#,
     );
     let billed = &model.schemas[model.schema_names["billed"].0];
@@ -3139,15 +3138,15 @@ fn a_trait_extends_one_trait_and_narrows_where_it_applies() {
             "-|:extends|->(n)",
         ),
         (
-            "+(m:schema {unit: {type: \"string\"}});",
+            "+(m:schema{unit: {type: \"string\"}});",
             "at least one `on`",
-            "+(m:schema {unit: {type: \"string\"}});",
+            "+(m:schema{unit: {type: \"string\"}});",
         ),
         ("+(m:schema)-|:on|->(span);", "`on` targets a construct", "-|:on|->(span)"),
         (
-            "+(m:schema) {metrics: {type: \"object\"}}\n -|:on|->(vertex)\n -|:on|->(edge);",
+            "+(m:schema {metrics: {type: \"object\"}})\n -|:on|->(vertex)\n -|:on|->(edge);",
             "only vertices have content fields",
-            "+(m:schema) {metrics: {type: \"object\"}}\n -|:on|->(vertex)\n -|:on|->(edge);",
+            "+(m:schema {metrics: {type: \"object\"}})\n -|:on|->(vertex)\n -|:on|->(edge);",
         ),
         ("+(m:schema)-|:on|->(vertex); (a:m);", "`m` is a schema, not a kind", "m"),
         (
@@ -3168,7 +3167,7 @@ fn a_trait_extends_one_trait_and_narrows_where_it_applies() {
 #[test]
 fn locates_definition_relationship_errors() {
     let traits =
-        "+(m:schema) {metrics: {type: \"object\"}}-|:on|->(vertex); +(n:schema) {metrics: {type: \"object\"}}-|:on|->(vertex);";
+        "+(m:schema {metrics: {type: \"object\"}})-|:on|->(vertex); +(n:schema {metrics: {type: \"object\"}})-|:on|->(vertex);";
     for (source, message, at) in [
         ("+(k:vertex)-|:extends|->(missing);".to_owned(), "unknown base kind `missing`", "-|:extends|->(missing)"),
         ("+(k:vertex)-|:has|->(missing);".to_owned(), "unknown schema `missing`", "-|:has|->(missing)"),
@@ -3191,13 +3190,13 @@ fn locates_definition_relationship_errors() {
             "-|:has|->(n)",
         ),
         (
-            "+(m:schema) {input: {type: \"any\"}}-|:on|->(vertex); +(b:vertex) {input: {type: \"any\"}}; +(k:vertex)\n -|:extends|->(b)\n -|:has|->(m);"
+            "+(m:schema {input: {type: \"any\"}})-|:on|->(vertex); +(b:vertex {input: {type: \"any\"}}); +(k:vertex)\n -|:extends|->(b)\n -|:has|->(m);"
                 .to_owned(),
             "schema `m` declares field `input`, which `k` already has from its base",
             "-|:has|->(m)",
         ),
         (
-            "+(m:schema {when: {type: \"boolean\"}})-|:on|->(edge); +(k:edge)-|:has|->(m);".to_owned(),
+            "+(m:schema{when: {type: \"boolean\"}})-|:on|->(edge); +(k:edge)-|:has|->(m);".to_owned(),
             "schema `m` declares property `when`",
             "-|:has|->(m)",
         ),
@@ -3234,8 +3233,8 @@ fn locates_definition_relationship_errors() {
             "relationship edges only",
             "=|:parallel|=>[-|:control|->(:vertex)]",
         ),
-        ("+(k:split) {label: {type: \"string\"}};".to_owned(), "only vertex kinds have content fields", "label: {type: \"string\"}"),
-        ("+(k:vertex {direction: \"directed\"});".to_owned(), "schema descriptors must be objects", "\"directed\""),
+        ("+(k:split {label: {type: \"string\"}});".to_owned(), "only vertex kinds have content fields", "label: {type: \"string\"}"),
+        ("+(k:vertex{direction: \"directed\"});".to_owned(), "schema descriptors must be objects", "\"directed\""),
     ] {
         let errors = located(&source);
         assert!(
@@ -3244,7 +3243,7 @@ fn locates_definition_relationship_errors() {
         );
     }
     // a kind that fails is reported once, and kinds built on it stay quiet
-    let errors = located("+(k:vertex)-|:has|->(missing); +(d:vertex)-|:extends|->(k); (a:d {anything: 1});");
+    let errors = located("+(k:vertex)-|:has|->(missing); +(d:vertex)-|:extends|->(k); (a:d{anything: 1});");
     assert_eq!(errors.len(), 1, "{errors:#?}");
 }
 
@@ -3253,36 +3252,36 @@ fn closed_roots_unknown_kinds_and_strict_properties_are_located_errors() {
     use bts_lang::FieldType;
     let model = compiled(
         r#"
-        +(record:vertex) {value: {type: "number"}, payload: {type: "object"}, anything: {type: "any"}};
-        +(notes:vertex {open: true}) {title: {type: "string"}};
-        +(sealed:vertex {open: false})-|:extends|->(notes);
-        +(settings:vertex {open: true})-|:extends|->(vars);
-        (a:record) {value: 1, payload: {free: {form: true}}, anything: [1, "two"]};
-        (b:notes) {title: "t", extra: 1};
-        (c:sealed) {title: "t"};
-        (d:settings) {limit: 3};
-        (e:vertex {any: "property"}) {any: "field"};
-        (f:vars) {free: 1};
+        +(record:vertex {value: {type: "number"}, payload: {type: "object"}, anything: {type: "any"}});
+        +(notes:vertex{open: true} {title: {type: "string"}});
+        +(sealed:vertex{open: false})-|:extends|->(notes);
+        +(settings:vertex{open: true})-|:extends|->(vars);
+        (a:record {value: 1, payload: {free: {form: true}}, anything: [1, "two"]});
+        (b:notes {title: "t", extra: 1});
+        (c:sealed {title: "t"});
+        (d:settings {limit: 3});
+        (e:vertex{any: "property"} {any: "field"});
+        (f:vars {free: 1});
         "#,
     );
     let kind = |name: &str| &model.kinds[model.kind_names[name].0];
     assert!(!kind("record").open && kind("notes").open && !kind("sealed").open && kind("settings").open);
     assert_eq!(binding(&model, "b", "title").ty, FieldType::String);
     assert!(!kind("notes").props.iter().any(|field| field.name == "open"));
-    let record = "+(record:vertex {name: {type: \"string\"}}) {output: {type: \"any\"}};";
+    let record = "+(record:vertex{name: {type: \"string\"}} {output: {type: \"any\"}});";
     for (source, message, at) in [
         (
-            format!("{record} (a:record) {{outptu: 1}};"),
+            format!("{record} (a:record {{outptu: 1}});"),
             "unknown field `outptu` for kind `record`, did you mean `output`?",
             "outptu",
         ),
         (
-            format!("{record} (a:record) {{unrelated: 1}};"),
+            format!("{record} (a:record {{unrelated: 1}});"),
             "unknown field `unrelated` for kind `record`",
             "unrelated",
         ),
         (
-            format!("{record} (a:record {{nmae: \"x\"}});"),
+            format!("{record} (a:record{{nmae: \"x\"}});"),
             "unknown property `nmae` for kind `record`, did you mean `name`?",
             "nmae",
         ),
@@ -3308,37 +3307,37 @@ fn closed_roots_unknown_kinds_and_strict_properties_are_located_errors() {
             "synchonize",
         ),
         (
-            "(a:vertex)-|:control {whne: true}|->(b:vertex);".to_owned(),
+            "(a:vertex)-|:control{whne: true}|->(b:vertex);".to_owned(),
             "unknown property `whne` for built-in kind `control`, did you mean `when`?",
             "whne",
         ),
         (
-            "(a:vertex)-|:link {label: 1}|->(b:vertex);".to_owned(),
+            "(a:vertex)-|:link{label: 1}|->(b:vertex);".to_owned(),
             "unknown property `label` for built-in kind `link`",
             "label",
         ),
         (
-            "(a:vars {evalaute: \"once\"});".to_owned(),
+            "(a:vars{evalaute: \"once\"});".to_owned(),
             "unknown property `evalaute` for built-in kind `vars`, did you mean `evaluate`?",
             "evalaute",
         ),
         (
-            "+(base:vertex); +(k:vertex {open: true})-|:extends|->(base);".to_owned(),
+            "+(base:vertex); +(k:vertex{open: true})-|:extends|->(base);".to_owned(),
             "a kind cannot reopen the closed root of its base",
             "open: true",
         ),
         (
-            "+(k:vertex {open: \"yes\"});".to_owned(),
+            "+(k:vertex{open: \"yes\"});".to_owned(),
             "open must be a literal boolean",
             "open: \"yes\"",
         ),
         (
-            "+(k:vertex {open: true, open: false});".to_owned(),
+            "+(k:vertex{open: true, open: false});".to_owned(),
             "duplicate schema key",
             "open: false",
         ),
         (
-            "+(k:edge {open: true});".to_owned(),
+            "+(k:edge{open: true});".to_owned(),
             "schema descriptors must be objects",
             "true",
         ),
@@ -3350,7 +3349,7 @@ fn closed_roots_unknown_kinds_and_strict_properties_are_located_errors() {
         );
     }
     // an instance of a definition that failed is not also reported as an unknown kind
-    let errors = located("+(k:vertex)-|:has|->(missing); (a:k) {anything: 1};");
+    let errors = located("+(k:vertex)-|:has|->(missing); (a:k {anything: 1});");
     assert_eq!(errors.len(), 1, "{errors:#?}");
 }
 
@@ -3365,36 +3364,36 @@ fn context_reads_name_declared_keys_that_reach_them() {
         r#"
         +(tenant_scoped:schema)
             -|:on|->(vertex)
-            -|:provides {tenant: {type: "string"}}|->(context)
-            -|:requires {caller: {}}|->(context);
+            -|:provides{tenant: {type: "string"}}|->(context)
+            -|:requires{caller: {}}|->(context);
         +(regional:schema)
             -|:extends|->(tenant_scoped)
-            -|:provides {region: {type: "string"}}|->(context);
-        +(intake_kind:vertex {name: {type: "any"}})
+            -|:provides{region: {type: "string"}}|->(context);
+        +(intake_kind:vertex{name: {type: "any"}})
             -|:has|->(regional)
-            -|:provides {request_id: {type: "string"}}|->(context);
+            -|:provides{request_id: {type: "string"}}|->(context);
         +(batch:split)-|:extends|->(each);
         +(sum:join)
             -|:extends|->(reduce)
-            -|:provides {accumulator: {type: "number"}}|->(context);
+            -|:provides{accumulator: {type: "number"}}|->(context);
         +(handoff:edge)-|:extends|->(control);
 
         # a kind reads what it requires, its edges, splits and joins read what it provides
-        (a:intake_kind {name: context.caller})
-            -|first:handoff {when: context.tenant == "acme"}|->(b:vertex) {tenant: context.tenant, region: context.region}
-                -|:control|->(c:vertex) {records: [1, 2], id: context.request_id, earlier: context.history.b};
+        (a:intake_kind{name: context.caller})
+            -|first:handoff{when: context.tenant == "acme"}|->(b:vertex {tenant: context.tenant, region: context.region})
+                -|:control|->(c:vertex {records: [1, 2], id: context.request_id, earlier: context.history.b});
         # split keys reach branch destinations and what follows them along control edges
         (c)
-            =|work:batch {items: source.records, concurrency: len(context.request_id)}|=>[
-                -|done:control|->(d:vertex) {item: context.item, index: context.index},
+            =|work:batch{items: source.records, concurrency: len(context.request_id)}|=>[
+                -|done:control|->(d:vertex {item: context.item, index: context.index}),
             ]
-                ->(d)-|:control|->(e:vertex) {item: context.item}
-                [|done|]=|:sum {initial: 0, combine: context.accumulator + context.arrival.value + context.index}|=>(f:vertex) {
+                ->(d)-|:control|->(e:vertex {item: context.item})
+                [|done|]=|:sum{initial: 0, combine: context.accumulator + context.arrival.value + context.index}|=>(f:vertex {
                     total: context.accumulator,
                     seen: context.arrivals,
-                };
+                });
         # a loop-back carries context, and a vertex reached by several paths reads what any of them carries
-        (g:vertex) {tenant: context.tenant};
+        (g:vertex {tenant: context.tenant});
         (b)-|:control|->(g);
         (g)-|:control|->(g);
         (plain:vertex)-|:control|->(g);
@@ -3435,59 +3434,59 @@ fn context_reads_name_declared_keys_that_reach_them() {
     );
     assert!(matches!(binding(&model, "f", "total").value, Value::Context { .. }));
 
-    let scoped = r#"+(scoped:vertex {open: true})-|:provides {tenant: {type: "string"}}|->(context);"#;
+    let scoped = r#"+(scoped:vertex{open: true})-|:provides{tenant: {type: "string"}}|->(context);"#;
     for (source, message, at) in [
         (
-            "(a:vertex)=|:parallel|=>[-|one:control|->(b:vertex), -|two:control|->(c:vertex)] [|one|, |two|]=|:synchronize|=>(d:vertex) {seen: context.arivals};".to_owned(),
+            "(a:vertex)=|:parallel|=>[-|one:control|->(b:vertex), -|two:control|->(c:vertex)] [|one|, |two|]=|:synchronize|=>(d:vertex {seen: context.arivals});".to_owned(),
             "context key `arivals` is not available here, did you mean `arrivals`? (available: arrivals, history)",
             "context.arivals",
         ),
         (
-            "(a:vertex)-|:control|->(b:vertex) {value: context.item};".to_owned(),
+            "(a:vertex)-|:control|->(b:vertex {value: context.item});".to_owned(),
             "context key `item` is not available here (available: history)",
             "context.item",
         ),
         // a kind does not read the keys it provides
         (
-            format!("{scoped} (a:scoped) {{tenant: context.tenant}};"),
+            format!("{scoped} (a:scoped {{tenant: context.tenant}});"),
             "context key `tenant` is not available here (available: history)",
             "context.tenant",
         ),
         // only control edges carry context
         (
-            format!("{scoped} (a:scoped)-|:link|->(b:vertex) {{tenant: context.tenant}};"),
+            format!("{scoped} (a:scoped)-|:link|->(b:vertex {{tenant: context.tenant}});"),
             "context key `tenant` is not available here (available: history)",
             "context.tenant",
         ),
         (
-            format!("{scoped} (a:scoped)-|:contains|->(b:vertex) {{tenant: context.tenant}};"),
+            format!("{scoped} (a:scoped)-|:contains|->(b:vertex {{tenant: context.tenant}});"),
             "context key `tenant` is not available here (available: history)",
             "context.tenant",
         ),
         // an edge reads what its source carries, not what its target receives
         (
-            "(a:vertex)-|e:link|->(b:vertex); [|e|]=|:multimerge|=>(c:vertex)-|:control {when: context.arrivals == 1}|->(d:vertex); (x:vertex)-|:control {when: context.arrivals == 1}|->(c);".to_owned(),
+            "(a:vertex)-|e:link|->(b:vertex); [|e|]=|:multimerge|=>(c:vertex)-|:control{when: context.arrivals == 1}|->(d:vertex); (x:vertex)-|:control{when: context.arrivals == 1}|->(c);".to_owned(),
             "context key `arrivals` is not available here (none are available)",
             "context.arrivals",
         ),
         // the reduce target does not read the single arrival its combine property requires
         (
-            "(a:vertex)-|e:control|->(b:vertex); [|e|]=|:reduce {initial: 0, combine: context.arrival.value}|=>(c:vertex) {last: context.arrival};".to_owned(),
+            "(a:vertex)-|e:control|->(b:vertex); [|e|]=|:reduce{initial: 0, combine: context.arrival.value}|=>(c:vertex {last: context.arrival});".to_owned(),
             "context key `arrival` is not available here, did you mean `arrivals`? (available: accumulator, arrivals, history)",
             "context.arrival",
         ),
         (
-            "(a:vertex)=|:each {items: 0..context.count - 1}|=>[-|:control|->(b:vertex)];".to_owned(),
+            "(a:vertex)=|:each{items: 0..context.count - 1}|=>[-|:control|->(b:vertex)];".to_owned(),
             "context key `count` is not available here (none are available)",
             "context.count",
         ),
         (
-            "(lookup:vertex) {earlier: context.history.lokup};".to_owned(),
+            "(lookup:vertex {earlier: context.history.lokup});".to_owned(),
             "unknown history vertex `lokup`, did you mean `lookup`?",
             "context.history.lokup",
         ),
         (
-            "(a:vertex)-|e:control {when: len(context.history.a) > 1}|->(b:vertex);".to_owned(),
+            "(a:vertex)-|e:control{when: len(context.history.a) > 1}|->(b:vertex);".to_owned(),
             "context key `history` is not available here (none are available)",
             "context.history.a",
         ),
@@ -3502,71 +3501,71 @@ fn context_reads_name_declared_keys_that_reach_them() {
     for (source, message, at) in [
         (
             "+(a:vertex)-|:provides|->(context);",
-            "`provides` lists context keys and targets context, written -|:provides {key: {type: \"any\"}}|->(context)",
+            "`provides` lists context keys and targets context, written -|:provides{key: {type: \"any\"}}|->(context)",
             "-|:provides|->(context)",
         ),
         (
-            "+(a:vertex)-|:requires {tenant: {}}|->(vertex);",
-            "`requires` lists context keys and targets context, written -|:requires {key: {type: \"any\"}}|->(context)",
-            "-|:requires {tenant: {}}|->(vertex)",
+            "+(a:vertex)-|:requires{tenant: {}}|->(vertex);",
+            "`requires` lists context keys and targets context, written -|:requires{key: {type: \"any\"}}|->(context)",
+            "-|:requires{tenant: {}}|->(vertex)",
         ),
         (
-            "+(a:vertex)-|keys:provides {tenant: {}}|->(context);",
+            "+(a:vertex)-|keys:provides{tenant: {}}|->(context);",
             "a relationship edge has no name",
-            "keys:provides {tenant: {}}",
+            "keys:provides{tenant: {}}",
         ),
         (
-            "+(a:vertex)-|:extends {tenant: {}}|->(vars);",
+            "+(a:vertex)-|:extends{tenant: {}}|->(vars);",
             "a relationship edge has no name and no properties",
-            ":extends {tenant: {}}",
+            ":extends{tenant: {}}",
         ),
         (
-            "+(a:vertex)-|:supplies {tenant: {}}|->(context);",
+            "+(a:vertex)-|:supplies{tenant: {}}|->(context);",
             "unknown relationship `supplies`, expected extends, has, on, provides or requires",
-            ":supplies {tenant: {}}",
+            ":supplies{tenant: {}}",
         ),
         (
-            "+(a:vertex)-|:provides {tenant: {type: \"string\", required: true}}|->(context);",
+            "+(a:vertex)-|:provides{tenant: {type: \"string\", required: true}}|->(context);",
             "unknown context descriptor `required`, a provided context key takes type and value",
             "required: true",
         ),
         (
-            "+(a:vertex)-|:requires {tenant: {type: \"string\", required: true}}|->(context);",
+            "+(a:vertex)-|:requires{tenant: {type: \"string\", required: true}}|->(context);",
             "unknown context descriptor `required`, a required context key takes type only",
             "required: true",
         ),
         (
-            "+(a:vertex)-|:requires {tenant: {type: \"string\", value: \"acme\"}}|->(context);",
+            "+(a:vertex)-|:requires{tenant: {type: \"string\", value: \"acme\"}}|->(context);",
             "a required context key is supplied from outside the graph and takes no value",
             "value: \"acme\"",
         ),
         (
-            "+(a:vertex)-|:provides {tenant: {type: \"text\"}}|->(context);",
+            "+(a:vertex)-|:provides{tenant: {type: \"text\"}}|->(context);",
             "unknown schema value type",
             "type: \"text\"",
         ),
         (
-            "+(a:vertex)-|:provides {tenant: {}, tenant: {}}|->(context);",
+            "+(a:vertex)-|:provides{tenant: {}, tenant: {}}|->(context);",
             "duplicate context key",
             "tenant",
         ),
         (
-            "+(a:vertex)-|:requires {history: {}}|->(context);",
+            "+(a:vertex)-|:requires{history: {}}|->(context);",
             "context.history is defined by the language",
             "history",
         ),
         (
-            "+(a:join)\n    -|:extends|->(synchronize)\n    -|:provides {arrivals: {type: \"string\"}}|->(context);",
+            "+(a:join)\n    -|:extends|->(synchronize)\n    -|:provides{arrivals: {type: \"string\"}}|->(context);",
             "a context key cannot change its inherited type",
             "arrivals: {type: \"string\"}",
         ),
         (
-            "+(t:schema)\n    -|:on|->(vertex)\n    -|:provides {tenant: {}}|->(context);\n+(u:schema)\n    -|:on|->(vertex)\n    -|:provides {tenant: {}}|->(context);\n+(a:vertex)\n    -|:has|->(t)\n    -|:has|->(u);",
+            "+(t:schema)\n    -|:on|->(vertex)\n    -|:provides{tenant: {}}|->(context);\n+(u:schema)\n    -|:on|->(vertex)\n    -|:provides{tenant: {}}|->(context);\n+(a:vertex)\n    -|:has|->(t)\n    -|:has|->(u);",
             "provided context key `tenant` is declared by both schema `t` and schema `u`",
             "-|:has|->(u)",
         ),
         (
-            "+(t:schema)\n    -|:on|->(join)\n    -|:provides {arrivals: {}}|->(context);\n+(a:join)\n    -|:extends|->(multimerge)\n    -|:has|->(t);",
+            "+(t:schema)\n    -|:on|->(join)\n    -|:provides{arrivals: {}}|->(context);\n+(a:join)\n    -|:extends|->(multimerge)\n    -|:has|->(t);",
             "schema `t` declares provided context key `arrivals`, which `a` already has from its base",
             "-|:has|->(t)",
         ),
@@ -3583,36 +3582,36 @@ fn context_reads_name_declared_keys_that_reach_them() {
 #[test]
 fn edge_kinds_provide_context_and_models_record_suppliers() {
     let definitions = r#"
-        +(delegated:edge {direction: "directed", note: {type: "any"}})
+        +(delegated:edge{direction: "directed", note: {type: "any"}})
             -|:extends|->(control)
-            -|:provides {owner: {type: "string"}}|->(context);
-        +(gated:edge {direction: "directed"})
+            -|:provides{owner: {type: "string"}}|->(context);
+        +(gated:edge{direction: "directed"})
             -|:extends|->(requires)
-            -|:provides {owner: {type: "string"}}|->(context);
-        +(owning:vertex {open: true})-|:provides {owner: {type: "string"}}|->(context);
-        +(counted:edge {direction: "directed"})
+            -|:provides{owner: {type: "string"}}|->(context);
+        +(owning:vertex{open: true})-|:provides{owner: {type: "string"}}|->(context);
+        +(counted:edge{direction: "directed"})
             -|:extends|->(control)
-            -|:provides {index: {type: "number"}}|->(context);
+            -|:provides{index: {type: "number"}}|->(context);
         +(claimed:join)
             -|:extends|->(multimerge)
-            -|:provides {owner: {type: "string"}}|->(context);
+            -|:provides{owner: {type: "string"}}|->(context);
     "#;
     let model = compiled(&format!(
         r#"{definitions}
-        (a:vertex)-|e1:delegated|->(b:vertex) {{by: context.owner}};
-        (b)-|:control|->(c:vertex) {{by: context.owner}};
-        (c)-|e2:delegated|->(d:vertex) {{by: context.owner}};
+        (a:vertex)-|e1:delegated|->(b:vertex {{by: context.owner}});
+        (b)-|:control|->(c:vertex {{by: context.owner}});
+        (c)-|e2:delegated|->(d:vertex {{by: context.owner}});
         (d)-|:control|->(d);
-        (a)-|e3:gated|->(g:vertex) {{by: context.owner}};
+        (a)-|e3:gated|->(g:vertex {{by: context.owner}});
         (c)-|:requires|->(h:vertex);
-        (n:owning)-|:control|->(p:vertex) {{by: context.owner}};
-        (n)-|e4:delegated|->(q:vertex) {{by: context.owner}};
+        (n:owning)-|:control|->(p:vertex {{by: context.owner}});
+        (n)-|e4:delegated|->(q:vertex {{by: context.owner}});
         (b)-|e5:delegated|->(q);
-        (r:vertex)=|f:each {{items: 0..1}}|=>[-|e6:counted|->(s:vertex) {{at: context.index}}, -|e7:control|->(t:vertex) {{at: context.index}}];
+        (r:vertex)=|f:each{{items: 0..1}}|=>[-|e6:counted|->(s:vertex {{at: context.index}}), -|e7:control|->(t:vertex {{at: context.index}})];
         (u:vertex)=|:parallel|=>[-|e8:delegated|->(v:vertex), -|e9:delegated|->(w:vertex)]
-            [|e8|, |e9|]=|:multimerge|=>(x:vertex) {{by: context.owner}};
+            [|e8|, |e9|]=|:multimerge|=>(x:vertex {{by: context.owner}});
         (u2:vertex)=|:parallel|=>[-|e10:delegated|->(v2:vertex), -|e11:control|->(w2:vertex)]
-            [|e10|, |e11|]=|:claimed|=>(x2:vertex) {{by: context.owner}};
+            [|e10|, |e11|]=|:claimed|=>(x2:vertex {{by: context.owner}});
         "#
     ));
     let suppliers = |node: &str, key: &str| -> Vec<bts_lang::ElementId> {
@@ -3654,14 +3653,14 @@ fn edge_kinds_provide_context_and_models_record_suppliers() {
     for (source, at) in [
         // the key does not reach the edge's source
         (
-            "(a:vertex) {by: context.owner}; (a)-|:delegated|->(b:vertex);",
+            "(a:vertex {by: context.owner}); (a)-|:delegated|->(b:vertex);",
             "context.owner",
         ),
         // an edge does not read the keys its own kind provides
-        ("(a:vertex)-|:delegated {note: context.owner}|->(b:vertex);", "context.owner"),
+        ("(a:vertex)-|:delegated{note: context.owner}|->(b:vertex);", "context.owner"),
         // an edge of another primitive carries no keys from its source
         (
-            "(n:owning)-|:gated|->(g:vertex); (n)-|:requires|->(h:vertex) {by: context.owner};",
+            "(n:owning)-|:gated|->(g:vertex); (n)-|:requires|->(h:vertex {by: context.owner});",
             "context.owner",
         ),
     ] {
@@ -3699,50 +3698,50 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
     );
 
     let definitions = r#"
-        +(order:vertex) {
+        +(order:vertex {
             price: {type: "number", required: true},
             quantity: {type: "number", default: 1},
             total: {type: "number", required: true, value: self.price * self.quantity},
-        };
+        });
         # an extension keeps the value, restates it, or puts a default in its place
         +(kept:vertex)-|:extends|->(order);
-        +(doubled:vertex) {total: {value: self.price * self.quantity * 2}}
+        +(doubled:vertex {total: {value: self.price * self.quantity * 2}})
             -|:extends|->(order);
-        +(flat:vertex) {total: {default: 9}}
+        +(flat:vertex {total: {default: 9}})
             -|:extends|->(order);
-        +(counted:vertex) {quantity: {value: self.price + 1}}
+        +(counted:vertex {quantity: {value: self.price + 1}})
             -|:extends|->(order);
         # a trait computes a field for every kind that has it
-        +(labelled:schema) {label: {type: "string", value: "order ${self.props.code}"}}
+        +(labelled:schema {label: {type: "string", value: "order ${self.props.code}"}})
             -|:on|->(vertex);
-        +(coded:vertex {code: {type: "string", required: true}})
+        +(coded:vertex{code: {type: "string", required: true}})
             -|:extends|->(order)
             -|:has|->(labelled);
         # a value reads the context that reaches the instance, samples and calls functions
-        +(tenant_scoped:schema {tenant: {type: "string", required: true}})
+        +(tenant_scoped:schema{tenant: {type: "string", required: true}})
             -|:on|->(vertex)
-            -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context);
+            -|:provides{tenant: {type: "string", value: self.props.tenant}}|->(context);
         +(intake_kind:vertex)-|:has|->(tenant_scoped);
-        +(billed:vertex) {
+        +(billed:vertex {
             account: {type: "string", value: context.tenant},
             jitter: {type: "number", value: range(0, 1)},
             shout: {type: "string", value: upper(self.account)},
             parts: {type: "object", value: {first: self.jitter, second: self.parts.first}},
-        };
+        });
     "#;
     let model = compiled(&format!(
         r#"{definitions}
-        (a:order) {{price: 4, quantity: 3}};
-        (b:order) {{price: 4}};
-        (c:order) {{price: 4, total: 10}};
-        (s:vertex) {{total: ~|:data {{}} {{4}}|~>}} -|:control|->(d:order) {{price: 4, total: <~}};
-        (e:kept) {{price: 2, quantity: 5}};
-        (f:doubled) {{price: 2, quantity: 5}};
-        (g:flat) {{price: 2, quantity: 5}};
-        (h:counted) {{price: 2}};
-        (i:coded {{code: "A1"}}) {{price: 1}};
-        (start:intake_kind {{tenant: "acme"}})-|:control|->(j:billed);
-        (other:intake_kind {{tenant: "globex"}})-|:control|->(k:billed);
+        (a:order {{price: 4, quantity: 3}});
+        (b:order {{price: 4}});
+        (c:order {{price: 4, total: 10}});
+        (s:vertex {{total: ~|:data {{4}}|~>}}) -|:control|->(d:order {{price: 4, total: <~}});
+        (e:kept {{price: 2, quantity: 5}});
+        (f:doubled {{price: 2, quantity: 5}});
+        (g:flat {{price: 2, quantity: 5}});
+        (h:counted {{price: 2}});
+        (i:coded{{code: "A1"}} {{price: 1}});
+        (start:intake_kind{{tenant: "acme"}})-|:control|->(j:billed);
+        (other:intake_kind{{tenant: "globex"}})-|:control|->(k:billed);
         "#
     ));
     let total = |node: &str| binding(&model, node, "total").value.clone();
@@ -3783,15 +3782,15 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
     // an object written over a computed object is merged with it, one level deep
     let model = compiled(
         r#"
-        +(sized:vertex) {
+        +(sized:vertex {
             scale: {type: "number", default: 2},
             size: {type: "object", value: {width: self.scale, height: self.size.width * 3, area: {unit: "m"}}},
             label: {type: "any", value: {text: "kind"}},
-        };
-        (other:vertex) {depth: 7};
-        (a:sized) {size: {depth: other.depth, width: 5, area: {scale: 1}}};
-        (b:sized) {size: {...{depth: 1}}, label: "written"};
-        (c:sized) {size: {}};
+        });
+        (other:vertex {depth: 7});
+        (a:sized {size: {depth: other.depth, width: 5, area: {scale: 1}}});
+        (b:sized {size: {...{depth: 1}}, label: "written"});
+        (c:sized {size: {}});
         "#,
     );
     let keys = |node: &str| -> Vec<String> {
@@ -3828,23 +3827,23 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
     // an object an extension states is merged over the object it inherits, level by level of extension
     let model = compiled(
         r#"
-        +(sized:vertex) {
+        +(sized:vertex {
             scale: {type: "number", default: 2},
             size: {type: "object", value: {width: self.scale, height: self.size.width * 3, area: {unit: "m"}}},
             label: {type: "any", value: {text: "kind"}},
             note: {type: "any", value: "plain"},
-        };
-        +(wide:vertex) {size: {value: {depth: 1, width: 5, area: {scale: 1}}}, label: {value: "stated"}, note: {value: {text: "object"}}}
+        });
+        +(wide:vertex {size: {value: {depth: 1, width: 5, area: {scale: 1}}}, label: {value: "stated"}, note: {value: {text: "object"}}})
             -|:extends|->(sized);
-        +(deep:vertex) {size: {value: {depth: 9}}}
+        +(deep:vertex {size: {value: {depth: 9}}})
             -|:extends|->(wide);
-        +(spread:vertex) {size: {value: {...{depth: 1}}}}
+        +(spread:vertex {size: {value: {...{depth: 1}}}})
             -|:extends|->(sized);
-        +(fixed:vertex) {size: {default: {depth: 1}}}
+        +(fixed:vertex {size: {default: {depth: 1}}})
             -|:extends|->(sized);
         (a:wide);
         (b:deep);
-        (c:deep) {size: {height: 4, extra: true}};
+        (c:deep {size: {height: 4, extra: true}});
         (d:spread);
         (e:fixed);
         (f:sized);
@@ -3893,13 +3892,13 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
     let provider = ProviderSchema {
         definitions: &[Source {
             name: "provider.bt",
-            text: r#"+(counted_text:vertex) {text: {type: "string"}, size: {type: "number", value: tokens(self.text)}};"#,
+            text: r#"+(counted_text:vertex {text: {type: "string"}, size: {type: "number", value: tokens(self.text)}});"#,
         }],
         ..PROVIDER
     };
     let source = Source {
         name: "user.bt",
-        text: r#"(a:counted_text) {text: "hello"}; (b:counted_text) {text: "hello", size: 1};"#,
+        text: r#"(a:counted_text {text: "hello"}); (b:counted_text {text: "hello", size: 1});"#,
     };
     let model = compile_module_with_provider(source, &provider, false).unwrap_or_else(|errors| panic!("{errors:#?}"));
     let Value::Func {
@@ -3919,17 +3918,17 @@ fn computed_fields_are_restricted_and_report_at_the_instance() {
     // what a descriptor may not say is reported at the descriptor
     for (source, message, at) in [
         (
-            r#"+(k:vertex {code: {type: "string", value: "a"}});"#,
+            r#"+(k:vertex{code: {type: "string", value: "a"}});"#,
             "a property descriptor takes no value, only a content field is computed",
             r#"value: "a""#,
         ),
         (
-            r#"+(k:vertex) {total: {default: 1, value: 2}};"#,
+            r#"+(k:vertex {total: {default: 1, value: 2}});"#,
             "a field takes a default or a value, not both",
             "value: 2",
         ),
         (
-            r#"+(k:edge {direction: "directed", weight: {value: 1}});"#,
+            r#"+(k:edge{direction: "directed", weight: {value: 1}});"#,
             "a property descriptor takes no value, only a content field is computed",
             "value: 1",
         ),
@@ -3942,32 +3941,32 @@ fn computed_fields_are_restricted_and_report_at_the_instance() {
     // what goes wrong while computing is reported at the instance, naming the kind and the field
     for (source, message, at) in [
         (
-            r#"+(copy:vertex) {held: {value: a.held}}; (a:vertex) {held: 1}; (b:copy);"#,
+            r#"+(copy:vertex {held: {value: a.held}}); (a:vertex {held: 1}); (b:copy);"#,
             "computed field `held` of kind `copy`: a computed field reads self and context, `a` is not available to a kind",
             "(b:copy)",
         ),
         (
-            r#"+(copy:vertex) {held: {value: {inner: a.held}}}; (a:vertex) {held: 1}; (b:copy);"#,
+            r#"+(copy:vertex {held: {value: {inner: a.held}}}); (a:vertex {held: 1}); (b:copy);"#,
             "computed field `held` of kind `copy`: a computed field reads self and context, `a` is not available to a kind",
             "(b:copy)",
         ),
         (
-            r#"+(copy:vertex) {held: {value: /:all (matched:vertex)/.(matched).held}}; (a:vertex) {held: 1}; (b:copy);"#,
+            r#"+(copy:vertex {held: {value: /:all (matched:vertex)/.(matched).held}}); (a:vertex {held: 1}); (b:copy);"#,
             "computed field `held` of kind `copy`: a computed field reads self and context, a graph pattern is not available to a kind",
             "(b:copy)",
         ),
         (
-            r#"+(base:vertex) {held: {type: "number", value: self.text}, text: {type: "any"}}; +(copy:vertex)-|:extends|->(base); (b:copy) {text: "a"};"#,
+            r#"+(base:vertex {held: {type: "number", value: self.text}, text: {type: "any"}}); +(copy:vertex)-|:extends|->(base); (b:copy {text: "a"});"#,
             "computed field `held` of kind `copy`: operator `schema` expects number operands, but found string",
-            r#"(b:copy) {text: "a"}"#,
+            r#"(b:copy {text: "a"})"#,
         ),
         (
-            r#"+(copy:vertex) {held: {value: self.missing}}; (b:copy);"#,
+            r#"+(copy:vertex {held: {value: self.missing}}); (b:copy);"#,
             "computed field `held` of kind `copy`: ",
             "(b:copy)",
         ),
         (
-            r#"+(copy:vertex) {held: {value: context.absent}}; (b:copy);"#,
+            r#"+(copy:vertex {held: {value: context.absent}}); (b:copy);"#,
             "context key `absent` is not available here",
             "context.absent",
         ),
@@ -3978,7 +3977,7 @@ fn computed_fields_are_restricted_and_report_at_the_instance() {
         assert_eq!(&source[errors[0].r#where.start..errors[0].r#where.end], at, "{source}");
     }
     // in a merged object the kind's keys are still the kind's, reported at the instance
-    let source = r#"+(copy:vertex) {held: {value: {mine: a.held}}}; (a:vertex) {held: 1}; (b:copy) {held: {yours: a.held}};"#;
+    let source = r#"+(copy:vertex {held: {value: {mine: a.held}}}); (a:vertex {held: 1}); (b:copy {held: {yours: a.held}});"#;
     let errors = compile(source).unwrap_err();
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert!(
@@ -3988,18 +3987,18 @@ fn computed_fields_are_restricted_and_report_at_the_instance() {
     );
     assert_eq!(
         &source[errors[0].r#where.start..errors[0].r#where.end],
-        "(b:copy) {held: {yours: a.held}}"
+        "(b:copy {held: {yours: a.held}})"
     );
     // the name is rejected for the value alone, the fields it reads may name other nodes
     let model = compiled(
-        r#"+(copy:vertex) {from: {type: "any"}, held: {value: self.from}}; (a:vertex) {held: 1}; (b:copy) {from: a.held};"#,
+        r#"+(copy:vertex {from: {type: "any"}, held: {value: self.from}}); (a:vertex {held: 1}); (b:copy {from: a.held});"#,
     );
     assert!(matches!(
         binding(&model, "b", "held").value,
         Value::Num(bts_lang::Number::Int(1))
     ));
     // two computed fields that read each other are circular for the instance
-    let errors = compile(r#"+(k:vertex) {a: {value: self.b}, b: {value: self.a}}; (n:k);"#).unwrap_err();
+    let errors = compile(r#"+(k:vertex {a: {value: self.b}, b: {value: self.a}}); (n:k);"#).unwrap_err();
     assert!(
         errors.iter().all(|error| error.what.contains("circular field dependency")),
         "{errors:#?}"
@@ -4009,22 +4008,22 @@ fn computed_fields_are_restricted_and_report_at_the_instance() {
 #[test]
 fn provided_context_keys_carry_values_lowered_for_each_element() {
     let definitions = r#"
-        +(tenant_scoped:schema {tenant: {type: "string", required: true}})
+        +(tenant_scoped:schema{tenant: {type: "string", required: true}})
             -|:on|->(vertex)
-            -|:provides {tenant: {type: "string", value: self.props.tenant}}|->(context);
-        +(intake_kind:vertex {open: true})-|:has|->(tenant_scoped);
-        +(stamped:edge {direction: "directed"})
+            -|:provides{tenant: {type: "string", value: self.props.tenant}}|->(context);
+        +(intake_kind:vertex{open: true})-|:has|->(tenant_scoped);
+        +(stamped:edge{direction: "directed"})
             -|:extends|->(control)
-            -|:provides {stamp: {type: "object", value: {from: source.label}}}|->(context);
-        +(narrowed:vertex {open: true})
+            -|:provides{stamp: {type: "object", value: {from: source.label}}}|->(context);
+        +(narrowed:vertex{open: true})
             -|:extends|->(intake_kind)
-            -|:provides {tenant: {type: "string"}}|->(context);
+            -|:provides{tenant: {type: "string"}}|->(context);
     "#;
     let model = compiled(&format!(
         r#"{definitions}
-        (a:intake_kind {{tenant: "acme"}}) {{label: "first"}};
-        (a)-|e:stamped|->(b:vertex) {{tenant: context.tenant, stamp: context.stamp}};
-        (c:narrowed {{tenant: "globex"}})-|:control|->(d:vertex) {{tenant: context.tenant}};
+        (a:intake_kind{{tenant: "acme"}} {{label: "first"}});
+        (a)-|e:stamped|->(b:vertex {{tenant: context.tenant, stamp: context.stamp}});
+        (c:narrowed{{tenant: "globex"}})-|:control|->(d:vertex {{tenant: context.tenant}});
         "#
     ));
     let supplied = |owner: &str, key: &str| -> &bts_lang::Binding {
@@ -4051,14 +4050,14 @@ fn provided_context_keys_carry_values_lowered_for_each_element() {
     for (source, message, at) in [
         (
             // the value must match the declared type
-            r#"+(t:schema)-|:on|->(vertex)-|:provides {tenant: {type: "string", value: 7}}|->(context);
+            r#"+(t:schema)-|:on|->(vertex)-|:provides{tenant: {type: "string", value: 7}}|->(context);
             +(k:vertex)-|:has|->(t); (a:k);"#,
             "",
             "value: 7",
         ),
         (
             // the value reads only what the supplying element has
-            r#"+(k:vertex)-|:provides {tenant: {type: "string", value: self.props.missing}}|->(context); (a:k);"#,
+            r#"+(k:vertex)-|:provides{tenant: {type: "string", value: self.props.missing}}|->(context); (a:k);"#,
             "unknown property `missing`",
             "self.props.missing",
         ),
@@ -4088,12 +4087,12 @@ fn primitives_match_the_language_reference() {
 #[test]
 fn graph_members_resolve_in_their_lexical_scope() {
     let source = r#"
-        (prep:vertex) {name: "outer"};
-        (kitchen:graph
-            (prep)-|route:link|->(cook:vertex) {name: prep.name},
-            (prep:vertex) {name: "local"},
-        ) {plated: (cook).name};
-        (other:graph (prep:vertex) {name: "sibling"});
+        (prep:vertex {name: "outer"});
+        (kitchen:graph {plated: (cook).name}
+            (prep)-|route:link|->(cook:vertex {name: prep.name}),
+            (prep:vertex {name: "local"}),
+        );
+        (other:graph (prep:vertex {name: "sibling"}));
         (kitchen).(cook)-|cross:link|->(other).(prep);
         (policy:vertex)-|rule:link|->(kitchen).|route|;
     "#;
@@ -4112,7 +4111,7 @@ fn graph_members_resolve_in_their_lexical_scope() {
     for invalid in [
         "(outside:vertex)-|:control|->(g:graph (inner:vertex));",
         "(g:graph (inner:vertex))-|:control|->(outside:vertex);",
-        "(g:graph {self_loops: false} (n:vertex)-|:link|->(n));",
+        "(g:graph{self_loops: false} (n:vertex)-|:link|->(n));",
         "(outside:vertex); (g:graph (inner:vertex)-|:link|->(outside));",
         "(g:graph (local:vertex)); (local);",
         "(g:graph (local:vertex), (local:vertex));",
@@ -4129,11 +4128,11 @@ fn short_hyperedges_keep_one_identity_and_their_vertex_sets() {
         (flour:vertex);
         (:set (flour), (eggs:vertex))-|bake:control|->(:set (cake:vertex), (smell:vertex));
         (:set (flour), (eggs))-|pair:link|-(:set (eggs), (cake));
-        (record:vars) {tail: |bake|.tail, head: |bake|.head, vertices: |pair|.vertices};
+        (record:vars {tail: |bake|.tail, head: |bake|.head, vertices: |pair|.vertices});
     "#,
     );
     let both = compiled(
-        "(:set (a:vertex))-|h:link|-(:set (b:vertex)); (long:hyperedge); (view:vars) {found: [.../:all (item:hyperedge)/.(item)]};",
+        "(:set (a:vertex))-|h:link|-(:set (b:vertex)); (long:hyperedge); (view:vars {found: [.../:all (item:hyperedge)/.(item)]});",
     );
     let hits = &both.nodes[both.names["view"].node_end().0].fields;
     let bts_lang::Value::Array(hits) = &both.bindings[hits[0].0].value else {
@@ -4215,7 +4214,7 @@ fn vertex_families_generate_and_resolve_in_scope() {
     };
     let declarations = Source {
         name: "steps.bt",
-        text: r#"(step[i in 0..3]:vertex {tier: i}) {label: "Worker ${i}"};
+        text: r#"(step[i in 0..3]:vertex{tier: i} {label: "Worker ${i}"});
         (g:graph (step[i in 0..1]:vertex), (step[0])-|local:link|->(step[1]));"#,
     };
     let model = compile_files(&[paths, declarations], &PROVIDER, false).unwrap();
@@ -4260,7 +4259,7 @@ fn indexed_edges_and_grids_keep_their_identities() {
         (cell[r in 0..2][c in 0..2]:vertex);
         (cell[r in 0..2][c in 0..1])-|:link|-(cell[r][c + 1]);
         (hub)-|:link|->|outer[i in 0..2]:link, :link|->|spoke[i]|;
-        (catalog:vertex) {spokes: |spoke|.members, cells: (cell).members, workers: (worker), item: [7,8][1]};
+        (catalog:vertex {spokes: |spoke|.members, cells: (cell).members, workers: (worker), item: [7,8][1]});
     "#,
     );
     let fields = &model.nodes[model.names["catalog"].node_end().0].fields;
@@ -4312,25 +4311,25 @@ fn indexed_edges_and_grids_keep_their_identities() {
 fn partition_checks_each_graph_instance_and_inherited_members() {
     let source = r#"+(place:vertex); +(initial:vertex)-|:extends|->(place); +(work:vertex);
         +(flow:graph (start:initial)-|:control|->(step:work),);
-        (first:flow {class:["bipartite"], partition:["place","work"]}); (second:flow {class:["bipartite"], partition:["place","work"]});"#;
+        (first:flow{class:["bipartite"], partition:["place","work"]}); (second:flow{class:["bipartite"], partition:["place","work"]});"#;
     compiled(source);
     assert!(compile(&source.replace("step:work", "step:place")).is_err());
     assert!(
         compile(&source.replace(
-            r#"second:flow {class:["bipartite"], partition:["place","work"]}"#,
-            r#"second:flow {class:["bipartite"], partition:["initial","place","work"]}"#
+            r#"second:flow{class:["bipartite"], partition:["place","work"]}"#,
+            r#"second:flow{class:["bipartite"], partition:["initial","place","work"]}"#
         ))
         .is_err()
     );
-    assert!(compile("(a:vertex)-|:control {order:0.5}|->(b:vertex);").is_err());
+    assert!(compile("(a:vertex)-|:control{order:0.5}|->(b:vertex);").is_err());
 }
 
 #[test]
 fn rules_over_sets_match_each_unordered_pair_once() {
-    let cities = r#"+(city:vertex {region: {type:"string"}})-|:extends|->(vertex);
-        (oslo:city {region:"north"}); (bergen:city {region:"north"}); (rome:city {region:"south"});"#;
+    let cities = r#"+(city:vertex{region: {type:"string"}})-|:extends|->(vertex);
+        (oslo:city{region:"north"}); (bergen:city{region:"north"}); (rome:city{region:"south"});"#;
     let model = compiled(&format!(
-        "{cities} /:all (:set (a:city), (b:city))/ => (a)-|:link {{when: a.props.region == b.props.region}}|-(b);"
+        "{cities} /:all (:set (a:city), (b:city))/ => (a)-|:link{{when: a.props.region == b.props.region}}|-(b);"
     ));
     assert_eq!(model.edges.len(), 3);
     let mut pairs = std::collections::BTreeSet::new();
@@ -4355,10 +4354,10 @@ fn rules_over_sets_match_each_unordered_pair_once() {
 
 #[test]
 fn removal_rules_cascade_and_keep_surviving_join_inputs() {
-    let graph = "(a:vertex {obsolete:true})-|ab:control|->(b:vertex); (c:vertex)-|cb:control|->(b);
+    let graph = "(a:vertex{obsolete:true})-|ab:control|->(b:vertex); (c:vertex)-|cb:control|->(b);
         [|ab|,|cb|]=|both:synchronize|=>(d:vertex); [|ab|]=|just_a:synchronize|=>(d);
         (d)-|audit:link|->|ab|; (e:vertex)-|audit_again:link|->|audit|;
-        /:all (n:vertex {obsolete:true})/ => !(n);";
+        /:all (n:vertex{obsolete:true})/ => !(n);";
     let model = compiled(graph);
     assert_eq!(model.nodes.len(), 4);
     assert_eq!(model.edges.len(), 1);
@@ -4380,7 +4379,7 @@ fn removal_rules_cascade_and_keep_surviving_join_inputs() {
     assert_eq!(model.nodes.len(), 1);
     assert!(model.names.contains_key("alone"));
     let model = compiled(
-        "(a:vertex) {id: ~|:data {} {1}|~>}-|:control|->(b:vertex) {value: <~|id|~};
+        "(a:vertex {id: ~|:data {1}|~>})-|:control|->(b:vertex {value: <~|id|~});
         /:all (a)-|wire:data|->(b)/ => !|wire|;",
     );
     assert_eq!(model.edges.len(), 1);
@@ -4398,11 +4397,11 @@ fn rewrite_patterns_share_one_snapshot_across_files() {
     };
     let mark = Source {
         name: "mark.bt",
-        text: "/:all (n:vertex)/ => (n {marked:true});",
+        text: "/:all (n:vertex)/ => (n{marked:true});",
     };
     let read = Source {
         name: "read.bt",
-        text: "/:all (n:vertex {marked:true})/ => (n) {extra:1};",
+        text: "/:all (n:vertex{marked:true})/ => (n {extra:1});",
     };
     for files in [[nodes, mark, read], [nodes, read, mark]] {
         let model = compile_files(&files, &PROVIDER, false).unwrap();
@@ -4412,7 +4411,7 @@ fn rewrite_patterns_share_one_snapshot_across_files() {
     }
     let conflicting = Source {
         name: "other.bt",
-        text: "/:all (n:vertex)/ => (n {marked:false});",
+        text: "/:all (n:vertex)/ => (n{marked:false});",
     };
     for files in [[nodes, mark, conflicting], [nodes, conflicting, mark]] {
         let errors = compile_files(&files, &PROVIDER, false).unwrap_err();
@@ -4424,12 +4423,12 @@ fn rewrite_patterns_share_one_snapshot_across_files() {
 fn additive_rules_apply_each_match_with_its_own_bindings() {
     let model = compiled(
         r#"
-        (one:vertex {origin:true}) {out: ~|:data {} {"first"}|~>}-|:control|->(:vertex);
-        (two:vertex {origin:true}) {out: ~|:data {} {"second"}|~>}-|:control|->(:vertex);
-        /:all (a:vertex)-|:control|->(b:vertex)/ => (b) {input: <~|(a).out|~};
+        (one:vertex{origin:true} {out: ~|:data {"first"}|~>})-|:control|->(:vertex);
+        (two:vertex{origin:true} {out: ~|:data {"second"}|~>})-|:control|->(:vertex);
+        /:all (a:vertex)-|:control|->(b:vertex)/ => (b {input: <~|(a).out|~});
         /:all (a:vertex)-|:control|->(b:vertex)/ => (a)-|:link|->(b);
-        /:all (a:vertex {origin:true})/ => (a {marked:true});
-        /:all (a:vertex {origin:true})/ => (a) {result: a.props.origin};
+        /:all (a:vertex{origin:true})/ => (a{marked:true});
+        /:all (a:vertex{origin:true})/ => (a {result: a.props.origin});
     "#,
     );
     assert_eq!(model.edges.iter().filter(|e| e.wire.is_some()).count(), 2);
@@ -4440,12 +4439,12 @@ fn additive_rules_apply_each_match_with_its_own_bindings() {
     }
     assert_eq!(model.edges.iter().filter(|e| e.kind == "link").count(), 2);
     assert!(matches!(binding(&model, "one", "result").value, Value::Bool(true)));
-    let error = compile("(a:vertex){held:1}; /:all (t:vertex)/ => (t){held:2};").unwrap_err();
+    let error = compile("(a:vertex {held:1}); /:all (t:vertex)/ => (t {held:2});").unwrap_err();
     assert!(error.iter().any(|d| d.what.contains("cannot overwrite field")));
     let files = [
         bts_lang::semantics::Source {
             name: "rules.bt",
-            text: "/:all (t:vertex)/ => (t) {added:true};",
+            text: "/:all (t:vertex)/ => (t {added:true});",
         },
         bts_lang::semantics::Source {
             name: "nodes.bt",
@@ -4458,12 +4457,12 @@ fn additive_rules_apply_each_match_with_its_own_bindings() {
 
 #[test]
 fn shortest_pattern_keeps_all_ties_and_checks_every_matched_cost() {
-    let graph = r#"+(road:edge {minutes: {type:"number"}})-|:extends|->(link);
-        (a:vertex)-|first:road {minutes:1}|->(b:vertex)-|last:road {minutes:2}|->(c:vertex);
-        (a)-|direct:road {minutes:5}, other:road {minutes:5}|->(c);"#;
+    let graph = r#"+(road:edge{minutes: {type:"number"}})-|:extends|->(link);
+        (a:vertex)-|first:road{minutes:1}|->(b:vertex)-|last:road{minutes:2}|->(c:vertex);
+        (a)-|direct:road{minutes:5}, other:road{minutes:5}|->(c);"#;
     for (measure, expected) in [("true", vec!["direct", "other"]), (r#""minutes""#, vec!["first", "last"])] {
         let model = compiled(&format!(
-            "{graph} (v:vars) {{found: [.../:all {{shortest: {measure}}} (a)-|e:road[1..]|->(c)/.|e|]}};"
+            "{graph} (v:vars {{found: [.../:all{{shortest: {measure}}} (a)-|e:road[1..]|->(c)/.|e|]}});"
         ));
         let Value::Array(a) = &binding(&model, "v", "found").value else {
             panic!()
@@ -4480,7 +4479,7 @@ fn shortest_pattern_keeps_all_ties_and_checks_every_matched_cost() {
     }
     for property in ["missing", "dynamic", "text"] {
         let source = format!(
-            r#"(a:vertex)-|:link {{dynamic: range(1,5), text:"slow"}}|->(b:vertex); (v:vars) {{x: [.../:all {{shortest:"{property}"}} (a)-|e:link|->(b)/.|e|]}};"#
+            r#"(a:vertex)-|:link{{dynamic: range(1,5), text:"slow"}}|->(b:vertex); (v:vars {{x: [.../:all{{shortest:"{property}"}} (a)-|e:link|->(b)/.|e|]}});"#
         );
         assert!(compile(&source).is_err());
     }
@@ -4490,12 +4489,12 @@ fn shortest_pattern_keeps_all_ties_and_checks_every_matched_cost() {
 fn pattern_shapes_match_shared_vertices_and_backward_trails() {
     let model = compiled(
         "(a:vertex)-|ab:link|->(b:vertex)-|bc:link|->(c:vertex); (a)-|ac:control|->(c);
-        (v:vars) {
+        (v:vars {
             first: /:all (c)<-|:link[2]|-(n:vertex)/.(n),
             incoming: /:all (c)<-|e:control|-(a)/.|e|,
             shared: /:all (x:vertex)-|:link|->(y:vertex), (y)-|:link|->(z:vertex), (x)-|:control|->(z)/.(y),
             reuse: [.../:all (x:vertex)-|:link|->(y:vertex), (y)<-|:link|-(x)/.(x)],
-        };",
+        });",
     );
     for (key, expected) in [("first", "a"), ("shared", "b"), ("incoming", "ac")] {
         assert!(
@@ -4512,12 +4511,12 @@ fn pattern_shapes_match_shared_vertices_and_backward_trails() {
 fn pattern_union_and_absence_share_the_outer_bindings() {
     let graph = "(a:vertex)-|ab:control|->(b:vertex)-|bc:link|->(c:vertex);";
     let model = compiled(&format!(
-        "{graph} (v:vars) {{
+        "{graph} (v:vars {{
         leaves: [.../:all (n:=vertex), /:none (n)-|:control|->(:vertex)/ /.(n)],
         union: [.../:any (a)-|:control|->(n:vertex), (b)-|:link|->(n:vertex), /.(n)],
         route: [.../:all (a) /:any[2] -|e:control|->(:vertex), -|e:link|->(:vertex), / /.|e|],
         absent: [.../:all (n:vertex)-|:control|->(m:vertex), /:none (n)-|:control|->(m)/ /.(n)],
-    }};"
+    }});"
     ));
     for (key, count) in [("leaves", 2), ("union", 2), ("route", 2), ("absent", 0)] {
         assert!(
@@ -4530,17 +4529,17 @@ fn pattern_union_and_absence_share_the_outer_bindings() {
 #[test]
 fn none_groups_bind_local_names_for_their_filter() {
     let model = compiled(
-        r#"+(road:edge {toll: {type: "number"}})-|:extends|->(link);
+        r#"+(road:edge{toll: {type: "number"}})-|:extends|->(link);
         +(town:vertex);
-        (a:town)-|:road {toll: 5}|->(b:town);
-        (b)-|:road {toll: 9}|->(c:town);
-        (a)-|:road {toll: 9}|->(c);
-        (v:vertex) {
+        (a:town)-|:road{toll: 5}|->(b:town);
+        (b)-|:road{toll: 9}|->(c:town);
+        (a)-|:road{toll: 9}|->(c);
+        (v:vertex {
             dearest: [.../:all (:town)-|r:road|->(:town), /:none {filter: s.props.toll > r.props.toll} (:town)-|s:road|->(:town)/ /.|r|],
             calm: [.../:all (t:town), /:none {filter: s.props.toll > 5} (t)-|s:road|->(:town)/ /.(t)],
             ends: [.../:all (t:town), /:none (t)-|:road|->(next:town)/ /.(t)],
             nested: [.../:all (t:town), /:none {filter: s.props.toll == 9} /:all (t)-|s:road|->(:town)/ / /.(t)],
-        };"#,
+        });"#,
     );
     for (key, count) in [("dearest", 2), ("calm", 1), ("ends", 1), ("nested", 1)] {
         assert!(
@@ -4550,7 +4549,7 @@ fn none_groups_bind_local_names_for_their_filter() {
     }
     // a local name stays inside its group
     let errors = compile(
-        "(a:vertex)-|:link|->(b:vertex); (v:vertex) {found: /:all {select: n} (t:vertex), /:none (t)-|:link|->(n:vertex)/ /};",
+        "(a:vertex)-|:link|->(b:vertex); (v:vertex {found: /:all {select: n} (t:vertex), /:none (t)-|:link|->(n:vertex)/ /});",
     )
     .unwrap_err();
     assert!(errors.iter().any(|e| e.what.contains("capture `n`")), "{errors:#?}");
@@ -4566,10 +4565,10 @@ fn elements_report_their_kind_by_definition_identity() {
         (a:town)-|first:ask|->(b:town);
         (c:vertex)-|second:ask|->(d:vertex);
         (b)-|third:step|->(a);
-        (s:vertex)=|pick:route|=>[-|:control {when: true}|->(t:vertex)];
-        (s)=|plain:exclusive|=>[-|:control {when: false}|->(t)];
+        (s:vertex)=|pick:route|=>[-|:control{when: true}|->(t:vertex)];
+        (s)=|plain:exclusive|=>[-|:control{when: false}|->(t)];
         [(t)-|done:control|->]=|merge:multimerge|=>(u:vertex);
-        (v:vertex) {
+        (v:vertex {
             vertex: a.kind == b.kind,
             other_vertex: a.kind != c.kind,
             edge: |first|.kind == |second|.kind,
@@ -4578,7 +4577,7 @@ fn elements_report_their_kind_by_definition_identity() {
             join: |merge|.kind == |merge|.kind,
             pairs: len(/:all {filter: e.kind == f.kind} (:vertex)-|e:step|->(:vertex), (:vertex)-|f:step|->(:vertex)/),
             property: {kind: "free"},
-        };"#,
+        });"#,
     );
     for (key, expected) in [
         ("vertex", true),
@@ -4594,9 +4593,9 @@ fn elements_report_their_kind_by_definition_identity() {
         );
     }
     for (source, what) in [
-        ("(v:vertex) {kind: 1};", "`kind` is reserved"),
-        ("+(thing:vertex) {kind: {type: \"string\"}};", "kind is reserved"),
-        ("(a:vertex); (v:vertex) {same: a.kind == \"vertex\"};", "operator `==`"),
+        ("(v:vertex {kind: 1});", "`kind` is reserved"),
+        ("+(thing:vertex {kind: {type: \"string\"}});", "kind is reserved"),
+        ("(a:vertex); (v:vertex {same: a.kind == \"vertex\"});", "operator `==`"),
     ] {
         let errors = compile(source).unwrap_err();
         assert!(errors.iter().any(|d| d.what.contains(what)), "{source}\n{errors:#?}");
@@ -4619,7 +4618,7 @@ fn pattern_trails_count_edges_and_constrain_each_group_repetition() {
         ("(a) /:all[1] -|e:link|->(:vars)-|:link|->(:vertex)/", vec![0, 1]),
         ("(a)-|e:link|->(b)-|:link|->(a)-|:link|->(b)-|:link|->(a)", vec![]),
     ] {
-        let model = compiled(&format!("{graph} (v:vars) {{found: [.../:all {pattern} /.|e|]}};"));
+        let model = compiled(&format!("{graph} (v:vars {{found: [.../:all {pattern} /.|e|]}});"));
         let Value::Array(array) = &binding(&model, "v", "found").value else {
             panic!()
         };
@@ -4639,11 +4638,11 @@ fn pattern_trails_count_edges_and_constrain_each_group_repetition() {
         assert_eq!(found, edges, "{pattern}");
     }
     let model = compiled(
-        "(a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex); (v:vars) {found: [.../:all (a) /route:all[2] -|:link|->(n:vertex)/ /.(n)]};",
+        "(a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex); (v:vars {found: [.../:all (a) /route:all[2] -|:link|->(n:vertex)/ /.(n)]});",
     );
     assert!(matches!(&binding(&model, "v", "found").value, Value::Array(a) if a.elem.len() == 2));
-    compiled("(a:vertex); (v:vars) {found: /:all[1000000000000] (n:=vertex)/.(n)};");
-    let model = compiled("(a:vertex); (v:vars) {found: /:all (a)-|:link[0..]|->(n:vertex)/.(n)};");
+    compiled("(a:vertex); (v:vars {found: /:all[1000000000000] (n:=vertex)/.(n)});");
+    let model = compiled("(a:vertex); (v:vars {found: /:all (a)-|:link[0..]|->(n:vertex)/.(n)});");
     assert!(
         matches!(&binding(&model, "v", "found").value, Value::GraphRef {ref_id, ..} if model.refs[ref_id.0].target == model.names["a"])
     );
@@ -4672,7 +4671,7 @@ fn counts_on_kinds_are_reserved_for_matching() {
         };
         let bounds = pattern_step(&parsed, 0).edges[0].count.unwrap();
         assert_eq!((bounds.min, bounds.max), (min, max));
-        let source = format!("(n:vertex) {{held: [...{pattern}]}};");
+        let source = format!("(n:vertex {{held: [...{pattern}]}});");
         compiled(&source);
     }
     for count in ["", "..", "4..2", "-1", "0.5"] {
@@ -4730,10 +4729,10 @@ fn graph_definitions_copy_their_local_paths_into_each_instance() {
 #[test]
 fn subgraph_definitions_select_members_at_each_instance() {
     let source = r#"
-        +(review:subgraph {team: {type: "string", required: true}}) {label: {type: "string", value: self.props.team}};
+        +(review:subgraph{team: {type: "string", required: true}} {label: {type: "string", value: self.props.team}});
         (a:vertex)-|e:link|->(b:vertex); (c:vertex);
-        (legal:review {team: "legal"} (a), (b), |e|);
-        (finance:review {team: "finance"} (c));
+        (legal:review{team: "legal"} (a), (b), |e|);
+        (finance:review{team: "finance"} (c));
     "#;
     let model = compiled(source);
     assert_eq!(model.subgraphs.len(), 2);
@@ -4785,7 +4784,7 @@ fn family_bounds_and_vertex_sets() {
 
 #[test]
 fn index_bounds_are_constant_integer_expressions() {
-    let model = compiled(r#"(lot[i in -1..len(["a", "b", "c"]) - 1]:vertex {zone: i});"#);
+    let model = compiled(r#"(lot[i in -1..len(["a", "b", "c"]) - 1]:vertex{zone: i});"#);
     assert_eq!(model.nodes.len(), 4);
     let names: Vec<_> = model.nodes.iter().filter_map(|node| node.name.as_deref()).collect();
     assert_eq!(names, ["lot[-1]", "lot[0]", "lot[1]", "lot[2]"]);
@@ -4827,7 +4826,7 @@ fn index_bounds_are_constant_integer_expressions() {
 #[test]
 fn graph_classes_constrain_the_selected_members_together() {
     let source = r#"+(flow:graph (a:vertex)-|:control|->(b:vertex),);
-        (pipeline:flow {class:["tree","forest","dag","simple",{kind:"complete",on:"underlying-simple"}]});"#;
+        (pipeline:flow{class:["tree","forest","dag","simple",{kind:"complete",on:"underlying-simple"}]});"#;
     let model = compiled(source);
     use bts_lang::GraphClass::*;
     assert_eq!(model.subgraphs[0].classes, [Tree, Forest, Dag, Simple, UnderlyingComplete]);
@@ -4845,14 +4844,14 @@ fn graph_classes_constrain_the_selected_members_together() {
     }
     assert!(compile(&source.replace("forest", "regular")).is_err());
     let deferred =
-        compiled(r#"(a:vertex); (b:vertex); (selection:subgraph {class:["tree"], validate:"materialized"} (a),(b));"#);
+        compiled(r#"(a:vertex); (b:vertex); (selection:subgraph{class:["tree"], validate:"materialized"} (a),(b));"#);
     assert_eq!(deferred.subgraphs[0].classes, [Tree]);
     assert_eq!(deferred.subgraphs[0].validate, bts_lang::ValidationStage::Materialized);
 }
 
 #[test]
 fn timed_control_edges_check_their_event_and_delay() {
-    let source = r#"(start:vertex)-|:control {event:"paid", after:1.5, when:true}|->(finish:vertex);"#;
+    let source = r#"(start:vertex)-|:control{event:"paid", after:1.5, when:true}|->(finish:vertex);"#;
     compiled(source);
     for invalid in [
         source.replace("1.5", "-1"),
@@ -4867,7 +4866,7 @@ fn timed_control_edges_check_their_event_and_delay() {
 fn a_call_cannot_wait_for_its_parent_to_finish() {
     let prefix = "+(nested:edge)-|:extends|->(calls);";
     for kind in ["calls", "nested"] {
-        let source = format!("{prefix} (parent:vertex)-|:{kind} {{after:0}}|->(child:vertex);");
+        let source = format!("{prefix} (parent:vertex)-|:{kind}{{after:0}}|->(child:vertex);");
         let errors = compile(&source).unwrap_err();
         assert!(
             errors.iter().any(|e| e.what.contains("a call runs inside its source")),
@@ -4878,8 +4877,8 @@ fn a_call_cannot_wait_for_its_parent_to_finish() {
 
 #[test]
 fn a_named_transition_exposes_its_policies_and_requires_both_sides() {
-    let source = r#"[(a:vertex)-|:control|->]=|gate:transition {join:"quorum",count:1,split:"parallel"}|=>[-|:control|->(done:vertex)];
-        (settings:vars) {policy: |gate|.props.join};"#;
+    let source = r#"[(a:vertex)-|:control|->]=|gate:transition{join:"quorum",count:1,split:"parallel"}|=>[-|:control|->(done:vertex)];
+        (settings:vars {policy: |gate|.props.join});"#;
     let model = compiled(&format!("+(transition:vertex); {source}"));
     assert!(matches!(binding(&model,"settings","policy").value,Value::Str(ref p) if p == "quorum"));
     for bad in [
@@ -4894,9 +4893,9 @@ fn a_named_transition_exposes_its_policies_and_requires_both_sides() {
 #[test]
 fn wire_connectors_bind_ports_and_keep_their_header() {
     let source = r#"
-+(shipment:edge {batch: {type: "number"}})-|:extends|->(data);
-(a:vertex) {id: ~|:shipment {} {17}|~>} -|:control|->(b:vertex) {id: <~|receipt:shipment {batch: 3} (a).id|~};
-(refs:vars) {batch: |receipt|.props.batch, selected: /:all (a)-|w:shipment|->(b)/.|w|};
++(shipment:edge{batch: {type: "number"}})-|:extends|->(data);
+(a:vertex {id: ~|:shipment {17}|~>}) -|:control|->(b:vertex {id: <~|receipt:shipment{batch: 3} (a).id|~});
+(refs:vars {batch: |receipt|.props.batch, selected: /:all (a)-|w:shipment|->(b)/.|w|});
 "#;
     let model = compiled(source);
     let bts_lang::ElementId::Edge(id) = model.names["receipt"] else {
@@ -4908,9 +4907,9 @@ fn wire_connectors_bind_ports_and_keep_their_header() {
     assert_eq!(model.bindings[wire.give.0].owner, model.names["a"]);
     assert_eq!(model.bindings[wire.take.0].owner, model.names["b"]);
     let relay = r#"
-(a:vertex) {id: ~|"first hop":data {} {answer: 17}|~>}
-    -|:control|->(b:vertex) {ticket: <~|"first hop":data id|~>}
-        -|:control|->(c:vertex) {ticket: <~|second:data|~};
+(a:vertex {id: ~|"first hop":data {answer: 17}|~>})
+    -|:control|->(b:vertex {ticket: <~|"first hop":data id|~>})
+        -|:control|->(c:vertex {ticket: <~|second:data|~});
 "#;
     let model = compiled(relay);
     for (name, giver, taker) in [("first hop", "a", "b"), ("second", "b", "c")] {
@@ -4923,10 +4922,10 @@ fn wire_connectors_bind_ports_and_keep_their_header() {
     }
     assert!(compile(&relay.replace(r#"<~|"first hop":data id"#, "<~|other:data id")).is_err());
     assert!(compile(&relay.replace("second:data", "second:control")).is_err());
-    compiled("(a:vertex) {id: ~|:data {} {true || false}|~>}-|:control|->(b:vertex) {id: <~};");
-    assert!(parse(r#"(a:vertex) {id: ~|handoff:data|~> "outside"};"#).is_err());
-    assert!(parse("(a:vertex) {id: -{17}->};").is_err());
-    assert!(parse("(a:vertex) {id: <-{id}->};").is_err());
+    compiled("(a:vertex {id: ~|:data {true || false}|~>})-|:control|->(b:vertex {id: <~});");
+    assert!(parse(r#"(a:vertex {id: ~|handoff:data|~> "outside"});"#).is_err());
+    assert!(parse("(a:vertex {id: -{17}->});").is_err());
+    assert!(parse("(a:vertex {id: <-{id}->});").is_err());
     assert!(compile("(a:vertex)~|:data|~>(b:vertex);").is_err());
     assert!(compile("(a:vertex)~|:control|~>(b:vertex);").is_err());
 }
@@ -4940,9 +4939,8 @@ fn wire_inputs_resolve_edge_identity_and_check_the_selected_ports() {
     ] {
         let source = format!(
             "(checkout:graph
-            (giver:vertex) {{quantity: ~|:data {{}} {{17}}|~>}}
-                -|advance:control, {decl}:data, spare:data|->(receiver:vertex)
-                    {{quantity: <~|inputs: [{{wire: {reference}, from: (giver).quantity}}]|~}}
+            (giver:vertex {{quantity: ~|:data {{17}}|~>}})
+                -|advance:control, {decl}:data, spare:data|->(receiver:vertex {{quantity: <~|inputs: [{{wire: {reference}, from: (giver).quantity}}]|~}})
         );"
         );
         let model = compiled(&source);
@@ -4971,8 +4969,8 @@ fn wire_inputs_resolve_edge_identity_and_check_the_selected_ports() {
 #[test]
 fn a_scoped_wire_must_connect_the_selected_ports() {
     let source = "(checkout:graph
-        (a:vertex) {v: ~|:data {} {17}|~>}
-            -|:control, handoff:data|->(b:vertex) {v: <~|inputs: [{from: (a).v, wire: (checkout).|handoff|}]|~}
+        (a:vertex {v: ~|:data {17}|~>})
+            -|:control, handoff:data|->(b:vertex {v: <~|inputs: [{from: (a).v, wire: (checkout).|handoff|}]|~})
     );
     (returns:graph (a:vertex)-|handoff:data|->(b:vertex));";
     let model = compiled(source);
@@ -4996,10 +4994,11 @@ fn obsolete_ports_fail_at_the_offending_token() {
         ("<-", "<-"),
         ("<~||~", "|~"),
         ("~|17|~>", "17"),
-        ("~|:data|~>", "|~>"),
-        ("~|:data {} 17|~>", "17"),
+        ("~|:data 17|~>", "17"),
+        ("~|:data {} {17}|~>", "{"),
+        ("~|:data{batch: 3}{17}|~>", "{"),
     ] {
-        let source = format!("(v:vertex) {{id: {port}}};");
+        let source = format!("(v:vertex {{id: {port}}});");
         let errors = parse(&source).unwrap_err();
         assert_eq!(&source[errors[0].r#where.start..errors[0].r#where.end], token);
     }
@@ -5010,20 +5009,139 @@ fn obsolete_ports_fail_at_the_offending_token() {
 #[test]
 fn headers_place_properties_before_contents_in_each_wrapper() {
     for source in [
-        "+(town:vertex {region: {type: \"string\"}}) {name: {type: \"string\"}};",
-        "(lot[i in 0..2]:vertex {tier: i}) {label: i};",
-        "(map:graph {title: \"map\"} -|enter:entry {}|->(a:vertex)-|leave:exit {}|->);",
-        "(stops:set {} (a:vertex), (b:vertex));",
-        "(route:subgraph {} (a), (b), |road|);",
-        "(b)<-|road:link {}, lane:link {}|-(a);",
-        "(a)=|branch:parallel {}|=>[-|move:control {}|->(b)];",
-        "[|move|]=|finish:synchronize {}|=>(c);",
-        "[|move|]=|advance:transition {join: \"synchronize\", split: \"parallel\"}|=>[-|:control|->(c)];",
-        "(v:vars) {routes: /route:all {} (a)-|r:link[2] {}|->(b)/};",
-        "(v:vertex) {box: ~|receipt:data {} {id: 17}|~>};",
+        "+(town:vertex{region: {type: \"string\"}} {name: {type: \"string\"}});",
+        "(lot[i in 0..2]:vertex{tier: i} {label: i});",
+        "(map:graph{title: \"map\"} -|enter:entry{}|->(a:vertex)-|leave:exit{}|->);",
+        "(stops:set{} (a:vertex), (b:vertex));",
+        "(route:subgraph{} (a), (b), |road|);",
+        "(b)<-|road:link{}, lane:link{}|-(a);",
+        "(a)=|branch:parallel{}|=>[-|move:control{}|->(b)];",
+        "[|move|]=|finish:synchronize{}|=>(c);",
+        "[|move|]=|advance:transition{join: \"synchronize\", split: \"parallel\"}|=>[-|:control|->(c)];",
+        "(v:vars {routes: /route:all {} (a)-|r:link[2]{}|->(b)/});",
+        "(v:vertex {box: ~|receipt:data {id: 17}|~>});",
     ] {
         parse(source).unwrap_or_else(|errors| panic!("{source}: {errors:?}"));
     }
+}
+
+#[test]
+fn properties_hug_and_one_spaced_brace_group_is_the_body() {
+    let hug = "properties hug the kind with no space, as in `kind{key: value}`, and one spaced brace group is the body";
+    let spacing = "a body is separated from the properties by a space, as in `kind{key: value} {field: value}`";
+    let inside = "a vertex body goes inside the parentheses, as in `(name:kind {field: value})`";
+    let search =
+        "`from` and `shortest` are properties of the quantifier, write them hugging it, as in `/:all{shortest: true} ...`";
+    let query = "the query goes in the body after a space, as in `/:all {filter: ...} ...`, and only `from` and `shortest` hug the quantifier";
+    let kinds = r#"+(tool:vertex{retries: {type: "number"}} {input: {type: "any"}});"#;
+    for (source, message, at) in [
+        // the form before this rule is refused where it is written
+        ("(a:vertex {zone: 1} {label: 2});", hug, "{"),
+        ("(a:vertex {label: 2}) {more: 3};", inside, "{"),
+        ("(a:vertex) {label: 2};", inside, "{"),
+        ("(a:vertex{zone: 1}{label: 2});", spacing, "{"),
+        ("(a:vertex)-|:control {when: true} {x: 1}|->(b:vertex);", hug, "{"),
+        ("(a:vertex {id: ~|:data {} {17}|~>});", hug, "{"),
+        ("(a:vertex {id: ~|:data{batch: 3}{17}|~>});", spacing, "{"),
+        (
+            "(a:vertex)-|:control|->(b:vertex {id: <~|:data {batch: 3} (a).id|~});",
+            hug,
+            "{",
+        ),
+        ("/:all (n:vertex)/ => (n) {extra: 1};", inside, "{"),
+        ("(v:vars {found: /:all (n:vertex {marked: true})/});", hug, "{"),
+        // a pattern keeps how it searches apart from what it asks
+        (
+            "(v:vars {found: /:all {shortest: true} (a:vertex)-|:link|->(b:vertex)/});",
+            search,
+            "shortest",
+        ),
+        (
+            "(v:vars {found: /:all{select: a} (a:vertex)-|:link|->(b:vertex)/});",
+            query,
+            "select",
+        ),
+        // a name its kind declares elsewhere is told where it goes
+        (
+            "(a:vertex)-|:control {when: true}|->(b:vertex);",
+            "`when` is a property of `control`, write `control{when: ...}`",
+            "when",
+        ),
+        (
+            "(a:vertex) =|:each {items: [1]}|=>[-|:control|->(b:vertex)];",
+            "`items` is a property of `each`, write `each{items: ...}`",
+            "items",
+        ),
+        (
+            "(a:vertex)-|e:control|->(b:vertex); [|e|]=|:quorum {count: 1}|=>(c:vertex);",
+            "`count` is a property of `quorum`, write `quorum{count: ...}`",
+            "count",
+        ),
+        (
+            "(a:vertex); (g:subgraph {connected: \"weak\"} (a));",
+            "`connected` is a property of `subgraph`, write `subgraph{connected: ...}`",
+            "connected",
+        ),
+        (
+            "(a:vertex)-|:control {note: 1}|->(b:vertex);",
+            "only a vertex has body fields",
+            "note",
+        ),
+    ] {
+        let found = located(source);
+        assert_eq!(found, [(message.to_owned(), at.to_owned())], "{source}");
+    }
+    for (instance, message, at) in [
+        (
+            "(a:tool {retries: 2})",
+            "`retries` is a property of `tool`, write `tool{retries: ...}`",
+            "retries",
+        ),
+        (
+            "(a:tool{input: 1})",
+            "`input` is a field of `tool`, write it in the body, as in `tool {input: ...}`",
+            "input",
+        ),
+    ] {
+        let found = located(&format!("{kinds} {instance};"));
+        assert_eq!(found, [(message.to_owned(), at.to_owned())], "{instance}");
+    }
+    // a kind cannot give one name both places, whether it writes both or inherits one of them
+    for source in [
+        r#"+(tool:vertex{name: {type: "string"}} {name: {type: "string"}});"#,
+        r#"+(tool:vertex{name: {type: "string"}}); +(search:vertex {name: {type: "string"}})-|:extends|->(tool);"#,
+        r#"+(named:schema{name: {type: "string"}})-|:on|->(vertex); +(tool:vertex {name: {type: "any"}})-|:has|->(named);"#,
+        r#"+(named:schema{name: {type: "string"}} {name: {type: "string"}})-|:on|->(vertex);"#,
+    ] {
+        let found = located(source);
+        assert_eq!(
+            found,
+            [(
+                "`name` is declared as both a property and a field".to_owned(),
+                "name".to_owned()
+            )],
+            "{source}"
+        );
+    }
+    // every part is optional and the order is kind, bracket, properties, body
+    let model = compiled(
+        r#"
+        +(tool:vertex{retries: {type: "number"}} {input: {type: "any"}});
+        +(shipment:edge{batch: {type: "number"}})-|:extends|->(data);
+        (bare:tool);
+        (configured:tool{retries: 2});
+        (filled:tool {input: 1});
+        (both:tool{retries: 2} {input: 1})
+            -|:control{when: true}|->(sent:vertex {id: ~|wire:shipment{batch: 3} {17}|~>, none: ~|:data|~>})
+                -|:control|->(got:vertex {id: <~|(sent).id|~, none: <~});
+        (v:vars {
+            hops: /:all{shortest: true} {select: r} (both)-|r:control[1..2]{when: true}|->(:vertex)/,
+        });
+        "#,
+    );
+    assert_eq!(model.nodes[model.names["both"].node().unwrap().0].props.len(), 1);
+    assert_eq!(model.nodes[model.names["both"].node().unwrap().0].fields.len(), 1);
+    assert_eq!(model.nodes[model.names["filled"].node().unwrap().0].props.len(), 0);
 }
 
 #[test]
@@ -5032,12 +5150,12 @@ fn query_captures_an_edge_endpoint_by_identity() {
         r#"
         (a:vertex)-|road:link|->(b:vertex);
         (policy:vertex)-|governs:link|->|road|;
-        (q:vars) {
+        (q:vars {
             rows: /:all (policy)-|:link|->|r:link|/,
             from_row: q.rows[0].r,
             retrieved: /:all (policy)-|:link|->|r:link|/.|r|,
             known: /:all (policy)-|g:link|->|road|/.|g|,
-        };
+        });
     "#,
     );
     let Value::Array(rows) = &binding(&model, "q", "rows").value else {
@@ -5066,12 +5184,12 @@ fn endpoint_rows_preserve_each_matching_connection() {
         (a:vertex)-|north:link, south:link|->(b:vertex);
         (policy:vertex)-|:link|->|north|;
         (policy)-|:link|->|south|;
-        (q:vars) {
+        (q:vars {
             rows: /:all (policy)-|:link|->|r:link|/,
             first: q.rows[0].r,
             second: q.rows[1].r,
             none: /:all (b)-|:link|->|r:link|/,
-        };
+        });
     "#,
     );
     assert!(matches!(&binding(&model,"q","rows").value, Value::Array(rows) if rows.elem.len() == 2));
@@ -5105,11 +5223,11 @@ fn definition_patterns_use_declared_relationships_without_instances() {
         +(road:edge);
         +(toll_road:edge)-|:extends|->(road);
         (road:vertex);
-        (q:vars) {
+        (q:vars {
             instances: /:all {select: r} |r:road|/,
-            derived: /:all {from: "definitions", select: k} (k:edge)-|:extends|->(road)/,
-            kinds: /:all {from: "definitions", select: k} (k:edge)/,
-        };
+            derived: /:all{from: "definitions"} {select: k} (k:edge)-|:extends|->(road)/,
+            kinds: /:all{from: "definitions"} {select: k} (k:edge)/,
+        });
     "#;
     let model = compiled(source);
     assert!(selected_instances(&model, "instances").is_empty());
@@ -5137,7 +5255,7 @@ fn definition_patterns_use_declared_relationships_without_instances() {
         "/:all |r:road|-|:raod|->(:vertex)/",
         "/:all |r:road| /:any -|:link|->(:raod)/ /",
     ] {
-        let bad = format!("{source} (bad:vars) {{matches: {query}}};");
+        let bad = format!("{source} (bad:vars {{matches: {query}}});");
         let errors = compile(&bad).unwrap_err();
         assert!(
             errors.iter().any(|e| &bad[e.r#where.start..e.r#where.end] == "raod"),
@@ -5156,14 +5274,14 @@ fn kind_constraints_include_descendants_and_exact_repetitions() {
         +(toll_road:edge)-|:extends|->(road);
         (a:town)-|one:road|->(b:city)-|two:road|->(c:vertex);
         (b)-|toll:toll_road|->(c);
-        (q:vars) {
+        (q:vars {
             towns: /:all {select:t} (t:town)/,
             exact_towns: /:all {select:t} (t:=town)/,
             roads: /:all {select:r} |r:road|/,
             exact_roads: /:all {select:r} |r:=road|/,
             pairs: [.../:all (a)-|r:=road[2]|->(c)/.|r|],
             ends: /:all {select:t} (a)-|r:road[2]|->(t:vertex)/,
-        };
+        });
     "#,
     );
     for (field, names) in [
@@ -5192,9 +5310,9 @@ fn endpoint_patterns_keep_junctions_scoped_members_and_indexed_edges() {
         (policy:vertex)-|controls:link|->|gate|;
         (policy)-|allows:link|->|fork|;
         (g:graph (a:vertex), (b:vertex), (a)-|road[i in 0..1]:link|->(b),
-            (q:vars) {local: /:all {select:r} |r:link|/});
+            (q:vars {local: /:all {select:r} |r:link|/}));
         (policy)-|scoped:link|->(g).|road[1]|;
-        (q:vars) {
+        (q:vars {
             join: /:all (policy)-|:link|->|j:synchronize|/.|j|,
             join_edge: /:all (policy)-|g:link|->|gate|/.|g|,
             split: /:all |s:split|<-|:link|-(policy)/.|s|,
@@ -5204,7 +5322,7 @@ fn endpoint_patterns_keep_junctions_scoped_members_and_indexed_edges() {
             local_roads: /:all {select:r} (map:graph), (map).(a)-|r:link|->(map).(b)/,
             captured_member: /:all {select:r} (map:graph), (map).|road[1]|<-|r:link|-(policy)/,
             visible: /:all {select:r} |r:link|/,
-        };
+        });
         /:all (policy)-|:link|->|j:synchronize|/ => (ready)-|copy:link|->|j|;
     "#,
     );
@@ -5249,14 +5367,14 @@ fn hyperedge_filter_selects_edge_identity_and_preserves_declared_kinds() {
         (h:hyperedge)-|:incidence|-(a);
         (h)-|:incidence|-(b);
         (a)-|ordinary:control|->(b);
-        (q:vars) {
+        (q:vars {
             reps: /:all {select:h} (h:hyperedge)/,
             controls: /:all {filter: e.hyperedge, select: e} |e:control|/,
             edges: /:all {filter: e.hyperedge, select: e} |e:edge|/,
             typed: /:all {select:e} |e:hyperedge|/,
             set_ends: /:all {select:s} (s:set)-|:control|->(t)/,
             ordinary: |ordinary|.hyperedge,
-        };
+        });
     "#,
     );
     for (field, names) in [
@@ -5281,7 +5399,7 @@ fn hyperedge_filter_selects_edge_identity_and_preserves_declared_kinds() {
 
 #[test]
 fn complete_predicates_on_a_directed_triangle_preserve_the_authored_cycle() {
-    let graph = r#"(g:graph {class:[CLASS]} (a:vertex)-|ab:link|->(b:vertex)-|bc:link|->(c:vertex)-|ca:link|->(a),);"#;
+    let graph = r#"(g:graph{class:[CLASS]} (a:vertex)-|ab:link|->(b:vertex)-|bc:link|->(c:vertex)-|ca:link|->(a),);"#;
     for name in ["complete", "complete-digraph"] {
         let source = graph.replace("CLASS", &format!(r#""{name}""#));
         assert!(compile(&source).unwrap_err().iter().any(|d| d.what.contains(name)));
@@ -5332,7 +5450,7 @@ fn complete_classes_check_orientation_loops_multiplicity_and_coverage() {
             (r#""complete-digraph""#, arcs),
             (r#"{kind:"complete",on:"underlying-simple"}"#, projected),
         ] {
-            let source = format!("(g:graph {{class:[{predicate}]}} (a:vertex),(b:vertex),(c:vertex),{edges});");
+            let source = format!("(g:graph{{class:[{predicate}]}} (a:vertex),(b:vertex),(c:vertex),{edges});");
             let result = compile(&source);
             assert_eq!(result.is_ok(), valid, "{source} {:?}", result.err());
         }
@@ -5342,7 +5460,7 @@ fn complete_classes_check_orientation_loops_multiplicity_and_coverage() {
 #[test]
 fn supplied_parts_assign_kinds_and_only_coloring_requires_independence() {
     let source = r#"+(place:vertex); +(leaf:vertex)-|:extends|->(place); +(action:vertex);
-        (g:graph {partition:["place","action"]} (a:leaf)<-|:link|-(b:place), (c:action),);"#;
+        (g:graph{partition:["place","action"]} (a:leaf)<-|:link|-(b:place), (c:action),);"#;
     compiled(source);
     compiled(&source.replace(r#"partition:["place","action"]"#, r#"class:["bipartite"]"#));
     for class in [r#""bipartite""#, r#""multipartite""#, r#"{kind:"multipartite", k:2}"#] {
@@ -5410,7 +5528,7 @@ fn coloring_checks_each_component_and_backtracks_when_three_colors_suffice() {
             (r#"{kind:"multipartite",k:2}"#, two),
             (r#"{kind:"multipartite",k:3}"#, three),
         ] {
-            let source = format!("(net:graph {{class:[{class}]}} {nodes}{edges});");
+            let source = format!("(net:graph{{class:[{class}]}} {nodes}{edges});");
             assert_eq!(compile(&source).is_ok(), valid, "{source}");
         }
     }
@@ -5418,7 +5536,7 @@ fn coloring_checks_each_component_and_backtracks_when_three_colors_suffice() {
 
 #[test]
 fn mixed_degree_bounds_count_all_incident_ends() {
-    let graph = "(g:graph {BOUNDS} (a:vertex),(b:vertex),(a)-|:link|->(a),(b)-|:link|-(b),(b)-|:link|->(a),(b)-|:link|->(a),(a)-|:link|-(b),);";
+    let graph = "(g:graph{BOUNDS} (a:vertex),(b:vertex),(a)-|:link|->(a),(b)-|:link|-(b),(b)-|:link|->(a),(b)-|:link|->(a),(a)-|:link|-(b),);";
     // a has (3, 1, 5) and b has (0, 2, 5).
     for (name, min, max) in [("indegree", 0, 3), ("outdegree", 1, 2), ("degree", 5, 5)] {
         compiled(&graph.replace("BOUNDS", &format!("{name}:{{min:{min},max:{max}}}")));
@@ -5447,7 +5565,7 @@ fn ordinary_predicates_identify_the_higher_order_edge() {
             (r#"connected:"weak""#, "connected"),
             ("degree:{min:0}", "degree"),
         ] {
-            let source = format!("{definitions} (selected:subgraph {{{property}}} {members});");
+            let source = format!("{definitions} (selected:subgraph{{{property}}} {members});");
             let errors = compile(&source).unwrap_err();
             assert!(
                 errors.iter().any(|d| d.what.contains(predicate)
@@ -5459,7 +5577,7 @@ fn ordinary_predicates_identify_the_higher_order_edge() {
     }
     compiled(
         r#"(r:hyperedge); (a:vertex)-|one:incidence|-(r)-|two:incidence|-(b:vertex);
-        (selection:subgraph {class:["tree","bipartite"]} (a),(r),(b),|one|,|two|);"#,
+        (selection:subgraph{class:["tree","bipartite"]} (a),(r),(b),|one|,|two|);"#,
     );
 }
 
@@ -5468,8 +5586,8 @@ fn graph_and_subgraph_publish_the_same_structural_obligations() {
     for stage in ["definition", "materialized", "both"] {
         for property in [r#"connected:"weak""#, "degree:{min:1,max:1}"] {
             let source = format!(
-                r#"(g:graph {{validate:"{stage}",{property}}} (a:vertex)-|ab:link|->(b:vertex),);
-                (s:subgraph {{validate:"{stage}",{property}}} (g).(a),(g).(b),(g).|ab|);"#
+                r#"(g:graph{{validate:"{stage}",{property}}} (a:vertex)-|ab:link|->(b:vertex),);
+                (s:subgraph{{validate:"{stage}",{property}}} (g).(a),(g).(b),(g).|ab|);"#
             );
             let model = compiled(&source);
             let [graph, selection] = model.subgraphs.as_slice() else {
@@ -5517,12 +5635,12 @@ fn parallel_road_query_preserves_match_records() {
         r#"
         +(town:vertex);
         (origin:vertex)-|north:link, south:link|->(b:town);
-        (q:vars) {
+        (q:vars {
             rows: /:all (origin)-|road:link|->(town:town)/,
             towns: /:all {select: town} (origin)-|road:link|->(town:town)/,
             unique: /:all {select: town, distinct: true} (origin)-|road:link|->(town:town)/,
             grouped: /:all {group: town} (origin)-|road:link|->(town:town)/
-        };
+        });
     "#,
     );
     let items = |name| query_items(&binding(&model, "q", name).value);
@@ -5550,13 +5668,13 @@ fn parallel_road_query_preserves_match_records() {
 fn busiest_destinations_group_by_identity_and_order_selected_fields() {
     let model = compiled(
         r#"
-        +(town:vertex) {name:{type:"string"}};
-        +(road:edge {minutes:{type:"number"}});
-        (origin:vertex)-|a1:road {minutes:20}, a2:road {minutes:8}, a3:road {minutes:1}|->(a:town) {name:"West"};
-        (origin)-|b1:road {minutes:2}, b2:road {minutes:1}, b3:road {minutes:7}|->(b:town) {name:"East"};
-        (origin)-|c1:road {minutes:1}, c2:road {minutes:2}, c3:road {minutes:22}|->(c:town) {name:"East"};
-        (origin)-|d1:road {minutes:11}, d2:road {minutes:12}, d3:road {minutes:13}, d4:road {minutes:14}|->(d:town) {name:"South"};
-        (report:vars) {
+        +(town:vertex {name:{type:"string"}});
+        +(road:edge{minutes:{type:"number"}});
+        (origin:vertex)-|a1:road{minutes:20}, a2:road{minutes:8}, a3:road{minutes:1}|->(a:town {name:"West"});
+        (origin)-|b1:road{minutes:2}, b2:road{minutes:1}, b3:road{minutes:7}|->(b:town {name:"East"});
+        (origin)-|c1:road{minutes:1}, c2:road{minutes:2}, c3:road{minutes:22}|->(c:town {name:"East"});
+        (origin)-|d1:road{minutes:11}, d2:road{minutes:12}, d3:road{minutes:13}, d4:road{minutes:14}|->(d:town {name:"South"});
+        (report:vars {
             busiest: /:all {
                 limit:5, having: routes >= 3, order:[{desc:routes},{asc:destination.name}],
                 select:{destination:town, routes:count(), roads:collect(road)},
@@ -5570,7 +5688,7 @@ fn busiest_destinations_group_by_identity_and_order_selected_fields() {
             tied: /:all {select:town,limit:2,distinct:true,order:[{asc:0}]} (origin)-|road:road|->(town:town)/,
             first_cost: /:all {select:town, distinct:true, order:[{asc:road.props.minutes}]} (origin)-|road:road|->(town:town)/,
             empty: /:all {limit:0} (town:town)/
-        };
+        });
     "#,
     );
     let items = |name| query_items(&binding(&model, "report", name).value);
@@ -5627,11 +5745,11 @@ fn query_empty_aggregates_and_invalid_projections() {
     let model = compiled(
         r#"
         +(road:edge);
-        (q:vars) {
+        (q:vars {
             n: /:all {select:count()} |road:road|/,
             roads: /:all {select:collect(road)} |road:road|/,
             grouped: /:all {group:road,select:count()} |road:road|/
-        };
+        });
     "#,
     );
     let items = |name| query_items(&binding(&model, "q", name).value);
@@ -5647,14 +5765,14 @@ fn query_empty_aggregates_and_invalid_projections() {
         ("/:all {limit:-1} |r:data|/", "nonnegative integer"),
         ("/:all {limit:1.5} |r:data|/", "nonnegative integer"),
     ] {
-        let source = format!("(a:vertex)-|x:link|->(b:vertex); (q:vars) {{v:{query}}};");
+        let source = format!("(a:vertex)-|x:link|->(b:vertex); (q:vars {{v:{query}}});");
         assert!(
             compile(&source).unwrap_err().iter().any(|e| e.what.contains(diagnostic)),
             "{query}"
         );
     }
     for prop in ["group:t", "select:t", "having:true", "distinct:true", "order:[]", "limit:0"] {
-        let source = format!("(q:vars) {{v:/:all (a:vertex) /:all {{{prop}}} -|:link|->(t:vertex)/ /}};");
+        let source = format!("(q:vars {{v:/:all (a:vertex) /:all {{{prop}}} -|:link|->(t:vertex)/ /}});");
         assert!(
             compile(&source).unwrap_err().iter().any(|e| e.what.contains("outer pattern")),
             "{prop}"
@@ -5666,19 +5784,19 @@ fn query_empty_aggregates_and_invalid_projections() {
 fn filtered_diamond_preserves_both_ordered_routes_and_branch_bindings() {
     let model = compiled(
         r#"
-        +(road:edge {open:{type:"boolean",default:true}});
+        +(road:edge{open:{type:"boolean",default:true}});
         (west_fork:vertex)-|finish_l:road|->(town:vertex);
         (east_fork:vertex)-|finish_r:road|->(town);
-        (origin:vertex {start:true})-|closed:road {open:false}|->(town);
-        (origin)-|first_l:road {open:true}|->(west_fork);
-        (origin)-|first_r:road {open:true}|->(east_fork);
-        (q:vars) {
-            paths: /route:all {shortest:true, filter: road[0].props.open} (origin)-|road:road[1..]|->(town)/,
+        (origin:vertex{start:true})-|closed:road{open:false}|->(town);
+        (origin)-|first_l:road{open:true}|->(west_fork);
+        (origin)-|first_r:road{open:true}|->(east_fork);
+        (q:vars {
+            paths: /route:all{shortest:true} {filter: road[0].props.open} (origin)-|road:road[1..]|->(town)/,
             branches: /:all (origin) /west:all -|:road|->(west_fork)-|:road|->(town)/,
                 (origin) /east:all -|:road|->(east_fork)-|:road|->(town)/ /,
-            nested: /:all (o:vertex {start:true}) /p:all {shortest:true, filter:o.props.start && road[0].props.open}
+            nested: /:all (o:vertex{start:true}) /p:all{shortest:true} {filter:o.props.start && road[0].props.open}
                 -|road:road[1..]|->(town)/ /
-        };
+        });
 
     "#,
     );

@@ -115,17 +115,10 @@ impl<'src> Parser<'src> {
         } else if update {
             self.next();
             let name = self.parse_graph_name()?;
-            let props = if self.check(token!(LBrace)) {
-                self.parse_graph_fields()?
-            } else {
-                Vec::new()
-            };
+            let props = if self.hugs() { self.parse_graph_fields()? } else { Vec::new() };
+            let fields = self.element_body()?.unwrap_or_default();
             self.expect(token!(RParen), ErrorKind::UnexpectedToken)?;
-            let fields = if self.check(token!(LBrace)) {
-                self.parse_graph_fields()?
-            } else {
-                Vec::new()
-            };
+            self.body_inside()?;
             self.expect(token!(Semicolon), ErrorKind::ExpectedStatementEnd)?;
             RuleAction::Update(name, props, fields)
         } else {
@@ -306,7 +299,7 @@ impl<'src> Parser<'src> {
         let indent = self.graph_indent()?;
         self.expect(token!(Equals), ErrorKind::UnexpectedToken)?;
         self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
-        let header = self.parse_graph_header()?;
+        let header = self.parse_element_header()?;
         self.plain_header(&header)?;
         self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
         self.expect(token!(FatArrow), ErrorKind::UnexpectedToken)?;
@@ -410,9 +403,9 @@ impl<'src> Parser<'src> {
                 } else {
                     self.expect(token!(Minus), ErrorKind::UnexpectedToken)?;
                     self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
-                    let mut edges = vec![self.parse_graph_header()?];
+                    let mut edges = vec![self.parse_element_header()?];
                     while self.consume(token!(Comma)).is_some() && !self.check(token!(Pipe)) {
-                        edges.push(self.parse_graph_header()?);
+                        edges.push(self.parse_element_header()?);
                     }
                     self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
                     self.expect(token!(Arrow), ErrorKind::UnexpectedToken)?;
@@ -429,7 +422,7 @@ impl<'src> Parser<'src> {
         self.expect(token!(RBrack), ErrorKind::UnexpectedToken)?;
         self.expect(token!(Equals), ErrorKind::UnexpectedToken)?;
         self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
-        let header = self.parse_graph_header()?;
+        let header = self.parse_element_header()?;
         self.plain_header(&header)?;
         self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
         self.expect(token!(FatArrow), ErrorKind::UnexpectedToken)?;
@@ -452,6 +445,7 @@ impl<'src> Parser<'src> {
             inputs,
             delivery,
             props: header.props,
+            body: header.body.map(|body| *body),
             target,
             range: self.range(start, end),
         })
@@ -560,7 +554,24 @@ impl<'src> Parser<'src> {
         self.expect(token!(Slash), ErrorKind::UnexpectedToken)?;
         let (header, count, _) = self.parse_pattern_header(false)?;
         let name = header.name;
-        let props = header.props.unwrap_or_default();
+        // how the search runs is a property of the quantifier, the query over its matches is the body
+        let mut props = header.props.unwrap_or_default();
+        if let Some(key) = props.iter().find(|p| !matches!(p.key.as_str(), "from" | "shortest")) {
+            self.errors.push(Error::new(
+                ErrorKind::PatternBody,
+                self.range(key.range.start, key.range.start + key.key.len()),
+            ));
+            return None;
+        }
+        let body = self.element_body()?.unwrap_or_default();
+        if let Some(key) = body.iter().find(|p| matches!(p.key.as_str(), "from" | "shortest")) {
+            self.errors.push(Error::new(
+                ErrorKind::PatternProperty,
+                self.range(key.range.start, key.range.start + key.key.len()),
+            ));
+            return None;
+        }
+        props.extend(body);
         let kind = match header.kind.as_str() {
             "all" => crate::ast::PatternKind::All,
             "any" => crate::ast::PatternKind::Any,
@@ -702,6 +713,10 @@ impl<'src> Parser<'src> {
 
     fn parse_pattern_constraint(&mut self, wrapper: GraphReferenceKind) -> Option<GraphPatternConstraint> {
         let (header, count, exact) = self.parse_pattern_header(true)?;
+        if self.check(token!(LBrace)) {
+            self.errors.push(Error::new(ErrorKind::PropertiesHug, self.peek().range));
+            return None;
+        }
         Some(GraphPatternConstraint {
             wrapper,
             exact,
@@ -721,6 +736,7 @@ impl<'src> Parser<'src> {
         let declaration = self.typed_header(self.index);
         if declaration {
             let header = self.parse_graph_header()?;
+            let body = self.element_body()?;
             let mut vertices = Vec::new();
             let mut paths = Vec::new();
             let mut members = Vec::new();
@@ -741,15 +757,9 @@ impl<'src> Parser<'src> {
                     break;
                 }
             }
-            let mut end = self.peek().range.end;
+            let end = self.peek().range.end;
             self.expect(token!(RParen), ErrorKind::UnexpectedToken)?;
-            let body = if self.check(token!(LBrace)) {
-                let body = self.parse_graph_fields()?;
-                end = self.tokens[self.index - 1].range.end;
-                Some(body)
-            } else {
-                None
-            };
+            self.body_inside()?;
             Some(GraphNode::Declaration(GraphNodeDecl {
                 vertices,
                 paths,
@@ -890,12 +900,49 @@ impl<'src> Parser<'src> {
         Some((header, count, exact))
     }
 
+    // properties hug what they configure, so a brace after a space is never one
+    fn hugs(&self) -> bool {
+        self.check(token!(LBrace)) && self.index > 0 && self.tokens[self.index - 1].range.end == self.peek().range.start
+    }
+
     fn header_properties(&mut self, header: &mut GraphHeader) -> Option<()> {
-        if self.check(token!(LBrace)) {
+        if self.hugs() {
             header.props = Some(self.parse_graph_fields()?);
             header.range.end = self.tokens[self.index - 1].range.end;
+            if self.hugs() {
+                self.errors.push(Error::new(ErrorKind::BodySpacing, self.peek().range));
+                return None;
+            }
         }
         Some(())
+    }
+
+    // a spaced brace group after a header is the body
+    fn element_body(&mut self) -> Option<Option<Vec<Attr>>> {
+        if !self.check(token!(LBrace)) {
+            return Some(None);
+        }
+        let open = self.peek().range;
+        let body = self.parse_graph_fields()?;
+        if self.check(token!(LBrace)) {
+            self.errors.push(Error::new(ErrorKind::PropertiesHug, open));
+            return None;
+        }
+        Some(Some(body))
+    }
+
+    fn body_inside(&mut self) -> Option<()> {
+        if self.check(token!(LBrace)) {
+            self.errors.push(Error::new(ErrorKind::BodyInside, self.peek().range));
+            return None;
+        }
+        Some(())
+    }
+
+    fn parse_element_header(&mut self) -> Option<GraphHeader> {
+        let mut header = self.parse_graph_header()?;
+        header.body = self.element_body()?.map(Box::new);
+        Some(header)
     }
 
     fn parse_header_identity(&mut self, allow_exact: bool) -> Option<(GraphHeader, bool)> {
@@ -920,6 +967,7 @@ impl<'src> Parser<'src> {
                 kind,
                 kind_range,
                 props: None,
+                body: None,
                 range: self.range(start, end),
             },
             exact,
@@ -985,9 +1033,9 @@ impl<'src> Parser<'src> {
 
     fn parse_edge_headers(&mut self, backward: bool) -> Option<(Vec<GraphHeader>, crate::model::Direction)> {
         self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
-        let mut edges = vec![self.parse_graph_header()?];
+        let mut edges = vec![self.parse_element_header()?];
         while self.consume(token!(Comma)).is_some() && !self.check(token!(Pipe)) {
-            edges.push(self.parse_graph_header()?);
+            edges.push(self.parse_element_header()?);
         }
         self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
         let direction = if backward {
@@ -1085,7 +1133,6 @@ impl<'src> Parser<'src> {
                 first.range,
             ));
         }
-        let header_start = self.peek().range;
         let lists_inputs = |parser: &Self| {
             matches!(&parser.peek().kind, TokenKind::Ident(key) if key == "inputs")
                 && parser.peek_ahead().kind == TokenKind::Colon
@@ -1097,23 +1144,11 @@ impl<'src> Parser<'src> {
         let header = if !takes || (self.typed_header(self.index) && !lists_inputs(self)) {
             let header = self.parse_graph_header()?;
             self.plain_header(&header)?;
-            if !takes && header.props.is_none() {
-                self.errors
-                    .push(Error::new(ErrorKind::ExpectedWireProperties, self.peek().range));
+            if takes && self.check(token!(LBrace)) {
+                self.errors.push(Error::new(ErrorKind::PropertiesHug, self.peek().range));
                 return None;
             }
             Some(header)
-        } else if self.check(token!(LBrace)) {
-            let props = self.parse_graph_fields()?;
-            Some(GraphHeader {
-                indices: Vec::new(),
-                name: None,
-                name_range: None,
-                kind: "data".to_owned(),
-                kind_range: header_start,
-                props: Some(props),
-                range: self.range(header_start.start, self.tokens[self.index - 1].range.end),
-            })
         } else {
             None
         };
@@ -1151,6 +1186,11 @@ impl<'src> Parser<'src> {
         }
         self.expect(token!(LBrace), ErrorKind::UnexpectedToken)?;
         if self.consume(token!(RBrace)).is_some() {
+            // the old form wrote an empty properties slot ahead of the payload
+            if self.check(token!(LBrace)) {
+                self.errors.push(Error::new(ErrorKind::PropertiesHug, range));
+                return None;
+            }
             return Some(Expr::new(
                 ExprKind::Null,
                 self.range(range.start, self.tokens[self.index - 1].range.end),
@@ -1752,7 +1792,11 @@ pub(super) enum ErrorKind {
     PatternKind,
     UnexpectedToken,
     ExpectedIdentifier,
-    ExpectedWireProperties,
+    PropertiesHug,
+    BodySpacing,
+    BodyInside,
+    PatternProperty,
+    PatternBody,
     InvalidPortInput,
     ExpectedStringLiteral,
     ExpectedNumberLiteral,
@@ -1793,7 +1837,11 @@ impl fmt::Display for ErrorKind {
             Self::IndexBound => "an index binding needs inclusive integer bounds",
             Self::OldJoin => "write join inputs before the connector, as in [|edge|]=|:synchronize|=>(target)",
             Self::UnexpectedToken => "unexpected token",
-            Self::ExpectedWireProperties => "a giving wire requires a properties slot after its kind",
+            Self::PropertiesHug => "properties hug the kind with no space, as in `kind{key: value}`, and one spaced brace group is the body",
+            Self::BodySpacing => "a body is separated from the properties by a space, as in `kind{key: value} {field: value}`",
+            Self::BodyInside => "a vertex body goes inside the parentheses, as in `(name:kind {field: value})`",
+            Self::PatternProperty => "`from` and `shortest` are properties of the quantifier, write them hugging it, as in `/:all{shortest: true} ...`",
+            Self::PatternBody => "the query goes in the body after a space, as in `/:all {filter: ...} ...`, and only `from` and `shortest` hug the quantifier",
             Self::InvalidPortInput => "a port input requires from and accepts an optional wire reference",
             Self::ExpectedIdentifier => "expected identifier",
             Self::ExpectedStringLiteral => "expected string",

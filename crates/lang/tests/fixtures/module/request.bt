@@ -1,1 +1,1 @@
-(request:task) {input: dispatch.input, output: "ready"};
+(request:task {input: dispatch.input, output: "ready"});

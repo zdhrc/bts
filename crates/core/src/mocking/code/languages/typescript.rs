@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn emits_nested_scorer_repeats() {
         let generated = emit(
-            r#"("s":scorer) {score: 0, steps: [{instances: len(context.output), steps: [{when: context.output [context.index] == context.expected, score: 1}, {instances: context.index + 1, steps: [{when: context.index < context.count, score: 0.5}]}]}]};"#,
+            r#"("s":scorer {score: 0, steps: [{instances: len(context.output), steps: [{when: context.output [context.index] == context.expected, score: 1}, {instances: context.index + 1, steps: [{when: context.index < context.count, score: 0.5}]}]}]});"#,
         );
         assert!(generated.contains("const instanceCount = output.length;"));
         assert!(generated.contains("for (let instanceIndex = 0; instanceIndex < instanceCount;"));
@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn emits_nested_when_fallthrough() {
         let generated = emit(
-            r#"("s":scorer) {score: 0, steps: [{when: len(context.output) > 0, score: 0.5, steps: [{when: context.output [0] == context.expected, score: 1}]}]};"#,
+            r#"("s":scorer {score: 0, steps: [{when: len(context.output) > 0, score: 0.5, steps: [{when: context.output [0] == context.expected, score: 1}]}]});"#,
         );
         assert!(generated.contains("  if (output.length > 0) {\n    if (output[0] === expected) {\n      return"));
         assert!(generated.contains("\n    return { name: \"s\", score: 0.5"));
@@ -200,7 +200,7 @@ function scorer_response_length({ input, output, expected, metadata }: { input?:
     #[test]
     fn prefixes_language_keywords_and_runtime_names() {
         for name in ["default", "normal", "weighted", "handler", "crypto"] {
-            let generated = emit(&format!(r#"("{name}":scorer) {{score: 0.5}};"#));
+            let generated = emit(&format!(r#"("{name}":scorer {{score: 0.5}});"#));
             assert!(generated.contains(&format!("function scorer_{name}(")), "name {name}");
         }
     }
@@ -208,8 +208,8 @@ function scorer_response_length({ input, output, expected, metadata }: { input?:
     #[test]
     fn packed_scorers_with_distinct_slugs_keep_distinct_function_names() {
         let generated = emit(
-            r#"("a-1":scorer {file: "shared"}) {score: 0.5};
-("a1":scorer {file: "shared"}) {score: 0.6};"#,
+            r#"("a-1":scorer{file: "shared"} {score: 0.5});
+("a1":scorer{file: "shared"} {score: 0.6});"#,
         );
         assert!(generated.contains("function scorer_a_1("));
         assert!(generated.contains("function scorer_a1("));
@@ -217,22 +217,22 @@ function scorer_response_length({ input, output, expected, metadata }: { input?:
 
     #[test]
     fn divides_two_integers_toward_zero() {
-        let generated = emit(r#"("s":scorer) {score: clamp(len(context.output) / 400, 0, 5) / 10.0};"#);
+        let generated = emit(r#"("s":scorer {score: clamp(len(context.output) / 400, 0, 5) / 10.0});"#);
         assert!(
             generated.contains("score: Math.max(0, Math.min(5, Math.trunc(output.length / 400))) / 10.0"),
             "{generated}"
         );
         // a float on either side, or a side the shape does not type, divides as written
-        let generated = emit(r#"("s":scorer) {score: context.output / 400};"#);
+        let generated = emit(r#"("s":scorer {score: context.output / 400});"#);
         assert!(generated.contains("score: output / 400,"), "{generated}");
         // the remainder already follows the side that is divided
-        let generated = emit(r#"("s":scorer) {score: ${len(context.output) - 1000} % 30};"#);
+        let generated = emit(r#"("s":scorer {score: ${len(context.output) - 1000} % 30});"#);
         assert!(generated.contains("score: (output.length - 1000) % 30,"), "{generated}");
     }
 
     #[test]
     fn rounds_dynamic_scores_away_from_zero() {
-        let generated = emit(r#"("s":scorer) {score: round(context.output)};"#);
+        let generated = emit(r#"("s":scorer {score: round(context.output)});"#);
         assert!(generated.contains(
             "function roundAwayFromZero(value: number): number {\n  return (value < 0 ? -1 : 1) * Math.floor(Math.abs(value) + 0.5);"
         ));
@@ -241,7 +241,7 @@ function scorer_response_length({ input, output, expected, metadata }: { input?:
 
     #[test]
     fn pulls_helper_dependencies_in_declaration_order() {
-        let generated = emit(r#"("s":scorer) {score: clamp(lognormal(0.5, 0.2), 0, 1)};"#);
+        let generated = emit(r#"("s":scorer {score: clamp(lognormal(0.5, 0.2), 0, 1)});"#);
         let normal_at = generated.find("function normal(").unwrap();
         let lognormal_at = generated.find("function lognormal(").unwrap();
         let scorer_at = generated.find("function scorer_s(").unwrap();
@@ -251,7 +251,7 @@ function scorer_response_length({ input, output, expected, metadata }: { input?:
     #[test]
     fn dots_identifier_keys_and_brackets_the_rest() {
         let generated = emit(
-            r#"("s":scorer) {score: 0.5, steps: [{when: context.metadata.tier == context.metadata ["user tier"], score: 0}]};"#,
+            r#"("s":scorer {score: 0.5, steps: [{when: context.metadata.tier == context.metadata ["user tier"], score: 0}]});"#,
         );
         assert!(
             generated.contains(r#"if (metadata.tier === metadata["user tier"]) {"#),
@@ -262,7 +262,7 @@ function scorer_response_length({ input, output, expected, metadata }: { input?:
     #[test]
     fn escapes_template_literals() {
         let generated = emit(
-            r#"("s":scorer) {score: 0.5, steps: [{when: "`${context.output}` costs $${metadata.cost}" == "x", score: 0}]};"#,
+            r#"("s":scorer {score: 0.5, steps: [{when: "`${context.output}` costs $${metadata.cost}" == "x", score: 0}]});"#,
         );
         assert!(
             generated.contains(r#"if (`\`${output}\` costs \${metadata.cost}` === "x") {"#),

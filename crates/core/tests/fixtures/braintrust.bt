@@ -1,47 +1,47 @@
 # provider definitions are supplied by the host
-+(intake_request:vertex) {patient_id: {type: "string"}}-|:extends|->(span);
-+(patient_lookup:vertex {resource: {type: "string", default: "patients"}}) {
++(intake_request:vertex {patient_id: {type: "string"}})-|:extends|->(span);
++(patient_lookup:vertex{resource: {type: "string", default: "patients"}} {
     patient_id: {type: "string", required: true},
-}
+})
     -|:extends|->(tool);
 
-(intake:agent {name: "Hospital intake", description: "Identify a patient and route their request"}) {
+(intake:agent{name: "Hospital intake", description: "Identify a patient and route their request"} {
     input: {patient_id: "p-123"},
     output: format_reply.output,
     expected: {role: "assistant", content: "I can help with that"},
-};
+});
 
 # both consumers start here and resolve the same authored field dependencies
-(intake)-|:control|->(request:intake_request {name: "intake"}) {
-    patient_id: ~|:data {} {self.output.patient_id}|~>,
+(intake)-|:control|->(request:intake_request{name: "intake"} {
+    patient_id: ~|:data {self.output.patient_id}|~>,
     input: intake.input,
     output: {patient_id: self.input.patient_id},
     tags: ["intake"],
     metadata: {request_id: "req-123"},
-};
+});
 
 # calls goes down a level, and the steps that follow along next stay on it
-(request)-|:calls|->(lookup:patient_lookup) {
+(request)-|:calls|->(lookup:patient_lookup {
     patient_id: <~,
     input: {patient_id: self.patient_id},
     output: {found: true},
     duration: 0.2,
-};
+});
 
-(lookup)-|:control|->(route:task) {output: "appointments"}
-    -|:calls|->(reply:llm {name: "Chat Completion"}) {
+(lookup)-|:control|->(route:task {output: "appointments"})
+    -|:calls|->(reply:llm{name: "Chat Completion"} {
         input: [{role: "user", content: "Book an appointment"}],
         output: {role: "assistant", content: "I can help with that"},
         metadata: {model: "intake-model"},
         metrics: {prompt_tokens: 12, completion_tokens: 8, tokens: 20},
-    };
+    });
 
 # a control edge from the nested task returns to its level
-(route)-|:control|->(format_reply:function) {output: reply.output}
-    -|:control|->(grade:scorer {file: "intake_checks"}) {
+(route)-|:control|->(format_reply:function {output: reply.output})
+    -|:control|->(grade:scorer{file: "intake_checks"} {
         score: context.output.patient_id == context.input.patient_id ? 1 : 0,
         reason: "Preserved the patient identifier",
-    };
+    });
 
-(failed:tool) {error: {message: "Patient lookup timed out"}, expected: {found: true}};
-(:task) {input: "anonymous spans are allowed"};
+(failed:tool {error: {message: "Patient lookup timed out"}, expected: {found: true}});
+(:task {input: "anonymous spans are allowed"});

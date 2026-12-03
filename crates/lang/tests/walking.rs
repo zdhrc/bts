@@ -94,8 +94,8 @@ scope root
 fn a_guard_on_an_edge_is_a_split_that_holds_what_the_edge_leads_to() {
     let (model, plan) = plan(
         r#"
-(root:vertex)-|:control|->(a:vertex) {ok: true};
-(a)-|:control {when: a.ok}|->(b:vertex)-|:control|->(c:vertex);
+(root:vertex)-|:control|->(a:vertex {ok: true});
+(a)-|:control{when: a.ok}|->(b:vertex)-|:control|->(c:vertex);
 (a)-|:control|->(d:vertex);
 "#,
     );
@@ -130,10 +130,10 @@ fn each_split_kind_describes_its_routing() {
     let source = |kind: &str, guards: [&str; 2]| {
         format!(
             r#"
-(root:vertex)-|:control|->(a:vertex) {{n: 1}};
+(root:vertex)-|:control|->(a:vertex {{n: 1}});
 (a) =|:{kind}|=>[
-    -|:control {}|->(b:vertex),
-    -|:control {}|->(c:vertex),
+    -|:control{}|->(b:vertex),
+    -|:control{}|->(c:vertex),
 ];
 "#,
             guards[0], guards[1]
@@ -173,12 +173,12 @@ fn each_split_kind_describes_its_routing() {
 fn a_split_that_takes_its_branches_several_times_starts_instances_of_itself() {
     let (model, plan) = plan(
         r#"
-(root:vertex)-|:control|->(a:vertex) {files: ["x", "y"]};
-(a) =|:each {items: a.files}|=>[
+(root:vertex)-|:control|->(a:vertex {files: ["x", "y"]});
+(a) =|:each{items: a.files}|=>[
     -|:calls|->(read:vertex),
 ];
 (read)-|:control|->(parse:vertex);
-(a) =|:each {items: 0..1}|=>[
+(a) =|:each{items: 0..1}|=>[
     -|:control|->(again:vertex),
 ];
 "#,
@@ -213,8 +213,8 @@ fn a_back_edge_marks_a_loop_at_its_header_and_is_not_unrolled() {
     let (model, plan) = plan(
         r#"
 (root:vertex)-|:control|->(entry:vertex);
-(entry)-|:calls|->(before:vertex)-|:control|->(head:vertex) {again: true}-|:control|->(body:vertex);
-(body)-|:control {when: head.again, max_traversals: 3}|->(head);
+(entry)-|:calls|->(before:vertex)-|:control|->(head:vertex {again: true})-|:control|->(body:vertex);
+(body)-|:control{when: head.again, max_traversals: 3}|->(head);
 (body)-|:control|->(after:vertex);
 "#,
     );
@@ -255,7 +255,7 @@ fn a_join_sits_after_its_split_and_holds_its_target() {
     -|x:calls|->(b:vertex),
     -|y:calls|->(c:vertex),
 ]
-    [|x|, |y|]=|:synchronize {observe: "result"}|=>(d:vertex)-|:control|->(e:vertex);
+    [|x|, |y|]=|:synchronize{observe: "result"}|=>(d:vertex)-|:control|->(e:vertex);
 "#,
     );
     assert_eq!(
@@ -299,7 +299,7 @@ fn each_join_kind_describes_when_it_goes_on() {
         let (_, plan) = plan(&format!(
             r#"
 (root:vertex)-|:control|->(a:vertex);
-(a) =|:each {{items: 0..1}}|=>[
+(a) =|:each{{items: 0..1}}|=>[
     -|x:control|->(b:vertex),
 ]
     [|x|]=|:{join}|=>(d:vertex);
@@ -318,14 +318,14 @@ fn each_join_kind_describes_when_it_goes_on() {
     assert_eq!((enabled.rule, repeats), (Enabling::First, true));
     let (enabled, _, repeats) = join("synchronize");
     assert_eq!((enabled.rule, repeats), (Enabling::Every, true));
-    let (enabled, _, _) = join("quorum {count: 1}");
+    let (enabled, _, _) = join("quorum{count: 1}");
     assert!(matches!(enabled.rule, Enabling::Count(_)));
     // a fold takes every round into one value, unless a key groups the rounds
-    let (enabled, _, repeats) = join("reduce {initial: 0, combine: context.accumulator + 1}");
+    let (enabled, _, repeats) = join("reduce{initial: 0, combine: context.accumulator + 1}");
     assert!(matches!(enabled.rule, Enabling::Fold { arrival: false, .. }));
     assert!(!repeats);
     let (enabled, _, repeats) =
-        join("reduce {initial: 0, combine: context.accumulator + 1, correlate: context.index, order: \"arrival\"}");
+        join("reduce{initial: 0, combine: context.accumulator + 1, correlate: context.index, order: \"arrival\"}");
     assert!(matches!(enabled.rule, Enabling::Fold { arrival: true, .. }));
     assert!(enabled.correlate.is_some());
     assert!(repeats);
@@ -335,8 +335,8 @@ fn each_join_kind_describes_when_it_goes_on() {
 fn a_data_edge_is_recorded_on_the_step_that_takes_the_value() {
     let (model, plan) = plan(
         r#"
-(root:vertex)-|:control|->(a:vertex) {out: ~|:data {} {1}|~>};
-(a)-|:control|->(b:vertex) {given: <~|out|~};
+(root:vertex)-|:control|->(a:vertex {out: ~|:data {1}|~>});
+(a)-|:control|->(b:vertex {given: <~|out|~});
 "#,
     );
     let steps = plan.steps();
@@ -410,7 +410,7 @@ fn a_method_a_kind_leaves_out_is_answered_by_the_kind_above_it() {
         definitions: &[Source {
             name: "test.bt",
             text: r#"
-+(several:split {times: {type: "number"}})-|:extends|->(exclusive);
++(several:split{times: {type: "number"}})-|:extends|->(exclusive);
 +(renamed:split)-|:extends|->(several);
 +(all:split)-|:extends|->(several);
 "#,
@@ -422,8 +422,8 @@ fn a_method_a_kind_leaves_out_is_answered_by_the_kind_above_it() {
         format!(
             r#"
 (root:vertex)-|:control|->(a:vertex);
-(a) =|:{kind} {{times: 2}}|=>[
-    -|:control {{weight: 1}}|->(b:vertex),
+(a) =|:{kind}{{times: 2}}|=>[
+    -|:control{{weight: 1}}|->(b:vertex),
 ];
 "#
         )
@@ -591,11 +591,11 @@ fn multiple_incoming_edges_to_one_header_and_wires_into_the_body_are_reducible()
     let text = r#"
 (root:vertex)-|:control|->(via_one:vertex)-|:control|->(head:vertex);
 (root)-|:control|->(via_two:vertex)-|:control|->(head);
-(head)-|:control|->(body:vertex) {id: <~|wire:data (supply).id|~};
+(head)-|:control|->(body:vertex {id: <~|wire:data (supply).id|~});
 (head)<-|retry:control|-(body);
 (head)-|:control|->(exit_a:vertex);
 (body)-|:control|->(exit_b:vertex);
-(supply:vertex) {id: ~|:data {} {1}|~>};
+(supply:vertex {id: ~|:data {1}|~>});
 "#;
     let (model, plan) = plan(text);
     let ElementId::Edge(back) = model.names["retry"] else {
@@ -607,7 +607,7 @@ fn multiple_incoming_edges_to_one_header_and_wires_into_the_body_are_reducible()
 #[test]
 fn a_walk_rejects_deferred_constraints_on_its_materialization() {
     let source = r#"(root:vertex)-|:control|->(step:vertex); (isolated:vertex);
-        (region:subgraph {validate:"materialized", connected:"weak"} (step),(isolated));"#;
+        (region:subgraph{validate:"materialized", connected:"weak"} (step),(isolated));"#;
     let model = compile(source);
     assert_eq!(model.subgraphs[0].validate, bts_lang::ValidationStage::Materialized);
     let errors = unfold(&model, model.names["root"]).unwrap_err();

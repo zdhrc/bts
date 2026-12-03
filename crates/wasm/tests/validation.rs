@@ -22,11 +22,11 @@ fn resolves_pattern_kinds_before_matching() {
     let source = r#"
         +(road:edge);
         +(toll_road:edge)-|:extends|->(road);
-        (q:vars) {
+        (q:vars {
             roads: /:all {select: r} |r:road|/,
-            derived: /:all {from: "definitions", select: k} (k:edge)-|:extends|->(road)/,
-        };
-        (quality:scorer) {score: 1};
+            derived: /:all{from: "definitions"} {select: k} (k:edge)-|:extends|->(road)/,
+        });
+        (quality:scorer {score: 1});
     "#;
     assert_eq!(validate(source), serde_json::json!({"valid": true, "diagnostics": []}));
     let invalid = source.replace("|r:road|", "|r:raod|");
@@ -38,19 +38,19 @@ fn resolves_pattern_kinds_before_matching() {
 
 #[wasm_bindgen_test]
 fn generation_checks_agent_entrypoints() {
-    let valid = r#"(support:agent) {input: null, output: request.output};
+    let valid = r#"(support:agent {input: null, output: request.output});
 (support)-|:control|->(request);
-(request:task) {
+(request:task {
     output: "hello",
     input: support.input
-};
+});
 "#;
     assert_eq!(validate(valid), serde_json::json!({"valid": true, "diagnostics": []}));
-    let unresolved = "(support:agent) {input: null, output: null}; (support)-|:control|->(missing);";
+    let unresolved = "(support:agent {input: null, output: null}); (support)-|:control|->(missing);";
     assert_eq!(validate(unresolved)["valid"], false);
     for source in [
-        r#"(support:agent) {input: null, output: null};"#,
-        r#"(support:agent) {input: null, output: null}; (request:tool) {input: support.input}; (support)-|:control|->(request);"#,
+        r#"(support:agent {input: null, output: null});"#,
+        r#"(support:agent {input: null, output: null}); (request:tool {input: support.input}); (support)-|:control|->(request);"#,
     ] {
         assert_eq!(validate(source)["valid"], true, "{source}");
         let result = generate_result(source, &serde_json::json!({"count":1,"over_ms":1000,"seed":"42"}));
@@ -71,12 +71,12 @@ fn reports_syntax_errors() {
 #[wasm_bindgen_test]
 fn reports_semantic_errors() {
     let result = validate(
-        r#"(hello_agent:agent {name: "hello"}) {input: null, output: hello.output};
+        r#"(hello_agent:agent{name: "hello"} {input: null, output: hello.output});
 (hello_agent)-|:control|->(hello);
-(hello:task) {
+(hello:task {
     output: missing.missing,
     input: hello_agent.input
-};
+});
 "#,
     );
     assert_eq!(result["valid"], false);
@@ -85,7 +85,7 @@ fn reports_semantic_errors() {
 
 #[wasm_bindgen_test]
 fn preserves_unicode_byte_ranges() {
-    let source = "(\"café 🦀\":task) { input: }";
+    let source = "(\"café 🦀\":task { input: })";
     let result = validate(source);
     let diagnostic = &result["diagnostics"][0];
     let start = source.find('}').unwrap();
@@ -175,16 +175,16 @@ fn build_matches_shared_core_planning_for_both_languages() {
 #[wasm_bindgen_test]
 fn builds_callable_agents_without_a_project_in_both_languages() {
     use bts_core::mocking::code::{self, AgentTarget};
-    let source = r#"(hello:agent) {input: {name: "Ada"}, output: trace_hello.output};
+    let source = r#"(hello:agent {input: {name: "Ada"}, output: trace_hello.output});
 (hello)-|:control|->(trace_hello);
-(trace_hello:task {name: "hello"}) {
+(trace_hello:task{name: "hello"} {
     input: hello.input,
     output: greet.output
-};
+});
 (trace_hello)-|:calls|->(greet);
-(greet:tool) {
+(greet:tool {
     output: "Hello ${trace_hello.input.name}"
-};
+});
 "#;
     for (lang, extension, language) in [
         ("python", "py", bts_core::mocking::ScorerLang::Python),
@@ -226,44 +226,44 @@ fn builds_callable_agents_without_a_project_in_both_languages() {
     }
 }
 
-const AGENT_EVALS: &str = r#"(helper:agent) {input: null, output: trace_helper.output};
+const AGENT_EVALS: &str = r#"(helper:agent {input: null, output: trace_helper.output});
 (helper)-|:control|->(trace_helper);
-(trace_helper:task {name: "helper"}) {
+(trace_helper:task{name: "helper"} {
     output: "helper",
     input: helper.input
-};
-(first:agent) {input: 1, output: trace_first.output};
+});
+(first:agent {input: 1, output: trace_first.output});
 (first)-|:control|->(trace_first);
-(trace_first:task {name: "first"}) {
+(trace_first:task{name: "first"} {
     input: first.input,
     output: self.input
-};
-(second:agent) {input: 2, output: trace_second.output};
+});
+(second:agent {input: 2, output: trace_second.output});
 (second)-|:control|->(trace_second);
-(trace_second:task {name: "second"}) {
+(trace_second:task{name: "second"} {
     input: second.input,
     output: self.input
-};
-(quality:scorer) {
+});
+(quality:scorer {
     score: context.output == context.expected ? 1 : 0
-};
-(cases:dataset) {
+});
+(cases:dataset {
     cases: [(sampled)]
-};
-(sampled:case) {
+});
+(sampled:case {
     input: range(1, 1000000),
     expected: 1
-};
-(experiment_first:experiment {name: "first"}) {
+});
+(experiment_first:experiment{name: "first"} {
     dataset: (cases),
     task: (trace_first),
     scorers: [(quality)]
-};
-(experiment_second:experiment {name: "second"}) {
+});
+(experiment_second:experiment{name: "second"} {
     dataset: (cases),
     task: (trace_second),
     scorers: [(quality)]
-};"#;
+});"#;
 
 #[wasm_bindgen_test]
 fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
@@ -343,12 +343,12 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
 fn agent_builds_return_guarded_removals_with_safe_paths() {
     let previous = "# Generated by bts; edits will be overwritten.\ndef run(): return 'old'\n";
     let result = build_result(
-        r#"(hello:agent) {input: null, output: trace_hello.output};
+        r#"(hello:agent {input: null, output: trace_hello.output});
 (hello)-|:control|->(trace_hello);
-(trace_hello:task {name: "hello"}) {
+(trace_hello:task{name: "hello"} {
     output: "hello",
     input: hello.input
-};
+});
 "#,
         &serde_json::json!({ "target": "agent", "files": { "hello_agent.py": previous, "hello_agent_agent.py": "# user code\n" } }),
     );
@@ -392,7 +392,7 @@ fn agent_eval_snapshots_enforce_the_output_languages_integer_range() {
 fn agent_build_errors_do_not_return_partial_files() {
     for (source, options, stage) in [
         (
-            r#"(quality:scorer) {score: 1};"#,
+            r#"(quality:scorer {score: 1});"#,
             serde_json::json!({ "target": "agent" }),
             "build",
         ),
@@ -422,9 +422,9 @@ fn agent_build_errors_do_not_return_partial_files() {
 
 #[wasm_bindgen_test]
 fn build_merges_virtual_manifests_and_preserves_existing_tsconfig() {
-    let source = r#"(quality:scorer) {
+    let source = r#"(quality:scorer {
     score: 0.5
-};"#;
+});"#;
     let package = serde_json::json!({
         "name": "existing-package",
         "scripts": { "check": "custom-check" },
@@ -457,9 +457,9 @@ fn build_merges_virtual_manifests_and_preserves_existing_tsconfig() {
 
 #[wasm_bindgen_test]
 fn build_returns_staged_option_errors() {
-    let source = r#"(quality:scorer) {
+    let source = r#"(quality:scorer {
     score: 0.5
-};"#;
+});"#;
     for options in [
         serde_json::json!({}),
         serde_json::json!({ "project": "" }),
@@ -490,19 +490,19 @@ fn build_returns_staged_option_errors() {
 fn build_returns_planning_errors_without_partial_files() {
     for (source, options) in [
         (
-            r#"(run_agent:agent {name: "run"}) {input: null, output: run.output};
+            r#"(run_agent:agent{name: "run"} {input: null, output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     input: run_agent.input,
     output: null
-};
+});
 "#,
             serde_json::json!({ "project": "Browser Project" }),
         ),
         (
-            r#"(quality:scorer) {
+            r#"(quality:scorer {
     score: 0.5
-};"#,
+});"#,
             serde_json::json!({
                 "project": "Browser Project",
                 "lang": "typescript",
@@ -529,7 +529,7 @@ fn rejects_random_string_lengths_that_do_not_fit_wasm() {
     let options = serde_json::json!({ "count": 1, "over_ms": 1000, "until_ms": 5000, "seed": "42" });
     for expression in ["hex(4294967296)", "alphanum(4294967297)"] {
         let source = format!(
-            r#"(a:agent) {{input: null, output: run.output}}; (a)-|:control|->(run:task) {{input: a.input, output: {expression}}};"#
+            r#"(a:agent {{input: null, output: run.output}}); (a)-|:control|->(run:task {{input: a.input, output: {expression}}});"#
         );
         let validation = validate(&source);
         assert_eq!(validation["valid"], false, "{expression}: {validation}");
@@ -540,7 +540,7 @@ fn rejects_random_string_lengths_that_do_not_fit_wasm() {
         assert_eq!(generated["error"]["stage"], "compile");
         assert!(generated.get("value").is_none());
 
-        let source = format!(r#"(quality:scorer) {{score: {expression} == "" ? 1 : 0}};"#);
+        let source = format!(r#"(quality:scorer {{score: {expression} == "" ? 1 : 0}});"#);
         for language in ["python", "typescript"] {
             let built = build_result(
                 &source,
@@ -561,8 +561,8 @@ fn clamps_large_slice_bounds_for_literals_fields_and_iterations() {
         for bound in [bound.to_string(), format!("range({bound}, {bound})")] {
             let source = format!(
                 r#"
-                (a:agent) {{input: [1, 2], output: run.output}};
-                (a)-|:control|->(run:task) {{
+                (a:agent {{input: [1, 2], output: run.output}});
+                (a)-|:control|->(run:task {{
                     input: a.input,
                     output: {{
                         literal_start: [1, 2][{bound}:],
@@ -572,10 +572,10 @@ fn clamps_large_slice_bounds_for_literals_fields_and_iterations() {
                         iteration_start: results.output[{bound}:],
                         iteration_end: results.output[:{bound}],
                     }},
-                }};
+                }});
                 (run)
-                    =|:each {{items: 0..1}}|=>[-|round:calls|->(step:task) {{output: context.index}}]
-                        [|round|]=|:reduce {{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}}|=>(results:task) {{output: context.accumulator}};
+                    =|:each{{items: 0..1}}|=>[-|round:calls|->(step:task {{output: context.index}})]
+                        [|round|]=|:reduce{{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}}|=>(results:task {{output: context.accumulator}});
                 "#
             );
             let validation = validate(&source);
@@ -606,7 +606,7 @@ fn rejects_negative_and_noninteger_slice_bounds() {
                 bound.to_owned()
             };
             let source = format!(
-                r#"(a:agent) {{input: null, output: run.output}}; (a)-|:control|->(run:task) {{input: a.input, output: [1, 2][:{expression}]}};"#
+                r#"(a:agent {{input: null, output: run.output}}); (a)-|:control|->(run:task {{input: a.input, output: [1, 2][:{expression}]}});"#
             );
             let validation = validate(&source);
             assert_eq!(validation["valid"], dynamic, "{expression}: {validation}");
@@ -649,30 +649,30 @@ fn generation_matches_shared_core_with_filtering_tokens_and_maximum_seed() {
     use bts_core::selection::filter::WriteFilter;
     use std::time::{Duration, UNIX_EPOCH};
 
-    let source = r#"(support_agent:agent {name: "support"}) {input: {message: "Where can I download my invoice?", account: {id: range(100, 999), active: true}, history:[]}, output: support.output};
+    let source = r#"(support_agent:agent{name: "support"} {input: {message: "Where can I download my invoice?", account: {id: range(100, 999), active: true}, history:[]}, output: support.output});
 (support_agent)-|:control|->(support);
-(support:task) {
+(support:task {
     input: support_agent.input,
     output: answer.output,
     metadata: {channel: "web", attempt: context.trace_index},
     tags: ["billing"]
-};
+});
 (support)-|:calls|->(answer);
-(answer:task) {
+(answer:task {
     output: {status: "resolved", message: "Open Billing and select the invoice you need.", follow_up: null}
-};
+});
 (answer)-|:calls|->(draft);
-(draft:llm) {
+(draft:llm {
     input: "hello",
     output: "hello",
     duration: 0.25,
     metrics: {literal_tokens: tokens("hello"), prompt_tokens: tokens(self.input), completion_tokens: tokens(self.output)}
-};
+});
 (answer)-|:calls|->(lookup);
-(lookup:tool) {
+(lookup:tool {
     input: {query: "invoice"},
     output: {found: true}
-};
+});
 "#;
     let filter = r#"part.kind != "tool""#;
     let result = generate_result(
@@ -730,12 +730,12 @@ fn generation_matches_shared_core_with_filtering_tokens_and_maximum_seed() {
 
 #[wasm_bindgen_test]
 fn relative_count_and_absolute_rate_windows_generate_the_same_population() {
-    let source = r#"(run_agent:agent {name: "run"}) {input: null, output: run.output};
+    let source = r#"(run_agent:agent{name: "run"} {input: null, output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     output: range(1, 5),
     input: run_agent.input
-};
+});
 "#;
     let relative = generate_result(
         source,
@@ -759,7 +759,7 @@ fn relative_count_and_absolute_rate_windows_generate_the_same_population() {
 
 #[wasm_bindgen_test]
 fn generation_preserves_compile_diagnostics_and_unicode_byte_ranges() {
-    let source = "(\"café 🦀\":task) { input: }";
+    let source = "(\"café 🦀\":task { input: })";
     let result = generate_result(
         source,
         &serde_json::json!({ "count": 1, "over_ms": 1000, "until_ms": 5000, "seed": "42" }),
@@ -776,12 +776,12 @@ fn generation_preserves_compile_diagnostics_and_unicode_byte_ranges() {
 
 #[wasm_bindgen_test]
 fn generation_rejects_ambiguous_or_unrepresentable_options() {
-    let source = r#"(run_agent:agent {name: "run"}) {input: null, output: run.output};
+    let source = r#"(run_agent:agent{name: "run"} {input: null, output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     input: run_agent.input,
     output: null
-};
+});
 "#;
     for overrides in [
         serde_json::json!({ "rate_per_second": 1 }),
@@ -804,12 +804,12 @@ fn generation_rejects_ambiguous_or_unrepresentable_options() {
 
 #[wasm_bindgen_test]
 fn generation_returns_authored_attachment_descriptors_without_filesystem_resolution() {
-    let source = r#"(review_agent:agent {name: "review"}) {input: attachment("browser-only/missing/report.pdf", "application/pdf"), output: review.output};
+    let source = r#"(review_agent:agent{name: "review"} {input: attachment("browser-only/missing/report.pdf", "application/pdf"), output: review.output});
 (review_agent)-|:control|->(review);
-(review:task) {
+(review:task {
     input: review_agent.input,
     output: self.input
-};
+});
 "#;
     let result = generate_result(
         source,
@@ -920,12 +920,12 @@ fn write_state(fixture: &wasm_bindgen::JsValue) -> Value {
 
 #[wasm_bindgen_test]
 async fn write_sends_shared_payload_bytes_and_returns_acknowledged_rows() {
-    let source = r#"(run_agent:agent {name: "run"}) {input: null, output: run.output};
+    let source = r#"(run_agent:agent{name: "run"} {input: null, output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     output: "hello",
     input: run_agent.input
-};
+});
 "#;
     let fixture = write_test_transport("success");
     let generation_options = write_generation_options();
@@ -962,12 +962,12 @@ async fn write_sends_shared_payload_bytes_and_returns_acknowledged_rows() {
 async fn write_reports_final_http_rejections_without_retrying() {
     let fixture = write_test_transport("rejected");
     let result = write_result(
-        r#"(run_agent:agent {name: "run"}) {input: null, output: run.output};
+        r#"(run_agent:agent{name: "run"} {input: null, output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     input: run_agent.input,
     output: null
-};
+});
 "#,
         &write_generation_options(),
         &write_options(),
@@ -992,12 +992,12 @@ async fn write_times_out_and_aborts_the_host_request() {
     options["request_timeout_ms"] = 10.into();
     options["retry_attempts"] = 1.into();
     let result = write_result(
-        r#"(run_agent:agent {name: "run"}) {input: null, output: run.output};
+        r#"(run_agent:agent{name: "run"} {input: null, output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     input: run_agent.input,
     output: null
-};
+});
 "#,
         &write_generation_options(),
         &options,
@@ -1015,12 +1015,12 @@ async fn write_times_out_and_aborts_the_host_request() {
 
 #[wasm_bindgen_test]
 async fn write_rejects_invalid_inputs_and_attachments_before_transport() {
-    let good_source = r#"(run_agent:agent {name: "run"}) {input: null, output: run.output};
+    let good_source = r#"(run_agent:agent{name: "run"} {input: null, output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     input: run_agent.input,
     output: null
-};
+});
 "#;
     let mut missing_seed = write_generation_options();
     missing_seed.as_object_mut().unwrap().remove("seed");
@@ -1032,12 +1032,12 @@ async fn write_rejects_invalid_inputs_and_attachments_before_transport() {
     invalid_timeout["request_timeout_ms"] = 0.into();
     for (source, generation_options, options, stage) in [
         (
-            r#"(run_agent:agent {name: "run"}) {input: null, output: run.output};
+            r#"(run_agent:agent{name: "run"} {input: null, output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     output: ,
     input: run_agent.input
-};
+});
 "#,
             write_generation_options(),
             write_options(),
@@ -1048,12 +1048,12 @@ async fn write_rejects_invalid_inputs_and_attachments_before_transport() {
         (good_source, write_generation_options(), invalid_retries, "options"),
         (good_source, write_generation_options(), invalid_timeout, "options"),
         (
-            r#"(run_agent:agent {name: "run"}) {input: attachment("missing/report.pdf", "application/pdf"), output: run.output};
+            r#"(run_agent:agent{name: "run"} {input: attachment("missing/report.pdf", "application/pdf"), output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     input: run_agent.input,
     output: null
-};
+});
 "#,
             write_generation_options(),
             write_options(),
@@ -1075,12 +1075,12 @@ async fn write_reports_malformed_transport_responses_as_failures() {
     for mode in ["malformed_body", "malformed_response"] {
         let fixture = write_test_transport(mode);
         let result = write_result(
-            r#"(run_agent:agent {name: "run"}) {input: null, output: run.output};
+            r#"(run_agent:agent{name: "run"} {input: null, output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     input: run_agent.input,
     output: null
-};
+});
 "#,
             &write_generation_options(),
             &write_options(),
@@ -1099,12 +1099,12 @@ async fn write_reports_malformed_transport_responses_as_failures() {
 #[wasm_bindgen_test]
 fn generation_returns_unsafe_javascript_integers_as_serialization_failures() {
     let result = generate_result(
-        r#"(run_agent:agent {name: "run"}) {input: null, output: run.output};
+        r#"(run_agent:agent{name: "run"} {input: null, output: run.output});
 (run_agent)-|:control|->(run);
-(run:task) {
+(run:task {
     output: 9007199254740992,
     input: run_agent.input
-};
+});
 "#,
         &serde_json::json!({ "count": 1, "over_ms": 1000, "until_ms": 5000, "seed": "42" }),
     );
@@ -1116,12 +1116,12 @@ fn generation_returns_unsafe_javascript_integers_as_serialization_failures() {
 
 #[wasm_bindgen_test]
 fn generation_preserves_evaluation_diagnostics_and_unicode_byte_ranges() {
-    let source = r#"("café 🦀_agent":agent {name: "café 🦀"}) {input: [1][range(1, 1)], output: ("café 🦀").output};
+    let source = r#"("café 🦀_agent":agent{name: "café 🦀"} {input: [1][range(1, 1)], output: ("café 🦀").output});
 ("café 🦀_agent")-|:control|->("café 🦀");
-("café 🦀":task) {
+("café 🦀":task {
     input: ("café 🦀_agent").input,
     output: null
-};
+});
 "#;
     let result = generate_result(
         source,
@@ -1148,7 +1148,7 @@ fn generation_preserves_special_json_object_keys() {
     let options = serde_json::json!({ "count": 1, "over_ms": 1000, "until_ms": 5000, "seed": "42" });
     let options = serde::Serialize::serialize(&options, &serde_wasm_bindgen::Serializer::json_compatible()).unwrap();
     let result = bts_wasm::generate(
-        r#"(a:agent) {input: null, output: run.output}; (a)-|:control|->(run:task) {input: a.input, output: {for key in ["__proto__"]: key => {marker: true}}};"#,
+        r#"(a:agent {input: null, output: run.output}); (a)-|:control|->(run:task {input: a.input, output: {for key in ["__proto__"]: key => {marker: true}}});"#,
         options,
     )
     .expect("generation must return failures as data");
@@ -1163,12 +1163,12 @@ fn generation_preserves_special_json_object_keys() {
 
 #[wasm_bindgen_test]
 fn matches_native_seeded_samples() {
-    let source = r#"(sampling_agent:agent {name: "sampling"}) {input: null, output: sampling.output};
+    let source = r#"(sampling_agent:agent{name: "sampling"} {input: null, output: sampling.output});
 (sampling_agent)-|:control|->(sampling);
-(sampling:task) {
+(sampling:task {
     output: {integer: range(- 10, 10), choice: choice("alpha", "beta", "gamma"), weighted: weighted(["steady", 3],["burst", 1]), chance: chance(0.5), uuid: uuid(), hex: hex(8), alphanum: alphanum(8)},
     input: sampling_agent.input
-};
+});
 "#;
     // captured from the native graph generator with the same source and seeds
     let expected = [
@@ -1267,13 +1267,13 @@ fn matches_native_seeded_samples() {
 
 #[wasm_bindgen_test]
 fn language_composition_matches_native_samples() {
-    let source = r#"(language_agent:agent {name: "language"}) {input: null, output: language.output};
+    let source = r#"(language_agent:agent{name: "language"} {input: null, output: language.output});
 (language_agent)-|:control|->(language);
-(language:task) {
+(language:task {
     output: {rendered: render("{{{name}}}: {n} {ok} {name}", {name: "Zoë", n: 2, ok: true}), literal: render("{text}", {text: "{untouched}"}), composed: compose([null, "", "hello", " world "]), nested: compose(["Hi!", compose(sample(["one", "two"], 2), ", ")]), empty: compose([null, ""]), selected: language.local.selected, reused: language.local.selected, duplicates: sample(["same", "same"], 2), zero: sample([], 0)},
     input: language_agent.input,
     local: {selected: sample([0, 1, 2, 3, 4, 5], 3)}
-};
+});
 "#;
     let options = serde_json::json!({ "count": 32, "over_ms": 3600000, "until_ms": 86400000, "seed": "42" });
     let result = generate_result(source, &options);
@@ -1286,7 +1286,7 @@ fn language_composition_matches_native_samples() {
     assert_eq!(output["nested"], "Hi! one, two");
     for expression in [r#"render("{missing}", {})"#, "compose([1])", "sample([1], 2)"] {
         let source = format!(
-            r#"(a:agent) {{input: null, output: t.output}}; (a)-|:control|->(t:task) {{input: a.input, output: {expression}}};"#
+            r#"(a:agent {{input: null, output: t.output}}); (a)-|:control|->(t:task {{input: a.input, output: {expression}}});"#
         );
         let result = generate_result(&source, &options);
         assert_eq!(result["ok"], false, "{expression}");
@@ -1356,9 +1356,9 @@ fn provider_definition_conflicts_point_to_the_user_declaration() {
 
 #[wasm_bindgen_test]
 fn validates_graph_predicates_alongside_a_scorer() {
-    let source = r#"(g:graph {class:[{kind:"complete", on:"underlying-simple"}]}
+    let source = r#"(g:graph{class:[{kind:"complete", on:"underlying-simple"}]}
         (a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex)-|:link|->(a),);
-        (quality:scorer) {score: 1};"#;
+        (quality:scorer {score: 1});"#;
     assert_eq!(validate(source)["valid"], true);
     let invalid = source.replace(r#"{kind:"complete", on:"underlying-simple"}"#, r#""complete-digraph""#);
     let result = validate(&invalid);
@@ -1370,9 +1370,9 @@ fn validates_graph_predicates_alongside_a_scorer() {
 fn validates_grouped_pattern_results() {
     let source = r#"
         (origin:vertex)-|north:link, south:link|->(town:vertex);
-        (q:vars) {rows: /:all {group:t, select:{town:t, n:count()}, having:n>=2}
-            (origin)-|road:link|->(t:vertex)/, destination:q.rows[0].town};
-        (quality:scorer) {score:1};
+        (q:vars {rows: /:all {group:t, select:{town:t, n:count()}, having:n>=2}
+            (origin)-|road:link|->(t:vertex)/, destination:q.rows[0].town});
+        (quality:scorer {score:1});
     "#;
     assert_eq!(validate(source), serde_json::json!({"valid":true,"diagnostics":[]}));
     assert_eq!(validate(&source.replace("town:t", "town:road"))["valid"], false);
@@ -1380,7 +1380,7 @@ fn validates_grouped_pattern_results() {
 
 #[wasm_bindgen_test]
 fn validates_a_tree_without_a_consumer() {
-    let tree = r#"(tree_fixture:graph {class:["tree"]} (a:vertex)-|road:link|-(b:vertex));"#;
+    let tree = r#"(tree_fixture:graph{class:["tree"]} (a:vertex)-|road:link|-(b:vertex));"#;
     assert_eq!(validate(tree)["valid"], true);
     let files = js_sys::Object::new();
     js_sys::Reflect::set(&files, &"tree.bt".into(), &tree.into()).unwrap();

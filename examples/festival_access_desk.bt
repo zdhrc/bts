@@ -1,64 +1,64 @@
 # The wallet is linked to the chat. The guest starts at the Friday evening door.
 (screen:fact)
     =|:exclusive|=>[
-        -|:control {weight: 3}|->(:given {value: {film: "Under the Gantry", house: "Pier Cinema", rush: "Water Street awning", desk: "blue podium"}}),
-        -|:control {weight: 2}|->(:given {value: {film: "Hollow Orchard", house: "Beacon Hall", rush: "east arcade", desk: "box office window two"}}),
-        -|:control {weight: 2}|->(:given {value: {film: "Last Shift at the Lido", house: "Rialto", rush: "courtyard gate", desk: "lobby ticket desk"}}),
+        -|:control{weight: 3}|->(:given{value: {film: "Under the Gantry", house: "Pier Cinema", rush: "Water Street awning", desk: "blue podium"}}),
+        -|:control{weight: 2}|->(:given{value: {film: "Hollow Orchard", house: "Beacon Hall", rush: "east arcade", desk: "box office window two"}}),
+        -|:control{weight: 2}|->(:given{value: {film: "Last Shift at the Lido", house: "Rialto", rush: "courtyard gate", desk: "lobby ticket desk"}}),
     ];
 (wallet:fact)
     =|:exclusive|=>[
-        -|:control {weight: 44}|->(:given {value: "badge only"}),
-        -|:control {weight: 31}|->(:given {value: "confirmed tonight"}),
-        -|:control {weight: 14}|->(:given {value: "confirmed Saturday"}),
-        -|:control {weight: 7}|->(:given {value: "Saturday day pass"}),
-        -|:control {weight: 4}|->(:given {value: "already scanned"}),
+        -|:control{weight: 44}|->(:given{value: "badge only"}),
+        -|:control{weight: 31}|->(:given{value: "confirmed tonight"}),
+        -|:control{weight: 14}|->(:given{value: "confirmed Saturday"}),
+        -|:control{weight: 7}|->(:given{value: "Saturday day pass"}),
+        -|:control{weight: 4}|->(:given{value: "already scanned"}),
     ];
 (goal:fact)
     =|:exclusive|=>[
-        -|:control {weight: 5}|->(:given {value: "see film"}),
-        -|:control {weight: 3}|->(:given {value: "join friends"}),
-        -|:control {weight: 2}|->(:given {value: "leave early"}),
+        -|:control{weight: 5}|->(:given{value: "see film"}),
+        -|:control{weight: 3}|->(:given{value: "join friends"}),
+        -|:control{weight: 2}|->(:given{value: "leave early"}),
     ];
 (stock:fact)
     =|:exclusive|=>[
-        -|:control {weight: 4}|->(:given {value: {now: 0, tomorrow: 7}}),
-        -|:control {weight: 3}|->(:given {value: {now: 4, tomorrow: 12}}),
-        -|:control {weight: 1}|->(:given {value: {now: 0, tomorrow: 0}}),
+        -|:control{weight: 4}|->(:given{value: {now: 0, tomorrow: 7}}),
+        -|:control{weight: 3}|->(:given{value: {now: 4, tomorrow: 12}}),
+        -|:control{weight: 1}|->(:given{value: {now: 0, tomorrow: 0}}),
     ];
 (profile:fact)
     =|:exclusive|=>[
-        -|:control {weight: 6}|->(:given {value: {style: "conversational"}}),
-        -|:control {weight: 3}|->(:given {value: {style: "terse"}}),
-        -|:control {weight: 2}|->(:given {value: {style: "professional"}}),
+        -|:control{weight: 6}|->(:given{value: {style: "conversational"}}),
+        -|:control{weight: 3}|->(:given{value: {style: "terse"}}),
+        -|:control{weight: 2}|->(:given{value: {style: "professional"}}),
     ];
 (release:fact)
     =|:exclusive|=>[
-        -|:control {weight: 3}|->(:given {value: "still full"}),
-        -|:control {weight: 1}|->(:given {value: "seat released"}),
+        -|:control{weight: 3}|->(:given{value: "still full"}),
+        -|:control{weight: 1}|->(:given{value: "seat released"}),
     ];
 (door:fact)
     =|:exclusive|=>[
-        -|:control {weight: 7}|->(:given {value: "ticket accepted"}),
-        -|:control {weight: 1}|->(:given {value: "unreadable"}),
+        -|:control{weight: 7}|->(:given{value: "ticket accepted"}),
+        -|:control{weight: 1}|->(:given{value: "unreadable"}),
     ];
 (routing:fact)
     =|:exclusive|=>[
-        -|:control {weight: 4}|->(:given {value: "direct"}),
-        -|:control {weight: 1}|->(:given {value: "deflect"}),
+        -|:control{weight: 4}|->(:given{value: "direct"}),
+        -|:control{weight: 1}|->(:given{value: "deflect"}),
     ];
 
-(access:agent) {input: {film: screen.value.film, venue: screen.value.house, wallet_id: 10001 + context.trace_index}, output: finish.output};
-(access)-|:control|->(desk:task {name: "access_desk"}) {
+(access:agent {input: {film: screen.value.film, venue: screen.value.house, wallet_id: 10001 + context.trace_index}, output: finish.output});
+(access)-|:control|->(desk:task{name: "access_desk"} {
     input: access.input, output: finish.output,
     metadata: {festival: "Breakwater Film Weekend", channel: "festival app"},
-}
-    -|:calls|->(state:vars) {
+})
+    -|:calls|->(state:vars {
         index: len(context.history.turn),
         previous: self.index == 0 ? {next: "inspect", offered: "", refreshed: false, language: {}} : context.history.turn[self.index-1].output.session,
         phase: self.previous.next,
         history: self.index == 0 ? [{role: "system", content: "Staff Breakwater Film Weekend's access desk. Check ticket and inventory records before offering admission. Only the venue lead can override a redeemed ticket."}] : [...context.history.reply[self.index-1].input, context.history.reply[self.index-1].output],
-    };
-(state)-|:control|->(plan:vars) {
+    });
+(state)-|:control|->(plan:vars {
         friday: state.previous.refreshed || state.phase == "recheck" ? ${release.value == "seat released" ? 1 : stock.value.now} : stock.value.now,
         offer: state.phase == "options" ? ${self.friday > 0 && wallet.value != "Saturday day pass" ? "tonight" : stock.value.tomorrow > 0 && wallet.value != "confirmed Saturday" && goal.value != "join friends" ? "Saturday" : "rush"} : state.phase == "recheck" && release.value == "seat released" && wallet.value != "Saturday day pass" ? "tonight" : state.previous.offered,
         # Follow-up depends on the reply and what the guest is trying to do.
@@ -79,8 +79,8 @@
             state.phase == "reserve" ? "reserve_seat" : state.phase == "failed_scan" ? "lookup_door_scan" :
             ${state.phase == "staff" && routing.value == "direct"} || state.phase == "staff_again" ? "queue_door_review" : "",
         code: format("BW-{}", access.input.wallet_id),
-    };
-(plan)-|:control|->(record:vars) {
+    });
+(plan)-|:control|->(record:vars {
         args: plan.op == "reserve_seat" ? {screening: screen.value.film, performance: plan.offer == "tonight" ? "Friday 19:00" : "Saturday 14:00", quantity: 1, wallet: access.input.wallet_id, consent: "guest requested"} :
             plan.op == "queue_door_review" ? {screening: screen.value.film, venue: screen.value.house, wallet: access.input.wallet_id, queue: "door lead"} :
             {film: screen.value.film, venue: screen.value.house, performance: "Friday 19:00", wallet: access.input.wallet_id},
@@ -92,8 +92,8 @@
             plan.op == "reserve_seat" ? {status: "confirmed", performance: plan.offer == "tonight" ? "Friday 19:00" : "Saturday 14:00", confirmation: plan.code, location: "My Festival > Tickets"} :
             plan.op == "lookup_door_scan" ? {last_attempt: "unreadable", redeemed: false, remediation: "manual review"} :
             {status: "queued", ticket: plan.code, destination: screen.value.desk, assignee: "door lead"},
-    };
-(record)-|:control|->(speech:vars) {
+    });
+(record)-|:control|->(speech:vars {
         request: state.phase == "inspect" ? [
             format("I'm at {} for {}. The scanner keeps sending me back to the desk.", screen.value.house, screen.value.film),
             format("They just waved everyone through except me. Can you check my pass for {}?", screen.value.film),
@@ -131,41 +131,41 @@
             state.phase == "leave" ? "Understood. I’ll leave your wallet as it is." :
             plan.op == "queue_door_review" ? format("I've sent your wallet record to the door lead at the {}. Give them reference {}. They'll decide admission after checking the record.", record.result.destination, record.result.ticket) :
             "The usher at the entrance can explain how scanning works. Try asking there.",
-    };
-(speech)-|:control|->(turn:task {name: "turn"}) {
+    });
+(speech)-|:control|->(turn:task{name: "turn"} {
         input: speech.wording.text,
         output: {message: speech.answer, session: {next: plan.next, offered: plan.offer, refreshed: state.previous.refreshed || state.phase == "recheck", language: speech.wording.context}},
         wait: state.index == 0 ? 0 : range(7, 52),
-    };
+    });
 
-(turn)-|:calls {when: plan.op == "lookup_wallet"}|->(lookup_wallet:tool) {
+(turn)-|:calls{when: plan.op == "lookup_wallet"}|->(lookup_wallet:tool {
     input: record.args, output: record.result, duration: range(0.09, 0.48),
-};
+});
 
-(turn)-|:calls {when: plan.op == "lookup_admission_options"}|->(lookup_admission_options:tool) {
+(turn)-|:calls{when: plan.op == "lookup_admission_options"}|->(lookup_admission_options:tool {
     input: record.args, output: record.result, duration: range(0.09, 0.48),
-};
+});
 
-(turn)-|:calls {when: plan.op == "reserve_seat"}|->(reserve_seat:tool) {
+(turn)-|:calls{when: plan.op == "reserve_seat"}|->(reserve_seat:tool {
     input: record.args, output: record.result, duration: range(0.09, 0.48),
-};
+});
 
-(turn)-|:calls {when: plan.op == "lookup_door_scan"}|->(lookup_door_scan:tool) {
+(turn)-|:calls{when: plan.op == "lookup_door_scan"}|->(lookup_door_scan:tool {
     input: record.args, output: record.result, duration: range(0.09, 0.48),
-};
+});
 
-(turn)-|:calls {when: plan.op == "queue_door_review"}|->(queue_door_review:tool) {
+(turn)-|:calls{when: plan.op == "queue_door_review"}|->(queue_door_review:tool {
     input: record.args, output: record.result, duration: range(0.09, 0.48),
-};
+});
 
-(turn)-|:calls|->(reply:llm {name: "chat_completion"}) {
+(turn)-|:calls|->(reply:llm{name: "chat_completion"} {
     input: [...state.history, {role: "user", content: turn.input},
         ...${plan.op == "" ? [] : [{role: "assistant", tool_calls: [{id: format("desk_{}", state.index), type: "function", function: {name: plan.op, arguments: json(record.args)}}]},
         {role: "tool", tool_call_id: format("desk_{}", state.index), content: json(record.result)}]}],
     output: {role: "assistant", content: speech.answer},
     metadata: {provider: "openai", model: "gpt-4o-mini"}, duration: range(0.7, 1.9),
-};
+});
 (turn)=|:exclusive|=>[
-    -|:control {when: plan.next != "done", max_traversals: 12}|->(state),
-    -|:control {when: plan.next == "done"}|->(finish:task {name: "close_conversation"}) {output: turn.output.message},
+    -|:control{when: plan.next != "done", max_traversals: 12}|->(state),
+    -|:control{when: plan.next == "done"}|->(finish:task{name: "close_conversation"} {output: turn.output.message}),
 ];

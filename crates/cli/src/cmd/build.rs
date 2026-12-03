@@ -374,32 +374,32 @@ mod tests {
         let path = std::env::temp_dir().join(format!("bts-agent-selection-{}.bt", uuid::Uuid::new_v4()));
         fs::write(
             &path,
-            r#"(agent_standalone:agent {name: "standalone"}) {input: null, output: standalone.output};
+            r#"(agent_standalone:agent{name: "standalone"} {input: null, output: standalone.output});
 (agent_standalone)-|:control|->(standalone);
-(standalone:task) {
+(standalone:task {
     output: "hello",
     input: agent_standalone.input
-};
-(agent_unrelated:agent {name: "unrelated"}) {input: null, output: unrelated.output};
+});
+(agent_unrelated:agent{name: "unrelated"} {input: null, output: unrelated.output});
 (agent_unrelated)-|:control|->(unrelated);
-(unrelated:task) {
+(unrelated:task {
     output: "other",
     input: agent_unrelated.input
-};
-(cases:dataset) {
+});
+(cases:dataset {
     cases: [(one)]
-};
-(one:case) {
+});
+(one:case {
     input: "question"
-};
-(quality:scorer) {
+});
+(quality:scorer {
     score: 1
-};
-(experiment_unrelated:experiment {name: "unrelated"}) {
+});
+(experiment_unrelated:experiment{name: "unrelated"} {
     task: (unrelated),
     dataset: (cases),
     scorers: [(quality)]
-};"#,
+});"#,
         )
         .unwrap();
         let cli = TestCli::parse_from([
@@ -455,9 +455,9 @@ mod tests {
         let path = std::env::temp_dir().join(format!("bts-scorer-adapter-{}.bt", uuid::Uuid::new_v4()));
         fs::write(
             &path,
-            r#"(quality:scorer) {
+            r#"(quality:scorer {
     score: 1
-};"#,
+});"#,
         )
         .unwrap();
         let cli = TestCli::parse_from(["build", "--from", path.to_str().unwrap()]);

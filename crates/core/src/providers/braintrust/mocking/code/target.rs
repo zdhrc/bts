@@ -219,10 +219,10 @@ mod tests {
     #[test]
     fn callable_names_preserve_registrations_without_keywords_or_file_collisions() {
         let model = compile(
-            r#"("class":scorer) {score: 1};
-("foo":scorer) {score: 1};
-("foo-scorer":scorer) {score: 1};
-("123 Quality":scorer) {score: 1};"#,
+            r#"("class":scorer {score: 1});
+("foo":scorer {score: 1});
+("foo-scorer":scorer {score: 1});
+("123 Quality":scorer {score: 1});"#,
         )
         .unwrap();
         let target = CodeTarget::new("test-project");
@@ -383,7 +383,7 @@ mod writing_tests {
 
     #[test]
     fn reports_diff_before_replacing_and_skips_identical_files() {
-        let model = compile("(\"s\":scorer) {score: 0.5};").unwrap();
+        let model = compile("(\"s\":scorer {score: 0.5});").unwrap();
         let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir();
         let path = out.join("src/scorers/s_scorer.py");
@@ -425,8 +425,8 @@ mod agent_tests {
     #[test]
     fn plans_agents_from_virtual_files_and_only_removes_generated_legacy_files() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {output: "hello", input: hello.input};
-(hello:agent) {input: null, output: t_root.output};
+            r#"(t_root:task{name: "t"} {output: "hello", input: hello.input});
+(hello:agent {input: null, output: t_root.output});
 (hello)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -480,9 +480,9 @@ dependencies = ["braintrust==0.40.0", "requests>=2"]
     fn an_agent_that_counts_tokens_depends_on_a_tokenizer() {
         // an llm step counts its own tokens, so the shape never names the function
         let model = compile(
-            r#"(counted:agent) {input: "hi", output: reply.output};
-(counted)-|:control|->(request:task) {input: counted.input, output: reply.output};
-(request)-|:calls|->(reply:llm {name: "reply"}) {input: request.input, output: "hello"};"#,
+            r#"(counted:agent {input: "hi", output: reply.output});
+(counted)-|:control|->(request:task {input: counted.input, output: reply.output});
+(request)-|:calls|->(reply:llm{name: "reply"} {input: request.input, output: "hello"});"#,
         )
         .unwrap();
         let target = CodeTarget::new("");
@@ -511,10 +511,10 @@ dependencies = ["braintrust==0.40.0", "requests>=2"]
             "{}{}",
             include_str!("../../../../../tests/fixtures/agent.bt"),
             r#"
-(one:case) {input: {patient_id: "p-123"}};
-(cases:dataset) {cases: [(one)]};
-(quality:scorer) {score: 1};
-(customer_support:experiment) {dataset: (cases), task: (request), scorers: [(quality)]};
+(one:case {input: {patient_id: "p-123"}});
+(cases:dataset {cases: [(one)]});
+(quality:scorer {score: 1});
+(customer_support:experiment {dataset: (cases), task: (request), scorers: [(quality)]});
 "#
         );
         let model = compile(&source).unwrap();

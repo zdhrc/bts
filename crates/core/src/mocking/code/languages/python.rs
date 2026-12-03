@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn emits_nested_scorer_repeats() {
         let generated = emit(
-            r#"("s":scorer) {score: 0, steps: [{instances: len(context.output), steps: [{when: context.output [context.index] == context.expected, score: 1}, {instances: context.index + 1, steps: [{when: context.index < context.count, score: 0.5}]}]}]};"#,
+            r#"("s":scorer {score: 0, steps: [{instances: len(context.output), steps: [{when: context.output [context.index] == context.expected, score: 1}, {instances: context.index + 1, steps: [{when: context.index < context.count, score: 0.5}]}]}]});"#,
         );
         assert!(generated.contains("instance_count = len(output)"));
         assert!(generated.contains("for instance_index in range(instance_count):"));
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn emits_nested_when_fallthrough() {
         let generated = emit(
-            r#"("s":scorer) {score: 0, steps: [{when: len(context.output) > 0, score: 0.5, steps: [{when: context.output [0] == context.expected, score: 1}]}]};"#,
+            r#"("s":scorer {score: 0, steps: [{when: len(context.output) > 0, score: 0.5, steps: [{when: context.output [0] == context.expected, score: 1}]}]});"#,
         );
         assert!(generated.contains("    if len(output) > 0:\n        if output[0] == expected:\n            return"));
         assert!(generated.contains("\n        return {\"name\": \"s\", \"score\": 0.5"));
@@ -125,7 +125,7 @@ mod tests {
 
     // the expression under test, wrapped in a minimal scorer
     fn emit_score(expr: &str) -> String {
-        let generated = emit(&format!(r#"("s":scorer) {{score: {expr}}};"#));
+        let generated = emit(&format!(r#"("s":scorer {{score: {expr}}});"#));
         let line = generated.lines().rev().find(|line| !line.is_empty()).unwrap();
         line.trim_start()
             .strip_prefix("return {\"name\": \"s\", \"score\": ")
@@ -172,14 +172,14 @@ def scorer_response_length(output, input=None, expected=None, metadata=None):
     #[test]
     fn prefixes_language_keywords_and_runtime_names() {
         for name in ["class", "poisson", "random", "handler", "len"] {
-            let generated = emit(&format!(r#"("{name}":scorer) {{score: 0.5}};"#));
+            let generated = emit(&format!(r#"("{name}":scorer {{score: 0.5}});"#));
             assert!(generated.contains(&format!("def scorer_{name}(")), "name {name}");
         }
     }
 
     #[test]
     fn rounds_dynamic_scores_away_from_zero() {
-        let generated = emit(r#"("s":scorer) {score: round(context.output)};"#);
+        let generated = emit(r#"("s":scorer {score: round(context.output)});"#);
         assert!(generated.contains("import math\n"));
         assert!(
             generated.contains(
@@ -217,7 +217,7 @@ def scorer_response_length(output, input=None, expected=None, metadata=None):
         assert_eq!(emit_score("context.output / 400"), "output / 400");
         // a remainder follows the side that is divided, which only matters when a side may be negative
         assert_eq!(emit_score("len(context.output) % 7"), "len(output) % 7");
-        let generated = emit(r#"("s":scorer) {score: ${len(context.output) - 1000} % 30};"#);
+        let generated = emit(r#"("s":scorer {score: ${len(context.output) - 1000} % 30});"#);
         assert!(generated.contains("import math\n"), "{generated}");
         assert!(
             generated.contains("\"score\": int(math.fmod(len(output) - 1000, 30))"),
@@ -228,7 +228,7 @@ def scorer_response_length(output, input=None, expected=None, metadata=None):
     #[test]
     fn never_chains_python_comparisons() {
         let generated = emit(
-            r#"("s":scorer) {score: 0.5, steps: [{when: ${len(context.output) > 1} == ${len(context.input) > 1}, score: 0}]};"#,
+            r#"("s":scorer {score: 0.5, steps: [{when: ${len(context.output) > 1} == ${len(context.input) > 1}, score: 0}]});"#,
         );
         assert!(
             generated.contains("if (len(output) > 1) == (len(input) > 1):"),
@@ -247,8 +247,8 @@ def scorer_response_length(output, input=None, expected=None, metadata=None):
     #[test]
     fn shares_stdlib_random_import_across_scorers() {
         let generated = emit(
-            r#"("first":scorer) {score: clamp(normal(0.5, 0.1) + range(0.1, 0.2), 0, 1)};
-("second":scorer) {score: clamp(normal(0.2, 0.1) + range(0.2, 0.3), 0, 1)};"#,
+            r#"("first":scorer {score: clamp(normal(0.5, 0.1) + range(0.1, 0.2), 0, 1)});
+("second":scorer {score: clamp(normal(0.2, 0.1) + range(0.2, 0.3), 0, 1)});"#,
         );
         assert_eq!(generated.matches("import random").count(), 1);
         assert_eq!(generated.matches("random.gauss(").count(), 2);
@@ -270,11 +270,11 @@ def scorer_response_length(output, input=None, expected=None, metadata=None):
     #[test]
     fn interpolates_templates_as_f_strings() {
         // a quote-free hole makes an f-string
-        let generated = emit(r#"("s":scorer) {score: 0.5, steps: [{when: "${context.output}!" == "pro!", score: 1}]};"#);
+        let generated = emit(r#"("s":scorer {score: 0.5, steps: [{when: "${context.output}!" == "pro!", score: 1}]});"#);
         assert!(generated.contains(r#"if f"{output}!" == "pro!":"#), "generated:\n{generated}");
 
         // Ordinary keyed access uses the other quote style inside the f-string.
-        let generated = emit(r#"("s":scorer) {score: 0.5, steps: [{when: "${context.metadata.tier}!" == "pro!", score: 1}]};"#);
+        let generated = emit(r#"("s":scorer {score: 0.5, steps: [{when: "${context.metadata.tier}!" == "pro!", score: 1}]});"#);
         assert!(
             generated.contains(r#"if f"{metadata['tier']}!" == "pro!":"#),
             "generated:\n{generated}"

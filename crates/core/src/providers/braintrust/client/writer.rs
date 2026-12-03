@@ -790,12 +790,12 @@ mod tests {
         config.api_url = api_url;
         config.request_timeout = Duration::from_secs(1);
         let model = compile(
-            r#"(send_root:task {name: "send"}) {input: send.input};
-(first:task {name: "first"}) {};
-(second:task {name: "second"}) {};
-(third:task {name: "third"}) {};
-(fourth:task {name: "fourth"}) {};
-(send:agent) {input: null, output: null};
+            r#"(send_root:task{name: "send"} {input: send.input});
+(first:task{name: "first"} {});
+(second:task{name: "second"} {});
+(third:task{name: "third"} {});
+(fourth:task{name: "fourth"} {});
+(send:agent {input: null, output: null});
 (send)-|:control|->(send_root)-|:calls|->(first)-|:control|->(second)-|:control|->(third)-|:control|->(fourth);"#,
         )
         .unwrap();
@@ -830,8 +830,8 @@ mod tests {
         config.api_url = api_url;
         config.request_timeout = Duration::from_secs(1);
         let model = compile(
-            r#"(example_root:task {name: "example"}) {input: example.input};
-(example:agent) {input: null, output: null};
+            r#"(example_root:task{name: "example"} {input: example.input});
+(example:agent {input: null, output: null});
 (example)-|:control|->(example_root);"#,
         )
         .unwrap();

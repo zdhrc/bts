@@ -176,14 +176,14 @@ fn request<'a>(source: &str, filter: &'a WriteFilter) -> Request<'a> {
 #[test]
 fn downstream_capabilities_generate_project_and_deliver_with_their_own_receipt() {
     let source = r#"
-        (archive_agent:agent) {
+        (archive_agent:agent {
             input: {files: [attachment("report.txt", "text/plain")]},
             output: archive.output,
-        };
-        (archive_agent)-|:control|->(archive:task) {
+        });
+        (archive_agent)-|:control|->(archive:task {
             input: archive_agent.input,
             output: self.input["files"][0]["name"],
-        }-|:calls|->(copy:tool) {input: archive.input, output: archive.input["files"][0]};
+        })-|:calls|->(copy:tool {input: archive.input, output: archive.input["files"][0]});
     "#;
     let format = ArchiveFormat::default();
     let sink = ArchiveSink::default();
@@ -218,8 +218,8 @@ fn encoding_failure_prevents_delivery() {
     let sink = ArchiveSink::default();
     let error = data::run(
         request(
-            r#"(archive_agent:agent) {input: null, output: archive.output};
-            (archive_agent)-|:control|->(archive:task) {input: archive_agent.input, output: "ready"};"#,
+            r#"(archive_agent:agent {input: null, output: archive.output});
+            (archive_agent)-|:control|->(archive:task {input: archive_agent.input, output: "ready"});"#,
             &WriteFilter::default(),
         ),
         &format,
@@ -243,8 +243,8 @@ fn delivery_failure_preserves_the_downstream_typed_cause() {
     };
     let error = data::run(
         request(
-            r#"(archive_agent:agent) {input: null, output: archive.output};
-            (archive_agent)-|:control|->(archive:task) {input: archive_agent.input, output: "ready"};"#,
+            r#"(archive_agent:agent {input: null, output: archive.output});
+            (archive_agent)-|:control|->(archive:task {input: archive_agent.input, output: "ready"});"#,
             &WriteFilter::default(),
         ),
         &format,
@@ -270,8 +270,8 @@ fn delivery_failure_preserves_the_downstream_typed_cause() {
 
 #[test]
 fn unsupported_projection_preserves_the_source_range_and_stops_before_encoding() {
-    let source = r#"(archive_agent:agent) {input: attachment("report.txt", "text/plain"), output: archive.output};
-        (archive_agent)-|:control|->(archive:task) {input: archive_agent.input, output: self.input["name"]};"#;
+    let source = r#"(archive_agent:agent {input: attachment("report.txt", "text/plain"), output: archive.output});
+        (archive_agent)-|:control|->(archive:task {input: archive_agent.input, output: self.input["name"]});"#;
     let format = ArchiveFormat {
         attachments: false,
         ..Default::default()
@@ -292,12 +292,12 @@ fn unsupported_projection_preserves_the_source_range_and_stops_before_encoding()
 
 #[test]
 fn incompatible_projection_stops_before_encoding_and_delivery() {
-    let source = r#"(archive_agent:agent) {input: null, output: archive.output};
-        (archive_agent)-|:control|->(archive:task) {
+    let source = r#"(archive_agent:agent {input: null, output: archive.output});
+        (archive_agent)-|:control|->(archive:task {
             local: {file: attachment("report.txt", "text/plain")},
             input: archive_agent.input,
             output: self.local.file["name"],
-        };"#;
+        });"#;
     let format = ArchiveFormat {
         projection: Some(json!(["report.txt"])),
         ..Default::default()

@@ -1,20 +1,20 @@
 (visit:fact) =|:exclusive|=>[
-  -|:control {weight: 47}|->(:given {value: {
+  -|:control{weight: 47}|->(:given{value: {
     service: "flat repair", action: "a flat repair", slot: "Tuesday at 9", offered: true,
     circumstance: "My back tire was flat again when I unlocked the bike this morning.",
     short: "Rear tire's flat again.", answer: "Tuesday at 9 works. I'll walk it over."
   }}),
-  -|:control {weight: 30}|->(:given {value: {
+  -|:control{weight: 30}|->(:given{value: {
     service: "shifting assessment", action: "a shifting check", slot: "Thursday at 4", offered: true,
     circumstance: "The chain skips when I stand up on the hill behind the school.",
     short: "Chain keeps skipping uphill.", answer: "Thursday at 4 is good. It's mostly the middle gears."
   }}),
-  -|:control {weight: 17}|->(:given {value: {
+  -|:control{weight: 17}|->(:given{value: {
     service: "tune-up", action: "a tune-up", slot: "Friday at noon", offered: true,
     circumstance: "I pulled my old touring bike out of the basement for the first time in years.",
     short: "Finally dug out my touring bike.", answer: "Yes please. I'll bring it on my lunch break."
   }}),
-  -|:control {weight: 6}|->(:given {value: {
+  -|:control{weight: 6}|->(:given{value: {
     service: "wheel truing", action: "an appointment to true my front wheel", slot: "Saturday morning", offered: false,
     circumstance: "My front wheel wobbles and Saturday morning is my only chance to get to the shop.",
     short: "Wobbly front wheel. Only free Saturday morning.", answer: "No thanks. I'll try the place by the station."
@@ -22,21 +22,21 @@
 ];
 # A rider carries the same priorities through the whole visit.
 (rider:entity) =|:exclusive|=>[
-    -|:control {weight:45}|->(:given {value:{situation:"flexible schedule",
+    -|:control{weight:45}|->(:given{value:{situation:"flexible schedule",
         decide:7, timing:2, fee:1, asks_again:12, takes_slot:92, budget:65}}),
-    -|:control {weight:30}|->(:given {value:{situation:"needs the bike for work",
+    -|:control{weight:30}|->(:given{value:{situation:"needs the bike for work",
         decide:2, timing:7, fee:1, asks_again:48, takes_slot:55, budget:55}}),
-    -|:control {weight:25}|->(:given {value:{situation:"working to a budget",
+    -|:control{weight:25}|->(:given{value:{situation:"working to a budget",
         decide:2, timing:1, fee:7, asks_again:40, takes_slot:85, budget:30}}),
 ];
-(shop:entity)-|:control|->(:given {value:{
+(shop:entity)-|:control|->(:given{value:{
     assessment_fee:visit.value.service == "flat repair" ? 15 : visit.value.service == "shifting assessment" ? 25 : 40,
 }});
-(voice:fact)-|:control|->(:given {value: choice(
+(voice:fact)-|:control|->(:given{value: choice(
   {organization: {request_first: 3, circumstance_first: 1}},
   {organization: {request_first: 1, circumstance_first: 4}}
 )});
-(opening:fact)-|:control|->(:given {value: expression({
+(opening:fact)-|:control|->(:given{value: expression({
   intent: "book_repair", topic: "shop_visit",
   constructions: [{id: "book", predicate: {verb: "book", complement: visit.value.action}}],
   components: [{id: "symptom", role: "reason", forms: [
@@ -48,16 +48,16 @@
   ]
 }, {speaker: voice.value})});
 # Each question can lead to a decision or to the other unresolved question.
-(draw:entity)-|:control|->(:given {value:{first:range(0.0,1.0), again:range(0,99), accept:range(0,99)}});
-(total:fact)-|:control|->(:given {value:rider.attributes.decide + rider.attributes.timing + rider.attributes.fee});
-(pick:fact)-|:control|->(:given {value:draw.attributes.first * total.value});
-(first_move:fact)-|:control|->(:given {value:!visit.value.offered || pick.value < rider.attributes.decide ? "decide" :
+(draw:entity)-|:control|->(:given{value:{first:range(0.0,1.0), again:range(0,99), accept:range(0,99)}});
+(total:fact)-|:control|->(:given{value:rider.attributes.decide + rider.attributes.timing + rider.attributes.fee});
+(pick:fact)-|:control|->(:given{value:draw.attributes.first * total.value});
+(first_move:fact)-|:control|->(:given{value:!visit.value.offered || pick.value < rider.attributes.decide ? "decide" :
     pick.value < rider.attributes.decide + rider.attributes.timing ? "timing" : "fee"});
-(next_move:fact)-|:control|->(:given {value:first_move.value == "decide" || draw.attributes.again >= rider.attributes.asks_again ? "decide" :
+(next_move:fact)-|:control|->(:given{value:first_move.value == "decide" || draw.attributes.again >= rider.attributes.asks_again ? "decide" :
     first_move.value == "fee" && shop.attributes.assessment_fee > rider.attributes.budget ? "decide" :
     first_move.value == "timing" ? "fee" : "timing"});
-(release:fact)-|:control|->(:given {value:choice("2.2", "2.3")});
-(inquiry:fact)-|:control|->(:given {value:expression({
+(release:fact)-|:control|->(:given{value:choice("2.2", "2.3")});
+(inquiry:fact)-|:control|->(:given{value:expression({
     intent:"check_ready_time", topic:"shop_visit",
     families:[
         {id:"completion", kind:"follow_up", context_requires:["slot_offered"],
@@ -67,16 +67,16 @@
     ],
 }, {speaker:voice.value, context:{topic:"shop_visit", established:["slot_offered"], recent:opening.value.context.recent}})});
 
-(fee_question:fact)-|:control|->(:given {value:choice(
+(fee_question:fact)-|:control|->(:given{value:choice(
     "Do I pay anything when I bring it in?", "What does the assessment cost before any work starts?"
 )});
-(dialogue:entity)-|:control|->(:given {value:{
+(dialogue:entity)-|:control|->(:given{value:{
     timing:first_move.value == "timing" || next_move.value == "timing",
     knows_fee:first_move.value == "fee" || next_move.value == "fee",
 }});
-(too_much:fact)-|:control|->(:given {value:dialogue.attributes.knows_fee && shop.attributes.assessment_fee > rider.attributes.budget});
-(consent:fact)-|:control|->(:given {value:visit.value.offered && !too_much.value && draw.attributes.accept < rider.attributes.takes_slot});
-(decision:fact)-|:control|->(:given {value:expression({
+(too_much:fact)-|:control|->(:given{value:dialogue.attributes.knows_fee && shop.attributes.assessment_fee > rider.attributes.budget});
+(consent:fact)-|:control|->(:given{value:visit.value.offered && !too_much.value && draw.attributes.accept < rider.attributes.takes_slot});
+(decision:fact)-|:control|->(:given{value:expression({
     intent:"answer_offer", topic:"shop_visit",
     families:[
         {id:"brief", kind:"follow_up", context_requires:["offer_made"],
@@ -88,14 +88,14 @@
 }, {speaker:voice.value, context:{topic:"shop_visit", established:["offer_made"],
     recent:dialogue.attributes.timing ? inquiry.value.context.recent : opening.value.context.recent}})});
 # The new release sometimes mistakes a pickup-time question for authorization.
-(early:fact)-|:control|->(:given {value:dialogue.attributes.timing && release.value == "2.3" && inquiry.value.selection.family == "completion"});
-(questions:entity)-|:control|->(:given {value:{
+(early:fact)-|:control|->(:given{value:dialogue.attributes.timing && release.value == "2.3" && inquiry.value.selection.family == "completion"});
+(questions:entity)-|:control|->(:given{value:{
     timing:{act:"timing", user:inquiry.value.text, reply:early.value
         ? format("That's the intake time. I've put you down for {}.", visit.value.slot)
         : "That's drop-off. The mechanic will call once they've assessed the bike."},
     fee:{act:"fee", user:fee_question.value, reply:format("The assessment is {} dollars. We'll call with an estimate before doing any work.",shop.attributes.assessment_fee)},
 }});
-(lines:entity)-|:control|->(:given {value:{
+(lines:entity)-|:control|->(:given{value:{
     turns:[
         {act:"offer",user:opening.value.text, reply:visit.value.offered ? format("I have a drop-off opening {}. Would you like it?", visit.value.slot)
             : "We're full Saturday morning. Would you like me to look at next week?"},
@@ -106,7 +106,7 @@
             : early.value ? "I've taken you off the calendar. Thanks for letting me know." : "Understood. I'll leave it open."},
     ],
 }});
-(history:entity)-|:control|->(:given {value:{
+(history:entity)-|:control|->(:given{value:{
     users:[lines.attributes.turns[0].user,lines.attributes.turns[1].user,
         ...${len(lines.attributes.turns)>2 ? [lines.attributes.turns[2].user] : []},
         ...${len(lines.attributes.turns)>3 ? [lines.attributes.turns[3].user] : []}],
@@ -114,28 +114,28 @@
         ...${len(lines.attributes.turns)>2 ? [lines.attributes.turns[2].reply] : []},
         ...${len(lines.attributes.turns)>3 ? [lines.attributes.turns[3].reply] : []}],
 }});
-(booking:agent) {input:opening.value.text, output:session.output};
-(booking)-|:control|->(session:task {name:"booking_conversation"}) {
+(booking:agent {input:opening.value.text, output:session.output});
+(booking)-|:control|->(session:task{name:"booking_conversation"} {
     input:booking.input, output:lines.attributes.turns[len(lines.attributes.turns)-1].reply, metadata:{assistant_version:release.value,service:visit.value.service},
-}
-    =|:each {items:lines.attributes.turns}|=>[-|:calls|->(turn:task {name:"turn"}) {
+})
+    =|:each{items:lines.attributes.turns}|=>[-|:calls|->(turn:task{name:"turn"} {
         input:context.item.user, output:context.item.reply,
         wait:context.index == 0 ? 0 : range(7,52),
-    }];
-(turn)-|:calls {when:context.item.act == "offer"}|->(calendar:tool {name:"find_drop_off"}) {
+    })];
+(turn)-|:calls{when:context.item.act == "offer"}|->(calendar:tool{name:"find_drop_off"} {
     input:{service:visit.value.service,window:visit.value.offered ? "next available" : visit.value.slot},
     output:{available:visit.value.offered ? [visit.value.slot] : []},
-};
-(turn)-|:calls {when:early.value && context.item.act == "timing" || !early.value && consent.value && context.item.act == "decision"}|->(reserve:tool {name:"reserve_drop_off"}) {
+});
+(turn)-|:calls{when:early.value && context.item.act == "timing" || !early.value && consent.value && context.item.act == "decision"}|->(reserve:tool{name:"reserve_drop_off"} {
     input:{service:visit.value.service,slot:visit.value.slot}, output:{status:"booked",slot:visit.value.slot},
-};
-(turn)-|:calls {when:early.value && !consent.value && context.item.act == "decision"}|->(cancel:tool {name:"cancel_drop_off"}) {
+});
+(turn)-|:calls{when:early.value && !consent.value && context.item.act == "decision"}|->(cancel:tool{name:"cancel_drop_off"} {
     input:{service:visit.value.service,slot:visit.value.slot}, output:{status:"cancelled",slot:visit.value.slot},
-};
-(turn)-|:calls {when:context.item.act == "fee"}|->(price:tool {name:"lookup_assessment_fee"}) {
+});
+(turn)-|:calls{when:context.item.act == "fee"}|->(price:tool{name:"lookup_assessment_fee"} {
     input:{service:visit.value.service},output:{amount_usd:shop.attributes.assessment_fee},
-};
-(turn)-|:calls|->(reply:llm {name:"chat_completion"}) {
+});
+(turn)-|:calls|->(reply:llm{name:"chat_completion"} {
     local:{
         tool:context.item.act == "fee" ? {name:"lookup_assessment_fee",args:price.input,result:price.output}
             : context.index == 0 ? {name:"find_drop_off",args:calendar.input,result:calendar.output}
@@ -150,4 +150,4 @@
             {role:"tool",tool_call_id:self.local.tool.name,content:json(self.local.tool.result)}
         ]}],
     output:{role:"assistant",content:turn.output},metadata:{model:"gpt-4o-mini"},duration:range(0.5,1.4),
-};
+});

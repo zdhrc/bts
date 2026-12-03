@@ -77,7 +77,7 @@ mod tests {
 
     #[test]
     fn preserves_language_diagnostics_until_rendering() {
-        let source = "(run:task) {\n\toutput: }";
+        let source = "(run:task {\n\toutput: })";
         let diags = crate::dsl::semantics::compile(source).unwrap_err();
         let expected = diags
             .iter()

@@ -8,13 +8,13 @@ use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_browser);
 
 const SOURCE: &str = r#"
-(root:agent) {input: null, output: begin.output};
-(root)-|:control|->(begin:task) {input: root.input, output: true};
-(begin)=|:each {items: [0,1]}|=>[-|:calls|->(start:task) {output: context.index}];
-(start)-|:control|->(done:task) {output: context.index};
-(start)-|slow:control {after:10}|->(work:task) {output: context.index};
-(start)-|:control {after:2,event:"paid"}|->(paid:task) {output: context.index};
-(start)-|:control {after:4,when:context.index == 0}|->(stop:task) {output: context.index};
+(root:agent {input: null, output: begin.output});
+(root)-|:control|->(begin:task {input: root.input, output: true});
+(begin)=|:each{items: [0,1]}|=>[-|:calls|->(start:task {output: context.index})];
+(start)-|:control|->(done:task {output: context.index});
+(start)-|slow:control{after:10}|->(work:task {output: context.index});
+(start)-|:control{after:2,event:"paid"}|->(paid:task {output: context.index});
+(start)-|:control{after:4,when:context.index == 0}|->(stop:task {output: context.index});
 (stop)-|:cancels|->|slow|;
 "#;
 
@@ -101,21 +101,21 @@ fn public_generation_reports_unsupported_scheduling() {
         serde_wasm_bindgen::from_value(result).unwrap()
     };
     let baseline = r#"
-(root:agent) {input: null, output: begin.output};
-(root)-|:control|->(begin:task) {input: root.input, output: true};
-(begin)-|:calls|->(start:task) {output: 0};
-(start)-|slow:control|->(work:task) {output: 1};
-(start)-|:control|->(stop:task) {output: 2};
+(root:agent {input: null, output: begin.output});
+(root)-|:control|->(begin:task {input: root.input, output: true});
+(begin)-|:calls|->(start:task {output: 0});
+(start)-|slow:control|->(work:task {output: 1});
+(start)-|:control|->(stop:task {output: 2});
 "#;
     let result = generate(baseline);
     assert_eq!(result["ok"], true, "{result}");
     for (source, diagnostic) in [
         (
-            baseline.replace("slow:control", "slow:control {after:10}"),
+            baseline.replace("slow:control", "slow:control{after:10}"),
             "configured control edges",
         ),
         (
-            baseline.replace("slow:control", r#"slow:control {event:"paid"}"#),
+            baseline.replace("slow:control", r#"slow:control{event:"paid"}"#),
             "configured control edges",
         ),
         (

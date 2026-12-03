@@ -62,26 +62,26 @@ Neither command requires a project or API key. Start small, inspect the output, 
 This graph models a support agent that looks up an article and uses it in a response. Braintrust kinds describe the agent and its steps, while `edges` define progression, span nesting, and data flow. Save it as `support.bt`:
 
 ```bts
-(support:agent) {
+(support:agent {
     input: {question: "Where can I download my invoices?"},
     output: reply.output,
-};
+});
 
-(support)-|:control|->(request:task) {
+(support)-|:control|->(request:task {
     input: support.input,
     output: reply.output,
     tags: ["billing"],
-};
+});
 
-(request)-|:calls|->(search:tool) {
+(request)-|:calls|->(search:tool {
     input: {query: request.input.question},
-    output: ~|:data {} {question: request.input.question, article: "Download invoices from Billing > Invoices."}|~>,
-}
-    -|:control|->(reply:llm) {
+    output: ~|:data {question: request.input.question, article: "Download invoices from Billing > Invoices."}|~>,
+})
+    -|:control|->(reply:llm {
         input: <~|handoff:data (search).output|~,
         output: self.input.article,
         duration: range(0.4, 0.8),
-    };
+    });
 ```
 
 `(search:tool)` declares a named `vertex`. `(search)` refers to it. The body holds fields, which can contain literals, expressions, and references to other `vertices`. Arrays use `[...]`. Commas separate fields and array items, and semicolons end root statements.
@@ -94,7 +94,7 @@ This graph models a support agent that looks up an article and uses it in a resp
 | `calls` | Advances like `control` and goes down a level, so the target is a child span of its source |
 | `data` | Connects the giving field `search.output` to the receiving field `reply.input` |
 
-`search.output` gives an object through an anonymous `data` wire. The first `{}` holds wire properties and the next braces hold the object fields. On `reply.input`, the header `handoff:data` names the wire and `(search).output` selects the giving field. A take ends in `|~`. A relay, such as `input: <~|output|~>`, takes the upstream field and gives its value onward.
+`search.output` gives an object through an anonymous `data` wire. The braces after the space are the wire's body, the object it gives. Wire properties would hug the kind, as in `data{key: value}`. On `reply.input`, the header `handoff:data` names the wire and `(search).output` selects the giving field. A take ends in `|~`. A relay, such as `input: <~|output|~>`, takes the upstream field and gives its value onward.
 
 The Braintrust provider interprets the `agent` `vertex` and every step its entry leads to as a behavior model. During trace generation, the agent does not emit a span itself. Its entry task becomes the trace root. Here `search` is a child of `request` because a `calls` edge reaches it, and `reply` follows `search` along `control`, so it is a child of `request` too.
 
@@ -105,28 +105,28 @@ The Braintrust provider interprets the `agent` `vertex` and every step its entry
 `Splits` make possible paths visible in the graph. This standalone shape models alternative routes. When evaluated, it chooses one route and collects its result:
 
 ```bts
-(intake:agent) {input: "Find my patient record", output: finish.output};
-(intake)-|:control|->(intake_request:task) {
+(intake:agent {input: "Find my patient record", output: finish.output});
+(intake)-|:control|->(intake_request:task {
     input: intake.input,
     output: finish.output,
-};
-(intake_request)-|:calls|->(lookup:tool) {
+});
+(intake_request)-|:calls|->(lookup:tool {
     input: intake_request.input,
     output: {found: chance(0.8)},
-};
+});
 
 (lookup)
     =|:exclusive|=>[
-        -|known:control {when: source.output.found}|->(schedule:task) {
+        -|known:control{when: source.output.found}|->(schedule:task {
             output: "Route to scheduling",
-        },
-        -|unknown:control {when: !source.output.found}|->(register:task) {
+        }),
+        -|unknown:control{when: !source.output.found}|->(register:task {
             output: "Route to registration",
-        },
+        }),
     ]
-        [|known|, |unknown|]=|:discriminator {observe: "result"}|=>(finish:task) {
+        [|known|, |unknown|]=|:discriminator{observe: "result"}|=>(finish:task {
             output: context.arrivals[0].value,
-        };
+        });
 ```
 
 `exclusive` chooses a qualifying branch. `discriminator` observes a selected branch's result and supplies it to `finish`. The join selects its input edges by reference, using `|known|` and `|unknown|`. Indentation attaches continuations to the correct `split`.
@@ -140,15 +140,15 @@ See [parallel workers](examples/fanout_parallel_workers.bt), [tool loops](exampl
 A definition starts with `+` and is written like a `vertex`: its header holds property descriptors, its body holds field descriptors, and an `extends` `edge` names its base. Kinds can add schemas to existing primitives or provider definitions. For example, append this to `support.bt`:
 
 ```bts
-+(billing_lookup:vertex {service: {type: "string", required: true}})-|:extends|->(tool);
++(billing_lookup:vertex{service: {type: "string", required: true}})-|:extends|->(tool);
 ```
 
-Then change `(search:tool)` to `(search:billing_lookup {service: "billing"})`. Properties inside the `vertex` header configure that instance and are checked against the inherited schema. The body remains its data and expressions. This extension adds a contract, not a service implementation.
+Then change `(search:tool)` to `(search:billing_lookup{service: "billing"})`. Properties hug the kind with no space. They configure that instance and are checked against the inherited schema. The braces after a space are the body, which remains its data and expressions. This extension adds a contract, not a service implementation.
 
 A field descriptor can also carry `value`, an expression that computes the field for every instance that omits it:
 
 ```bts
-+(clean_query:vertex) {output: {type: "string", value: lower(trim(self.input))}}
++(clean_query:vertex {output: {type: "string", value: lower(trim(self.input))}})
     -|:extends|->(tool);
 ```
 
@@ -210,20 +210,20 @@ Authored durations appear in detailed results without delaying execution. Traced
 Append these definitions to `support.bt`:
 
 ```bts
-(invoice_case:case) {
+(invoice_case:case {
     input: {question: "Where can I download my invoices?"},
     expected: "Download invoices from Billing > Invoices.",
     tags: ["billing"],
-};
+});
 
-(regressions:dataset) {cases: [(invoice_case)]};
-(correctness:scorer) {score: context.output == context.expected ? 1 : 0};
+(regressions:dataset {cases: [(invoice_case)]});
+(correctness:scorer {score: context.output == context.expected ? 1 : 0});
 
-(support_check:experiment) {
+(support_check:experiment {
     dataset: (regressions),
     task: (request),
     scorers: [(correctness)],
-};
+});
 ```
 
 The experiment supplies each case's input to the task and scores its result. Scorers read `context.input`, `context.output`, `context.expected`, and `context.metadata`. A scorer can also define a `judge` object with a model, prompt, and scored options, as shown in [judge_scorer.bt](examples/judge_scorer.bt).
@@ -286,11 +286,11 @@ import init, { generate, validate, type GenerateOptions } from "./bts-wasm/bts_w
 await init();
 
 const source = `
-(support:agent) {input: "Help with billing", output: request.output};
-(support)-|:control|->(request:task) {
+(support:agent {input: "Help with billing", output: request.output});
+(support)-|:control|->(request:task {
     input: support.input,
     output: choice("resolved", "escalated"),
-};
+});
 `;
 const validation = validate(source);
 if (!validation.valid) throw new Error(JSON.stringify(validation.diagnostics));

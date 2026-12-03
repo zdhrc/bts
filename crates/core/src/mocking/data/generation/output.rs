@@ -918,9 +918,9 @@ mod tests {
     #[test]
     fn preserves_typed_attachments_through_references_and_bindings() {
         let model = compile(
-            r#"(source_root:task {name: "source"}) {input: source_node.input, output: self.input ["files"][0]};
-(copy:tool {name: "copy"}) {input: {nested: [copy.local.picked]}, output: source_root.output, local: {picked: source_root.output}};
-(source_node:agent) {input: {files: [attachment("report.txt", "text/plain")]}, output: source_root.output};
+            r#"(source_root:task{name: "source"} {input: source_node.input, output: self.input ["files"][0]});
+(copy:tool{name: "copy"} {input: {nested: [copy.local.picked]}, output: source_root.output, local: {picked: source_root.output}});
+(source_node:agent {input: {files: [attachment("report.txt", "text/plain")]}, output: source_root.output});
 (source_node)-|:control|->(source_root)-|:calls|->(copy);"#,
         )
         .unwrap();
@@ -936,8 +936,8 @@ mod tests {
     #[test]
     fn uses_the_selected_attachment_projection_for_fields_and_tokens() {
         let model = compile(
-            r#"(source_root:task {name: "source"}) {input: source_node.input, output: self.input ["name"], metrics: {count: tokens([self.input])}};
-(source_node:agent) {input: attachment("report.txt", "text/plain"), output: source_root.output};
+            r#"(source_root:task{name: "source"} {input: source_node.input, output: self.input ["name"], metrics: {count: tokens([self.input])}});
+(source_node:agent {input: attachment("report.txt", "text/plain"), output: source_root.output});
 (source_node)-|:control|->(source_root);"#,
         )
         .unwrap();
@@ -953,8 +953,8 @@ mod tests {
 
     #[test]
     fn unsupported_attachment_projection_keeps_the_expression_range() {
-        let source = r#"(source_root:task {name: "source"}) {input: source_node.input, metrics: {count: tokens(self.input)}};
-(source_node:agent) {input: attachment("report.txt", "text/plain"), output: null};
+        let source = r#"(source_root:task{name: "source"} {input: source_node.input, metrics: {count: tokens(self.input)}});
+(source_node:agent {input: attachment("report.txt", "text/plain"), output: null});
 (source_node)-|:control|->(source_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnsupportedAttachment);
@@ -979,8 +979,8 @@ mod tests {
             (serde_json::json!(["value"]), r#"source_root.local.selected[true]"#),
         ] {
             let source = format!(
-                r#"(source_root:task {{name: "source"}}) {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}};
-(source_node:agent) {{input: source_root.local.file, output: source_root.output}};
+                r#"(source_root:task{{name: "source"}} {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}});
+(source_node:agent {{input: source_root.local.file, output: source_root.output}});
 (source_node)-|:control|->(source_root);"#
             );
             let error = plan_with_projection(&source, projection).unwrap_err();
@@ -1010,8 +1010,8 @@ mod tests {
             ),
         ] {
             let source = format!(
-                r#"(source_root:task {{name: "source"}}) {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}};
-(source_node:agent) {{input: source_root.local.file, output: source_root.output}};
+                r#"(source_root:task{{name: "source"}} {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}});
+(source_node:agent {{input: source_root.local.file, output: source_root.output}});
 (source_node)-|:control|->(source_root);"#
             );
             let plan = plan_with_projection(&source, projection).unwrap();
@@ -1059,8 +1059,8 @@ mod tests {
             ),
         ] {
             let source = format!(
-                r#"(source_root:task {{name: "source"}}) {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}};
-(source_node:agent) {{input: source_root.local.file, output: source_root.output}};
+                r#"(source_root:task{{name: "source"}} {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}});
+(source_node:agent {{input: source_root.local.file, output: source_root.output}});
 (source_node)-|:control|->(source_root);"#
             );
             let error = plan_with_projection(&source, projection).unwrap_err();
@@ -1071,8 +1071,8 @@ mod tests {
 
     #[test]
     fn attachment_projection_rejects_non_array_spreads_without_panicking() {
-        let source = r#"(source_root:task {name: "source"}) {input: source_node.input, output: [... self.input]};
-(source_node:agent) {input: attachment("report.txt", "text/plain"), output: source_root.output};
+        let source = r#"(source_root:task{name: "source"} {input: source_node.input, output: [... self.input]});
+(source_node:agent {input: attachment("report.txt", "text/plain"), output: source_root.output});
 (source_node)-|:control|->(source_root);"#;
         for projection in [serde_json::json!({}), serde_json::json!("value"), InputValue::Null] {
             let error = plan_with_projection(source, projection).unwrap_err();
@@ -1102,8 +1102,8 @@ mod tests {
             ),
         ] {
             let source = format!(
-                r#"(source_root:task {{name: "source"}}) {{input: source_node.input, expected: ["seed"], output: {expression}, local: {{selected: source_root.input}}}};
-(source_node:agent) {{input: attachment("report.txt", "text/plain"), output: source_root.output}};
+                r#"(source_root:task{{name: "source"}} {{input: source_node.input, expected: ["seed"], output: {expression}, local: {{selected: source_root.input}}}});
+(source_node:agent {{input: attachment("report.txt", "text/plain"), output: source_root.output}});
 (source_node)-|:control|->(source_root);"#
             );
             let error = plan_with_projection(&source, projection).unwrap_err();
@@ -1114,8 +1114,8 @@ mod tests {
 
     #[test]
     fn attachment_projection_accepts_any_json_for_projection_and_token_counting() {
-        let source = r#"(source_root:task {name: "source"}) {input: source_node.input, metrics: {count: tokens(self.input)}};
-(source_node:agent) {input: attachment("report.txt", "text/plain"), output: null};
+        let source = r#"(source_root:task{name: "source"} {input: source_node.input, metrics: {count: tokens(self.input)}});
+(source_node:agent {input: attachment("report.txt", "text/plain"), output: null});
 (source_node)-|:control|->(source_root);"#;
         for projection in [
             serde_json::json!({"name": "report.txt"}),
@@ -1146,8 +1146,8 @@ mod tests {
     #[test]
     fn lowers_null_and_negative_numbers_to_json() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input, metrics: {delta: - 0.5}};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input, metrics: {delta: - 0.5}});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1161,8 +1161,8 @@ mod tests {
     #[test]
     fn resolves_trace_index_per_generated_trace() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input, tags: ["t-${context.trace_index}"]};
-(t:agent) {input: "q ${context.trace_index}", output: null};
+            r#"(t_root:task{name: "t"} {input: t.input, tags: ["t-${context.trace_index}"]});
+(t:agent {input: "q ${context.trace_index}", output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1183,11 +1183,11 @@ mod tests {
     #[test]
     fn evaluates_context_references_in_expressions() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(turn:task {name: "turn"}) {metrics: {turn: context.index + 1, of: context.count}};
-(t:agent) {input: context.trace_index, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(turn:task{name: "turn"} {metrics: {turn: context.index + 1, of: context.count}});
+(t:agent {input: context.trace_index, output: null});
 
-(t_root)=|:each {items: 0..2}|=>[-|:calls|->(turn)];
+(t_root)=|:each{items: 0..2}|=>[-|:calls|->(turn)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1205,11 +1205,11 @@ mod tests {
     #[test]
     fn slices_trace_scope_vars_by_instance_index() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {local: {messages: ["q0" , "a0" , "q1" , "a1"]}, input: t.input};
-(turn:task {name: "turn"}) {input: t_root.local.messages [: ${context.index * 2} + 1]};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {local: {messages: ["q0" , "a0" , "q1" , "a1"]}, input: t.input});
+(turn:task{name: "turn"} {input: t_root.local.messages [: ${context.index * 2} + 1]});
+(t:agent {input: null, output: null});
 
-(t_root)=|:each {items: 0..1}|=>[-|:calls|->(turn)];
+(t_root)=|:each{items: 0..1}|=>[-|:calls|->(turn)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1223,10 +1223,10 @@ mod tests {
     fn resolves_repeat_refs_against_the_innermost_repeat() {
         let model = compile(
             r#"
-(t:agent) {input: null, output: null};
-(t)-|:control|->(root:task) {input: t.input};
-(root)=|:each {items: 0..1}|=>[-|:calls|->(iteration:vertex) {index: context.index}];
-(iteration)=|:each {items: 0..iteration.index + 1 - 1}|=>[-|:calls|->(step:task) {metrics: {inner: context.index, of: context.count}}];
+(t:agent {input: null, output: null});
+(t)-|:control|->(root:task {input: t.input});
+(root)=|:each{items: 0..1}|=>[-|:calls|->(iteration:vertex {index: context.index})];
+(iteration)=|:each{items: 0..iteration.index + 1 - 1}|=>[-|:calls|->(step:task {metrics: {inner: context.index, of: context.count}})];
 "#,
         )
         .unwrap();
@@ -1248,11 +1248,11 @@ mod tests {
     #[test]
     fn cycles_templates_to_the_requested_trace_count() {
         let model = compile(
-            r#"(first_root:task {name: "first"}) {input: first.input};
-(first:agent) {input: null, output: null};
+            r#"(first_root:task{name: "first"} {input: first.input});
+(first:agent {input: null, output: null});
 (first)-|:control|->(first_root);
-(second_root:task {name: "second"}) {input: second.input};
-(second:agent) {input: null, output: null};
+(second_root:task{name: "second"} {input: second.input});
+(second:agent {input: null, output: null});
 (second)-|:control|->(second_root);"#,
         )
         .unwrap();
@@ -1268,8 +1268,8 @@ mod tests {
     #[test]
     fn evaluates_choice_within_its_alternatives() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: choice("a", "b"), output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: choice("a", "b"), output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1284,8 +1284,8 @@ mod tests {
     #[test]
     fn evaluates_ranges_within_bounds_and_keeps_integer_bounds_integral() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {metrics: {tokens: range(80, 400), temp: range(0.0, 1.0)}, input: t.input};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {metrics: {tokens: range(80, 400), temp: range(0.0, 1.0)}, input: t.input});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1303,8 +1303,8 @@ mod tests {
     #[test]
     fn evaluates_weighted_picks_proportionally_to_their_weights() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: weighted(["common", 9], ["rare", 1], ["never", 0]), output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: weighted(["common", 9], ["rare", 1], ["never", 0]), output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1323,8 +1323,8 @@ mod tests {
     #[test]
     fn evaluates_weighted_picks_with_dynamic_values() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: weighted([range(1, 3), 1], [10, 1]), output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: weighted([range(1, 3), 1], [10, 1]), output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1339,8 +1339,8 @@ mod tests {
     #[test]
     fn evaluates_distributions_within_their_supports() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {metrics: {normal: normal(100, 10), lognormal: lognormal(300, 0.5), exponential: exponential(250), pareto: pareto(100, 1.5), beta: beta(2, 5), poisson: poisson(3)}, input: t.input};
-(t:agent) {input: chance(0.5), output: null};
+            r#"(t_root:task{name: "t"} {metrics: {normal: normal(100, 10), lognormal: lognormal(300, 0.5), exponential: exponential(250), pareto: pareto(100, 1.5), beta: beta(2, 5), poisson: poisson(3)}, input: t.input});
+(t:agent {input: chance(0.5), output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1372,8 +1372,8 @@ mod tests {
         assert!(normals.len() > 1, "expected varying samples over 50 traces");
 
         let model = compile(
-            r#"(t_root:task {name: "t"}) {metrics: {normal: normal(100, 10), lognormal: lognormal(300, 0.5), exponential: exponential(250), pareto: pareto(100, 1.5), beta: beta(2, 5), poisson: poisson(3)}, input: t.input};
-(t:agent) {input: chance(0.5), output: null};
+            r#"(t_root:task{name: "t"} {metrics: {normal: normal(100, 10), lognormal: lognormal(300, 0.5), exponential: exponential(250), pareto: pareto(100, 1.5), beta: beta(2, 5), poisson: poisson(3)}, input: t.input});
+(t:agent {input: chance(0.5), output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1384,8 +1384,8 @@ mod tests {
     #[test]
     fn evaluates_chance_bounds_deterministically() {
         let always = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: chance(1), output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: chance(1), output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1398,8 +1398,8 @@ mod tests {
         );
 
         let never = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: chance(0), output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: chance(0), output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1415,8 +1415,8 @@ mod tests {
     #[test]
     fn evaluates_string_funcs() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input, output: split("a,b,c", ","), metadata: {sub: contains("gpt-4o-mini", "mini"), missing: contains("gpt-4o", "mini"), elem: contains(t_root.tags, "beta"), absent: contains(t_root.tags, "gamma"), prefix: starts_with("gpt-4o", "gpt"), suffix: ends_with("gpt-4o", "4o"), chars: len("hello"), elems: len(t_root.tags)}, tags: ["alpha", "beta"]};
-(t:agent) {input: [upper("get"), lower("WARN"), trim("  padded  "), replace("a b c", " ", "-"), replace("keep", "", "x"), join(t_root.tags, ", "), join([1, 2.5, true], "-"), format("model={} n={}", "gpt", 4),], output: t_root.output};
+            r#"(t_root:task{name: "t"} {input: t.input, output: split("a,b,c", ","), metadata: {sub: contains("gpt-4o-mini", "mini"), missing: contains("gpt-4o", "mini"), elem: contains(t_root.tags, "beta"), absent: contains(t_root.tags, "gamma"), prefix: starts_with("gpt-4o", "gpt"), suffix: ends_with("gpt-4o", "4o"), chars: len("hello"), elems: len(t_root.tags)}, tags: ["alpha", "beta"]});
+(t:agent {input: [upper("get"), lower("WARN"), trim("  padded  "), replace("a b c", " ", "-"), replace("keep", "", "x"), join(t_root.tags, ", "), join([1, 2.5, true], "-"), format("model={} n={}", "gpt", 4),], output: t_root.output});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1460,8 +1460,8 @@ mod tests {
     #[test]
     fn evaluates_token_counts() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {metrics: {text: tokens("What is the weather in Tokyo?"), empty: tokens(""), messages: tokens([{role: "user", content: "hi"}])}, input: t.input};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {metrics: {text: tokens("What is the weather in Tokyo?"), empty: tokens(""), messages: tokens([{role: "user", content: "hi"}])}, input: t.input});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1478,8 +1478,8 @@ mod tests {
     #[test]
     fn evaluates_string_funcs_over_dynamic_args() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: upper(choice("get", "post")), output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: upper(choice("get", "post")), output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1495,8 +1495,8 @@ mod tests {
 
         // split results behave as arrays for indexing and lens
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input, output: len(split("a,b", ","))};
-(t:agent) {input: split("a,b,c", ",") [range(0, 2)], output: t_root.output};
+            r#"(t_root:task{name: "t"} {input: t.input, output: len(split("a,b", ","))});
+(t:agent {input: split("a,b,c", ",") [range(0, 2)], output: t_root.output});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1511,8 +1511,8 @@ mod tests {
     #[test]
     fn evaluates_format_with_dynamic_args() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: format("n={} f={} b={}", range(1, 1), 0.5, chance(1)), output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: format("n={} f={} b={}", range(1, 1), 0.5, chance(1)), output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1523,8 +1523,8 @@ mod tests {
 
     #[test]
     fn english_functions_materialize_composable_grammar_and_explicit_context() {
-        let source = r#"(t_root:task {name: "t"}) {output: {sentence: realize(t_root.local.arrival), combined: combine([t_root.local.arrival, t_root.local.checkin], "and"), first: refer(t_root.local.guest, {}), later: refer(t_root.local.guest, t_root.local.context), reset: refer(t_root.local.guest, {}), context: t_root.local.context, details: unmentioned([{id: "arrival", text: "The arrival is recorded."}, {id: "key", text: "Your key is at reception."}], t_root.local.context), amount: format_number("1234567.125", {locale: "en-IN", fraction_digits: 2}), date: format_date("2026-11-10", {locale: "en-GB"}), time: format_time("17:30", {locale: "en-US"}), composed: compose([render("Hello {name}.", {name: t_root.local.guest.label}), realize(t_root.local.checkin)])}, local: {guest: {id: "guest_1", label: "Maya", pronouns: {subject: "she", object: "her", possessive_determiner: "her", possessive: "hers"}}, arrival: {clause: {subject: {text: "the guest"}, predicate: {verb: "arrive"}, tense: "future"}}, checkin: {clause: {subject: {text: "the guest"}, predicate: {verb: "check", complement: "in"}, modal: "can"}}, context: remember({}, [t_root.local.guest], ["arrival"])}, input: t.input};
-(t:agent) {input: null, output: t_root.output};
+        let source = r#"(t_root:task{name: "t"} {output: {sentence: realize(t_root.local.arrival), combined: combine([t_root.local.arrival, t_root.local.checkin], "and"), first: refer(t_root.local.guest, {}), later: refer(t_root.local.guest, t_root.local.context), reset: refer(t_root.local.guest, {}), context: t_root.local.context, details: unmentioned([{id: "arrival", text: "The arrival is recorded."}, {id: "key", text: "Your key is at reception."}], t_root.local.context), amount: format_number("1234567.125", {locale: "en-IN", fraction_digits: 2}), date: format_date("2026-11-10", {locale: "en-GB"}), time: format_time("17:30", {locale: "en-US"}), composed: compose([render("Hello {name}.", {name: t_root.local.guest.label}), realize(t_root.local.checkin)])}, local: {guest: {id: "guest_1", label: "Maya", pronouns: {subject: "she", object: "her", possessive_determiner: "her", possessive: "hers"}}, arrival: {clause: {subject: {text: "the guest"}, predicate: {verb: "arrive"}, tense: "future"}}, checkin: {clause: {subject: {text: "the guest"}, predicate: {verb: "check", complement: "in"}, modal: "can"}}, context: remember({}, [t_root.local.guest], ["arrival"])}, input: t.input});
+(t:agent {input: null, output: t_root.output});
 (t)-|:control|->(t_root);"#;
         let generated = plan(compile_with_world(source).unwrap(), 2, 42).unwrap();
         for event in generated.events.iter() {
@@ -1552,11 +1552,11 @@ mod tests {
     fn a_failure_inside_a_definition_is_reported_where_the_author_wrote_the_element() {
         // a verb that is not a constant is looked up when a trace reads the sentence, inside the provider's definitions
         // the author cannot change those, so the failure is reported at the sentence they wrote
-        let source = r#"(action:fact) -|:control|->(:given {value: "defenestrate"});
+        let source = r#"(action:fact) -|:control|->(:given{value: "defenestrate"});
 (ask:sentence)
-    -|:control|->(:part {subject: "I", person: "first", verb: action.value, complement: "the case"});
-(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "t"}) {input: a.input, output: ask.text};
+    -|:control|->(:part{subject: "I", person: "first", verb: action.value, complement: "the case"});
+(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "t"} {input: a.input, output: ask.text});
 "#;
         let error = plan(compile_with_world(source).unwrap(), 1, 1).unwrap_err();
         assert!(
@@ -1566,8 +1566,8 @@ mod tests {
         assert_eq!(error.range.source, 0);
         assert_eq!(&source[error.range.start..error.range.end], "(ask:sentence)");
         // a failure in what the author wrote stays where it is
-        let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task {name: "t"}) {input: a.input, output: realize({clause: {subject: {text: "I", person: "first"}, predicate: {verb: a.input}}})};
+        let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "t"} {input: a.input, output: realize({clause: {subject: {text: "I", person: "first"}, predicate: {verb: a.input}}})});
 "#;
         let error = plan(compile_with_world(source).unwrap(), 1, 1).unwrap_err();
         assert!(source[error.range.start..error.range.end].starts_with("realize("), "{error}");
@@ -1575,8 +1575,8 @@ mod tests {
 
     #[test]
     fn english_variation_uses_scoped_randomness_and_binding_caching() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input, output: t_root.local.reply, local: {reply: vary("The guest cannot check in.")}};
-(t:agent) {input: t_root.local.reply, output: t_root.output};
+        let source = r#"(t_root:task{name: "t"} {input: t.input, output: t_root.local.reply, local: {reply: vary("The guest cannot check in.")}});
+(t:agent {input: t_root.local.reply, output: t_root.output});
 (t)-|:control|->(t_root);"#;
         let first = plan(compile_with_world(source).unwrap(), 32, 7).unwrap();
         assert_eq!(first, plan(compile_with_world(source).unwrap(), 32, 7).unwrap());
@@ -1612,7 +1612,7 @@ mod tests {
             (r#"combine([], "and")"#, "propositions"),
         ] {
             let source = format!(
-                "(t_root:task {{name: \"t\"}}) {{output: {expression}, input: t.input}};\n(t:agent) {{input: null, output: t_root.output}};\n(t)-|:control|->(t_root);"
+                "(t_root:task{{name: \"t\"}} {{output: {expression}, input: t.input}});\n(t:agent {{input: null, output: t_root.output}});\n(t)-|:control|->(t_root);"
             );
             let error = plan(compile_with_world(&source).unwrap(), 1, 0).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidCall);
@@ -1627,8 +1627,8 @@ mod tests {
     #[test]
     fn evaluates_numeric_funcs() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {metrics: {low: clamp(1, 5, 10), high: clamp(50, 5, 10), inside: clamp(7, 5, 10), promoted: clamp(7, 5.0, 10), round: round(2.5), down: floor(2.9), up: ceil(2.1), int: round(3), abs: abs(0 - 4), fabs: abs(0.0 - 4.5), min: min(3, 1, 2), max: max(3, 1, 2), fmin: min(3, 1.5)}, input: t.input};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {metrics: {low: clamp(1, 5, 10), high: clamp(50, 5, 10), inside: clamp(7, 5, 10), promoted: clamp(7, 5.0, 10), round: round(2.5), down: floor(2.9), up: ceil(2.1), int: round(3), abs: abs(0 - 4), fabs: abs(0.0 - 4.5), min: min(3, 1, 2), max: max(3, 1, 2), fmin: min(3, 1.5)}, input: t.input});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1653,8 +1653,8 @@ mod tests {
     #[test]
     fn clamps_distribution_samples_within_bounds() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {metrics: {latency: clamp(lognormal(300, 1.5), 20, 1000)}, input: t.input};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {metrics: {latency: clamp(lognormal(300, 1.5), 20, 1000)}, input: t.input});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1668,27 +1668,27 @@ mod tests {
 
     #[test]
     fn fails_on_invalid_dynamic_func_values() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: clamp(1, range(5, 5), 2), output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: clamp(1, range(5, 5), 2), output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.to_string(), "clamp bounds are out of order");
         assert_eq!(&source[error.range.start..error.range.end], "clamp(1, range(5, 5), 2)");
 
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: split("a,b", choice(",", "")), output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: split("a,b", choice(",", "")), output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 20, 7).unwrap_err();
         assert_eq!(error.to_string(), "split separator is empty");
 
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: join([{}], ","), output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: join([{}], ","), output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.to_string(), "join element is not a string, number, or boolean");
 
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: round(99999999999999999999.0 * range(1.0, 1.0)), output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: round(99999999999999999999.0 * range(1.0, 1.0)), output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.to_string(), "expression result overflowed or is not finite");
@@ -1696,8 +1696,8 @@ mod tests {
 
     #[test]
     fn evaluates_id_funcs_reproducibly() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: [uuid(), hex(16), alphanum(12), hex(0)], output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: [uuid(), hex(16), alphanum(12), hex(0)], output: null});
 (t)-|:control|->(t_root);"#;
         let plan_a = plan(compile(source).unwrap(), 5, 7).unwrap();
 
@@ -1730,8 +1730,8 @@ mod tests {
 
     #[test]
     fn evaluates_noise_reproducibly_and_rejects_bad_sizes() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: [noise(64), noise(round(range(10, 20))), noise(0)], output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: [noise(64), noise(round(range(10, 20))), noise(0)], output: null});
 (t)-|:control|->(t_root);"#;
         let plan_a = plan(compile(source).unwrap(), 3, 7).unwrap();
         for event in plan_a.events.iter() {
@@ -1752,11 +1752,11 @@ mod tests {
         assert_eq!(plan_a, plan_b);
 
         for source in [
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: noise(range(1, 1) - 2), output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: noise(range(1, 1) - 2), output: null});
 (t)-|:control|->(t_root);"#,
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: noise(range(1.5, 1.5)), output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: noise(range(1.5, 1.5)), output: null});
 (t)-|:control|->(t_root);"#,
         ] {
             let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
@@ -1767,8 +1767,8 @@ mod tests {
     #[test]
     fn evaluates_nested_funcs_and_funcs_from_vars() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input, local: {style: choice("clear", "vague")}};
-(t:agent) {input: [choice(range(1, 3), "x"), t_root.local.style], output: null};
+            r#"(t_root:task{name: "t"} {input: t.input, local: {style: choice("clear", "vague")}});
+(t:agent {input: [choice(range(1, 3), "x"), t_root.local.style], output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1789,8 +1789,8 @@ mod tests {
 
     #[test]
     fn reproduces_the_same_plan_for_the_same_seed() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input, metrics: {n: range(0, 1000000)}};
-(t:agent) {input: choice("a", "b", "c"), output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input, metrics: {n: range(0, 1000000)}});
+(t:agent {input: choice("a", "b", "c"), output: null});
 (t)-|:control|->(t_root);"#;
         let first = plan(compile(source).unwrap(), 10, 42).unwrap();
         let second = plan(compile(source).unwrap(), 10, 42).unwrap();
@@ -1801,8 +1801,8 @@ mod tests {
     #[test]
     fn samples_traces_independently_of_earlier_traces() {
         // trace 3 of a 5-trace run must match trace 3 of a 4-trace run
-        let source = r#"(t_root:task {name: "t"}) {metrics: {n: range(0, 1000000)}, input: t.input};
-(t:agent) {input: null, output: null};
+        let source = r#"(t_root:task{name: "t"} {metrics: {n: range(0, 1000000)}, input: t.input});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root);"#;
         let longer = plan(compile(source).unwrap(), 5, 42).unwrap();
         let shorter = plan(compile(source).unwrap(), 4, 42).unwrap();
@@ -1812,8 +1812,8 @@ mod tests {
 
     #[test]
     fn evaluates_dynamic_arithmetic_within_bounds() {
-        let source = r#"(t_root:task {name: "t"}) {metrics: {n: range(1, 5) * 100, m: - range(1, 5)}, input: t.input};
-(t:agent) {input: null, output: null};
+        let source = r#"(t_root:task{name: "t"} {metrics: {n: range(1, 5) * 100, m: - range(1, 5)}, input: t.input});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root);"#;
         let plan_a = plan(compile(source).unwrap(), 20, 7).unwrap();
 
@@ -1833,8 +1833,8 @@ mod tests {
     #[test]
     fn evaluates_dynamic_ternaries_per_trace() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: choice(true, false) ? "a": "b", output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: choice(true, false) ? "a": "b", output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1850,8 +1850,8 @@ mod tests {
     #[test]
     fn compares_resolved_templates_per_trace() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: "i ${context.trace_index}" == "i 1" ? 1: 0, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: "i ${context.trace_index}" == "i 1" ? 1: 0, output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1869,8 +1869,8 @@ mod tests {
     fn short_circuits_guarded_divisions() {
         // the zero divisor is never evaluated, so neither shape fails
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: range(0, 0) == 0 ? 0: 100 / range(0, 0), output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: range(0, 0) == 0 ? 0: 100 / range(0, 0), output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1878,8 +1878,8 @@ mod tests {
         assert_eq!(planned.events[0].fields.input, Some(JsonValue::from(0)));
 
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: range(0, 0) != 0 && 100 / range(0, 0) > 1, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: range(0, 0) != 0 && 100 / range(0, 0) > 1, output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1889,8 +1889,8 @@ mod tests {
 
     #[test]
     fn evaluates_dynamic_indexes_within_their_containers() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input, output: t_root.local.user [choice("a", "b")], local: {user: {a: 1, b: 2}}};
-(t:agent) {input: ["a", "b", "c"][range(0, 2)], output: t_root.output};
+        let source = r#"(t_root:task{name: "t"} {input: t.input, output: t_root.local.user [choice("a", "b")], local: {user: {a: 1, b: 2}}});
+(t:agent {input: ["a", "b", "c"][range(0, 2)], output: t_root.output});
 (t)-|:control|->(t_root);"#;
         let plan_a = plan(compile(source).unwrap(), 20, 7).unwrap();
 
@@ -1911,8 +1911,8 @@ mod tests {
 
     #[test]
     fn evaluates_nested_dynamic_indexes() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input, local: {matrix: [[1, 2], [3, 4]]}};
-(t:agent) {input: t_root.local.matrix [range(0, 1)][range(0, 1)], output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input, local: {matrix: [[1, 2], [3, 4]]}});
+(t:agent {input: t_root.local.matrix [range(0, 1)][range(0, 1)], output: null});
 (t)-|:control|->(t_root);"#;
         let plan = plan(compile(source).unwrap(), 20, 7).unwrap();
 
@@ -1926,8 +1926,8 @@ mod tests {
     fn evaluates_only_the_selected_element() {
         // the division by zero sits in an unselected element, so nothing fails
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: [0, 100 / range(0, 0)][range(0, 0)], output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: [0, 100 / range(0, 0)][range(0, 0)], output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1938,21 +1938,21 @@ mod tests {
 
     #[test]
     fn fails_on_invalid_dynamic_indexes() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: [1][range(1, 1)], output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: [1][range(1, 1)], output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.to_string(), "array index is out of bounds");
         assert_eq!(&source[error.range.start..error.range.end], "[1][range(1, 1)]");
 
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: [1, 2][range(0.0, 0.0)], output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: [1, 2][range(0.0, 0.0)], output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.to_string(), "array index is not an integer");
 
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: {a: 1}[choice("b")], output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: {a: 1}[choice("b")], output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.to_string(), "object key is not present");
@@ -1960,8 +1960,8 @@ mod tests {
 
     #[test]
     fn evaluates_dynamic_slices_with_clamped_bounds() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input, output: [1, 2][0: range(5, 5)], metadata: {empty: [1, 2][range(1, 1): 0], large_end: [1, 2][: range(4294967296, 4294967296)], large_start: [1, 2][range(9223372036854775807, 9223372036854775807):]}};
-(t:agent) {input: [1, 2, 3, 4][range(1, 1): range(3, 3)], output: t_root.output};
+        let source = r#"(t_root:task{name: "t"} {input: t.input, output: [1, 2][0: range(5, 5)], metadata: {empty: [1, 2][range(1, 1): 0], large_end: [1, 2][: range(4294967296, 4294967296)], large_start: [1, 2][range(9223372036854775807, 9223372036854775807):]}});
+(t:agent {input: [1, 2, 3, 4][range(1, 1): range(3, 3)], output: t_root.output});
 (t)-|:control|->(t_root);"#;
         let plan_a = plan(compile(source).unwrap(), 3, 7).unwrap();
 
@@ -1981,8 +1981,8 @@ mod tests {
     #[test]
     fn evaluates_indexes_into_sliced_targets() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: [1, 2, 3][range(1, 1):][0], output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: [1, 2, 3][range(1, 1):][0], output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -1993,15 +1993,15 @@ mod tests {
 
     #[test]
     fn fails_on_invalid_dynamic_slice_bounds() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: [1, 2][0 - range(1, 1):], output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: [1, 2][0 - range(1, 1):], output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.to_string(), "slice bound is negative");
         assert_eq!(&source[error.range.start..error.range.end], "[1, 2][0 - range(1, 1):]");
 
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: [1, 2][range(0.5, 0.5):], output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: [1, 2][range(0.5, 0.5):], output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.to_string(), "slice bound is not an integer");
@@ -2010,8 +2010,8 @@ mod tests {
     #[test]
     fn evaluates_unrolled_for_bodies_per_trace() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: [for x in [1, 2]: x * range(1, 3)], output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: [for x in [1, 2]: x * range(1, 3)], output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2028,8 +2028,8 @@ mod tests {
 
     #[test]
     fn fails_on_dynamic_division_by_zero() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(t:agent) {input: 100 / range(0, 0), output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(t:agent {input: 100 / range(0, 0), output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
 
@@ -2039,8 +2039,8 @@ mod tests {
 
     #[test]
     fn fails_on_dynamic_overflow_and_non_finite_results() {
-        let source = r#"(t_root:task {name: "t"}) {metrics: {n: 9223372036854775807 + range(1, 1)}, input: t.input};
-(t:agent) {input: null, output: null};
+        let source = r#"(t_root:task{name: "t"} {metrics: {n: 9223372036854775807 + range(1, 1)}, input: t.input});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.to_string(), "expression result overflowed or is not finite");
@@ -2048,8 +2048,8 @@ mod tests {
         // ~9.99e307 is finite on its own, doubling it overflows f64
         let big = format!("{}.0", "9".repeat(308));
         let source = format!(
-            r#"(t_root:task {{name: "t"}}) {{input: t.input}};
-(t:agent) {{input: {big} * range(2.0, 2.0), output: null}};
+            r#"(t_root:task{{name: "t"}} {{input: t.input}});
+(t:agent {{input: {big} * range(2.0, 2.0), output: null}});
 (t)-|:control|->(t_root);"#
         );
         let error = plan(compile(&source).unwrap(), 1, 0).unwrap_err();
@@ -2059,12 +2059,12 @@ mod tests {
     #[test]
     fn repeats_children_a_constant_number_of_times() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(turn:task {name: "turn"}) {};
-(reply:llm {name: "reply"}) {};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(turn:task{name: "turn"} {});
+(reply:llm{name: "reply"} {});
+(t:agent {input: null, output: null});
 
-(t_root)=|:each {items: 0..2}|=>[-|:calls|->(turn)];
+(t_root)=|:each{items: 0..2}|=>[-|:calls|->(turn)];
 (t)-|:control|->(t_root);
 (turn)-|:calls|->(reply);"#,
         )
@@ -2085,11 +2085,11 @@ mod tests {
     #[test]
     fn skips_repeats_with_a_zero_count() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(turn:task {name: "turn"}) {};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(turn:task{name: "turn"} {});
+(t:agent {input: null, output: null});
 
-(t_root)=|:each {items: 0..-1}|=>[-|:calls|->(turn)];
+(t_root)=|:each{items: 0..-1}|=>[-|:calls|->(turn)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2100,11 +2100,11 @@ mod tests {
 
     #[test]
     fn varies_instance_counts_per_trace_and_reproduces_them_by_seed() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(turn:task {name: "turn"}) {};
-(t:agent) {input: null, output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(turn:task{name: "turn"} {});
+(t:agent {input: null, output: null});
 
-(t_root)=|:each {items: 0..range (1 , 4) - 1}|=>[-|:calls|->(turn)];
+(t_root)=|:each{items: 0..range (1 , 4) - 1}|=>[-|:calls|->(turn)];
 (t)-|:control|->(t_root);"#;
         let plan_a = plan(compile(source).unwrap(), 20, 7).unwrap();
 
@@ -2122,13 +2122,13 @@ mod tests {
 
     #[test]
     fn resolves_instance_index_per_iteration_with_the_innermost_repeat_winning() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(outer:task {name: "outer"}) {input: "o ${context.index}"};
-(inner:task {name: "inner"}) {input: "i ${context.index}"};
-(t:agent) {input: null, output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(outer:task{name: "outer"} {input: "o ${context.index}"});
+(inner:task{name: "inner"} {input: "i ${context.index}"});
+(t:agent {input: null, output: null});
 
-(t_root)=|:each {items: 0..1}|=>[-|:calls|->(outer)];
-(outer)=|:each {items: 0..1}|=>[-|:calls|->(inner)];
+(t_root)=|:each{items: 0..1}|=>[-|:calls|->(outer)];
+(outer)=|:each{items: 0..1}|=>[-|:calls|->(inner)];
 (t)-|:control|->(t_root);"#;
         let plan = plan(compile(source).unwrap(), 1, 0).unwrap();
 
@@ -2142,12 +2142,12 @@ mod tests {
 
     #[test]
     fn plans_exactly_one_choice_child() {
-        let source = r#"(t_root:task {name: "t"}) {local: {branch_0_selection: range(0, 1)}, input: t.input};
-(a:tool {name: "a"}) {};
-(b:function {name: "b"}) {};
-(t:agent) {input: null, output: null};
+        let source = r#"(t_root:task{name: "t"} {local: {branch_0_selection: range(0, 1)}, input: t.input});
+(a:tool{name: "a"} {});
+(b:function{name: "b"} {});
+(t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls {when: t_root.local.branch_0_selection == 0}|->(a), -|:calls {when: t_root.local.branch_0_selection == 1}|->(b)];
+(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection == 0}|->(a), -|:calls{when: t_root.local.branch_0_selection == 1}|->(b)];
 (t)-|:control|->(t_root);"#;
         let plan = plan(compile(source).unwrap(), 20, 7).unwrap();
 
@@ -2162,11 +2162,11 @@ mod tests {
 
     #[test]
     fn includes_maybe_children_probabilistically() {
-        let source = r#"(t_root:task {name: "t"}) {local: {branch_0_selection: chance(0.5)}, input: t.input};
-(extra:task {name: "extra"}) {};
-(t:agent) {input: null, output: null};
+        let source = r#"(t_root:task{name: "t"} {local: {branch_0_selection: chance(0.5)}, input: t.input});
+(extra:task{name: "extra"} {});
+(t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls {when: t_root.local.branch_0_selection}|->(extra)];
+(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection}|->(extra)];
 (t)-|:control|->(t_root);"#;
         let plan_a = plan(compile(source).unwrap(), 40, 7).unwrap();
 
@@ -2179,11 +2179,11 @@ mod tests {
         // the bounds always include or always skip
         let always = plan(
             compile(
-                r#"(t_root:task {name: "t"}) {local: {branch_0_selection: chance(1)}, input: t.input};
-(extra:task {name: "extra"}) {};
-(t:agent) {input: null, output: null};
+                r#"(t_root:task{name: "t"} {local: {branch_0_selection: chance(1)}, input: t.input});
+(extra:task{name: "extra"} {});
+(t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls {when: t_root.local.branch_0_selection}|->(extra)];
+(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection}|->(extra)];
 (t)-|:control|->(t_root);"#,
             )
             .unwrap(),
@@ -2194,11 +2194,11 @@ mod tests {
         assert!(always.traces.iter().all(|range| range.len() == 2));
         let never = plan(
             compile(
-                r#"(t_root:task {name: "t"}) {local: {branch_0_selection: chance(0)}, input: t.input};
-(extra:task {name: "extra"}) {};
-(t:agent) {input: null, output: null};
+                r#"(t_root:task{name: "t"} {local: {branch_0_selection: chance(0)}, input: t.input});
+(extra:task{name: "extra"} {});
+(t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls {when: t_root.local.branch_0_selection}|->(extra)];
+(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection}|->(extra)];
 (t)-|:control|->(t_root);"#,
             )
             .unwrap(),
@@ -2212,12 +2212,12 @@ mod tests {
     #[test]
     fn redraws_nested_dynamic_blocks_per_iteration() {
         let source = r#"
-(t:agent) {input: null, output: null};
-(t)-|:control|->(root:task) {input: t.input};
-(root)=|:each {items: 0..7}|=>[-|:calls|->(iteration:vertex) {pick: range(0, 1)}];
+(t:agent {input: null, output: null});
+(t)-|:control|->(root:task {input: t.input});
+(root)=|:each{items: 0..7}|=>[-|:calls|->(iteration:vertex {pick: range(0, 1)})];
 (iteration)=|:exclusive|=>[
-    -|:calls {when: iteration.pick == 0}|->(a:tool),
-    -|:calls {when: iteration.pick == 1}|->(b:function),
+    -|:calls{when: iteration.pick == 0}|->(a:tool),
+    -|:calls{when: iteration.pick == 1}|->(b:function),
 ];
 "#;
         let plan = plan(compile(source).unwrap(), 5, 7).unwrap();
@@ -2233,9 +2233,9 @@ mod tests {
 
     #[test]
     fn varies_durations_per_trace_and_reproduces_them_by_seed() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(turn:task {name: "turn"}) {duration: range(0.2, 5.0)};
-(t:agent) {input: null, output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(turn:task{name: "turn"} {duration: range(0.2, 5.0)});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root)-|:calls|->(turn);"#;
         let plan_a = plan(compile(source).unwrap(), 20, 7).unwrap();
 
@@ -2253,9 +2253,9 @@ mod tests {
 
     #[test]
     fn fails_on_invalid_dynamic_durations() {
-        let source = r#"(t_root:task {name: "t"}) {input: t.input};
-(turn:task {name: "turn"}) {duration: 0.0 - range(1.0, 1.0)};
-(t:agent) {input: null, output: null};
+        let source = r#"(t_root:task{name: "t"} {input: t.input});
+(turn:task{name: "turn"} {duration: 0.0 - range(1.0, 1.0)});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root)-|:calls|->(turn);"#;
         let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
         assert_eq!(error.to_string(), "duration is not a positive number of seconds");
@@ -2264,17 +2264,17 @@ mod tests {
 
     #[test]
     fn plans_dynamic_blocks_reproducibly() {
-        let source = r#"(session_root:task {name: "session"}) {local: {branch_2_selection: chance(0.25), branch_1_selection: range(0, 1)}, input: session.input};
-(turn:task {name: "turn"}) {input: "question ${context.index}"};
-(draft:llm {name: "draft"}) {};
-(get_order_status:tool {name: "get_order_status"}) {};
-(summarize_session:function {name: "summarize_session"}) {};
-(escalation:task {name: "escalation"}) {};
-(session:agent) {input: null, output: null};
+        let source = r#"(session_root:task{name: "session"} {local: {branch_2_selection: chance(0.25), branch_1_selection: range(0, 1)}, input: session.input});
+(turn:task{name: "turn"} {input: "question ${context.index}"});
+(draft:llm{name: "draft"} {});
+(get_order_status:tool{name: "get_order_status"} {});
+(summarize_session:function{name: "summarize_session"} {});
+(escalation:task{name: "escalation"} {});
+(session:agent {input: null, output: null});
 
-(session_root)=|"turns":each {items: 0..range (1 , 4) - 1}|=>[-|:calls|->(turn)];
-(session_root)=|:inclusive|=>[-|:calls {when: session_root.local.branch_1_selection == 0}|->(get_order_status), -|:calls {when: session_root.local.branch_1_selection == 1}|->(summarize_session)];
-(session_root)=|:inclusive|=>[-|:calls {when: session_root.local.branch_2_selection}|->(escalation)];
+(session_root)=|"turns":each{items: 0..range (1 , 4) - 1}|=>[-|:calls|->(turn)];
+(session_root)=|:inclusive|=>[-|:calls{when: session_root.local.branch_1_selection == 0}|->(get_order_status), -|:calls{when: session_root.local.branch_1_selection == 1}|->(summarize_session)];
+(session_root)=|:inclusive|=>[-|:calls{when: session_root.local.branch_2_selection}|->(escalation)];
 (session)-|:control|->(session_root);
 (turn)-|:calls|->(draft);"#;
         let model = compile(source).unwrap();
@@ -2299,8 +2299,8 @@ mod tests {
     #[test]
     fn evaluates_root_bindings_once_per_trace() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input, output: t_root.local.x, local: {x: range(0, 1000000)}};
-(t:agent) {input: t_root.local.x, output: t_root.output};
+            r#"(t_root:task{name: "t"} {input: t.input, output: t_root.local.x, local: {x: range(0, 1000000)}});
+(t:agent {input: t_root.local.x, output: t_root.output});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2322,11 +2322,11 @@ mod tests {
     #[test]
     fn evaluates_repeat_bindings_once_per_iteration() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(turn:task {name: "turn"}) {input: turn.local.r, output: turn.local.r, local: {r: range (0 , 1000000)}};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(turn:task{name: "turn"} {input: turn.local.r, output: turn.local.r, local: {r: range (0 , 1000000)}});
+(t:agent {input: null, output: null});
 
-(t_root)=|:each {items: 0..2}|=>[-|:calls|->(turn)];
+(t_root)=|:each{items: 0..2}|=>[-|:calls|->(turn)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2347,9 +2347,9 @@ mod tests {
     #[test]
     fn sums_span_bindings_exactly() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(Chat_Completion:llm {name: "Chat Completion"}) {metrics: {prompt_tokens: Chat_Completion.local.pt, completion_tokens: Chat_Completion.local.ct, tokens: Chat_Completion.local.pt + Chat_Completion.local.ct}, local: {pt: round(lognormal(600, 0.4)), ct: round(lognormal(90, 0.7))}};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(Chat_Completion:llm{name: "Chat Completion"} {metrics: {prompt_tokens: Chat_Completion.local.pt, completion_tokens: Chat_Completion.local.ct, tokens: Chat_Completion.local.pt + Chat_Completion.local.ct}, local: {pt: round(lognormal(600, 0.4)), ct: round(lognormal(90, 0.7))}});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root)-|:calls|->(Chat_Completion);"#,
         )
         .unwrap();
@@ -2367,8 +2367,8 @@ mod tests {
     #[test]
     fn interpolates_bindings_consistently_with_value_references() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input, metadata: {model: t_root.local.m}, local: {m: choice("gpt-4o", "gpt-4o-mini")}};
-(t:agent) {input: "model: ${t_root.local.m}", output: null};
+            r#"(t_root:task{name: "t"} {input: t.input, metadata: {model: t_root.local.m}, local: {m: choice("gpt-4o", "gpt-4o-mini")}});
+(t:agent {input: "model: ${t_root.local.m}", output: null});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2383,12 +2383,12 @@ mod tests {
     #[test]
     fn a_branch_not_taken_leaves_nothing_for_the_other_to_read() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {local: {branch_0_selection: range(0, 1)}, input: t.input};
-(a:task {name: "a"}) {input: a.local.c, output: a.local.c, local: {c: range (0 , 1000000)}};
-(b:task {name: "b"}) {input: a.local.c, output: a.local.c};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {local: {branch_0_selection: range(0, 1)}, input: t.input});
+(a:task{name: "a"} {input: a.local.c, output: a.local.c, local: {c: range (0 , 1000000)}});
+(b:task{name: "b"} {input: a.local.c, output: a.local.c});
+(t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls {when: t_root.local.branch_0_selection == 0}|->(a), -|:calls {when: t_root.local.branch_0_selection == 1}|->(b)];
+(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection == 0}|->(a), -|:calls{when: t_root.local.branch_0_selection == 1}|->(b)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2411,11 +2411,11 @@ mod tests {
     #[test]
     fn evaluates_maybe_bindings_only_on_inclusion() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {local: {branch_0_selection: chance(0.5)}, input: t.input};
-(escalation:task {name: "escalation"}) {input: escalation.local.e, local: {e: range (0 , 1000000)}};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {local: {branch_0_selection: chance(0.5)}, input: t.input});
+(escalation:task{name: "escalation"} {input: escalation.local.e, local: {e: range (0 , 1000000)}});
+(t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls {when: t_root.local.branch_0_selection}|->(escalation)];
+(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection}|->(escalation)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2428,10 +2428,10 @@ mod tests {
     #[test]
     fn threads_referenced_values_across_spans() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {output: chat.output.content, metadata: {echoed: "${chat.output.content}"}, input: t.input};
-(plan:task {name: "plan"}) {output: "planned"};
-(chat:llm {name: "chat"}) {input: [{role: "user", content: plan.output}], output: {role: "assistant", content: choice("alpha", "beta")}};
-(t:agent) {input: null, output: t_root.output};
+            r#"(t_root:task{name: "t"} {output: chat.output.content, metadata: {echoed: "${chat.output.content}"}, input: t.input});
+(plan:task{name: "plan"} {output: "planned"});
+(chat:llm{name: "chat"} {input: [{role: "user", content: plan.output}], output: {role: "assistant", content: choice("alpha", "beta")}});
+(t:agent {input: null, output: t_root.output});
 (t)-|:control|->(t_root)-|:calls|->(plan)-|:control|->(chat);"#,
         )
         .unwrap();
@@ -2456,9 +2456,9 @@ mod tests {
     #[test]
     fn sums_sibling_metric_keys_exactly() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(chat:llm {name: "chat"}) {output: "brief answer", metrics: {prompt_tokens: round(lognormal(600, 0.4)), completion_tokens: round(lognormal(90, 0.7)), tokens: self.metrics.prompt_tokens + self.metrics.completion_tokens, exact: tokens(self.output)}};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(chat:llm{name: "chat"} {output: "brief answer", metrics: {prompt_tokens: round(lognormal(600, 0.4)), completion_tokens: round(lognormal(90, 0.7)), tokens: self.metrics.prompt_tokens + self.metrics.completion_tokens, exact: tokens(self.output)}});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root)-|:calls|->(chat);"#,
         )
         .unwrap();
@@ -2475,12 +2475,12 @@ mod tests {
     #[test]
     fn correlates_same_iteration_references_inside_repeats() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(gen:llm {name: "gen"}) {output: choice ("a" , "b" , "c")};
-(use:tool {name: "use"}) {input: gen.output};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(gen:llm{name: "gen"} {output: choice ("a" , "b" , "c")});
+(use:tool{name: "use"} {input: gen.output});
+(t:agent {input: null, output: null});
 
-(t_root)=|:each {items: 0..3}|=>[-|:calls|->(gen), -|:calls|->(use)];
+(t_root)=|:each{items: 0..3}|=>[-|:calls|->(gen), -|:calls|->(use)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2502,11 +2502,11 @@ mod tests {
     #[test]
     fn draws_a_referenced_field_once() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(roll:task {name: "roll"}) {output: range(0, 1000000)};
-(a:task {name: "a"}) {input: roll.output};
-(b:task {name: "b"}) {input: roll.output};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(roll:task{name: "roll"} {output: range(0, 1000000)});
+(a:task{name: "a"} {input: roll.output});
+(b:task{name: "b"} {input: roll.output});
+(t:agent {input: null, output: null});
 (t)-|:control|->(t_root)-|:calls|->(roll)-|:control|->(a)-|:control|->(b);"#,
         )
         .unwrap();
@@ -2520,11 +2520,11 @@ mod tests {
     #[test]
     fn accumulates_history_across_iterations() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(chat:llm {name: "chat"}) {input: [{role: "user", content: t_root.input} , ... context.history.chat], output: {role: "assistant", content: "reply ${context.index}"}};
-(t:agent) {input: "q", output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(chat:llm{name: "chat"} {input: [{role: "user", content: t_root.input} , ... context.history.chat], output: {role: "assistant", content: "reply ${context.index}"}});
+(t:agent {input: "q", output: null});
 
-(t_root)=|"rounds":each {items: 0..2}|=>[-|:calls|->(chat)];
+(t_root)=|"rounds":each{items: 0..2}|=>[-|:calls|->(chat)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2543,11 +2543,11 @@ mod tests {
     #[test]
     fn reads_previous_iterations_with_guards() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(step:task {name: "step"}) {output: range (0 , 1000), input: context.index > 0 ? context.history.step[context.index - 1].output : - 1};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(step:task{name: "step"} {output: range (0 , 1000), input: context.index > 0 ? context.history.step[context.index - 1].output : - 1});
+(t:agent {input: null, output: null});
 
-(t_root)=|"r":each {items: 0..2}|=>[-|:calls|->(step)];
+(t_root)=|"r":each{items: 0..2}|=>[-|:calls|->(step)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2562,11 +2562,11 @@ mod tests {
     #[test]
     fn fails_generation_on_out_of_range_iterations() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input};
-(step:task {name: "step"}) {input: context.history.step[context.index + 2].output, output: 1};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {input: t.input});
+(step:task{name: "step"} {input: context.history.step[context.index + 2].output, output: 1});
+(t:agent {input: null, output: null});
 
-(t_root)=|"r":each {items: 0..1}|=>[-|:calls|->(step)];
+(t_root)=|"r":each{items: 0..1}|=>[-|:calls|->(step)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2577,10 +2577,10 @@ mod tests {
     #[test]
     fn filters_authored_splits_and_instance_groups_by_name() {
         let source = r#"
-(a:agent) {input: null, output: null};
-(root:task) {input: a.input};
+(a:agent {input: null, output: null});
+(root:task {input: a.input});
 (a)-|:control|->(root);
-(root)=|copies:each {items: 0..1}|=>[-|:calls|->(copied:tool)];
+(root)=|copies:each{items: 0..1}|=>[-|:calls|->(copied:tool)];
 (root)=|both:parallel|=>[-|:calls|->(lookup:tool), -|:calls|->(audit:tool)];
 "#;
         for (filter, names) in [
@@ -2601,14 +2601,14 @@ mod tests {
     #[test]
     fn reports_branch_outcomes_and_nulls() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {local: {branch_1_selection: chance(0.5), branch_0_selection: range(0, 1)}, metadata: {picked: t_root.local.branch_0_selection, resolved: resolved.output != null, retried: t_root.local.branch_1_selection}, input: t.input};
-(resolved:task {name: "resolved"}) {output: "ok"};
-(escalated:task {name: "escalated"}) {output: "paged"};
-(again:task {name: "again"}) {output: 1};
-(t:agent) {input: null, output: null};
+            r#"(t_root:task{name: "t"} {local: {branch_1_selection: chance(0.5), branch_0_selection: range(0, 1)}, metadata: {picked: t_root.local.branch_0_selection, resolved: resolved.output != null, retried: t_root.local.branch_1_selection}, input: t.input});
+(resolved:task{name: "resolved"} {output: "ok"});
+(escalated:task{name: "escalated"} {output: "paged"});
+(again:task{name: "again"} {output: 1});
+(t:agent {input: null, output: null});
 
-(t_root)=|"outcome":inclusive|=>[-|:calls {when: t_root.local.branch_0_selection == 0}|->(resolved), -|:calls {when: t_root.local.branch_0_selection == 1}|->(escalated)];
-(t_root)=|"retry":inclusive|=>[-|:calls {when: t_root.local.branch_1_selection}|->(again)];
+(t_root)=|"outcome":inclusive|=>[-|:calls{when: t_root.local.branch_0_selection == 0}|->(resolved), -|:calls{when: t_root.local.branch_0_selection == 1}|->(escalated)];
+(t_root)=|"retry":inclusive|=>[-|:calls{when: t_root.local.branch_1_selection}|->(again)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2639,14 +2639,14 @@ mod tests {
     fn keeps_unrelated_draws_stable_across_edits() {
         // path-addressed rngs: editing one field must not reshuffle another's draws
         let before = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input, output: "x"};
-(t:agent) {input: range(0, 1000000), output: t_root.output};
+            r#"(t_root:task{name: "t"} {input: t.input, output: "x"});
+(t:agent {input: range(0, 1000000), output: t_root.output});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
         let after = compile(
-            r#"(t_root:task {name: "t"}) {input: t.input, output: "y ${context.trace_index}"};
-(t:agent) {input: range(0, 1000000), output: t_root.output};
+            r#"(t_root:task{name: "t"} {input: t.input, output: "y ${context.trace_index}"});
+(t:agent {input: range(0, 1000000), output: t_root.output});
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();

@@ -116,8 +116,8 @@ fn generate_and_send<B: DataProvider>(bundle: &B, client: &B::Client) -> RunResu
     let filter = WriteFilter::default();
     let request = data::Request {
         model: compile(
-            r#"(flow_root:task {name: "flow"}) {output: "ok", input: flow.input};
-(flow:agent) {input: null, output: flow_root.output};
+            r#"(flow_root:task{name: "flow"} {output: "ok", input: flow.input});
+(flow:agent {input: null, output: flow_root.output});
 (flow)-|:control|->(flow_root);"#,
         )
         .unwrap(),
@@ -271,7 +271,7 @@ impl code::Target for PlainTarget {
 }
 
 fn assemble<B: CodeProvider>(bundle: &B, config: &B::CodeConfig) -> code::Assembly {
-    let model = compile(r#"("quality":scorer) {score: 0.5};"#).unwrap();
+    let model = compile(r#"("quality":scorer {score: 0.5});"#).unwrap();
     code::assemble(&model, &model.scorers, None, &bundle.emitter(), &bundle.code(config)).unwrap()
 }
 
@@ -336,9 +336,9 @@ fn a_provider_joined_by_a_contributor_has_the_kinds_and_functions_of_both() {
     assert_eq!(parts, ["braintrust", "world"]);
 
     // a shape uses the kinds of both, and a call finds what runs it whichever declared it
-    let source = r#"(a:agent) {input: "hi", output: t.output};
-(a)-|:control|->(t:task) {input: a.input, output: {said: s.text, counted: tokens(s.text)}};
-(t)-|:calls|->(s:statement {subject: "the desk", verb: "open"});"#;
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task {input: a.input, output: {said: s.text, counted: tokens(s.text)}});
+(t)-|:calls|->(s:statement{subject: "the desk", verb: "open"});"#;
     let model = joined.compile(source).unwrap();
     let batch = data::generate(
         model,
@@ -358,7 +358,7 @@ fn a_provider_joined_by_a_contributor_has_the_kinds_and_functions_of_both() {
     let errors = braintrust::Bundle.compile_module(source, false).unwrap_err();
     assert!(errors.iter().any(|error| error.what.contains("statement")), "{errors:?}");
     let errors = (braintrust::Bundle)
-        .compile_module(r#"(v:vars) {value: realize({})};"#, false)
+        .compile_module(r#"(v:vars {value: realize({})});"#, false)
         .unwrap_err();
     assert!(errors[0].what.starts_with("unknown function `realize`"), "{errors:?}");
 }
@@ -416,7 +416,7 @@ fn a_function_two_providers_declare_fails_the_conformance_check() {
     );
     // and a call to it is ambiguous, whatever the order
     let errors = With(braintrust::Bundle, Clashing)
-        .compile_module(r#"(v:vars) {value: tokens("a")};"#, false)
+        .compile_module(r#"(v:vars {value: tokens("a")});"#, false)
         .unwrap_err();
     assert!(
         errors[0].what.starts_with("function `tokens` is defined more than once"),
@@ -616,17 +616,17 @@ fn a_provider_compiles_source_against_its_own_definitions() {
     assert!(braintrust::Bundle.schema().definition(0).is_none());
 }
 
-const TWO_AGENTS: &str = r#"(files:agent) {input: null, output: work.output};
+const TWO_AGENTS: &str = r#"(files:agent {input: null, output: work.output});
 (files)-|:control|->(work);
-(work:task {name: "work"}) {
+(work:task{name: "work"} {
     input: files.input,
     output: {report: attachment("report.pdf", "application/pdf"), size: tokens("four words of text")},
-};
-(other:agent) {input: null, output: plain.output};
+});
+(other:agent {input: null, output: plain.output});
 (other)-|:control|->(plain);
-(plain:task {name: "plain"}) {input: other.input, output: noise(8)};
-("length":scorer {lang: "python"}) {score: clamp(tokens(context.output) / 400, 0.1, 0.9)};
-("fixed":scorer {lang: "python"}) {score: 0.5};
+(plain:task{name: "plain"} {input: other.input, output: noise(8)});
+("length":scorer{lang: "python"} {score: clamp(tokens(context.output) / 400, 0.1, 0.9)});
+("fixed":scorer{lang: "python"} {score: 0.5});
 "#;
 
 fn located<'a>(source: &'a str, diag: &bts_lang::Diag) -> &'a str {
@@ -641,7 +641,7 @@ fn braintrust_declares_and_implements_the_functions_that_left_the_language() {
     assert_eq!(declared, ["tokens", "attachment", "noise", "json", "decimal"]);
     for name in &declared {
         assert!(bts_lang::spec::SPEC.function(name).is_none(), "{name}");
-        assert!(bts_lang::semantics::compile(&format!("(v:vars) {{value: {name}()}};")).is_err());
+        assert!(bts_lang::semantics::compile(&format!("(v:vars {{value: {name}()}});")).is_err());
     }
     let runs = |name: &str, consumer| {
         let functions = braintrust::Bundle.functions();
@@ -728,12 +728,12 @@ fn a_function_a_consumer_cannot_run_is_reported_where_it_is_called() {
 #[test]
 fn a_computed_field_a_consumer_cannot_run_is_reported_at_its_call() {
     // the kind states the call once, so the report points into the kind for the agent that uses it
-    let source = r#"+(reporting:vertex) {output: {value: {report: attachment("report.pdf", "application/pdf")}}}
+    let source = r#"+(reporting:vertex {output: {value: {report: attachment("report.pdf", "application/pdf")}}})
     -|:extends|->(task);
-(files:agent) {input: null, output: work.output};
-(files)-|:control|->(work:reporting {name: "work"}) {input: files.input};
-(other:agent) {input: null, output: plain.output};
-(other)-|:control|->(plain:task {name: "plain"}) {input: other.input, output: "plain"};
+(files:agent {input: null, output: work.output});
+(files)-|:control|->(work:reporting{name: "work"} {input: files.input});
+(other:agent {input: null, output: plain.output});
+(other)-|:control|->(plain:task{name: "plain"} {input: other.input, output: "plain"});
 "#;
     let model = compile(source).unwrap();
     let target = braintrust::mocking::code::CodeTarget::new("local-test");
@@ -754,12 +754,12 @@ fn a_computed_field_a_consumer_cannot_run_is_reported_at_its_call() {
 fn an_llm_span_counts_its_own_tokens() {
     use braintrust::functions::count_tokens;
     // no step writes a token count: the llm kind computes them, and an object in metrics is merged over them
-    let source = r#"(chat:agent) {input: "How do I rotate API keys?", output: full.output};
-(chat)-|:control|->(request:task {name: "request"}) {input: chat.input, output: full.output};
-(request)-|:calls|->(bare:llm {name: "bare"})
-    -|:control|->(full:llm {name: "full"}) {input: request.input, output: "Under Settings."}
-        -|:control|->(timed:llm {name: "timed"}) {input: request.input, output: "Under Settings.", metrics: {time_to_first_token: 0.25}}
-            -|:control|->(cached:llm {name: "cached"}) {input: request.input, output: "Under Settings.", metrics: {prompt_tokens: 0}};
+    let source = r#"(chat:agent {input: "How do I rotate API keys?", output: full.output});
+(chat)-|:control|->(request:task{name: "request"} {input: chat.input, output: full.output});
+(request)-|:calls|->(bare:llm{name: "bare"})
+    -|:control|->(full:llm{name: "full"} {input: request.input, output: "Under Settings."})
+        -|:control|->(timed:llm{name: "timed"} {input: request.input, output: "Under Settings.", metrics: {time_to_first_token: 0.25}})
+            -|:control|->(cached:llm{name: "cached"} {input: request.input, output: "Under Settings.", metrics: {prompt_tokens: 0}});
 "#;
     let model = compile(source).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -819,13 +819,13 @@ fn a_provider_checks_the_arguments_its_descriptor_cannot_declare() {
             "function `attachment` content_type must be a non-empty constant MIME type",
         ),
     ] {
-        let source = format!("(v:vars) {{value: {call}}};");
+        let source = format!("(v:vars {{value: {call}}});");
         let errors = braintrust::Bundle.compile_module(&source, false).unwrap_err();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!((errors[0].what.as_str(), located(&source, &errors[0])), (message, call));
     }
     // what the descriptor declares is checked by the language, at the argument
-    let source = "(v:vars) {value: noise(8388609)};";
+    let source = "(v:vars {value: noise(8388609)});";
     let errors = braintrust::Bundle.compile_module(source, false).unwrap_err();
     assert!(
         errors[0]
@@ -849,11 +849,11 @@ fn the_skill_lists_the_functions_a_provider_contributes() {
 
 #[test]
 fn the_examples_of_a_provider_function_compile_against_the_provider() {
-    let settings = r#"(settings:vars) {prompt: "hello"};"#;
+    let settings = r#"(settings:vars {prompt: "hello"});"#;
     for function in braintrust::Bundle.schema().functions {
         assert!(!function.doc.examples.is_empty(), "{}", function.doc.name);
         for example in function.doc.examples {
-            let text = format!("{settings} (example:vars) {{value: {example}}};");
+            let text = format!("{settings} (example:vars {{value: {example}}});");
             let source = bts_lang::semantics::Source {
                 name: "example.bt",
                 text: &text,

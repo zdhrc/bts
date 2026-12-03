@@ -102,7 +102,7 @@ fn reproduces_the_same_events_with_a_fixed_seed() {
 #[test]
 fn preserves_native_seeded_samples() {
     let source = r#"
-        (sampling:task) {
+        (sampling:task {
             input: sampler.input,
             output: {
                 integer: range(-10, 10),
@@ -113,8 +113,8 @@ fn preserves_native_seeded_samples() {
                 hex: hex(8),
                 alphanum: alphanum(8),
             },
-        };
-        (sampler:agent) {input: null, output: sampling.output};
+        });
+        (sampler:agent {input: null, output: sampling.output});
         (sampler)-|:control|->(sampling);
     "#;
     // captured from the generator, and fixed by the seed, the trace and the place of each draw in the plan
@@ -213,7 +213,7 @@ fn preserves_native_seeded_samples() {
 #[test]
 fn language_composition_is_seeded_and_preserves_structure() {
     let source = r#"
-(language:task) {
+(language:task {
     input: author.input,
     local: {selected: sample([0, 1, 2, 3, 4, 5], 3)},
     output: {
@@ -227,8 +227,8 @@ fn language_composition_is_seeded_and_preserves_structure() {
         duplicates: sample(["same", "same"], 2),
         zero: sample([], 0),
     },
-};
-(author:agent) {input: null, output: language.output};
+});
+(author:agent {input: null, output: language.output});
 (author)-|:control|->(language);
 "#;
     let generate = || {
@@ -290,7 +290,7 @@ fn language_composition_rejects_invalid_values() {
         "sample([1], 1.0)",
     ] {
         let source = format!(
-            "(t:task) {{input: a.input, output: {expression}}}; (a:agent) {{input: null, output: t.output}}; (a)-|:control|->(t);"
+            "(t:task {{input: a.input, output: {expression}}}); (a:agent {{input: null, output: t.output}}); (a)-|:control|->(t);"
         );
         let model = compile(&source).unwrap();
         assert!(

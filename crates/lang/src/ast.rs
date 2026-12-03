@@ -117,6 +117,8 @@ pub struct GraphJoin {
     pub inputs: Vec<GraphJoinInput>,
     /// Configuration properties separate from the destination node.
     pub props: Option<Vec<Attr>>,
+    /// The body written after the join header.
+    pub body: Option<Vec<Attr>>,
     /// The destination or outgoing branches of the firing.
     pub target: GraphJoinTarget,
     /// A typed delivery from this join to its destination.
@@ -204,6 +206,8 @@ pub struct GraphHeader {
     pub kind_range: SrcRange,
     /// Configuration fields, absent when no property object was written.
     pub props: Option<Vec<Attr>>,
+    /// The body written after the header on an edge, split or join. A vertex keeps its body on its declaration.
+    pub body: Option<Box<Vec<Attr>>>,
     /// The header range, excluding surrounding graph delimiters.
     pub range: SrcRange,
 }

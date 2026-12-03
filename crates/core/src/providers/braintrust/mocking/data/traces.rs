@@ -461,8 +461,8 @@ mod tests {
         use crate::mocking::data::Format as _;
         let events = data::generate(
             crate::providers::braintrust::mocking::compile(
-                r#"(run_root:task {name: "run"}) {output: "hello", input: run.input};
-(run:agent) {input: null, output: run_root.output};
+                r#"(run_root:task{name: "run"} {output: "hello", input: run.input});
+(run:agent {input: null, output: run_root.output});
 (run)-|:control|->(run_root);"#,
             )
             .unwrap(),
@@ -567,8 +567,8 @@ mod tests {
         let written = run(
             Request {
                 model: crate::providers::braintrust::mocking::compile(
-                    r#"(run_root:task {name: "run"}) {output: "hello", input: run.input};
-(run:agent) {input: null, output: run_root.output};
+                    r#"(run_root:task{name: "run"} {output: "hello", input: run.input});
+(run:agent {input: null, output: run_root.output});
 (run)-|:control|->(run_root);"#,
                 )
                 .unwrap(),
