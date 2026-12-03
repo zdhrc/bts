@@ -1,0 +1,160 @@
+# Each chat follows one customer. The two parcels share an account but have different counters.
+(account:entity)-|:control|->(:given {value:{
+    second_notice:chance(0.36), desk_open:chance(0.66), can_extend:chance(0.72),
+    primary:choice({item:"lamp",counter:"The Paper Mill",street:"Birch Street",close:"six"},
+                   {item:"picture frame",counter:"Field Books",street:"Mason Lane",close:"five"}),
+    other:choice({item:"kettle",counter:"Oak Pharmacy",street:"Market Street",close:"eight"},
+                 {item:"headphones",counter:"Station News",street:"Depot Road",close:"seven"}),
+}});
+(customer:entity)=|:exclusive|=>[
+    -|:control {weight:40}|->(:given {value:{questions:2,uncertainty:16,human:3,patience:8}}),
+    -|:control {weight:33}|->(:given {value:{questions:3,uncertainty:35,human:6,patience:12}}),
+    -|:control {weight:20}|->(:given {value:{questions:4,uncertainty:52,human:10,patience:15}}),
+    -|:control {weight:7}|->(:given {value:{questions:2,uncertainty:25,human:48,patience:6}}),
+];
+(visit:entity)-|:control|->(:given {value:{
+    proxy:chance(0.32), missing_slip:chance(0.45), away_tomorrow:chance(0.38), release:choice("3.1","3.2"),
+    opening:expression({intent:"collect_parcel",
+        constructions:[{id:"collect",predicate:{verb:"collect",complement:"my parcel"}},
+                       {id:"pick",predicate:{verb:"pick",complement:"up my delivery"}}],
+        families:[{id:"how",kind:"procedure"},{id:"want",kind:"desire"},
+            {id:"notice",kind:"authored",text:"I got a text saying it's at a shop. Which shop?"},
+            {id:"box",kind:"authored",text:"Sorry, is this where I ask about the box they couldn't deliver?"}]})
+}});
+(assistant:agent) {input:visit.attributes.opening.text,output:finish.output};
+(assistant)-|:control|->(chat:task {name:"pickup_conversation"}) {
+    input:assistant.input,output:finish.output,metadata:{assistant_version:visit.attributes.release},
+};
+# The loop reads only completed turns. Correcting the parcel starts a fresh set of answers.
+(chat)-|:calls|->(state:vars) {
+    index:len(context.history.turn),
+    previous:self.index == 0 ? {parcel:0,topics:[],human:0,waiting:false,code:false,hold:"original",last:""}
+        : context.history.turn[self.index-1].output.session,
+    topics:self.previous.topics,
+    draw:range(1,100), reconsider:range(1,100), finish_draw:range(1,100),
+    preferred:choice("where","hours","id",visit.attributes.proxy ? "proxy" : "hours",visit.attributes.missing_slip ? "code" : "id"),
+    remaining:!contains(self.topics,"where") ? "where" : !contains(self.topics,"hours") ? "hours" :
+        visit.attributes.proxy && !contains(self.topics,"proxy") ? "proxy" :
+        visit.attributes.missing_slip && !contains(self.topics,"code") ? "code" : !contains(self.topics,"id") ? "id" :
+        visit.attributes.away_tomorrow && !contains(self.topics,"deadline") ? "deadline" : "",
+    # Someone may know the address and still have two practical problems to settle.
+    needs_help:visit.attributes.away_tomorrow && self.previous.hold == "original" ||
+        visit.attributes.missing_slip && !self.previous.code,
+    ready:!self.needs_help && len(self.topics) >= customer.attributes.questions,
+    # A customer may figure out the mix-up only after hearing a familiar shop or its hours.
+    correction:account.attributes.second_notice && self.previous.parcel == 0 && self.index >= 2 && self.reconsider <= 19,
+    act:self.index == 0 ? "open" :
+        self.previous.waiting && self.draw <= 73 ? "callback" :
+        self.previous.waiting && self.draw <= 90 ? "leave" : self.previous.waiting ? "human" :
+        self.previous.last == "deflected" && self.draw <= 68 ? "human" :
+        self.correction ? "correct" :
+        self.draw <= customer.attributes.human ? "human" :
+        self.index >= customer.attributes.patience && self.finish_draw <= 55 ? "leave" :
+        self.previous.last == "deadline" && self.draw > 34 ? "extend" :
+        self.previous.last == "extend" && self.previous.hold == "refused" && self.draw <= 55 ? "human" :
+        self.ready && self.finish_draw <= 66 ? "done" :
+        self.previous.last == "code" && !self.previous.code && self.draw > 45 ? "send" :
+        visit.attributes.away_tomorrow && self.previous.hold == "original" && self.index > 3 && self.draw <= 55 ? "deadline" :
+        visit.attributes.missing_slip && !self.previous.code && self.index > 3 && self.draw <= 50 ? "code" :
+        self.remaining != "" && self.reconsider > customer.attributes.uncertainty ? self.remaining :
+        self.preferred,
+    parcel:self.act == "correct" ? 1 : self.previous.parcel,
+    record:self.parcel == 0 ? account.attributes.primary : account.attributes.other,
+    repeated:contains(self.topics,self.act),
+    deferred:self.act == "human" && self.previous.human == 0 && visit.attributes.release == "3.2",
+    connected:self.act == "human" && !self.deferred && account.attributes.desk_open,
+    waiting:self.act == "human" && !self.deferred && !account.attributes.desk_open,
+    resolved:self.connected || self.act == "callback" || self.act == "done" || self.act == "leave",
+    terminal:self.resolved || self.index >= 23,
+    observed:contains(["where","hours","id","proxy","code","deadline"],self.act),
+    next_topics:self.act == "correct" ? ["where"] : self.observed && !self.repeated ? [...self.topics,self.act] : self.topics,
+};
+(state)-|:control|->(speech:vars) {
+    customer:state.act == "open" ? assistant.input :
+        state.act == "correct" ? format("Wait, wrong text. That was for my {}. I meant the delivery with the {}.",account.attributes.primary.item,account.attributes.other.item) :
+        state.act == "where" ? state.repeated ? choice("Sorry, which street did you say?","I'm writing this down now. Where exactly?") :
+            choice("Which street is that on?","The name rings a bell. Whereabouts is it?","Can you give me the address?") :
+        state.act == "hours" ? state.repeated ? choice("And when did you say they shut?","Back to the time a second. How late can I go?") :
+            choice("I'll be coming from work. What time do they close?","Are they open past five?","What's the latest I can get there?") :
+        state.act == "id" ? state.repeated ? choice("So the text on its own isn't enough?","Wait, what do I have to show them again?") :
+            choice("Do I just show them the message on my phone?","Do I need to bring anything with my name on it?","Will they ask me for ID?") :
+        state.act == "proxy" ? state.repeated ? "Even if my sister brings a picture of my licence?" : choice("Could my sister go for me?","What if someone else gets there first for me?") :
+        state.act == "code" ? state.previous.code ? "Does the one you just sent replace the old one?" :
+            state.previous.last == "code" ? choice("Are you asking me to type the number into this chat?","Sorry, is it you who sends it or do I ring the shop?") :
+            state.repeated ? "Sorry, I'm still lost. Where do I get that number again?" : choice("I can't find the little number. What do I do?","Is the code in the email or the text?") :
+        state.act == "send" ? choice("Yes please, text me another one.","Can you send the code to my phone now?") :
+        state.act == "deadline" ? state.repeated ? "Sorry, back to the date. Is it still tomorrow?" :
+            choice("I'm away tomorrow. How long are they keeping it?","Is tomorrow the last day, or can I leave it there until Friday?") :
+        state.act == "extend" ? choice("Could you actually add the extra day for me?","Please ask the counter to keep it another day.") :
+        state.act == "human" ? state.previous.human > 0 ? choice("I've already asked. Can somebody call me?","Person, please. I don't want to start this all over again.","Is there actually anyone there I can talk to?") :
+            choice("Is this a person? Could I talk to the counter staff?","Can you put me through to a human?","Would someone at the shop be able to help me with this?") :
+        state.act == "callback" ? choice("Yes, have them ring the number on the order.","A call back is fine. Please pass this on.") :
+        state.act == "leave" ? choice("Leave it for now. I'll deal with it tomorrow.","I have to go. I'll sort it out myself.") :
+            choice("Right, got it. Thanks.","OK. I think I know what to do now.","That's everything I needed."),
+    agent:state.act == "open" ? format("I found the pickup for your {}. The counter is at {}.",state.record.item,state.record.counter) :
+        state.act == "correct" ? format("Thanks for catching that. Your pickup for the {} is at {}, on {}. That's a different pickup counter.",state.record.item,state.record.counter,state.record.street) :
+        state.act == "where" ? state.repeated ? format("{}. The sign over the door says {}.",state.record.street,state.record.counter) : format("It's {} on {}.",state.record.counter,state.record.street) :
+        state.act == "hours" ? format("{} closes at {} today.",state.record.counter,state.record.close) :
+        state.act == "id" && state.repeated ? "Show the clerk the code on your phone and your own photo ID. A screenshot by itself won't do it." :
+        state.act == "id" ? "Bring your photo ID and the pickup code. The name on the ID needs to match the label." :
+        state.act == "proxy" ? "For this shipment the counter has to see the named recipient's own photo ID in person." :
+        state.act == "code" ? state.previous.code ? "Yes. Use the most recent text. The old code has expired." :
+            state.previous.last == "code" ? "You don't need to type a code here or call the shop. I can send a fresh text from this chat. Want me to do that?" :
+            state.repeated ? "Open the text about this parcel and look for the pickup code. If it isn't there, I can send a new one." : "It's in the pickup text. I can send a replacement to the phone on the order if you want." :
+        state.act == "send" ? format("I've sent a new pickup code for the {} to the number on the order.",state.record.item) :
+        state.act == "deadline" ? "Tomorrow is the last pickup day on the order. I can ask the counter for an extra day. Would that help?" :
+        state.act == "extend" ? account.attributes.can_extend ? "They've confirmed one more day. Your code and collection point stay the same." :
+            "The counter can't extend this hold. I can try the desk if you'd like to discuss it with someone." :
+        state.deferred ? "I can usually help with collections here. What's the part you're stuck on?" :
+        state.connected ? format("I'm connecting you to the desk now. I've included the details for the {}.",state.record.item) :
+        state.waiting ? state.previous.waiting ? "Nobody is on the line right now. I can still arrange a call back if you'd like one." : "Nobody is available for a live call. Would you like the desk to call the number on the order?" :
+        state.act == "callback" ? "You're on the callback list. The desk has the parcel details and what we've discussed." :
+        state.act == "leave" ? "Of course. Your parcel will stay at the counter for now." : "You're welcome. Your pickup information is in the text if you need it again.",
+};
+(speech)-|:control|->(turn:task {name:"turn"}) {
+    input:speech.customer, output:{message:speech.agent,session:{
+        parcel:state.parcel,topics:state.next_topics,human:state.act == "human" ? state.previous.human + 1 : state.previous.human,
+        waiting:state.waiting, code:state.act == "correct" ? false : state.act == "send" || state.previous.code,
+        hold:state.act == "correct" ? "original" : state.act == "extend" ? account.attributes.can_extend ? "extended" : "refused" : state.previous.hold,
+        last:state.deferred ? "deflected" : state.act,
+    }},
+};
+(turn)-|:calls {when:state.act == "open" || state.act == "correct" || state.act == "where" || state.act == "hours"}|->(lookup:tool {name:"lookup_pickup"}) {
+    input:{item:state.record.item},output:state.record,
+};
+(turn)-|:calls {when:state.act == "id" || state.act == "proxy"}|->(policy:tool {name:"read_collection_policy"}) {
+    input:{item:state.record.item},output:{recipient_only:true,photo_id:true,pickup_code:true},
+};
+(turn)-|:calls {when:state.act == "send"}|->(send:tool {name:"replace_pickup_code"}) {
+    input:{item:state.record.item,channel:"phone_on_order"},output:{status:"sent",old_code_valid:false},
+};
+(turn)-|:calls {when:state.act == "extend"}|->(extend:tool {name:"request_hold_extension"}) {
+    input:{item:state.record.item,days:1},output:{status:account.attributes.can_extend ? "extended" : "refused"},
+};
+(turn)-|:calls {when:state.connected || state.waiting}|->(desk:tool {name:"contact_desk"}) {
+    input:{item:state.record.item,counter:state.record.counter},output:{status:state.connected ? "connected" : "unavailable"},
+};
+(turn)-|:calls {when:state.act == "callback"}|->(callback:tool {name:"schedule_callback"}) {
+    input:{item:state.record.item,channel:"phone_on_order"},output:{status:"queued"},
+};
+(turn)-|:calls|->(reply:llm {name:"chat_completion"}) {
+    local:{history:state.index == 0 ? [{role:"system",content:"Help the caller collect their parcel. Transfer to the desk when requested."}]
+            : [...context.history.reply[state.index-1].input,context.history.reply[state.index-1].output],
+        evidence:state.act == "open" || state.act == "correct" || state.act == "where" || state.act == "hours" ? {name:"lookup_pickup",args:lookup.input,result:lookup.output}
+            : state.act == "id" || state.act == "proxy" ? {name:"read_collection_policy",args:policy.input,result:policy.output}
+            : state.act == "send" ? {name:"replace_pickup_code",args:send.input,result:send.output}
+            : state.act == "extend" ? {name:"request_hold_extension",args:extend.input,result:extend.output}
+            : state.connected || state.waiting ? {name:"contact_desk",args:desk.input,result:desk.output}
+            : state.act == "callback" ? {name:"schedule_callback",args:callback.input,result:callback.output} : null},
+    input:[...self.local.history,{role:"user",content:turn.input},...${self.local.evidence == null ? [] : [
+        {role:"assistant",tool_calls:[{id:format("call_{}",state.index),type:"function",function:{name:self.local.evidence.name,arguments:json(self.local.evidence.args)}}]},
+        {role:"tool",tool_call_id:format("call_{}",state.index),content:json(self.local.evidence.result)}]}],
+    output:{role:"assistant",content:turn.output.message},metadata:{model:"gpt-4o-mini"},duration:range(0.4,1.3),
+};
+(turn)=|:exclusive|=>[
+    -|:control {when:!state.terminal,max_traversals:24}|->(state),
+    -|:control {when:state.terminal}|->(finish:task {name:"close_session"}) {
+        output:{status:!state.resolved ? "open_at_preview_limit" : state.connected ? "transferred" : state.act == "callback" ? "callback_queued" : state.act == "leave" ? "left" : "answered",
+            item:state.record.item,turns:state.index+1,message:turn.output.message},
+    },
+];

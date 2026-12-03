@@ -1,0 +1,171 @@
+# The wallet is linked to the chat. The guest starts at the Friday evening door.
+(screen:fact)
+    =|:exclusive|=>[
+        -|:control {weight: 3}|->(:given {value: {film: "Under the Gantry", house: "Pier Cinema", rush: "Water Street awning", desk: "blue podium"}}),
+        -|:control {weight: 2}|->(:given {value: {film: "Hollow Orchard", house: "Beacon Hall", rush: "east arcade", desk: "box office window two"}}),
+        -|:control {weight: 2}|->(:given {value: {film: "Last Shift at the Lido", house: "Rialto", rush: "courtyard gate", desk: "lobby ticket desk"}}),
+    ];
+(wallet:fact)
+    =|:exclusive|=>[
+        -|:control {weight: 44}|->(:given {value: "badge only"}),
+        -|:control {weight: 31}|->(:given {value: "confirmed tonight"}),
+        -|:control {weight: 14}|->(:given {value: "confirmed Saturday"}),
+        -|:control {weight: 7}|->(:given {value: "Saturday day pass"}),
+        -|:control {weight: 4}|->(:given {value: "already scanned"}),
+    ];
+(goal:fact)
+    =|:exclusive|=>[
+        -|:control {weight: 5}|->(:given {value: "see film"}),
+        -|:control {weight: 3}|->(:given {value: "join friends"}),
+        -|:control {weight: 2}|->(:given {value: "leave early"}),
+    ];
+(stock:fact)
+    =|:exclusive|=>[
+        -|:control {weight: 4}|->(:given {value: {now: 0, tomorrow: 7}}),
+        -|:control {weight: 3}|->(:given {value: {now: 4, tomorrow: 12}}),
+        -|:control {weight: 1}|->(:given {value: {now: 0, tomorrow: 0}}),
+    ];
+(profile:fact)
+    =|:exclusive|=>[
+        -|:control {weight: 6}|->(:given {value: {style: "conversational"}}),
+        -|:control {weight: 3}|->(:given {value: {style: "terse"}}),
+        -|:control {weight: 2}|->(:given {value: {style: "professional"}}),
+    ];
+(release:fact)
+    =|:exclusive|=>[
+        -|:control {weight: 3}|->(:given {value: "still full"}),
+        -|:control {weight: 1}|->(:given {value: "seat released"}),
+    ];
+(door:fact)
+    =|:exclusive|=>[
+        -|:control {weight: 7}|->(:given {value: "ticket accepted"}),
+        -|:control {weight: 1}|->(:given {value: "unreadable"}),
+    ];
+(routing:fact)
+    =|:exclusive|=>[
+        -|:control {weight: 4}|->(:given {value: "direct"}),
+        -|:control {weight: 1}|->(:given {value: "deflect"}),
+    ];
+
+(access:agent) {input: {film: screen.value.film, venue: screen.value.house, wallet_id: 10001 + context.trace_index}, output: finish.output};
+(access)-|:control|->(desk:task {name: "access_desk"}) {
+    input: access.input, output: finish.output,
+    metadata: {festival: "Breakwater Film Weekend", channel: "festival app"},
+}
+    -|:calls|->(state:vars) {
+        index: len(context.history.turn),
+        previous: self.index == 0 ? {next: "inspect", offered: "", refreshed: false, language: {}} : context.history.turn[self.index-1].output.session,
+        phase: self.previous.next,
+        history: self.index == 0 ? [{role: "system", content: "Staff Breakwater Film Weekend's access desk. Check ticket and inventory records before offering admission. Only the venue lead can override a redeemed ticket."}] : [...context.history.reply[self.index-1].input, context.history.reply[self.index-1].output],
+    };
+(state)-|:control|->(plan:vars) {
+        friday: state.previous.refreshed || state.phase == "recheck" ? ${release.value == "seat released" ? 1 : stock.value.now} : stock.value.now,
+        offer: state.phase == "options" ? ${self.friday > 0 && wallet.value != "Saturday day pass" ? "tonight" : stock.value.tomorrow > 0 && wallet.value != "confirmed Saturday" && goal.value != "join friends" ? "Saturday" : "rush"} : state.phase == "recheck" && release.value == "seat released" && wallet.value != "Saturday day pass" ? "tonight" : state.previous.offered,
+        # Follow-up depends on the reply and what the guest is trying to do.
+        next: state.phase == "inspect" ? ${wallet.value == "confirmed tonight" ? weighted(["done", 5], ["find_ticket", 4]) :
+            wallet.value == "already scanned" ? "staff" :
+            wallet.value == "confirmed Saturday" ? ${goal.value == "join friends" ? "options" : weighted(["date", 4], ["done", 2])} :
+            goal.value == "leave early" ? weighted(["leave", 4], ["options", 3]) : "options"} :
+            state.phase == "date" ? ${goal.value == "see film" ? "done" : "options"} :
+            state.phase == "find_ticket" ? ${door.value == "unreadable" ? "failed_scan" : "done"} :
+            state.phase == "failed_scan" ? "staff" :
+            state.phase == "options" ? ${self.offer == "rush" ? ${goal.value == "leave early" ? "leave" : weighted(["directions", 5], ["staff", 2], ["leave", 1])} :
+                self.offer == "Saturday" && goal.value == "leave early" ? weighted(["leave", 2], ["reserve", 1]) : weighted(["reserve", 8], ["staff", 1], ["leave", 1])} :
+            state.phase == "directions" ? ${goal.value == "join friends" && !state.previous.refreshed ? weighted(["staff", 2], ["recheck", 3], ["done", 5]) : "done"} :
+            state.phase == "recheck" ? ${self.offer == "tonight" ? weighted(["reserve", 2], ["options", 5]) : weighted(["staff", 2], ["leave", 2], ["done", 1])} :
+            state.phase == "staff" && routing.value == "deflect" ? "staff_again" : "done",
+        op: state.phase == "inspect" || state.phase == "date" || state.phase == "find_ticket" ? "lookup_wallet" :
+            state.phase == "options" || state.phase == "directions" || state.phase == "recheck" ? "lookup_admission_options" :
+            state.phase == "reserve" ? "reserve_seat" : state.phase == "failed_scan" ? "lookup_door_scan" :
+            ${state.phase == "staff" && routing.value == "direct"} || state.phase == "staff_again" ? "queue_door_review" : "",
+        code: format("BW-{}", access.input.wallet_id),
+    };
+(plan)-|:control|->(record:vars) {
+        args: plan.op == "reserve_seat" ? {screening: screen.value.film, performance: plan.offer == "tonight" ? "Friday 19:00" : "Saturday 14:00", quantity: 1, wallet: access.input.wallet_id, consent: "guest requested"} :
+            plan.op == "queue_door_review" ? {screening: screen.value.film, venue: screen.value.house, wallet: access.input.wallet_id, queue: "door lead"} :
+            {film: screen.value.film, venue: screen.value.house, performance: "Friday 19:00", wallet: access.input.wallet_id},
+        result: plan.op == "lookup_wallet" ? {credential: wallet.value == "Saturday day pass" ? "Saturday day pass" : "Weekend", ticket:
+            wallet.value == "confirmed tonight" ? {status: "confirmed", performance: "Friday 19:00", location: "My Festival > Tickets"} :
+            wallet.value == "confirmed Saturday" ? {status: "confirmed", performance: "Saturday 14:00", location: "My Festival > Tickets"} :
+            wallet.value == "already scanned" ? {status: "redeemed", performance: "Friday 19:00", location: screen.value.house} : null} :
+            plan.op == "lookup_admission_options" ? {friday_seats: plan.friday, saturday_seats: stock.value.tomorrow, rush_location: screen.value.rush, rush_guaranteed: false, friday_eligible: wallet.value != "Saturday day pass", cash_rush_price: 14} :
+            plan.op == "reserve_seat" ? {status: "confirmed", performance: plan.offer == "tonight" ? "Friday 19:00" : "Saturday 14:00", confirmation: plan.code, location: "My Festival > Tickets"} :
+            plan.op == "lookup_door_scan" ? {last_attempt: "unreadable", redeemed: false, remediation: "manual review"} :
+            {status: "queued", ticket: plan.code, destination: screen.value.desk, assignee: "door lead"},
+    };
+(record)-|:control|->(speech:vars) {
+        request: state.phase == "inspect" ? [
+            format("I'm at {} for {}. The scanner keeps sending me back to the desk.", screen.value.house, screen.value.film),
+            format("They just waved everyone through except me. Can you check my pass for {}?", screen.value.film),
+            format("Is my pass supposed to work for {} tonight? The usher says I need something else.", screen.value.film)] :
+            state.phase == "date" ? ["Saturday? I thought the confirmation was for tonight.", "Wait, can you read me the date on that ticket?"] :
+            state.phase == "find_ticket" ? ["That's the badge I've got open. Where is the actual ticket?", "Hang on, where do I find the other code?"] :
+            state.phase == "failed_scan" ? ["I opened the ticket this time. Still red.", "It's the Friday ticket on screen now. The reader buzzed again."] :
+            state.phase == "options" ? ${state.previous.refreshed ? ["Is that for tonight with my friends or for the encore?", "Which performance did you find the seat for?"] : goal.value == "join friends" ? ["My friends are inside. Can I still join them tonight?", "I came with the people who just went in. Any way to see this showing?"] :
+                goal.value == "leave early" ? ["I can't hang around here. Is there anything I can book?", "I've got to get going soon. What can I actually reserve?"] :
+                ["Is there another way to see it?", "I came for this film. What's still available?"]} :
+            state.phase == "recheck" ? ["The usher just said to refresh. Can you check the seats again?", "I'm at the rush entrance now. Before I wait here, can you look again?"] :
+            state.phase == "reserve" ? [format("Yes, book me one seat for {} please.", plan.offer), format("I'll take one for {}. Can you put it in my wallet?", plan.offer)] :
+            state.phase == "directions" ? ["OK, where does the rush line start?", "Which entrance is that line at?"] :
+            state.phase == "leave" ? ["I'll leave it then. I'm going to head out.", "Thanks for checking. I'll skip this one."] :
+            state.phase == "staff_again" ? ["I heard that. I'm asking a second time, please get me someone at the door.", "Can you actually put me through to a person? That's what I asked for."] :
+            ["Could someone here look at this with me?", "I'd like to talk to the person running the door, please."],
+        wording: expression({intent: state.phase, families: [{id: "circumstance", kind: "authored", text: self.request[0]}, {id: "question", kind: "authored", text: self.request[1]}, {id: "clarify", kind: "authored", weight: state.phase == "inspect" ? 1 : 0, text: self.request[len(self.request)-1]}]}, {speaker: {wording: profile.value}, context: state.previous.language}),
+        answer: state.phase == "inspect" ? ${wallet.value == "confirmed tonight" ? format("Your wallet has a confirmed seat for {} tonight. Open the Friday ticket in My Festival and show its code at the door.", screen.value.film) :
+            wallet.value == "already scanned" ? "I found tonight's ticket. The door log marks it as already used here. The venue lead can check the entry record with you." :
+            wallet.value == "confirmed Saturday" ? "Your wallet has a ticket for the Saturday matinee. The reader here is admitting Friday evening tickets." :
+            wallet.value == "Saturday day pass" ? "Your day pass starts Saturday. Tonight is Friday, so the pass won't cover this screening." :
+            "Your Weekend pass is active, but the wallet has no ticket for tonight. The usher needs a reservation or a seat released to rush."} :
+            state.phase == "date" ? "It's Saturday at 14:00, here at the same venue. Your seat for that performance is confirmed." :
+            state.phase == "find_ticket" ? "In My Festival tap Tickets, then the Friday 19:00 performance. Open the square code underneath the seat confirmation and let the usher scan that." :
+            state.phase == "failed_scan" ? "The door recorded an unreadable code. Your ticket hasn't been redeemed. The venue lead can match it to the door list manually." :
+            state.phase == "options" ? ${plan.offer == "tonight" ? "A seat is available for tonight in your pass allocation. Would you like me to reserve it?" :
+                plan.offer == "Saturday" ? "The Saturday 14:00 performance has seats and your pass covers it. Would you like one?" :
+                wallet.value == "Saturday day pass" ? "Your pass won't cover tonight. If a seat opens, the door sells rush tickets for $14. Admission depends on how many seats are released." :
+                "There are no reservable seats for tonight. The door will call people from rush in order if seats open."} :
+            state.phase == "recheck" ? ${plan.offer == "tonight" ? "One seat just opened in the pass allocation. Shall I claim it for you?" :
+                wallet.value == "Saturday day pass" && release.value == "seat released" ? "A passholder seat opened, but your Saturday pass still won't cover Friday. A paid rush seat would be $14 if the door releases one." :
+                "I checked again. No reservable seats have opened since we last spoke. The usher will call the line if that changes."} :
+            state.phase == "reserve" ? format("Booked for {}. Your ticket is in My Festival under Tickets. The confirmation is {}.", record.result.performance, record.result.confirmation) :
+            state.phase == "directions" ? format("Go to the {} and ask for the rush line. The usher there will call people forward when seats open.", screen.value.rush) :
+            state.phase == "leave" ? "Understood. I’ll leave your wallet as it is." :
+            plan.op == "queue_door_review" ? format("I've sent your wallet record to the door lead at the {}. Give them reference {}. They'll decide admission after checking the record.", record.result.destination, record.result.ticket) :
+            "The usher at the entrance can explain how scanning works. Try asking there.",
+    };
+(speech)-|:control|->(turn:task {name: "turn"}) {
+        input: speech.wording.text,
+        output: {message: speech.answer, session: {next: plan.next, offered: plan.offer, refreshed: state.previous.refreshed || state.phase == "recheck", language: speech.wording.context}},
+        wait: state.index == 0 ? 0 : range(7, 52),
+    };
+
+(turn)-|:calls {when: plan.op == "lookup_wallet"}|->(lookup_wallet:tool) {
+    input: record.args, output: record.result, duration: range(0.09, 0.48),
+};
+
+(turn)-|:calls {when: plan.op == "lookup_admission_options"}|->(lookup_admission_options:tool) {
+    input: record.args, output: record.result, duration: range(0.09, 0.48),
+};
+
+(turn)-|:calls {when: plan.op == "reserve_seat"}|->(reserve_seat:tool) {
+    input: record.args, output: record.result, duration: range(0.09, 0.48),
+};
+
+(turn)-|:calls {when: plan.op == "lookup_door_scan"}|->(lookup_door_scan:tool) {
+    input: record.args, output: record.result, duration: range(0.09, 0.48),
+};
+
+(turn)-|:calls {when: plan.op == "queue_door_review"}|->(queue_door_review:tool) {
+    input: record.args, output: record.result, duration: range(0.09, 0.48),
+};
+
+(turn)-|:calls|->(reply:llm {name: "chat_completion"}) {
+    input: [...state.history, {role: "user", content: turn.input},
+        ...${plan.op == "" ? [] : [{role: "assistant", tool_calls: [{id: format("desk_{}", state.index), type: "function", function: {name: plan.op, arguments: json(record.args)}}]},
+        {role: "tool", tool_call_id: format("desk_{}", state.index), content: json(record.result)}]}],
+    output: {role: "assistant", content: speech.answer},
+    metadata: {provider: "openai", model: "gpt-4o-mini"}, duration: range(0.7, 1.9),
+};
+(turn)=|:exclusive|=>[
+    -|:control {when: plan.next != "done", max_traversals: 12}|->(state),
+    -|:control {when: plan.next == "done"}|->(finish:task {name: "close_conversation"}) {output: turn.output.message},
+];
