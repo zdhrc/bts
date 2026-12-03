@@ -945,6 +945,10 @@ impl Modeler {
                 self.errors
                     .extend(error(field.range, "`props` is reserved for graph element properties"));
             }
+            if !property && field.key == "kind" {
+                self.errors
+                    .extend(error(field.range, "`kind` is reserved for the kind of a graph element"));
+            }
         }
         self.fields.insert((owner, property), fields);
     }
@@ -1891,6 +1895,21 @@ impl Modeler {
             Cursor::Family(_, _) if name == "members" => self.finish(cursor, range).map(Cursor::Value),
             Cursor::Family(_, _) => Err(error(range, "a family has a members array")),
             Cursor::Element(element) if name == "props" => Ok(Cursor::Properties(element)),
+            Cursor::Element(element) if name == "kind" && !matches!(element, ElementId::Connection(_, _)) => {
+                let kind = match element {
+                    ElementId::Node(id) => &self.model.nodes[id.0].kind,
+                    ElementId::Edge(id) => &self.model.edges[id.0].kind,
+                    ElementId::Split(id) => &self.model.splits[id.0].kind,
+                    ElementId::Join(id) => &self.model.joins[id.0].kind,
+                    ElementId::Connection(_, _) => unreachable!("a connection has no single kind"),
+                };
+                let target = self.model.definition_names.get(kind).and_then(|ids| ids.first().copied());
+                let target = target.ok_or_else(|| error(range, format!("unknown kind `{kind}`")))?;
+                Ok(Cursor::Value(ReferenceValue {
+                    value: Value::DefinitionRef { target, range },
+                    bindings: Vec::new(),
+                }))
+            }
             Cursor::Element(ElementId::Node(node)) => Ok(Cursor::Slot(Slot {
                 owner: ElementId::Node(node),
                 property: false,
@@ -4342,6 +4361,9 @@ impl<'a> Definitions<'a> {
                 "only vertices have content fields, a schema with fields applies to vertex alone",
             ));
         }
+        if resolved.fields.iter().any(|field| field.name == "kind") {
+            errors.extend(error(range, "kind is reserved for the kind of a vertex"));
+        }
         if resolved.fields.iter().any(|field| field.name == "props") {
             errors.extend(error(range, "props is reserved for vertex properties"));
         }
@@ -4620,6 +4642,9 @@ impl<'a> Definitions<'a> {
             errors.extend(error(body[0].range, "only vertex kinds have content fields"));
         } else if let Err(diags) = schema_attrs(body, &mut kind.fields, true, &mut self.over) {
             errors.extend(diags);
+        }
+        if kind.fields.iter().any(|field| field.name == "kind") {
+            errors.extend(error(kind.range, "kind is reserved for the kind of a vertex"));
         }
         if kind.fields.iter().any(|field| field.name == "props") {
             errors.extend(error(kind.range, "props is reserved for vertex properties"));

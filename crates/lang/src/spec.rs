@@ -1056,7 +1056,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: ids::OPERAND_TYPES,
-        summary: "Operator operands must have a known type: `+ - * / %` and `< <= > >=` take numbers, `== !=` compare two strings, two numbers, or two booleans, and `&& || !` take booleans.",
+        summary: "Operator operands must have a known type: `+ - * / %` and `< <= > >=` take numbers, `== !=` compare two strings, two numbers, two booleans, or two kinds, and `&& || !` take booleans.",
     },
     RuleDesc {
         tags: &[],

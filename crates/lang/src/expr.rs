@@ -458,6 +458,16 @@ impl<'a> ExpressionModeler<'a> {
         let rhs = self.fold_expr(rhs);
         let (lhs, rhs) = (lhs?, rhs?);
 
+        // two kinds are equal when they are the same definition
+        if let (
+            ast::BinOp::Eq | ast::BinOp::Ne,
+            FoldedKind::Value(Value::DefinitionRef { target: left, .. }),
+            FoldedKind::Value(Value::DefinitionRef { target: right, .. }),
+        ) = (op, &lhs.kind, &rhs.kind)
+        {
+            return Some(Folded::value(Value::Bool((left == right) == (op == ast::BinOp::Eq)), range));
+        }
+
         let valid = match op_class(op) {
             OpClass::Arith | OpClass::Cmp => {
                 let left = self.check_operand(&lhs, StaticType::Number, op.to_string());

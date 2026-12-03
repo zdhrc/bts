@@ -4557,6 +4557,53 @@ fn none_groups_bind_local_names_for_their_filter() {
 }
 
 #[test]
+fn elements_report_their_kind_by_definition_identity() {
+    let model = compiled(
+        r#"+(step:edge)-|:extends|->(link);
+        +(ask:edge)-|:extends|->(step);
+        +(town:vertex);
+        +(route:split)-|:extends|->(exclusive);
+        (a:town)-|first:ask|->(b:town);
+        (c:vertex)-|second:ask|->(d:vertex);
+        (b)-|third:step|->(a);
+        (s:vertex)=|pick:route|=>[-|:control {when: true}|->(t:vertex)];
+        (s)=|plain:exclusive|=>[-|:control {when: false}|->(t)];
+        [(t)-|done:control|->]=|merge:multimerge|=>(u:vertex);
+        (v:vertex) {
+            vertex: a.kind == b.kind,
+            other_vertex: a.kind != c.kind,
+            edge: |first|.kind == |second|.kind,
+            derived: |first|.kind == |third|.kind,
+            split: |pick|.kind == |plain|.kind,
+            join: |merge|.kind == |merge|.kind,
+            pairs: len(/:all {filter: e.kind == f.kind} (:vertex)-|e:step|->(:vertex), (:vertex)-|f:step|->(:vertex)/),
+            property: {kind: "free"},
+        };"#,
+    );
+    for (key, expected) in [
+        ("vertex", true),
+        ("other_vertex", true),
+        ("edge", true),
+        ("derived", false),
+        ("split", false),
+        ("join", true),
+    ] {
+        assert!(
+            matches!(binding(&model, "v", key).value, Value::Bool(found) if found == expected),
+            "{key}"
+        );
+    }
+    for (source, what) in [
+        ("(v:vertex) {kind: 1};", "`kind` is reserved"),
+        ("+(thing:vertex) {kind: {type: \"string\"}};", "kind is reserved"),
+        ("(a:vertex); (v:vertex) {same: a.kind == \"vertex\"};", "operator `==`"),
+    ] {
+        let errors = compile(source).unwrap_err();
+        assert!(errors.iter().any(|d| d.what.contains(what)), "{source}\n{errors:#?}");
+    }
+}
+
+#[test]
 fn pattern_trails_count_edges_and_constrain_each_group_repetition() {
     assert!(bts_lang::syntax::parse_expression("/:all (a) /:all[2] -|:link|->(:vertex)//").is_err());
     assert!(bts_lang::syntax::parse_expression("/:all (a) /:all[2] -|:link|->(:vertex)/ /").is_ok());
