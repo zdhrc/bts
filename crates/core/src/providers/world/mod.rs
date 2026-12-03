@@ -90,7 +90,7 @@ impl super::Contributor for Bundle {
 
     fn guidance(&self) -> super::Guidance {
         super::Guidance {
-            workflow: "",
+            workflow: skill::WORKFLOW,
             presentation: "",
             definitions: skill::DEFINITIONS,
         }

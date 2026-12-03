@@ -1,5 +1,19 @@
 //! What the world provider tells authors.
 
+pub const WORKFLOW: &str = r#"## Conversations in a world
+
+A believable conversation starts from each participant's own view of the situation. The customer knows what happened to them and what they hope to accomplish. They may describe a symptom, assume the agent saw something, or discover a preference only after hearing an offer. The agent has its own evidence and limits. What the two come to understand together gives the exchange its shape.
+
+Each contribution makes sense in light of the one before it. An explanation may settle the original question and raise a practical one. A short “yes” can be precise once an offer is clear. Someone who asks again may be pointing out that the first answer missed their concern. Earlier facts and commitments still matter when the subject changes. The exchange has a believable ending when the reader can tell why this person would stop here, whether they have what they need, know who will act next, or have decided to leave with something unresolved.
+
+In a graph, different wordings can express the same decision, and the same words can lead somewhere different once the shared history changes. A return edge on the agent path and completed turns in `context.history` can represent a subject becoming relevant again.
+
+A departure can be cancelled while a passenger is talking to the agent. Keep its opening status in a `fact`. When dispatch issues an update, have a step such as `notice` return the departure ID and its new status. Each time the lookup runs, use the latest completed update for that departure in `context.history.notice`, falling back to the opening status until one arrives. The first lookup can then say the train is scheduled and the second can report the cancellation. Once the agent tells the passenger, they can ask for the next train.
+
+In the world provider, an `intent` gives a speaker several ways to express one meaning. A `speaker` profile can favor particular constructions across a conversation. The `expression` function returns the chosen wording and discourse context, so a later turn can refer to what was established or answer a question that is still open. The World definitions and World functions sections describe these alongside `sentence` and `realize` for wording built from grammar. The visible result is variety in how people ask, clarify and respond while the facts, permissions and tool evidence still agree.
+
+"#;
+
 pub const DEFINITIONS: &str = r#"## World definitions
 
 The world provider represents English as graph. A `statement` is one sentence written as its grammar, and its `text` field is the sentence. An `intent` is something a speaker wants, and its `text` is worded differently on each evaluation. A kind with the `speaker` trait gives the intents beneath it a way of talking. These vertices emit no spans. Place them on the agent's path before the steps that read them. The world functions do the same work inside an expression.
