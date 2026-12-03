@@ -684,9 +684,11 @@ fn validate_messages(source: &super::ExpressionSource, options: &super::Expressi
                 || !["explicit", "contextual"].contains(&form.reference.as_str())
                 || form.reference == "contextual"
                     && (source.topic.is_none() || component.context_requires.is_empty() && form.context_requires.is_empty())
-                || form.shape != "complete" && form.text.ends_with(['.', '?', '!'])
             {
                 return Err(expression_error("invalid component form or contextual reference guard"));
+            }
+            if form.shape != "complete" && form.text.ends_with(['.', '?', '!']) {
+                return Err(expression_error("omit terminal punctuation from fragment, clause and value forms"));
             }
         }
     }
