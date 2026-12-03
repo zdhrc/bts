@@ -4525,8 +4525,35 @@ fn pattern_union_and_absence_share_the_outer_bindings() {
             "{key}"
         );
     }
-    let errors = compile("(v:vars) {found: /:none (fresh:vertex)/};").unwrap_err();
-    assert!(errors.iter().any(|e| e.what.contains("cannot introduce a name")));
+}
+
+#[test]
+fn none_groups_bind_local_names_for_their_filter() {
+    let model = compiled(
+        r#"+(road:edge {toll: {type: "number"}})-|:extends|->(link);
+        +(town:vertex);
+        (a:town)-|:road {toll: 5}|->(b:town);
+        (b)-|:road {toll: 9}|->(c:town);
+        (a)-|:road {toll: 9}|->(c);
+        (v:vertex) {
+            dearest: [.../:all (:town)-|r:road|->(:town), /:none {filter: s.props.toll > r.props.toll} (:town)-|s:road|->(:town)/ /.|r|],
+            calm: [.../:all (t:town), /:none {filter: s.props.toll > 5} (t)-|s:road|->(:town)/ /.(t)],
+            ends: [.../:all (t:town), /:none (t)-|:road|->(next:town)/ /.(t)],
+            nested: [.../:all (t:town), /:none {filter: s.props.toll == 9} /:all (t)-|s:road|->(:town)/ / /.(t)],
+        };"#,
+    );
+    for (key, count) in [("dearest", 2), ("calm", 1), ("ends", 1), ("nested", 1)] {
+        assert!(
+            matches!(&binding(&model, "v", key).value, Value::Array(a) if a.elem.len() == count),
+            "{key}"
+        );
+    }
+    // a local name stays inside its group
+    let errors = compile(
+        "(a:vertex)-|:link|->(b:vertex); (v:vertex) {found: /:all {select: n} (t:vertex), /:none (t)-|:link|->(n:vertex)/ /};",
+    )
+    .unwrap_err();
+    assert!(errors.iter().any(|e| e.what.contains("capture `n`")), "{errors:#?}");
 }
 
 #[test]

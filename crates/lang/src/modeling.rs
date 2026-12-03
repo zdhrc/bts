@@ -2454,7 +2454,7 @@ impl Modeler {
             Some(prop) => return Err(error(prop.value.range, "from requires the string `definitions`")),
         };
         self.prepare_constraints(pattern, definitions, false)?;
-        validate_names(pattern, &mut BTreeSet::new(), false)?;
+        validate_names(pattern, &mut BTreeSet::new());
         self.pattern_group(
             pattern,
             Trail {
@@ -2600,7 +2600,7 @@ impl Modeler {
         }
         if group.count.is_some() {
             let mut names = seed.names.keys().copied().collect();
-            validate_names(group, &mut names, false)?;
+            validate_names(group, &mut names);
             for trail in &mut found {
                 trail.repeated.extend(
                     trail
@@ -2626,21 +2626,34 @@ impl Modeler {
                 route.extend_from_slice(&trail.elements[seed.elements.len()..]);
             }
         }
-        if let Some(filter) = group.props.iter().find(|p| p.key == "filter") {
-            let mut filtered = Vec::new();
-            for trail in found {
-                let row = self.match_row(&trail, filter.range);
-                let value = self.query_expr(&filter.value, &row, None, owner)?;
-                match value {
-                    Value::Bool(true) => filtered.push(trail),
-                    Value::Bool(false) => (),
-                    _ => return Err(error(filter.value.range, "filter requires a constant boolean")),
-                }
-            }
-            found = filtered;
+        // a none group has already filtered the matches it rules out
+        if group.kind != ast::PatternKind::None {
+            found = self.filter_trails(group, found, owner)?;
         }
         self.shortest_trails(group, &seed, &mut found)?;
         Ok(found)
+    }
+
+    fn filter_trails<'p>(
+        &mut self,
+        group: &GraphPattern,
+        found: Vec<Trail<'p>>,
+        owner: Option<ElementId>,
+    ) -> Result<Vec<Trail<'p>>> {
+        let Some(filter) = group.props.iter().find(|p| p.key == "filter") else {
+            return Ok(found);
+        };
+        let mut filtered = Vec::new();
+        for trail in found {
+            let row = self.match_row(&trail, filter.range);
+            let value = self.query_expr(&filter.value, &row, None, owner)?;
+            match value {
+                Value::Bool(true) => filtered.push(trail),
+                Value::Bool(false) => (),
+                _ => return Err(error(filter.value.range, "filter requires a constant boolean")),
+            }
+        }
+        Ok(filtered)
     }
 
     fn shortest_trails(&mut self, group: &GraphPattern, seed: &Trail<'_>, trails: &mut Vec<Trail<'_>>) -> Result<()> {
@@ -2719,7 +2732,10 @@ impl Modeler {
                 if group.kind == PatternKind::None {
                     input.edges.clear();
                 }
-                let found = self.pattern_path(path, input, owner)?;
+                let mut found = self.pattern_path(path, input, owner)?;
+                if group.kind == PatternKind::None {
+                    found = self.filter_trails(group, found, owner)?;
+                }
                 match group.kind {
                     PatternKind::None if !found.is_empty() => return Ok(Vec::new()),
                     PatternKind::None => (),
@@ -5015,7 +5031,7 @@ impl Modeler {
         let group = prop("group");
         let keys = group.map(key_names).transpose()?.unwrap_or_default();
         let mut guaranteed = BTreeSet::new();
-        validate_names(pattern, &mut guaranteed, false)?;
+        validate_names(pattern, &mut guaranteed);
         let projection = select.map(ProjectionReads::of).transpose()?.unwrap_or_default();
         let grouped = group.is_some() || projection.aggregate;
         projection.check(pattern, &guaranteed, grouped, &keys)?;
@@ -5332,19 +5348,12 @@ fn bounds(count: Option<ast::PatternCount>) -> (u64, u64) {
     count.map_or((1, 1), |c| (c.min, c.max.unwrap_or(u64::MAX)))
 }
 
-fn validate_names<'p>(group: &'p GraphPattern, names: &mut BTreeSet<&'p str>, negative: bool) -> Result<()> {
-    let negative = negative || group.kind == ast::PatternKind::None;
-    fn bind<'p>(name: Option<&'p str>, range: SrcRange, names: &mut BTreeSet<&'p str>, negative: bool) -> Result<()> {
-        if let Some(name) = name {
-            if negative && !names.contains(name) {
-                return Err(error(range, "a none pattern cannot introduce a name"));
-            }
-            names.insert(name);
-        }
-        Ok(())
-    }
+// Collects the names a group gives its surroundings. A none group binds names for its own filter and gives none.
+fn validate_names<'p>(group: &'p GraphPattern, names: &mut BTreeSet<&'p str>) {
     let inherited = names.clone();
-    bind(group.name.as_deref(), group.range, names, negative)?;
+    if group.kind != ast::PatternKind::None {
+        names.extend(group.name.as_deref());
+    }
     let mut common: Option<BTreeSet<&str>> = None;
     for path in &group.paths {
         let mut branch = if group.kind == ast::PatternKind::All {
@@ -5352,30 +5361,29 @@ fn validate_names<'p>(group: &'p GraphPattern, names: &mut BTreeSet<&'p str>, ne
         } else {
             inherited.clone()
         };
-        fn vertex<'p>(node: &'p GraphPatternNode, names: &mut BTreeSet<&'p str>, negative: bool) -> Result<()> {
+        fn vertex<'p>(node: &'p GraphPatternNode, names: &mut BTreeSet<&'p str>) {
             match node {
-                GraphPatternNode::Reference(_) => Ok(()),
-                GraphPatternNode::Constraint(c) => bind(c.name.as_deref(), c.range, names, negative),
+                GraphPatternNode::Reference(_) => (),
+                GraphPatternNode::Constraint(c) => names.extend(c.name.as_deref()),
                 GraphPatternNode::Set(members, _) => {
                     for member in members {
-                        vertex(member, names, negative)?;
+                        vertex(member, names);
                     }
-                    Ok(())
                 }
             }
         }
         if let Some(node) = &path.start {
-            vertex(node, &mut branch, negative)?;
+            vertex(node, &mut branch);
         }
         for part in &path.parts {
             match part {
-                PatternPart::Group(group) => validate_names(group, &mut branch, negative)?,
+                PatternPart::Group(group) => validate_names(group, &mut branch),
                 PatternPart::Step(step) => {
                     for c in &step.edges {
-                        bind(c.name.as_deref(), c.range, &mut branch, negative)?;
+                        branch.extend(c.name.as_deref());
                     }
                     if let GraphPatternNode::Constraint(c) = &step.target {
-                        bind(c.name.as_deref(), c.range, &mut branch, negative)?;
+                        branch.extend(c.name.as_deref());
                     }
                 }
             }
@@ -5392,7 +5400,6 @@ fn validate_names<'p>(group: &'p GraphPattern, names: &mut BTreeSet<&'p str>, ne
     if let Some(common) = common {
         names.extend(common);
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
