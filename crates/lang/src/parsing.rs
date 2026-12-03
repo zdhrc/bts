@@ -820,7 +820,16 @@ impl<'src> Parser<'src> {
         ) {
             at += 1;
             while self.binding_at(at) {
-                let Some(end) = self.tokens[at..].iter().position(|t| t.kind == TokenKind::RBrack) else {
+                // a bound may hold brackets of its own
+                let mut depth = 0usize;
+                let Some(end) = self.tokens[at..].iter().position(|t| {
+                    match t.kind {
+                        TokenKind::LBrack => depth += 1,
+                        TokenKind::RBrack => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                }) else {
                     return false;
                 };
                 at += end + 1;
@@ -829,15 +838,9 @@ impl<'src> Parser<'src> {
         self.tokens.get(at).is_some_and(|t| t.kind == TokenKind::Colon)
     }
 
-    fn index_bound(&mut self) -> Option<i64> {
-        let negative = self.consume(token!(Minus)).is_some();
-        let range = self.peek().range;
-        let digits = self.expect(token!(Number(n)), ErrorKind::ExpectedNumberLiteral)?;
-        let value = if negative { format!("-{digits}") } else { digits };
-        value
-            .parse()
-            .map_err(|_| self.errors.push(Error::new(ErrorKind::IndexBound, range)))
-            .ok()
+    // an arithmetic expression, so the interval operator ends the first bound
+    fn index_bound(&mut self) -> Option<Expr> {
+        self.parse_binary(6)
     }
 
     fn plain_header(&mut self, header: &GraphHeader) -> Option<()> {

@@ -18,6 +18,57 @@ fn error(range: SrcRange, what: impl Into<String>) -> Diags {
     }]
 }
 
+// Function calls stay in the model for the run, so an index bound works out the whole-number ones here.
+fn index_integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Num(Number::Int(value)) => Some(*value),
+        Value::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => index_integer(operand)?.checked_neg(),
+        Value::Binary { op, lhs, rhs, .. } => {
+            let (lhs, rhs) = (index_integer(lhs)?, index_integer(rhs)?);
+            match op {
+                BinOp::Add => lhs.checked_add(rhs),
+                BinOp::Sub => lhs.checked_sub(rhs),
+                BinOp::Mul => lhs.checked_mul(rhs),
+                BinOp::Div => (lhs.checked_rem(rhs)? == 0).then(|| lhs.checked_div(rhs))?,
+                BinOp::Rem => lhs.checked_rem(rhs),
+                _ => None,
+            }
+        }
+        Value::Func { func, .. } => match func {
+            Func::Len { target } => match &**target {
+                Value::Str(text) => i64::try_from(text.chars().count()).ok(),
+                Value::Array(array) if array.elem.iter().all(|elem| matches!(elem, ArrayElem::Item(_))) => {
+                    i64::try_from(array.elem.len()).ok()
+                }
+                _ => None,
+            },
+            Func::Min(values) => values
+                .iter()
+                .map(index_integer)
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .min(),
+            Func::Max(values) => values
+                .iter()
+                .map(index_integer)
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .max(),
+            Func::Abs { value } => index_integer(value)?.checked_abs(),
+            Func::Clamp { value, min, max } => {
+                let (value, min, max) = (index_integer(value)?, index_integer(min)?, index_integer(max)?);
+                (min <= max).then(|| value.clamp(min, max))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 // keeps the diagnostics of both sides when either fails
 fn both<A, B>(a: Result<A>, b: Result<B>) -> Result<(A, B)> {
     match (a, b) {
@@ -611,10 +662,10 @@ impl Modeler {
     }
 
     fn each_index(&mut self, indices: &[&ast::IndexBinding], run: &mut impl FnMut(&mut Self)) {
-        let Some(first) = indices.first() else {
+        if indices.is_empty() {
             run(self);
             return;
-        };
+        }
         let mut names = HashSet::new();
         for index in indices {
             if !names.insert(&index.variable) || self.indices.iter().any(|(name, _)| name == &index.variable) {
@@ -622,31 +673,68 @@ impl Modeler {
                 return;
             }
         }
-        if indices.iter().any(|index| index.bounds.1 < index.bounds.0) {
-            return;
-        }
-        let count = indices.iter().try_fold(1usize, |count, index| {
-            let width = i128::from(index.bounds.1) - i128::from(index.bounds.0) + 1;
-            count.checked_mul(usize::try_from(width).ok()?)
-        });
-        let Some(remaining) = count.and_then(|count| self.remaining_iterations.checked_sub(count)) else {
-            self.errors
-                .extend(error(first.range, "a module can expand at most 100000 index iterations"));
-            return;
-        };
-        self.remaining_iterations = remaining;
         self.expand_indices(indices, run);
     }
 
-    fn expand_indices(&mut self, indices: &[&ast::IndexBinding], run: &mut impl FnMut(&mut Self)) {
+    // a later bound may read an earlier variable, so each dimension is evaluated as it is reached
+    fn expand_indices(&mut self, indices: &[&ast::IndexBinding], run: &mut impl FnMut(&mut Self)) -> bool {
         let Some((index, rest)) = indices.split_first() else {
             run(self);
-            return;
+            return true;
         };
-        for value in index.bounds.0..=index.bounds.1 {
+        let (Some(first), Some(last)) = (self.index_bound(&index.bounds.0), self.index_bound(&index.bounds.1)) else {
+            return false;
+        };
+        let width =
+            usize::try_from(i128::from(last) - i128::from(first) + 1).unwrap_or(if last < first { 0 } else { usize::MAX });
+        // only the innermost dimension spends the budget, and an outer one must still fit in it
+        let Some(remaining) = self.remaining_iterations.checked_sub(width) else {
+            self.errors
+                .extend(error(index.range, "a module can expand at most 100000 index iterations"));
+            return false;
+        };
+        if rest.is_empty() {
+            self.remaining_iterations = remaining;
+        }
+        for value in first..=last {
             self.indices.push((index.variable.clone(), value));
-            self.expand_indices(rest, run);
+            let expanded = self.expand_indices(rest, run);
             self.indices.pop();
+            if !expanded {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn index_bound(&mut self, bound: &ast::Expr) -> Option<i64> {
+        let variables = self.indices.clone();
+        let lowered = expr::lower(bound.clone(), &self.functions.clone(), &mut |expr| {
+            if let ExprKind::Ref { path } = &expr.kind
+                && let [name] = path.as_slice()
+                && let Some((_, value)) = variables.iter().rev().find(|(variable, _)| variable == name)
+            {
+                return Ok(expr::ReferenceValue {
+                    value: Value::Num(Number::Int(*value)),
+                    bindings: Vec::new(),
+                });
+            }
+            Err(error(
+                expr.range,
+                "an index bound reads constants and earlier index variables",
+            ))
+        });
+        match lowered.map(|value| index_integer(&value)) {
+            Ok(Some(value)) => Some(value),
+            Ok(None) => {
+                self.errors
+                    .extend(error(bound.range, "an index bound must be a constant integer"));
+                None
+            }
+            Err(errors) => {
+                self.errors.extend(errors);
+                None
+            }
         }
     }
 

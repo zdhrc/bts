@@ -4710,6 +4710,47 @@ fn family_bounds_and_vertex_sets() {
 }
 
 #[test]
+fn index_bounds_are_constant_integer_expressions() {
+    let model = compiled(r#"(lot[i in -1..len(["a", "b", "c"]) - 1]:vertex {zone: i});"#);
+    assert_eq!(model.nodes.len(), 4);
+    let names: Vec<_> = model.nodes.iter().filter_map(|node| node.name.as_deref()).collect();
+    assert_eq!(names, ["lot[-1]", "lot[0]", "lot[1]", "lot[2]"]);
+    // a later bracket reads the variable of an earlier one
+    let triangle = compiled("(cell[i in 0..3][j in 0..i]:vertex); (cell[3][3])-|:link|->(cell[0][0]);");
+    assert_eq!(triangle.nodes.len(), 10);
+    let shifted = compiled("(cell[i in 0..max(1, 2)][j in i..i + 1]:vertex); (cell[2][3])-|:link|->(cell[0][0]);");
+    assert_eq!(shifted.nodes.len(), 6);
+    assert_eq!(
+        compiled("(cell[i in 0..1][j in 0..${i == 0 ? 1 : 0} * 2]:vertex);")
+            .nodes
+            .len(),
+        4
+    );
+    for (source, what) in [
+        (
+            "(lot[i in 0..range(1, 5)]:vertex);",
+            "an index bound must be a constant integer",
+        ),
+        ("(lot[i in 0..2.5]:vertex);", "an index bound must be a constant integer"),
+        (
+            "(size:vertex {n: 3}); (lot[i in 0..size.n]:vertex);",
+            "an index bound reads constants and earlier index variables",
+        ),
+        (
+            "(cell[i in 0..j][j in 0..2]:vertex);",
+            "an index bound reads constants and earlier index variables",
+        ),
+        (
+            "(cell[i in 0..3][j in 0..i]:vertex); (cell[1][2])-|:link|->(cell[0][0]);",
+            "unknown member of family",
+        ),
+    ] {
+        let errors = compile(source).unwrap_err();
+        assert!(errors.iter().any(|d| d.what.contains(what)), "{source}\n{errors:#?}");
+    }
+}
+
+#[test]
 fn graph_classes_constrain_the_selected_members_together() {
     let source = r#"+(flow:graph (a:vertex)-|:control|->(b:vertex),);
         (pipeline:flow {class:["tree","forest","dag","simple",{kind:"complete",on:"underlying-simple"}]});"#;

@@ -183,8 +183,8 @@ pub struct GraphNodeDecl {
 pub struct IndexBinding {
     /// Local variable read by this statement.
     pub variable: String,
-    /// First and last values in ascending order.
-    pub bounds: (i64, i64),
+    /// First and last values in ascending order, each a constant integer expression.
+    pub bounds: (Expr, Expr),
     /// Source location including both brackets.
     pub range: SrcRange,
 }

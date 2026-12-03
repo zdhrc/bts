@@ -961,7 +961,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.families"),
-        summary: "A count after a pattern kind records exact or inclusive repetition bounds, including open bounds. A counted edge tests its vertex constraint at the last hop. A nested counted group repeats all its constraints. Separate consecutive closing slashes with whitespace because // starts a line comment. A trail may revisit a vertex and uses each edge at most once. A repeated name captures each matching element. A bound name generates one member per integer in its inclusive interval. Bindings are in scope for its properties, body and remaining connections. An indexed header without a kind visits existing members. Families follow graph and module scope. Descending intervals generate no members. Compilation permits up to 100000 index iterations per module. Consecutive brackets add dimensions, with the first index varying slowest. A bare family and its members accessor give the ordered array of references.",
+        summary: "A count after a pattern kind records exact or inclusive repetition bounds, including open bounds. A counted edge tests its vertex constraint at the last hop. A nested counted group repeats all its constraints. Separate consecutive closing slashes with whitespace because // starts a line comment. A trail may revisit a vertex and uses each edge at most once. A repeated name captures each matching element. A bound name generates one member per integer in its inclusive interval. Each end of the interval is an expression that works out to an integer during compilation. It may use arithmetic, the functions len, min, max, abs and clamp over constants, and the variables of earlier brackets in the same header, so [i in 0..3][j in 0..i] generates a triangle. It cannot sample or read a field, a pattern or context. Group a conditional with ${ }. Bindings are in scope for its properties, body and remaining connections. An indexed header without a kind visits existing members. Families follow graph and module scope. Descending intervals generate no members. Compilation permits up to 100000 index iterations per module. Consecutive brackets add dimensions, with the first index varying slowest. A bare family and its members accessor give the ordered array of references.",
     },
     RuleDesc {
         tags: &[],
@@ -1868,7 +1868,8 @@ graph_path = ((endpoint | join | transition) | "-|", [name], ":entry", [fields],
 graph_exit = "-|", [name], ":exit", [fields], "|->"
 header = [name, {index_binding}], ":", kind, [fields]
 plain_header = [name], ":", kind, [fields]
-index_binding = "[", identifier, "in", integer, "..", integer, "]"
+index_binding = "[", identifier, "in", index_bound, "..", index_bound, "]"
+index_bound = expression  (* arithmetic that works out to an integer during compilation *)
 headers = header, {",", header}, [","]
 edge = ("-|", headers, ("|->" | "|-") | "<-|", headers, "|-"), {inline_connection}, endpoint
 inline_connection = "|", headers, ("|->" | "|-")
