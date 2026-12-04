@@ -171,6 +171,9 @@ pub struct Clause {
     /// The question word, on a question alone.
     #[serde(default)]
     pub asks: Option<Asks>,
+    /// Whether the clause asks politely, on a command or a question asked with a modal.
+    #[serde(default)]
+    pub polite: Option<bool>,
 }
 
 /// An English condition introduced by `if`.

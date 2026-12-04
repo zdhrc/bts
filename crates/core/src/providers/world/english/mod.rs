@@ -31,9 +31,9 @@ pub use formatting::{
 pub use model::*;
 pub use realization::realize;
 pub use variation::{
-    CasingStyle, PhraseAlternatives, PunctuationStyle, Style, StyleEdit, StyleOptions,
-    StyleResult, TypoKind, TypoOptions, Variation, VariationOptions, applicable_variations, apply_variation,
-    style_edits, text_alternatives, vary, vary_sentence, vary_sentence_styled, vary_styled,
+    CasingStyle, PhraseAlternatives, PunctuationStyle, Style, StyleEdit, StyleOptions, StyleResult, TypoKind, TypoOptions,
+    Variation, VariationOptions, applicable_variations, apply_variation, style_edits, text_alternatives, vary, vary_sentence,
+    vary_sentence_styled, vary_styled,
 };
 
 pub(crate) fn runtime_data() -> serde_json::Value {

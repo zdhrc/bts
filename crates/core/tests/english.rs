@@ -38,6 +38,7 @@ fn guest() -> Sentence {
             predicate: predicate("check", "checks", Some("in")),
             form: Form::Statement,
             asks: None,
+            polite: None,
         },
         condition: None,
     }
@@ -574,6 +575,7 @@ fn toolkit_materializes_through_the_dsl_with_explicit_conversation_scope() {
         assert_eq!(output["command"], "Check the invoice first.");
         assert_eq!(output["refusal"], "Do not check the invoice first.");
         assert_eq!(output["question"], "How do I collect my parcel?");
+        assert_eq!(output["polite"], "Could you please send the file?");
         // nobody says the question, so the condition stays where the grammar puts it
         assert_eq!(output["conditional"], "If the guest arrives late, can they check in?");
         assert_eq!(output["amount"], "12,34,567.90");
@@ -775,6 +777,43 @@ mod parity {
             "vary",
             json!([order,{"style":"text_message","max_changes":8}]),
         ));
+        // a command and a yes or no question asked with a modal may be polite
+        let mut kindly = order.clone();
+        kindly["clause"]["polite"] = json!(true);
+        cases.push(Case::valid("polite command", "realize", json!([kindly])).golden(json!("Please check the invoice first.")));
+        kindly["clause"]["polarity"] = json!("negative");
+        cases.push(
+            Case::valid("polite negative command", "realize", json!([kindly]))
+                .golden(json!("Please do not check the invoice first.")),
+        );
+        let mut favor = order.clone();
+        favor["clause"]["form"] = json!("question");
+        favor["clause"]["modal"] = json!("could");
+        favor["clause"]["polite"] = json!(true);
+        cases.push(
+            Case::valid("polite question", "realize", json!([favor]))
+                .golden(json!("Could you please check the invoice first?")),
+        );
+        cases.push(Case::valid("varied polite question", "vary", json!([favor])).variable());
+        for (name, pointer, value) in [
+            ("polite statement", "/clause/form", json!("statement")),
+            ("polite question without a modal", "/clause/modal", Value::Null),
+            ("polite question word", "/clause/asks", json!("how")),
+            ("polite as text", "/clause/polite", json!("yes")),
+        ] {
+            let mut malformed = favor.clone();
+            *malformed
+                .pointer_mut(pointer.rsplit_once('/').unwrap().0)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .entry(pointer.rsplit_once('/').unwrap().1)
+                .or_insert(Value::Null) = value;
+            cases.push(Case::invalid(name, "realize", json!([malformed])));
+        }
+        let mut plain = favor.clone();
+        plain["clause"]["polite"] = json!(false);
+        cases.push(Case::valid("not polite", "realize", json!([plain])).golden(json!("Could you check the invoice first?")));
         let mut asked = sentence("I", "collect", "my parcel");
         asked["clause"]["subject"]["person"] = json!("first");
         asked["clause"]["form"] = json!("question");

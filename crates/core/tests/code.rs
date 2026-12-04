@@ -519,6 +519,7 @@ for draw in [0.0, 0.5, 0.99]:
     assert result['command'] == 'Check the invoice first.', result
     assert result['refusal'] == 'Do not check the invoice first.', result
     assert result['question'] == 'How do I collect my parcel?', result
+    assert result['polite'] == 'Could you please send the file?', result
     assert result['conditional'] == 'If the guest arrives late, can they check in?', result
     assert result['amount'] == '12,34,567.90', result
     assert result['date'] == '10 November 2026', result
@@ -549,6 +550,7 @@ for (const draw of [0.0, 0.5, 0.99]) {
     assert.equal(result.command, 'Check the invoice first.');
     assert.equal(result.refusal, 'Do not check the invoice first.');
     assert.equal(result.question, 'How do I collect my parcel?');
+    assert.equal(result.polite, 'Could you please send the file?');
     assert.equal(result.conditional, 'If the guest arrives late, can they check in?');
     assert.equal(result.amount, '12,34,567.90');
     assert.equal(result.date, '10 November 2026');

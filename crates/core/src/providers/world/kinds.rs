@@ -55,6 +55,8 @@ static STATEMENT: LazyLock<VertexKind> = LazyLock::new(|| {
         .default("statement")
         .property("asks", T::Any)
         .default(Value::Null)
+        .property("polite", T::Any)
+        .default(Value::Null)
         .field("clause", T::Object)
         .value(
             "{clause: {
@@ -66,6 +68,7 @@ static STATEMENT: LazyLock<VertexKind> = LazyLock::new(|| {
         polarity: self.props.polarity,
         form: self.props.form,
         asks: self.props.asks,
+        polite: self.props.polite,
     }}",
         )
         .field("plain", T::String)
@@ -277,12 +280,15 @@ static PART: LazyLock<VertexKind> = LazyLock::new(|| {
         .default(Value::Null)
         .property("asks", T::Any)
         .default(Value::Null)
+        .property("polite", T::Any)
+        .default(Value::Null)
         .field("gives", T::Object)
         .value(
             "{
         aspect: self.props.aspect,
         polarity: self.props.polarity,
         asks: self.props.asks,
+        polite: self.props.polite,
         subject: self.props.subject,
         person: self.props.person,
         number: self.props.number,
@@ -306,7 +312,7 @@ static SENTENCE: LazyLock<VertexKind> = LazyLock::new(|| {
             r#"{
         subject: null, person: "third", number: "singular", verb: null,
         complement: null, modal: null, tense: "present", form: "statement",
-        aspect: "simple", polarity: "positive", asks: null, condition: null,
+        aspect: "simple", polarity: "positive", asks: null, polite: null, condition: null,
     }"#,
         )
         .field("grammar", T::Object)
@@ -322,6 +328,7 @@ static SENTENCE: LazyLock<VertexKind> = LazyLock::new(|| {
         aspect: self.grammar.aspect,
         polarity: self.grammar.polarity,
         asks: self.grammar.asks,
+        polite: self.grammar.polite,
     }, condition: self.grammar.condition}",
         )
         .field("plain", T::String)

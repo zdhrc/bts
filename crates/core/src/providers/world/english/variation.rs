@@ -1296,6 +1296,7 @@ mod tests {
                 },
                 form: Form::Statement,
                 asks: None,
+                polite: None,
             },
             condition: Some(Condition {
                 subject,

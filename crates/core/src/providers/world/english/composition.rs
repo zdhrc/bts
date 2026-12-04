@@ -82,6 +82,7 @@ mod tests {
                 polarity: Polarity::Positive,
                 form: Form::Statement,
                 asks: None,
+                polite: None,
             },
             condition: None,
         }

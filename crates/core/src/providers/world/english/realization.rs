@@ -41,6 +41,7 @@ struct ClauseView<'a> {
     polarity: Polarity,
     form: Form,
     asks: Option<Asks>,
+    polite: bool,
 }
 
 impl<'a> From<&'a Clause> for ClauseView<'a> {
@@ -54,6 +55,7 @@ impl<'a> From<&'a Clause> for ClauseView<'a> {
             polarity: clause.polarity,
             form: clause.form,
             asks: clause.asks,
+            polite: clause.polite == Some(true),
         }
     }
 }
@@ -69,6 +71,7 @@ impl<'a> From<&'a Condition> for ClauseView<'a> {
             polarity: condition.polarity,
             form: Form::Statement,
             asks: None,
+            polite: false,
         }
     }
 }
@@ -94,6 +97,11 @@ fn render_clause(clause: ClauseView<'_>, style: NegationStyle) -> Result<String,
         return command(&clause, style);
     }
     let verb = verb_phrase(&clause);
+    if clause.polite && (clause.form != Form::Question || verb.modal.is_none() || clause.asks.is_some()) {
+        return Err(Error::UnsupportedConstruction(
+            "only a command or a yes or no question asked with a modal is polite",
+        ));
+    }
     let subject = clause.subject.text.as_str();
     let first = verb.first.as_str();
     let start = match (clause.form, clause.polarity, style) {
@@ -118,6 +126,9 @@ fn render_clause(clause: ClauseView<'_>, style: NegationStyle) -> Result<String,
         }
     };
     let mut parts = vec![start.as_str()];
+    if clause.polite {
+        parts.push("please");
+    }
     if !verb.rest.is_empty() {
         parts.push(&verb.rest);
     }
@@ -141,11 +152,12 @@ fn command(clause: &ClauseView<'_>, style: NegationStyle) -> Result<String, Erro
             "a command takes no modal and is in the simple present",
         ));
     }
-    let mut parts = match (clause.polarity, style) {
-        (Polarity::Positive, _) => vec![],
-        (Polarity::Negative, NegationStyle::Expanded) => vec!["do not"],
-        (Polarity::Negative, NegationStyle::Contracted) => vec!["don't"],
-    };
+    let mut parts = if clause.polite { vec!["please"] } else { vec![] };
+    match (clause.polarity, style) {
+        (Polarity::Positive, _) => {}
+        (Polarity::Negative, NegationStyle::Expanded) => parts.push("do not"),
+        (Polarity::Negative, NegationStyle::Contracted) => parts.push("don't"),
+    }
     parts.push(&clause.predicate.verb.base);
     if let Some(complement) = &clause.predicate.complement {
         parts.push(complement);
@@ -323,7 +335,6 @@ fn sentence_start(text: &str) -> String {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +362,7 @@ mod tests {
                 },
                 form: Form::Statement,
                 asks: None,
+                polite: None,
             },
             condition: None,
         }
