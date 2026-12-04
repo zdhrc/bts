@@ -1737,4 +1737,69 @@ mod composition {
         assert_eq!(yielded(&model, &outcome, "end", "saw"), [text("inside")]);
         assert_eq!(yielded(&model, &outcome, "after", "saw"), [text("inside")]);
     }
+
+    #[test]
+    fn a_state_calls_a_composition_and_says_what_it_came_to() {
+        let source = r#"
++(say:edge {text: {type: "string"}})-|:extends|->(action);
++(request:edge)-|:extends|->(say);
++(reason:edge)-|:extends|->(say);
++(tell:edge {content: {type: "string"}})-|:extends|->(action);
++(rider:graph
+    -|:entry|->(silent:vertex)
+        -|:request {text: "Can I book a repair?"}|->(asked:vertex)
+            -|:reason {text: "The tire is flat."}|->(told:vertex)
+                -|:exit|->,
+)
+    -|:emits|->(say);
++(message:graph
+    -|:entry|->(open:vertex)
+        -|:request|->(requested:vertex)
+            -|:reason|->(closed:vertex)
+                -|:exit|->,
+)
+    -|:accepts|->(say);
++(customer:graph
+    -|:entry|->(opening:vertex)
+        -|:calls|->(words:composition {said: len(context.actions), first: context.actions[0].text}
+            (facts:rider),
+            (form:message),
+        ),
+    (opening)-|:tell {content: words.first}|->(done:vertex {heard: words.said})
+        -|:exit|->,
+)
+    -|:emits|->(tell);
++(listener:graph
+    -|:entry|->(idle:vertex)
+        -|:tell|->(heard:vertex)
+            -|:exit|->,
+)
+    -|:accepts|->(tell);
+(root:vertex)
+    -|:control|->(talk:composition {told: context.actions[0].content}
+        (user:customer),
+        (desk:listener),
+    );
+"#;
+        let (model, outcome) = ran(source, "root");
+        assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+        assert_eq!(
+            states(&model, &outcome),
+            [
+                "user.opening",
+                "facts.silent",
+                "form.open",
+                "facts.asked",
+                "form.requested",
+                "facts.told",
+                "form.closed",
+                "desk.idle",
+                "user.done",
+                "desk.heard"
+            ]
+        );
+        assert_eq!(yielded(&model, &outcome, "words", "said"), [Datum::Int(2)]);
+        assert_eq!(yielded(&model, &outcome, "done", "heard"), [Datum::Int(2)]);
+        assert_eq!(yielded(&model, &outcome, "talk", "told"), [text("Can I book a repair?")]);
+    }
 }

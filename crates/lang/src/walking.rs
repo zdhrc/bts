@@ -3656,6 +3656,9 @@ impl<'a> Runner<'a> {
         let mut step = None;
         let mut state = None;
         let mut found = None;
+        // the occurrence of the state the reader is in, which is the one under its move
+        let mut below = reader;
+        let mut entered = None;
         while let Some(index) = at {
             match &self.occurrences[index].what {
                 Occurred::Step { element, .. } | Occurred::Scope { holder: element, .. }
@@ -3665,9 +3668,13 @@ impl<'a> Runner<'a> {
                     break;
                 }
                 Occurred::Step { element, .. } => step = element.node(),
-                Occurred::Move { .. } => state = step,
+                Occurred::Move { .. } => {
+                    state = step;
+                    entered = Some(below);
+                }
                 _ => {}
             }
+            below = index;
             at = self.occurrences[index].parent;
         }
         let (holder, bound) = match found {
@@ -3680,7 +3687,14 @@ impl<'a> Runner<'a> {
                     }
                     around = self.model.containers.get(&ElementId::Node(outer)).copied();
                 }
-                (holder, if state.is_some() { reader } else { usize::MAX })
+                // a state sees what it has run itself, such as what it calls, up to where it stands
+                let mut bound = reader;
+                if let Some(entered) = entered {
+                    while bound + 1 < self.occurrences.len() && self.inside(bound + 1, entered) {
+                        bound += 1;
+                    }
+                }
+                (holder, if state.is_some() { bound } else { usize::MAX })
             }
             None => match self.occurrence_of(reader, composition.into())? {
                 Some(holder) => (holder, usize::MAX),
