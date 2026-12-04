@@ -25,7 +25,8 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     name: "Braintrust mocking",
     definitions: &[],
     // a span and the kinds derived from it emit spans, node and vars carry values without one
-    nodes: &["span", "vertex", "vars"],
+    // a composition walks its members together, and each state of a member is a step like any other
+    nodes: &["span", "vertex", "vars", "composition"],
     // calls derives from next
     edges: &["control", "data"],
     splits: &["parallel", "inclusive", "exclusive", "each"],
@@ -33,6 +34,7 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     context: &[
         "trace_index",
         "history",
+        "actions",
         "item",
         "index",
         "count",
@@ -783,6 +785,8 @@ impl Called<'_> {
                     None => Err("scorer context needs a field".into()),
                     Some("parent") => Err("`context.parent` is supplied to the provider and cannot be read by a field".into()),
                     Some("history") => Err("history requires a repetition group".into()),
+                    // the language keeps the actions of a composition, as it keeps history
+                    Some("actions") => Ok(()),
                     Some("arrivals") => Err("context.arrivals requires a join target".into()),
                     Some("accumulator") => Err("context.accumulator requires a reduce join target".into()),
                     Some("input" | "output" | "expected" | "metadata" | "index" | "count" | "item" | "trace_index")
@@ -877,9 +881,21 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     // members are the nodes the entry leads to along control edges and through joins
     let mut members = HashSet::new();
     let mut pending = entries.clone();
+    // the states of the members of a composition, each under its composition
+    let mut composed = HashMap::new();
     while let Some(node) = pending.pop() {
         if !members.insert(node) {
             continue;
+        }
+        if graph.composes(node) {
+            let layout = graph.composition(node).map_err(|diags| match diags.into_iter().next() {
+                Some(diag) => located(diag.r#where, diag.what),
+                None => "this composition cannot be laid out".into(),
+            })?;
+            for state in layout.members.iter().flat_map(|member| &member.states) {
+                composed.insert(*state, node);
+                pending.push(*state);
+            }
         }
         for edge in graph
             .edges
@@ -887,7 +903,8 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
             .filter(|edge| edge.source == graph::ElementId::Node(node) && edge.def.control().is_some())
         {
             check_delivery(edge)?;
-            pending.extend(edge.target.node());
+            // an exit of a member of a composition leads back to the member, which is no step
+            pending.extend(edge.target.node().filter(|target| graph.composition_of(*target).is_none()));
         }
         for join in graph.joins.iter().filter(|join| {
             join.inputs
@@ -921,7 +938,12 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
             .collect();
         let sources: Vec<_> = sources.into_iter().collect();
         match sources.as_slice() {
-            [] => {}
+            [] => {
+                // a state, or a member its exit leads back to, sits under its composition
+                if let Some(composition) = composed.get(&node).copied().or_else(|| graph.composition_of(node)) {
+                    parents.insert(node, composition);
+                }
+            }
             [parent] => {
                 parents.insert(node, *parent);
             }
@@ -1253,6 +1275,13 @@ impl<'a> AgentCheck<'a> {
                 if !graph.joins[id.0].target.node().is_some_and(|node| members.contains(&node)) {
                     return Err(located(edge.range, "join input must belong to the same agent"));
                 }
+                continue;
+            }
+            if edge
+                .target
+                .node()
+                .is_some_and(|target| graph.composition_of(target).is_some())
+            {
                 continue;
             }
             if !edge.target.node().is_some_and(|target| members.contains(&target)) {
@@ -2709,7 +2738,7 @@ impl<'a> AgentCheck<'a> {
                 let Some(first) = path.first() else {
                     return Err("scorer context needs a field".into());
                 };
-                if path == &["trace_index"] {
+                if path == &["trace_index"] || first == "actions" {
                     return Ok(Written::Computed);
                 }
                 if !matches!(first.as_str(), "input" | "output" | "expected" | "metadata") {
