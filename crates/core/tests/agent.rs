@@ -4446,6 +4446,96 @@ fn a_composition_agrees_in_data_and_code() {
     }
 }
 
+// The customer holds the day it remembers, and the order record is held by the conversation.
+// Where the two differ, the customer's second message disputes the day the assistant gave.
+#[test]
+fn a_belief_and_the_record_disagree_at_the_same_turn_for_the_same_seed() {
+    let model = lower(include_str!("fixtures/delivery_date_dispute.bt")).unwrap();
+    let seed = 7u64;
+    let batch = data::generate(
+        model.clone(),
+        8,
+        Duration::from_secs(3600),
+        data::Distribution::Linear,
+        UNIX_EPOCH + Duration::from_secs(7200),
+        seed,
+        &(),
+    )
+    .unwrap();
+    let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
+    let mut traces: Vec<Vec<Value>> = Vec::new();
+    for event in &batch.events {
+        if event.span_parents.is_empty() {
+            traces.push(Vec::new());
+        }
+        let span = json!([event.name, json(&event.input), json(&event.output)]);
+        traces.last_mut().unwrap().push(span);
+    }
+    // the messages of a conversation: what its last reply was given, without the system message
+    let said = |trace: &[Value]| -> Vec<String> {
+        let messages = trace.last().unwrap()[1].as_array().unwrap();
+        (messages[1..].iter())
+            .map(|message| message["content"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let disputed: Vec<usize> = (0..traces.len())
+        .filter(|&index| {
+            said(&traces[index])
+                .iter()
+                .any(|message| message.starts_with("The confirmation email said"))
+        })
+        .collect();
+    // of the eight traces of this seed, the sixth is the one where the customer remembers the wrong day
+    assert_eq!(
+        disputed,
+        [5],
+        "{:#?}",
+        traces.iter().map(|trace| said(trace)).collect::<Vec<_>>()
+    );
+    for (index, trace) in traces.iter().enumerate() {
+        let record = &trace[1][2];
+        let messages = said(trace);
+        if disputed.contains(&index) {
+            // the third action is the customer's second message, and it names the day the order ships
+            let dispatch = record["dispatch"].as_str().unwrap();
+            assert_eq!(
+                messages[2],
+                format!("The confirmation email said {dispatch}. I booked that day off work.")
+            );
+            assert_ne!(record["dispatch"], record["delivery"]);
+            assert!(messages[3].contains(record["delivery"].as_str().unwrap()), "{messages:?}");
+        } else {
+            assert_eq!(messages[2], "That matches what I have.");
+        }
+    }
+    let python = execute_generated(
+        &model,
+        ScorerLang::Python,
+        "python3",
+        "check.py",
+        &format!(
+            "from support_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
+        ),
+    );
+    let typescript = execute_generated(
+        &model,
+        ScorerLang::Typescript,
+        "node",
+        "check.mts",
+        &format!(
+            "import {{runDetails}} from './support_agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+        ),
+    );
+    for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
+        for (index, trace) in traces.iter().enumerate() {
+            let spans: Vec<Value> = (runs[index]["spans"].as_array().unwrap().iter())
+                .map(|span| json!([span["name"], span["input"], span["output"]]))
+                .collect();
+            assert_eq!(&spans, trace, "{lang}, trace {index}");
+        }
+    }
+}
+
 // a customer whose opening message is said piece by piece: a speaker that emits what it has to say,
 // and the message form the world provider ships, which accepts only the orders that make a message
 const SPOKEN: &str = r#"

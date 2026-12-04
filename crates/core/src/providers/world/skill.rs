@@ -10,7 +10,7 @@ In a graph, different wordings can express the same decision, and the same words
 
 A departure can be cancelled while a passenger is talking to the agent. Keep its opening status in a `fact`. When dispatch issues an update, have a step such as `notice` return the departure ID and its new status. Each time the lookup runs, use the latest completed update for that departure in `context.history.notice`, falling back to the opening status until one arrives. The first lookup can then say the train is scheduled and the second can report the cancellation. Once the agent tells the passenger, they can ask for the next train.
 
-In the world provider, English is graph. A `sentence` is built from parts, and a split wherever there is more than one way to say something gives a speaker several wordings of one meaning. A `fact` that a split's weights read lets one person favor a way of talking across a conversation. A message with several pieces, such as a request and the reason for it, is said piece by piece by a speaker graph, and the order the pieces come in is that speaker's own choice. The World definitions section describes these. The visible result is variety in how people ask, clarify and respond while the facts, permissions and tool evidence still agree.
+In the world provider, English is graph. A `sentence` is built from parts, and a split wherever there is more than one way to say something gives a speaker several wordings of one meaning. A `fact` that a split's weights read lets one person favor a way of talking across a conversation. A message with several pieces, such as a request and the reason for it, is said piece by piece by a speaker graph, and the order the pieces come in is that speaker's own choice. Where a walk is written says who knows it: beside the members of a conversation it is what is true for both, and inside one member it is what that member believes. The World definitions section describes these. The visible result is variety in how people ask, clarify and respond while the facts, permissions and tool evidence still agree.
 
 "#;
 
@@ -147,6 +147,54 @@ A message with more than one piece is a composition of two graphs. The speaker e
 ```
 
 Here `ask` and `offer` are actions of the conversation the customer takes part in, declared by the shape, and `user_act` and `agent_act` are the kinds they extend. The pieces inside one message are hidden from that conversation, which sees the finished message as the `content` of `ask`. What the speaker has said is its state, so a piece said once is not said again.
+
+### Who knows what
+
+Where a walk is written says who can read it.
+
+- A walk written as a root statement is read by everything in the shape.
+- A walk written inside a composition, beside its members, is what that conversation holds as true. Every member reads it by name, and it takes no part in the exchange. Write the order record, the account or the timetable there, so the tool that looks it up and the person who asks about it read one thing.
+- A walk written inside a member graph, beside its states, is that member's own: what a customer remembers or believes, or what an agent has on file. The member reads it by name and no other member can. Two members that each hold a walk of one name draw for themselves.
+
+A belief is about something, so it reads the record it is about. A `fact` whose split gives the record's value on one branch and another value on the other is a belief that is right most of the time. Guard the member's choice on the belief and the record, with `==` on one branch and `!=` on the other. The turn where the two part ways is then drawn with the world, so it is the same turn in data and in a generated agent for one seed.
+
+What a member says is worded beside its belief, as the steps of a `persona` or as a `sentence` the member holds. A `statement` held on its own is on no path, so make it a step of one of those.
+
+From outside the composition, read what is held through the graphs that hold it: `(talk).(order).attributes.id` for the record, and `(talk).(shopper).(recalled).value` for what the customer remembers.
+
+```bts
++(customer:graph
+    # the day the customer remembers: most often the delivery day, sometimes the day the order ships
+    (recalled:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 3}|->(:given{value: order.attributes.delivery}),
+            -|:control{weight: 1}|->(:given{value: order.attributes.dispatch}),
+        ],
+    (voice:persona)
+        -|:control|->(claim:statement{subject: "the confirmation email", verb: "say", tense: "past", complement: recalled.value}),
+    -|:entry|->(opening:vertex)
+        -|:ask {content: "I'm checking on my order."}|->(waiting:vertex)
+            -|:answer|->(deciding:vertex)
+                =|:exclusive|=>[
+                    -|:accept{when: recalled.value == order.attributes.delivery} {content: "That matches what I have."}|->(done:vertex),
+                    -|:dispute{when: recalled.value != order.attributes.delivery} {content: claim.text}|->(done),
+                ],
+    (done)-|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+(support)-|:control|->(conversation:task{name: "conversation"} {input: support.input, output: talk.closed})
+    -|:calls|->(talk:composition {closed: context.actions[len(context.actions) - 1].content}
+        # the order as the shop recorded it, which the assistant's lookup returns
+        (order:entity)
+            -|:control|->(:given{value: {id: "4417", dispatch: "Tuesday", delivery: "Thursday"}}),
+        (shopper:customer),
+        (desk:assistant),
+    );
+```
+
+Here `order` is read by the customer and by the assistant, whose lookup returns `order.attributes`. `recalled` is read by the customer alone, so the assistant learns of it only when the customer disputes the day.
 
 ### A complete world
 

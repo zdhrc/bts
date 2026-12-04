@@ -4151,7 +4151,7 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
         .skip(1)
         .map(|section| section.split_once("\n```").unwrap().0)
         .collect();
-    assert_eq!(blocks.len(), 5);
+    assert_eq!(blocks.len(), 6);
     for source in [
         blocks[0].to_owned(),
         blocks[1].to_owned(),
@@ -4160,7 +4160,8 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
             "{}\n{}\n(search)-|:control|->(cleaned:clean_query {{input: \"  Billing HELP \"}});",
             blocks[0], blocks[3]
         ),
-        format!("{}\n{}", blocks[0], blocks[4]),
+        blocks[4].to_owned(),
+        format!("{}\n{}", blocks[0], blocks[5]),
     ] {
         let shape = write_shape(&source);
         let generated = bts()

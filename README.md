@@ -162,6 +162,70 @@ A world holds more than sentences. A `fact` is one value and an `entity` has att
 
 The provider writes what people say as graph. A `statement` is one sentence written as its grammar, and a `sentence` is built from parts, with a split wherever there is more than one way to say it, so it is worded differently from trace to trace. A `compound` joins sentences, and a `condition` gives one an `if` clause. A message with several pieces, such as a request and the reason for it, is a composition: a speaker graph says each piece as a `say` action and the `message` graph accepts the orders that make a message. None of these emits a span. See [flight change](examples/flight_change.bt) and [bike repair booking](examples/bike_repair_booking.bt).
 
+### Compose graphs
+
+Two graphs can be walked together as one component. Each is written on its own and shares only the messages it exchanges with the other, as interface automata do. This standalone shape is a customer and a support assistant:
+
+```bts
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(answer:edge)-|:extends|->(agent_act);
+
++(customer:graph
+    (recalled:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 3}|->(:given{value: order.attributes.delivery}),
+            -|:control{weight: 1}|->(:given{value: order.attributes.dispatch}),
+        ],
+    -|:entry|->(opening:vertex)
+        -|:ask {content: format("Is order {} still coming on {}?", order.attributes.id, recalled.value)}|->(waiting:vertex)
+            -|:answer|->(done:vertex)
+                -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
++(assistant:graph
+    -|:entry|->(idle:vertex)
+        -|:ask|->(lookup:tool{name: "lookup_order"} {
+            input: {order: order.attributes.id},
+            output: order.attributes,
+        })
+            -|:control|->(reply:llm{name: "compose_reply"} {
+                input: context.actions,
+                output: {role: "assistant", content: "Order ${lookup.output.id} arrives on ${lookup.output.delivery}."},
+            })
+                -|:answer {content: reply.output.content}|->(closed:vertex)
+                    -|:exit|->,
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+(desk:agent {input: talk.opened, output: conversation.output});
+(desk)-|:control|->(conversation:task {
+    input: desk.input,
+    output: talk.closed,
+})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+    }
+        (order:entity)
+            -|:control|->(:given{value: {id: "4417", dispatch: "Tuesday", delivery: "Thursday"}}),
+        (shopper:customer),
+        (helper:assistant),
+    );
+```
+
+An `edge` kind that extends `action` is a message, and its body declares the fields the message carries. A graph kind states which actions it `emits` and which it `accepts`. A `composition` holds one instance of each graph. When one member emits an action the other accepts, both move at once, and `context.actions` lists the messages so far. Compilation walks the two together and rejects a state where one member says something the other cannot take, or where both stop short of their exits.
+
+The Braintrust provider emits a span for each state that is one, so the assistant's `lookup` and `reply` appear under the `conversation` task and the customer's states do not.
+
+Where something is written says who knows it. `order` sits in the composition, so both members read it and the lookup returns what the customer is asking about. `recalled` sits inside `customer`, so it is the customer's own, and the assistant cannot read it. One customer in four remembers the day the order ships, asks about that day, and is answered from the record. See [delivery date dispute](examples/delivery_date_dispute.bt), where that customer goes on to dispute the answer.
+
 ## Use the model
 
 The following workflows consume the support graph through the Braintrust provider. Generate data from its possible behaviors, build a mock implementation, or add definitions for evaluation and resource management.
