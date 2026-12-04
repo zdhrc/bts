@@ -637,6 +637,289 @@ struct Body {
     name: String,
     statements: Vec<Statement>,
     numbered: Vec<(String, String)>,
+    // the functions of steps written once in a definition, one group for each such step
+    twins: Vec<Twins>,
+}
+
+// The functions of one step that a definition writes once, one for each instance of the definition.
+struct Twins {
+    functions: Vec<String>,
+    // What the instances read as constants from where each stands, such as the fields of a brief
+    // beside it: the name it is passed under, and the value for each function.
+    passed: Vec<(String, Vec<Expr>)>,
+}
+
+// A step written once in a definition runs once for each instance of the definition, and each run
+// is printed as a function. They are one function, as a person would write it, when they differ
+// only in the names of what they are passed and in constants each instance reads from where it
+// stands. Such a constant becomes a parameter under the name the definition reads it by.
+fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang) {
+    fn literal(value: &Expr) -> bool {
+        matches!(value, Expr::String(_) | Expr::Number(_) | Expr::Bool(_))
+    }
+    // a function as it reads with its parameters known by their place, and its constants taken out in order
+    fn shape(function: &code::Function, blank: bool) -> (String, Vec<Expr>) {
+        let mut function = function.clone();
+        let parameters = function.parameters.clone();
+        let place =
+            |name: &str| (parameters.iter().position(|parameter| parameter.name == name)).map(|index| format!("\u{1}{index}"));
+        let mut constants = Vec::new();
+        code::rewrite(&mut function.body, &mut |found| match found {
+            Expr::Name(name) => {
+                if let Some(placed) = place(name) {
+                    *name = placed;
+                }
+            }
+            Expr::Read { dependency, .. } => {
+                let (Dependency::Variable(name) | Dependency::Field(name, _) | Dependency::Child(name, _)) = dependency;
+                if let Some(placed) = place(name) {
+                    *name = placed;
+                }
+            }
+            found if blank && literal(found) => {
+                constants.push(std::mem::replace(found, Expr::Name("\u{1}constant".into())));
+            }
+            _ => {}
+        });
+        for (index, parameter) in function.parameters.iter_mut().enumerate() {
+            parameter.name = format!("\u{1}{index}");
+        }
+        function.name.clear();
+        (format!("{function:?}"), constants)
+    }
+    fn text(value: &Expr) -> Option<&str> {
+        match value {
+            Expr::String(text) | Expr::Number(text) => Some(text),
+            _ => None,
+        }
+    }
+    // The constants at one place, one for each function, written from what the instances are
+    // passed: the value itself, or a string with the value inside it.
+    fn written(constants: &[&Expr], passed: &[(String, Vec<&Expr>)], used: &mut Vec<usize>) -> Option<Expr> {
+        let same = |left: &Expr, right: &Expr| format!("{left:?}") == format!("{right:?}");
+        if constants.iter().all(|constant| same(constant, constants[0])) {
+            return Some(constants[0].clone());
+        }
+        for (index, (name, values)) in passed.iter().enumerate() {
+            if constants.iter().zip(values).all(|(constant, value)| same(constant, value)) {
+                used.push(index);
+                return Some(Expr::Name(name.clone()));
+            }
+        }
+        // a string that differs only where a value passed as a string stands inside it
+        let strings: Vec<&str> = (constants.iter())
+            .map(|constant| match constant {
+                Expr::String(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        for (index, (name, values)) in passed.iter().enumerate() {
+            if !values
+                .iter()
+                .all(|value| matches!(value, Expr::String(inner) if !inner.is_empty()))
+            {
+                continue;
+            }
+            let inner: Vec<&str> = values.iter().filter_map(|value| text(value)).collect();
+            for (start, _) in strings[0].match_indices(inner[0]) {
+                let before = &strings[0][..start];
+                let rest: Option<Vec<Expr>> = (strings.iter().zip(&inner))
+                    .map(|(string, inner)| {
+                        let after = string.strip_prefix(before)?.strip_prefix(inner)?;
+                        Some(Expr::String(after.to_owned()))
+                    })
+                    .collect();
+                let Some(rest) = rest else { continue };
+                let mut tried = used.clone();
+                tried.push(index);
+                let Some(after) = written(&rest.iter().collect::<Vec<_>>(), passed, &mut tried) else {
+                    continue;
+                };
+                *used = tried;
+                let mut joined = Expr::Name(name.clone());
+                if !before.is_empty() {
+                    joined = Expr::String(before.to_owned()).binary(crate::dsl::BinOp::Add, joined);
+                }
+                return Some(match after {
+                    Expr::String(text) if text.is_empty() => joined,
+                    after => joined.binary(crate::dsl::BinOp::Add, after),
+                });
+            }
+        }
+        None
+    }
+    // a name that was given a constant and is now passed under the same name needs no line of its own
+    fn passes(body: &mut Vec<Statement>) {
+        body.retain(|statement| {
+            !matches!(statement, Statement::Variable(Variable::Declare { name, value: Expr::Name(value), .. }) if name == value)
+        });
+        for statement in body {
+            match statement {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    passes(then_body);
+                    passes(else_body);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    passes(body)
+                }
+                _ => {}
+            }
+        }
+    }
+    // whether a name is given a value anywhere inside a body
+    fn declares(body: &[Statement], name: &str) -> bool {
+        body.iter().any(|statement| match statement {
+            Statement::Variable(Variable::Declare { name: declared, .. }) => declared == name,
+            Statement::If {
+                then_body, else_body, ..
+            } => declares(then_body, name) || declares(else_body, name),
+            Statement::ForRange { index, body, .. } => index == name || declares(body, name),
+            Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } => declares(body, name),
+            _ => false,
+        })
+    }
+    let annotation = |values: &[&Expr]| -> Option<&'static str> {
+        let python = lang == ScorerLang::Python;
+        Some(match values[0] {
+            Expr::String(_) => {
+                if python {
+                    "str"
+                } else {
+                    "string"
+                }
+            }
+            Expr::Bool(_) => {
+                if python {
+                    "bool"
+                } else {
+                    "boolean"
+                }
+            }
+            Expr::Number(_) if !python => "number",
+            Expr::Number(_)
+                if values
+                    .iter()
+                    .all(|value| text(value).is_some_and(|text| text.parse::<i128>().is_ok())) =>
+            {
+                "int"
+            }
+            Expr::Number(_) => "int | float",
+            _ => return None,
+        })
+    };
+    // merging the functions of an inner step makes the functions of the step around it alike, so go round again
+    loop {
+        let mut changed = false;
+        for group in twins {
+            let present: Vec<usize> = (0..group.functions.len())
+                .filter(|index| functions.iter().any(|function| function.name == group.functions[*index]))
+                .collect();
+            let found = |index: usize| functions.iter().find(|function| function.name == group.functions[index]);
+            let Some(kept) = present.first().copied() else { continue };
+            let plain = |function: &code::Function| {
+                (function.parameters.iter()).all(|parameter| parameter.default.is_none() && !parameter.keyword_only)
+            };
+            if !found(kept).is_some_and(plain) {
+                continue;
+            }
+            // the functions that read as the first does once constants are set aside
+            let shapes: Vec<(usize, String, Vec<Expr>)> = (present.iter())
+                .filter_map(|index| found(*index).map(|function| (*index, shape(function, true))))
+                .map(|(index, (shape, constants))| (index, shape, constants))
+                .collect();
+            let alike: Vec<&(usize, String, Vec<Expr>)> = shapes.iter().filter(|(_, shape, _)| *shape == shapes[0].1).collect();
+            let passed: Vec<(String, Vec<&Expr>)> = (group.passed.iter())
+                .map(|(name, values)| (name.clone(), alike.iter().map(|(index, ..)| &values[*index]).collect()))
+                .collect();
+            let mut used = Vec::new();
+            let places: Option<Vec<Expr>> = (0..shapes[0].2.len())
+                .map(|place| {
+                    let constants: Vec<&Expr> = alike.iter().map(|(_, _, constants)| &constants[place]).collect();
+                    written(&constants, &passed, &mut used)
+                })
+                .collect();
+            used.sort_unstable();
+            used.dedup();
+            // a name the function already gives a value of its own cannot be passed to it
+            let taken = |name: &str| {
+                let Some((function, places)) = found(kept).zip(places.as_ref()) else {
+                    return true;
+                };
+                let mut function = function.clone();
+                let mut place = 0;
+                code::rewrite(&mut function.body, &mut |found| {
+                    if literal(found) {
+                        *found = places[place].clone();
+                        place += 1;
+                    }
+                });
+                passes(&mut function.body);
+                function.local_names().contains(&name) || declares(&function.body, name)
+            };
+            let (merged, places, used): (Vec<usize>, Option<Vec<Expr>>, Vec<usize>) = match places.clone() {
+                Some(places) if alike.len() > 1 && !used.iter().any(|index| taken(&passed[*index].0)) => {
+                    (alike.iter().map(|(index, ..)| *index).collect(), Some(places), used)
+                }
+                // otherwise the ones that read the same to the letter
+                _ => {
+                    let first = found(kept).map(|function| shape(function, false).0);
+                    let same = (present.iter().copied())
+                        .filter(|index| found(*index).map(|function| shape(function, false).0) == first)
+                        .collect();
+                    (same, None, Vec::new())
+                }
+            };
+            if merged.len() < 2 {
+                continue;
+            }
+            changed = true;
+            let name = group.functions[kept].clone();
+            // each call passes what its own instance read
+            let calls: Vec<(String, Vec<Expr>)> = (merged.iter())
+                .map(|index| {
+                    let given = used.iter().map(|entry| group.passed[*entry].1[*index].clone()).collect();
+                    (group.functions[*index].clone(), given)
+                })
+                .collect();
+            functions.retain(|function| function.name == name || !calls.iter().any(|(dropped, _)| *dropped == function.name));
+            if let Some(function) = functions.iter_mut().find(|function| function.name == name) {
+                if let Some(places) = places {
+                    let mut place = 0;
+                    code::rewrite(&mut function.body, &mut |found| {
+                        if literal(found) {
+                            *found = places[place].clone();
+                            place += 1;
+                        }
+                    });
+                    passes(&mut function.body);
+                }
+                for entry in &used {
+                    let (parameter, values) = &passed[*entry];
+                    let parameter = code::Parameter::new(parameter.clone());
+                    function.parameters.push(match annotation(values) {
+                        Some(annotation) => parameter.typed(annotation),
+                        None => parameter,
+                    });
+                }
+            }
+            for function in functions.iter_mut() {
+                code::rewrite(&mut function.body, &mut |found| {
+                    if let Expr::Call { function, args, .. } = found
+                        && let Expr::Name(called) = &mut **function
+                        && let Some((_, given)) = calls.iter().find(|(known, _)| known == called)
+                    {
+                        *called = name.clone();
+                        args.extend(given.iter().cloned());
+                    }
+                });
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 // The functions of an agent around what its entry function does. `ordered` prints statements in
@@ -654,6 +937,7 @@ fn assemble(
             name: trace_name,
             statements: mut body,
             numbered,
+            twins,
         } = build(ordered, told)?;
         let references = code::references(&body);
         let mut helpers: Vec<crate::mocking::Helper> = Vec::new();
@@ -783,6 +1067,7 @@ fn assemble(
         } else {
             vec![]
         };
+        share(&mut functions, &twins, lang);
         if seeded {
             let seeded = |source: Expr| Expr::call("seeded", vec![source, "seed".into(), "trace".into()]);
             let mut given = false;

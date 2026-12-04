@@ -236,6 +236,86 @@ pub(super) fn body(
     let taken = used.clone();
     let trace_name = emitted(graph, root).ok_or("mocking span names must be constant strings")?;
     let frames = frames(graph, entry, lang, &mut used)?;
+    // steps written once in a definition and run once for each of its instances
+    let mut written: Vec<(graph::SrcRange, Vec<usize>)> = Vec::new();
+    for (index, frame) in frames.iter().enumerate().skip(1) {
+        let range = graph.nodes[frame.node.0].range;
+        match written.iter_mut().find(|(known, _)| *known == range) {
+            Some((_, twins)) => twins.push(index),
+            None => written.push((range, vec![index])),
+        }
+    }
+    let names: BTreeSet<&String> = graph.nodes.iter().filter_map(|node| node.name.as_ref()).collect();
+    let constant = |value: &Value| match resolved(graph, value) {
+        Value::Str(text) => Some(Expr::string(text.clone())),
+        Value::Num(graph::Number::Int(number)) => Some(Expr::number(number)),
+        Value::Num(graph::Number::Float(number)) => Some(Expr::number(number)),
+        Value::Bool(value) => Some(Expr::Bool(*value)),
+        _ => None,
+    };
+    let mut twins = Vec::new();
+    for (_, steps) in written.into_iter().filter(|(_, steps)| steps.len() > 1) {
+        // A name that stands for a different vertex of values at each instance, such as a brief
+        // beside it, is what the instances are passed: each constant field every one of them writes.
+        let mut passed = Vec::new();
+        for name in &names {
+            let seen: Option<Vec<graph::NodeId>> = (steps.iter())
+                .map(|step| graph.lookup(name, Some(ElementId::Node(frames[*step].node)))?.node())
+                .collect();
+            let Some(seen) = seen else { continue };
+            if seen.iter().all(|node| *node == seen[0])
+                || !seen.iter().all(|node| graph.nodes[node.0].def.derives(graph::kinds::Vars))
+            {
+                continue;
+            }
+            let field = |node: graph::NodeId, path: &[String]| {
+                (graph.nodes[node.0].fields.iter())
+                    .map(|id| &graph.bindings[id.0])
+                    .find(|binding| !binding.property && binding.path == path)
+                    .and_then(|binding| constant(&binding.value))
+            };
+            for id in &graph.nodes[seen[0].0].fields {
+                let binding = &graph.bindings[id.0];
+                let values: Option<Vec<Expr>> = seen.iter().map(|node| field(*node, &binding.path)).collect();
+                if let (false, [key], Some(values)) = (binding.property, binding.path.as_slice(), values) {
+                    passed.push((allocate(&format!("{name}_{key}"), "", lang, &mut HashSet::new()), values));
+                }
+            }
+        }
+        // The graphs around each instance, innermost first, pass what they were given as properties:
+        // a definition that provides a property to its steps as a context key reads it under that key.
+        let mut around: Vec<Option<graph::NodeId>> = (steps.iter())
+            .map(|step| graph.containers.get(&ElementId::Node(frames[*step].node)).copied())
+            .collect();
+        while let Some(holders) = around.iter().copied().collect::<Option<Vec<graph::NodeId>>>() {
+            // a graph that holds every instance passes them all the same
+            if holders.iter().all(|holder| *holder == holders[0]) {
+                break;
+            }
+            if holders.iter().skip(1).all(|holder| *holder != holders[0]) {
+                let given = |node: graph::NodeId, path: &[String]| {
+                    (graph.nodes[node.0].props.iter())
+                        .map(|id| &graph.bindings[id.0])
+                        .find(|binding| binding.path == path)
+                        .and_then(|binding| constant(&binding.value))
+                };
+                for id in &graph.nodes[holders[0].0].props {
+                    let binding = &graph.bindings[id.0];
+                    let values: Option<Vec<Expr>> = holders.iter().map(|node| given(*node, &binding.path)).collect();
+                    if let ([key], Some(values)) = (binding.path.as_slice(), values) {
+                        passed.push((allocate(key, "", lang, &mut HashSet::new()), values));
+                    }
+                }
+            }
+            around = (holders.iter())
+                .map(|holder| graph.containers.get(&ElementId::Node(*holder)).copied())
+                .collect();
+        }
+        twins.push(super::Twins {
+            functions: steps.iter().map(|step| frames[*step].function.clone()).collect(),
+            passed,
+        });
+    }
     // the rounds of instances are counted under the name of their split, or of the first step they run
     let mut rounds = Vec::new();
     for part in instances(&plan.root.parts) {
@@ -644,6 +724,7 @@ pub(super) fn body(
         name: trace_name,
         statements,
         numbered,
+        twins,
     })
 }
 

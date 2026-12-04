@@ -5230,3 +5230,74 @@ fn a_state_reads_the_earlier_times_another_state_ran() {
     }
 }
 
+#[test]
+fn a_definition_is_one_function_however_many_instances_run() {
+    let source = r#"
+(topic:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: "billing"}),
+        -|:control{weight: 1}|->(:given{value: "outage"}),
+    ];
+
++(critique:graph
+    -|:entry|->(draft:llm{name: "draft"} {
+        input: [{role: "user", content: brief.lens}],
+        output: {role: "assistant", content: format("{} is fine for {}", brief.lens, topic.value)},
+    })
+        -|:control|->(verify:tool{name: "verify"} {input: draft.output.content, output: len(draft.output.content) > 3})
+            -|:exit|->,
+);
+
+(bot:agent {input: "x", output: root.output});
+(bot)-|:control|->(root:task{name: "root"} {input: bot.input, output: [(a).(pass).(draft).output.content, (b).(pass).(verify).output]})
+    -|:calls|->(a:graph
+        -|:entry|->(brief:vars {lens: "security"})
+            -|:control|->(pass:critique)
+                -|:exit|->,
+    )
+        -|:control|->(b:graph
+            -|:entry|->(brief:vars {lens: "style"})
+                -|:control|->(pass:critique)
+                    -|:exit|->,
+        );
+"#;
+    let (traces, written) = agrees(source, "bot", 3, Some(3));
+    for trace in &traces {
+        assert_eq!(named_spans(trace), ["root", "draft", "verify", "draft", "verify"]);
+    }
+    // each step of the definition is written once, and takes the constant its instance reads beside it
+    assert_eq!(written.matches("\ndef draft").count(), 1, "{written}");
+    assert_eq!(written.matches("\ndef verify").count(), 1, "{written}");
+    assert!(written.contains("brief_lens: str"), "{written}");
+    assert!(written.contains(r#"draft(context, topic_value, "security")"#), "{written}");
+    assert!(written.contains(r#"draft(context, topic_value, "style")"#), "{written}");
+}
+
+#[test]
+fn a_definition_takes_what_each_instance_sets_as_a_property() {
+    let source = r#"
++(critique:graph{lens: {type: "string", required: true}}
+    -|:entry|->(draft:llm{name: "draft"} {
+        input: [{role: "user", content: "Review this for ${context.lens} problems."}],
+        output: {role: "assistant", content: format("{} is fine", context.lens)},
+    })
+        -|:exit|->,
+)
+    -|:provides{lens: {type: "string", value: self.props.lens}}|->(context);
+
+(bot:agent {input: "x", output: root.output});
+(bot)-|:control|->(root:task{name: "root"} {input: bot.input, output: [(a).(draft).output.content, (b).(draft).output.content]})
+    -|:calls|->(a:critique{lens: "security"})
+        -|:control|->(b:critique{lens: "style"});
+"#;
+    let (traces, written) = agrees(source, "bot", 2, None);
+    for trace in &traces {
+        assert_eq!(named_spans(trace), ["root", "draft", "draft"]);
+        assert_eq!(trace[0][2], json!(["security is fine", "style is fine"]));
+    }
+    // the property is a parameter of the one function, under the key the definition reads it by
+    assert_eq!(written.matches("\ndef draft").count(), 1, "{written}");
+    assert!(written.contains("lens: str"), "{written}");
+    assert!(written.contains(r#"draft(context, "security")"#), "{written}");
+    assert!(written.contains(r#"draft(context, "style")"#), "{written}");
+}
