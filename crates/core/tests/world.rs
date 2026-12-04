@@ -248,6 +248,25 @@ fn a_statement_is_said_the_speakers_way_and_plainly_where_nobody_speaks() {
 }
 
 #[test]
+fn an_utterance_says_what_an_author_wrote_the_speakers_way() {
+    let world = r#"(maya:persona{style: "conversational"})
+    -|:control|->(spoken:utterance{wording: "I will not leave. They cannot stay."});
+(lines:list)
+    -|:control|->(written:utterance{wording: "I will not leave. They cannot stay."})
+    -|:control|->(own:utterance{wording: "I will not leave. They cannot stay.", style: "conversational"});"#;
+    let read = "{spoken: spoken.text, plain: spoken.plain, written: written.text, own: own.text}";
+    for output in outputs(&shape(world, read), 0..6) {
+        // nobody speaks the second, so it is as written, and the others are said by someone who contracts
+        assert_eq!(output["plain"], "I will not leave. They cannot stay.");
+        assert_eq!(output["written"], "I will not leave. They cannot stay.");
+        for said in ["spoken", "own"] {
+            let text = output[said].as_str().unwrap();
+            assert!(text.contains("won't") || text.contains("can't"), "{said}: {text}");
+        }
+    }
+}
+
+#[test]
 fn an_author_changes_what_a_shipped_kind_computes_by_extending_it() {
     // the provider decides what its kinds compute, and an extension states a field again
     let world = r#"+(shout:vertex {text: {value: upper(realize(self.clause))}})

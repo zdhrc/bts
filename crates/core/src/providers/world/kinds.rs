@@ -90,6 +90,38 @@ static STATEMENT: LazyLock<VertexKind> = LazyLock::new(|| {
         .build()
 });
 
+// words an author wrote, said the way of whoever speaks them
+static UTTERANCE: LazyLock<VertexKind> = LazyLock::new(|| {
+    ext::vertex("utterance")
+        .extends(kinds::Vars)
+        .closed()
+        .property("wording", T::String)
+        .required()
+        // `written` leaves the wording to whoever speaks it, and as written where nobody does
+        .property("style", T::String)
+        .default("written")
+        .field("plain", T::String)
+        .value("self.props.wording")
+        .field("text", T::String)
+        .value(
+            "self.props.style != \"written\" ? vary(self.plain, {style: self.props.style})
+        : context.speaker == null ? self.plain : vary(self.plain, context.speaker.wording)",
+        )
+        .field("gives", T::String)
+        .value("self.text")
+        // an utterance is said on an agent's path too, where it takes its own style or stays as written
+        .requires_schema(bts_lang::FieldSchema {
+            name: "speaker".to_owned(),
+            ty: T::Any,
+            required: false,
+            default: Some(Value::Null),
+            role: None,
+            value: None,
+            range: bts_lang::SrcRange::new(0, 0),
+        })
+        .build()
+});
+
 static POLICY: LazyLock<VertexKind> = LazyLock::new(|| ext::vertex("policy").extends(STATEMENT.clone()).closed().build());
 
 pub(super) const SPEAKER: bts_lang::semantics::Source = bts_lang::semantics::Source {
@@ -404,6 +436,7 @@ static LIST: LazyLock<VertexKind> = LazyLock::new(|| {
 
 pub(super) const KINDS: &[fn() -> KindDef] = &[
     || STATEMENT.clone().into(),
+    || UTTERANCE.clone().into(),
     || POLICY.clone().into(),
     || WALK.clone().into(),
     || GIVEN.clone().into(),
