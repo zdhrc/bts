@@ -241,7 +241,7 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
             id: Id::new("func.merge"),
             name: "merge",
             syntax: "merge(base, objects)",
-            summary: "Makes one object from many. It starts from base and applies each object in order. A later key replaces an earlier one, and a null value or a null item changes nothing, so an object sets only what it states. Keys are merged one level deep. A walk uses it to add up what its steps give: merge(defaults, context.steps). Performs no random draws.",
+            summary: "Makes one object from many. It starts from base and applies each object in order. A later key replaces an earlier one. A null value replaces nothing, so an object sets only what it states, and a key first stated as null is kept as null. A null item changes nothing. Keys are merged one level deep. A walk uses it to add up what its steps give: merge(defaults, context.steps). Performs no random draws.",
             examples: &[r#"merge({ tense: "present", modal: null }, [{ modal: "can" }, { tense: null }])"#],
             rules: CALL_RULES,
         },
@@ -604,7 +604,7 @@ def _world_merge_alone(base, objects):
     for item in objects:
         if item is None: continue
         if not isinstance(item, dict): raise TypeError("merge: every item is an object or null")
-        merged.update({key: value for key, value in item.items() if value is not None})
+        merged.update({key: value for key, value in item.items() if value is not None or key not in merged})
     return merged
 "#
         }
@@ -615,7 +615,7 @@ function _world_merge_alone(base: Record<string, any>, objects: unknown[]): Reco
     for (const item of objects) {
         if (item === null || item === undefined) continue;
         if (typeof item !== "object" || Array.isArray(item)) throw new TypeError("merge: every item is an object or null");
-        for (const [key, value] of Object.entries(item)) if (value !== null && value !== undefined) merged[key] = value;
+        for (const [key, value] of Object.entries(item)) if ((value ?? null) !== null || !(key in merged)) merged[key] = value ?? null;
     }
     return merged;
 }
@@ -668,6 +668,8 @@ fn merged(args: &[Known]) -> Known {
         };
         for (key, value) in fields {
             let stated = match value {
+                // a null replaces nothing, and is kept where the key is new and the item is always there
+                Known::Null if always && !merged.contains_key(key) => Known::Null,
                 Known::Null => continue,
                 Known::Maybe(value) => match merged.remove(key) {
                     Some(kept) => kept.join((**value).clone()),

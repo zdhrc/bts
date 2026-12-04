@@ -21,7 +21,7 @@
 //! A walk that is a step of another and does not say is drawn for what that walk is
 //! drawn for, so what is nested in a walk stays the same as long as the walk does.
 
-use super::kinds::{Build, Takes, Verb};
+use super::kinds::{Build, Stated, Takes, Verb};
 use crate::mocking::data::Value;
 use crate::mocking::{EvaluateError, Evaluation, Known};
 use crate::providers::{Supplied, Supply};
@@ -557,7 +557,8 @@ impl Walker<'_> {
                 )
             })?;
         Ok(match &binding.value {
-            Graph::Object(object) => Graph::Object(Object {
+            // a part states only the properties it was given, and a `given` states what its author wrote
+            Graph::Object(object) if node.def.detail::<Stated>().is_none() => Graph::Object(Object {
                 elem: (object.elem.iter())
                     .filter(|field| !matches!(self.resolved(&field.value), Graph::Null))
                     .cloned()
@@ -1342,7 +1343,7 @@ pub(super) fn drawn(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<V
     Ok(Value::Array(numbers.collect::<Result<_, _>>()?))
 }
 
-/// Evaluates `merge`: one object from many, where later keys win and null changes nothing.
+/// Evaluates `merge`: one object from many, where later keys win and null replaces nothing.
 pub(super) fn merge(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
     let [Value::Object(base), Value::Array(objects)] = args else {
         return Err(EvaluateError::Shape);
@@ -1353,7 +1354,8 @@ pub(super) fn merge(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, Eva
             Value::Null => {}
             Value::Object(object) => {
                 for (key, value) in object {
-                    if !matches!(value, Value::Null) {
+                    // a null replaces no value, and a key first stated as null is kept as null
+                    if !matches!(value, Value::Null) || !merged.contains_key(key) {
                         merged.insert(key.clone(), value.clone());
                     }
                 }
@@ -1701,7 +1703,7 @@ def _world_merge(base, objects):
     for item in _value(objects):
         if item is None: continue
         if not isinstance(item, dict): raise TypeError("merge: every item is an object or null")
-        merged.update({key: value for key, value in item.items() if value is not None})
+        merged.update({key: value for key, value in item.items() if value is not None or key not in merged})
     return merged
 "#;
 
@@ -1712,7 +1714,7 @@ function _world_merge<T = Record<string, any>>(base: unknown, objects: unknown):
     for (const item of _value(objects) as unknown[]) {
         if (item === null || item === undefined) continue;
         if (typeof item !== "object" || Array.isArray(item)) throw new TypeError("merge: every item is an object or null");
-        for (const [key, value] of Object.entries(item)) if (value !== null && value !== undefined) merged[key] = value;
+        for (const [key, value] of Object.entries(item)) if ((value ?? null) !== null || !(key in merged)) merged[key] = value ?? null;
     }
     return merged as T;
 }

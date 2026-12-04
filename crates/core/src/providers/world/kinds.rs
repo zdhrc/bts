@@ -22,6 +22,10 @@ pub(super) enum Takes {
     Clauses,
 }
 
+/// A step that gives the value its author wrote, so a key written as null is one it states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Stated;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Verb {
     Property,
@@ -190,6 +194,7 @@ static WALK: LazyLock<VertexKind> = LazyLock::new(|| {
 static GIVEN: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("given")
         .extends(kinds::Node)
+        .describes(Stated)
         .closed()
         .property("value", T::Any)
         .required()

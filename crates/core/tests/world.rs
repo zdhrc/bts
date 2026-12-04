@@ -221,12 +221,25 @@ fn an_author_declares_a_walk_and_its_steps() {
     -|:control|->(:leg{to: "Lisbon"})
     -|:control|->(:leg{to: "Porto"});"#;
     assert_eq!(outputs(&shape(world, "trip.legs"), 1..2), [json!(["Lisbon", "Porto"])]);
-    // merge adds up what steps give: later keys win and null changes nothing
+    // merge adds up what steps give: later keys win, a null replaces nothing and a null item changes nothing
     let merged = r#"merge({tense: "present", modal: null}, [{modal: "can"}, {tense: null}, null, {modal: "must"}])"#;
     assert_eq!(
         outputs(&shape("", merged), 1..2),
         [json!({"tense": "present", "modal": "must"})]
     );
+    // a key first stated as null is there and null, until a later step gives it a value
+    let merged = r#"merge({}, [{restored: null, signal: null}, {signal: -14}])"#;
+    assert_eq!(outputs(&shape("", merged), 1..2), [json!({"restored": null, "signal": -14})]);
+    let line = r#"(line:entity)
+    -|:control|->(:given{value: {id: "L-1", restored: null}});"#;
+    assert_eq!(
+        outputs(&shape(line, "line.attributes"), 1..2),
+        [json!({"id": "L-1", "restored": null})]
+    );
+    // while a part states only the properties it was given
+    let said = r#"(lines:list)
+    -|:control|->(:statement{subject: "the line", verb: "test", complement: "clean"});"#;
+    assert_eq!(outputs(&shape(said, "lines.text"), 1..2), [json!("The line tests clean.")]);
 }
 
 #[test]
