@@ -352,27 +352,27 @@ pub(super) fn body(
         let mut kept = Vec::new();
         for state in step.inside.iter().flat_map(|inside| &inside.parts) {
             let Part::Step(state) = state else { continue };
-            let Some(frame) = frames.iter().find(|frame| frame.address == state.address && !frame.scorer) else {
-                continue;
-            };
-            for key in PAYLOAD {
-                let carries = (graph.nodes[frame.node.0].fields.iter()).any(|id| graph.bindings[id.0].path == [key]);
-                if carries {
-                    // the name of the function with the field after it, as each language joins words
-                    let own = match lang {
-                        ScorerLang::Python => format!("{}_{key}", frame.function),
-                        ScorerLang::Typescript => format!("{}{}{}", frame.function, key[..1].to_uppercase(), &key[1..]),
-                    };
-                    let mut name = own.clone();
-                    let mut suffix = 2;
-                    while !used.insert(name.clone()) {
-                        name = match lang {
-                            ScorerLang::Python => format!("{own}_{suffix}"),
-                            ScorerLang::Typescript => format!("{own}{suffix}"),
+            // the state's own span, and the span of every step that runs inside the state
+            for frame in (frames.iter()).filter(|frame| frame.address.within(&state.address) && !frame.scorer) {
+                for key in PAYLOAD {
+                    let carries = (graph.nodes[frame.node.0].fields.iter()).any(|id| graph.bindings[id.0].path == [key]);
+                    if carries {
+                        // the name of the function with the field after it, as each language joins words
+                        let own = match lang {
+                            ScorerLang::Python => format!("{}_{key}", frame.function),
+                            ScorerLang::Typescript => format!("{}{}{}", frame.function, key[..1].to_uppercase(), &key[1..]),
                         };
-                        suffix += 1;
+                        let mut name = own.clone();
+                        let mut suffix = 2;
+                        while !used.insert(name.clone()) {
+                            name = match lang {
+                                ScorerLang::Python => format!("{own}_{suffix}"),
+                                ScorerLang::Typescript => format!("{own}{suffix}"),
+                            };
+                            suffix += 1;
+                        }
+                        kept.push((frame.address.clone(), key.to_owned(), name));
                     }
-                    kept.push((state.address.clone(), key.to_owned(), name));
                 }
             }
         }
@@ -580,7 +580,11 @@ pub(super) fn body(
                 .collect();
             code::rewrite(&mut work, &mut |found| {
                 let read = match found {
-                    Expr::Call { function, args, keywords } if args.is_empty() && keywords.is_empty() => match &**function {
+                    Expr::Call {
+                        function,
+                        args,
+                        keywords,
+                    } if args.is_empty() && keywords.is_empty() => match &**function {
                         Expr::Name(name) if given.contains(&name.as_str()) => Some(name.clone()),
                         _ => None,
                     },
@@ -1688,8 +1692,32 @@ impl Emitter<'_> {
                 .find(|(state, key, _)| *state == target && *key == binding.path[0])
                 .map(|(_, _, name)| (composed, name))
         });
+        // A state is read this way by whatever is not running inside it. A step inside a state is read
+        // this way by another state alone: its own state reads it as any step is read, and so does a
+        // value that belongs to no state, which is computed when it is first read.
+        let beside = |composed: &Composed| {
+            if at.running.iter().any(|frame| self.frames[*frame].address == target) {
+                return true;
+            }
+            let states: Vec<&Address> = (self.plan.steps().into_iter())
+                .find(|step| step.address == composed.address)
+                .into_iter()
+                .flat_map(|step| step.inside.iter().flat_map(|inside| &inside.parts))
+                .filter_map(|part| match part {
+                    Part::Step(state) => Some(&state.address),
+                    _ => None,
+                })
+                .collect();
+            let Some(home) = states.iter().find(|state| ***state != target && target.within(state)) else {
+                return false;
+            };
+            let inside = |state: &Address| {
+                at.reader.within(state) || at.running.iter().any(|frame| self.frames[*frame].address.within(state))
+            };
+            inside(home) || !states.iter().any(|state| state != home && inside(state))
+        };
         if let Some((composed, name)) = kept
-            && !at.running.iter().any(|frame| self.frames[*frame].address == target)
+            && !beside(composed)
         {
             let mut result = Expr::Name(name.clone()).read(Dependency::Variable(format!("step {}", composed.address)));
             for key in binding.path.iter().skip(1) {
@@ -2759,13 +2787,28 @@ impl Emitter<'_> {
             run.extend(ran);
             run.extend(after);
             // what the span carries is kept for the rounds after
-            if let Some(ran) = self.frames.iter().find(|frame| frame.address == state.address) {
-                for (_, field, name) in composed.kept.iter().filter(|(kept, _, _)| *kept == state.address) {
-                    run.push(Statement::Variable(Variable::Assign {
-                        name: Expr::Name(name.clone()),
-                        value: read_field(Expr::Name(ran.state.clone()), field, true),
-                    }));
+            // the frame the state's steps are found from: the state's own, or the one around the composition
+            let base = (self.frames.iter().position(|found| found.address == state.address)).unwrap_or(frame);
+            for (kept, field, name) in composed.kept.iter().filter(|(kept, _, _)| kept.within(&state.address)) {
+                // the steps to go down through, from the base to the step that was kept
+                let mut below = Vec::new();
+                let mut at = base;
+                while self.frames[at].address != *kept {
+                    let next =
+                        (self.frames[at].children.iter().copied()).find(|child| kept.within(&self.frames[*child].address));
+                    let Some(next) = next else { break };
+                    below.push(next);
+                    at = next;
                 }
+                if self.frames[at].address != *kept {
+                    continue;
+                }
+                run.push(Statement::Variable(Variable::Assign {
+                    name: Expr::Name(name.clone()),
+                    value: self.descend(Expr::Name(self.frames[base].state.clone()), &below, &|found| {
+                        read_field(found, field, true)
+                    }),
+                }));
             }
             arrivals.insert(node, run);
         }

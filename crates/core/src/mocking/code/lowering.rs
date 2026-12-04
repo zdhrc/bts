@@ -2492,6 +2492,32 @@ mod native {
                     |read| matches!(read, Dependency::Variable(called) if step_may(called, name, table, &mut HashSet::new())),
                 )
         }
+        // whether a nested body reads the value by itself: in a statement of its own, or through a step defined below it
+        fn reads_below(body: &[Statement], name: &str) -> bool {
+            let mut below = Steps::new();
+            steps(body, &mut below);
+            body.iter().any(|statement| may(statement, name, &below))
+        }
+        // The steps a nested body calls that read the value and are defined outside the body. The value
+        // is computed in those steps, since the nested body has no place of its own for it.
+        fn defined_above(body: &[Statement], name: &str, table: &Steps) -> Vec<String> {
+            let mut below = Steps::new();
+            steps(body, &mut below);
+            let mut found = Vec::new();
+            for statement in body.iter().filter(|statement| !matches!(statement, Statement::Function(_))) {
+                let mut called: Vec<String> = (code::references(std::slice::from_ref(statement)).into_iter())
+                    .filter_map(|read| match read {
+                        Dependency::Variable(called) => Some(called),
+                        _ => None,
+                    })
+                    .filter(|called| !below.contains_key(called) && !found.contains(called))
+                    .filter(|called| step_may(called, name, table, &mut HashSet::new()))
+                    .collect();
+                called.sort();
+                found.extend(called);
+            }
+            found
+        }
         // whether evaluating an expression is sure to read the value
         fn sure_in(value: &Expr, name: &str, table: &Steps, seen: &mut HashSet<String>) -> bool {
             let mut sure = |value: &Expr| sure_in(value, name, table, seen);
@@ -2935,7 +2961,12 @@ mod native {
                         } => {
                             code::rewrite_expr(condition, &mut read);
                             for branch in [then_body, else_body] {
-                                if branch.iter().any(|statement| may(statement, name, &table)) {
+                                for step in defined_above(branch, name, &table) {
+                                    if !into.contains(&step) {
+                                        into.push(step);
+                                    }
+                                }
+                                if reads_below(branch, name) {
                                     branch.insert(0, declaration.clone());
                                     self.body(branch);
                                 }
@@ -2943,14 +2974,24 @@ mod native {
                         }
                         Statement::TraceScope { scope, body } => {
                             code::rewrite_expr(scope, &mut read);
-                            if body.iter().any(|statement| may(statement, name, &table)) {
+                            for step in defined_above(body, name, &table) {
+                                if !into.contains(&step) {
+                                    into.push(step);
+                                }
+                            }
+                            if reads_below(body, name) {
                                 body.insert(0, declaration.clone());
                                 self.body(body);
                             }
                         }
                         Statement::Repeat { condition: count, body } | Statement::ForRange { count, body, .. } => {
                             code::rewrite_expr(count, &mut read);
-                            if body.iter().any(|statement| may(statement, name, &table)) {
+                            for step in defined_above(body, name, &table) {
+                                if !into.contains(&step) {
+                                    into.push(step);
+                                }
+                            }
+                            if reads_below(body, name) {
                                 body.insert(0, declaration.clone());
                                 self.body(body);
                             }

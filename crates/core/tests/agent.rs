@@ -4717,6 +4717,7 @@ fn a_piece_the_message_form_has_no_place_for_is_refused() {
         ]
     );
 }
+
 // a graph is a step wherever a vertex is: a check is two steps, a review holds two checks and a
 // graph that rules on them, and the agent runs two reviews
 const NESTED: &str = r#"
@@ -4833,6 +4834,135 @@ fn a_graph_is_a_step_and_its_steps_run_where_it_stands() {
         "check.mts",
         &format!(
             "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify([...Array(4).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+        ),
+    );
+    for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
+        for (index, trace) in traces.iter().enumerate() {
+            let spans: Vec<Value> = (runs[index]["spans"].as_array().unwrap().iter())
+                .map(|span| json!([span["name"], span["input"], span["output"]]))
+                .collect();
+            assert_eq!(&spans, trace, "{lang}, trace {index}");
+        }
+    }
+}
+
+// a conversation whose assistant holds its rules, and whose second reply reads a step that ran
+// inside the graph an earlier state called
+const RECALLED: &str = r#"
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})-|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})-|:extends|->(action);
++(answer:edge)-|:extends|->(agent_act);
++(wrap_up:edge)-|:extends|->(agent_act);
++(customer:graph
+    -|:entry|->(opening:vertex)
+        -|:ask {content: "Can I return it?"}|->(waiting:vertex)
+            -|:answer|->(heard:vertex)
+                -|:accept {content: "Thanks."}|->(leaving:vertex)
+                    -|:wrap_up|->(done:vertex)
+                        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
++(evidence:graph
+    -|:entry|->(history:tool{name: "list_orders"} {input: {order: order.attributes.id}, output: {days: order.attributes.days}})
+        -|:control|->(ruling:llm{name: "rule"} {
+            input: [{role: "system", content: rules.text}, {role: "user", content: json(history.output)}],
+            output: {role: "assistant", content: "It can be returned."},
+        })
+            -|:exit|->,
+);
++(assistant:graph
+    (rules:list)
+        -|:control|->(:policy{subject: "an order", modal: "can", verb: "be", complement: "returned within 30 days"})
+        -|:control|->(:policy{subject: "refunds", number: "plural", verb: "return", complement: "to the original card"}),
+    -|:entry|->(idle:vertex)
+        -|:ask|->(checking:task{name: "check_return"} {
+            input: context.actions[0].content,
+            output: (probe).(ruling).output.content,
+        })
+            -|:calls|->(probe:evidence),
+    (checking)-|:answer {content: checking.output}|->(answered:vertex)
+        -|:accept|->(closing:llm{name: "close"} {
+            input: [{role: "system", content: rules.text}, ...context.actions],
+            output: {
+                role: "assistant",
+                content: format("You bought it {} days ago. {}", (probe).(history).output.days, rules.items[1]),
+            },
+        })
+            -|:wrap_up {content: closing.output.content}|->(closed:vertex)
+                -|:exit|->,
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+(returns:agent {input: "hi", output: conversation.output});
+(returns)-|:control|->(conversation:task{name: "conversation"} {input: returns.input, output: talk.closed})
+    -|:calls|->(talk:composition {closed: context.actions[len(context.actions) - 1].content}
+        (order:entity)
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:given{value: {id: "A1", days: 12}}),
+                -|:control{weight: 1}|->(:given{value: {id: "B2", days: 25}}),
+            ],
+        (shopper:customer),
+        (desk:assistant),
+    );
+"#;
+
+#[test]
+fn a_state_reads_what_its_member_holds_and_what_ran_inside_an_earlier_state() {
+    let model = lower(RECALLED).unwrap();
+    let seed = 5u64;
+    let batch = data::generate(
+        model.clone(),
+        4,
+        Duration::from_secs(3600),
+        data::Distribution::Linear,
+        UNIX_EPOCH + Duration::from_secs(7200),
+        seed,
+        &(),
+    )
+    .unwrap();
+    let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
+    let mut traces: Vec<Vec<Value>> = Vec::new();
+    for event in &batch.events {
+        if event.span_parents.is_empty() {
+            traces.push(Vec::new());
+        }
+        let span = json!([event.name, json(&event.input), json(&event.output)]);
+        traces.last_mut().unwrap().push(span);
+    }
+    let mut days = std::collections::BTreeSet::new();
+    for trace in &traces {
+        let names: Vec<&str> = trace.iter().map(|span| span[0].as_str().unwrap()).collect();
+        assert_eq!(names, ["conversation", "check_return", "list_orders", "rule", "close"]);
+        // the last reply quotes the lookup that ran under the first, and a rule the assistant holds
+        let bought = trace[2][2]["days"].as_i64().unwrap();
+        days.insert(bought);
+        assert_eq!(
+            trace[4][2]["content"],
+            format!("You bought it {bought} days ago. Refunds return to the original card.")
+        );
+        // both model calls are given the same rules
+        assert_eq!(trace[3][1][0]["content"], trace[4][1][0]["content"]);
+    }
+    assert_eq!(days.len(), 2, "{days:?}");
+    let python = execute_generated(
+        &model,
+        ScorerLang::Python,
+        "python3",
+        "check.py",
+        &format!(
+            "from returns_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(4)]))"
+        ),
+    );
+    let typescript = execute_generated(
+        &model,
+        ScorerLang::Typescript,
+        "node",
+        "check.mts",
+        &format!(
+            "import {{runDetails}} from './returns_agent.mts'; console.log(JSON.stringify([...Array(4).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
         ),
     );
     for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
