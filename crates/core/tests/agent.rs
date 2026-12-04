@@ -4285,7 +4285,7 @@ const CONVERSED: &str = r#"
 +(escalate:edge)-|:extends|->(user_act);
 +(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})-|:extends|->(action);
 +(question:edge)-|:extends|->(agent_act);
-+(answer:edge)-|:extends|->(agent_act);
++(inform:edge)-|:extends|->(agent_act);
 +(wrap_up:edge)-|:extends|->(agent_act);
 +(handoff:edge)-|:extends|->(agent_act);
 (user:entity)
@@ -4299,7 +4299,7 @@ const CONVERSED: &str = r#"
         -|:ask {content: user.attributes.gave_order ? "Where is order 4417?" : "Where is my order?"}|->(awaiting:vertex)
             -|:question|->(asked:vertex)
                 -|:clarify {content: "It's order 4417."}|->(awaiting),
-    (awaiting)-|:answer|->(deciding:vertex)
+    (awaiting)-|:inform|->(deciding:vertex)
         =|:exclusive|=>[
             -|:accept{when: user.attributes.patience >= 5} {content: "Thursday works."}|->(thanked:vertex),
             -|:escalate{when: user.attributes.patience < 5} {content: "Get me a person."}|->(wants_human:vertex),
@@ -4330,7 +4330,7 @@ const CONVERSED: &str = r#"
     (lookup)-|:control|->(answering:reply {
         output: {role: "assistant", content: "It is ${lookup.output.status} and should arrive ${lookup.output.eta}."},
     })
-        -|:answer {content: answering.output.content}|->(answered:vertex)
+        -|:inform {content: answering.output.content}|->(answered:vertex)
             -|:accept|->(closing:reply {
                 output: {role: "assistant", content: "You're welcome."},
             })
@@ -4444,4 +4444,156 @@ fn a_composition_agrees_in_data_and_code() {
             "{agent}"
         );
     }
+}
+
+// a customer whose opening message is said piece by piece: a speaker that emits what it has to say,
+// and the message form the world provider ships, which accepts only the orders that make a message
+const SPOKEN: &str = r#"
++(user_act:edge {content: {type: "string"}})-|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(agent_act:edge {content: {type: "string"}})-|:extends|->(action);
++(offer:edge)-|:extends|->(agent_act);
+(visit:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: {leads: "request", symptom: "The rear tire is flat again."}}),
+        -|:control{weight: 1}|->(:given{value: {leads: "reason", symptom: "The chain skips uphill."}}),
+    ];
+(wish:sentence {defaults: {subject: "I", person: "first"}})
+    -|:control|->(:part{complement: "to book a repair"})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{modal: "would", verb: "like"}),
+        -|:control{weight: 1}|->(:part{verb: "want"}),
+    ];
++(rider:graph
+    -|:entry|->(silent:vertex)
+        =|:exclusive|=>[
+            -|:request{when: visit.value.leads == "request"} {text: wish.text}|->(asked:vertex),
+            -|:reason{when: visit.value.leads == "reason"} {text: visit.value.symptom}|->(explained:vertex),
+        ],
+    (asked)-|:reason {text: visit.value.symptom}|->(told:vertex)
+        -|:exit|->,
+    (explained)-|:request {text: wish.text}|->(told),
+)
+    -|:emits|->(say);
++(customer:graph
+    -|:entry|->(opening:vertex)
+        -|:calls|->(words:composition {text: paragraph(context.actions)}
+            (facts:rider),
+            (form:message),
+        ),
+    (opening)-|:ask {content: words.text}|->(waiting:vertex)
+        -|:offer|->(done:vertex)
+            -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
++(assistant:graph
+    -|:entry|->(idle:vertex)
+        -|:ask|->(answering:llm{name: "compose_reply"} {
+            input: context.actions,
+            output: {role: "assistant", content: "Tuesday at 9 is open."},
+        })
+            -|:offer {content: answering.output.content}|->(closed:vertex)
+                -|:exit|->,
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+(support:agent {input: talk.opened, output: conversation.output});
+(support)-|:control|->(conversation:task{name: "conversation"} {input: support.input, output: talk.closed})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+    }
+        (shopper:customer),
+        (desk:assistant),
+    );
+"#;
+
+#[test]
+fn a_message_said_piece_by_piece_agrees_in_data_and_code() {
+    let model = lower(SPOKEN).unwrap();
+    let seed = 7u64;
+    let batch = data::generate(
+        model.clone(),
+        8,
+        Duration::from_secs(3600),
+        data::Distribution::Linear,
+        UNIX_EPOCH + Duration::from_secs(7200),
+        seed,
+        &(),
+    )
+    .unwrap();
+    let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
+    // the message each trace opens with, which is the input of its root span
+    let opened: Vec<Value> = (batch.events.iter())
+        .filter(|event| event.span_parents.is_empty())
+        .map(|event| json(&event.input))
+        .collect();
+    assert_eq!(opened.len(), 8);
+    // the request leads or the reason does, and both orders are met
+    let texts: Vec<&str> = opened.iter().map(|message| message.as_str().unwrap()).collect();
+    assert!(
+        texts.iter().any(|text| text.starts_with("I ") && text.ends_with("The rear tire is flat again.")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.starts_with("The chain skips uphill. I ")),
+        "{texts:?}"
+    );
+    let python = execute_generated(
+        &model,
+        ScorerLang::Python,
+        "python3",
+        "check.py",
+        &format!(
+            "from support_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
+        ),
+    );
+    let typescript = execute_generated(
+        &model,
+        ScorerLang::Typescript,
+        "node",
+        "check.mts",
+        &format!(
+            "import {{runDetails}} from './support_agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+        ),
+    );
+    for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
+        for (index, message) in opened.iter().enumerate() {
+            assert_eq!(&runs[index]["spans"][0]["input"], message, "{lang}, trace {index}");
+        }
+    }
+    // the message is put together where the customer opens, before the conversation goes on
+    let module = |lang: ScorerLang| {
+        let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
+        (assembly.files.iter())
+            .find(|file| file.name.contains("support_agent.") && !file.name.contains("runtime"))
+            .map(|file| file.contents.clone())
+            .unwrap()
+    };
+    let python = module(ScorerLang::Python);
+    for line in ["facts = \"silent\"", "form = \"open\"", "text = join_sentences("] {
+        assert!(python.contains(line), "{line}\n{python}");
+    }
+    assert!(!python.contains("_lazy(") && !python.contains("text()"), "{python}");
+}
+
+#[test]
+fn a_piece_the_message_form_has_no_place_for_is_refused() {
+    // a speaker that gives a reason and never asks leaves the message unfinished
+    let source = SPOKEN.replace("    (explained)-|:request {text: wish.text}|->(told),\n", "    (explained)-|:exit|->,\n");
+    let errors = compile_module_with_provider(
+        Source {
+            name: "agent.bt",
+            text: &source,
+        },
+        &SELECTED.schema(),
+        false,
+    )
+    .unwrap_err();
+    let what: Vec<&str> = errors.iter().map(|diag| diag.what.as_str()).collect();
+    assert_eq!(
+        what,
+        ["the composition can stop with `facts` at `explained` and `form` at `grounded`, where no member can move and `form` is not at an exit"]
+    );
 }

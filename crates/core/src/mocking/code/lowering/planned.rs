@@ -565,6 +565,31 @@ pub(super) fn body(
             for composed in &emitter.composed {
                 unread(&mut work, composed.kept.iter().map(|(_, _, name)| name.as_str()));
             }
+            // a value that belongs to a state of a composition is given when a member arrives, so a read of it is its name
+            let states: Vec<Address> = (emitter.composed.iter())
+                .filter_map(|composed| plan.steps().into_iter().find(|step| step.address == composed.address))
+                .flat_map(|step| step.inside.iter().flat_map(|inside| &inside.parts))
+                .filter_map(|part| match part {
+                    Part::Step(state) => Some(state.address.clone()),
+                    _ => None,
+                })
+                .collect();
+            let given: Vec<&str> = (emitter.places.iter())
+                .filter(|(_, place)| matches!(place, Place::Branch(address) if states.contains(address)))
+                .filter_map(|(held, _)| emitter.local(*held).ok())
+                .collect();
+            code::rewrite(&mut work, &mut |found| {
+                let read = match found {
+                    Expr::Call { function, args, keywords } if args.is_empty() && keywords.is_empty() => match &**function {
+                        Expr::Name(name) if given.contains(&name.as_str()) => Some(name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(name) = read {
+                    *found = Expr::Name(name);
+                }
+            });
             vec![Statement::TraceScope {
                 scope: "root".into(),
                 body: work,
@@ -985,6 +1010,17 @@ impl Emitter<'_> {
                 }
             }
         }
+        // a step a member of a composition takes reads from beside the agent too: what it weighs by,
+        // what holds it back and what its action carries
+        for composed in &self.composed {
+            let moves = (composed.layout.members.iter()).flat_map(|member| member.moves.values().flatten());
+            for step in moves {
+                let edge = &graph.edges[step.edge.0];
+                for id in edge.props.iter().chain(&edge.fields) {
+                    self.beside(&graph.bindings[id.0].value, &mut vec![*id], &mut read);
+                }
+            }
+        }
         let mut beside: Vec<(BindingId, BTreeSet<BindingId>)> = Vec::new();
         let mut pending: Vec<_> = read.into_iter().collect();
         while let Some(id) = pending.pop() {
@@ -1148,6 +1184,14 @@ impl Emitter<'_> {
                 match part {
                     Part::Step(step) => {
                         if let Some(inside) = &step.inside {
+                            // a state of a composition runs each time a member arrives at it
+                            if plan.composes(step.element) {
+                                for state in &inside.parts {
+                                    if let Part::Step(state) = state {
+                                        found.push((state.address.clone(), true));
+                                    }
+                                }
+                            }
                             containers(plan, &inside.parts, found);
                         }
                     }
@@ -2656,18 +2700,64 @@ impl Emitter<'_> {
         let mut code = Vec::new();
         // what arriving at each state runs: a function is declared once, and called at each arrival
         let mut arrivals: HashMap<graph::NodeId, Vec<Statement>> = HashMap::new();
+        // the names of the values that belong to a state
+        let mut belonging: Vec<String> = Vec::new();
         for part in step.inside.iter().flat_map(|inside| &inside.parts) {
             let Part::Step(state) = part else {
                 return Err("a composition holds the states of its members".into());
             };
             let node = state.element.node().ok_or("a state is a vertex")?;
             let operation = self.part(part, frame, at, moved)?;
+            // A value that belongs to the state is given when a member arrives, before the state runs
+            // or after it when it reads what the state made. Its name is declared before the loop.
+            let mut made: Vec<Dependency> = vec![operation.key.clone()];
+            made.extend(operation.provides.iter().cloned());
+            let (mut before, mut after) = (Vec::new(), Vec::new());
+            for held in self.placed(&Place::Branch(state.address.clone())) {
+                let Some(value) = self.declare(held, at)? else { continue };
+                let follows = value.reads.iter().any(|read| made.contains(read));
+                reads.extend(value.reads);
+                provides.push(value.key.clone());
+                for statement in value.code {
+                    let statement = match statement {
+                        Statement::Variable(Variable::Declare { name, value, .. }) => {
+                            belonging.push(name.clone());
+                            // it is given where the state runs, so nothing about it waits
+                            let value = match value {
+                                Expr::Call { function, mut args, .. }
+                                    if matches!(&*function, Expr::Name(called) if called == "_lazy") && args.len() == 1 =>
+                                {
+                                    match args.remove(0) {
+                                        Expr::Lambda { value, .. } => *value,
+                                        other => other,
+                                    }
+                                }
+                                value => value,
+                            };
+                            Statement::Variable(Variable::Assign {
+                                name: Expr::Name(name),
+                                value,
+                            })
+                        }
+                        other => other,
+                    };
+                    if follows {
+                        made.push(value.key.clone());
+                        after.push(statement);
+                    } else {
+                        before.push(statement);
+                    }
+                }
+            }
             reads.extend(operation.reads);
             provides.push(operation.key);
             provides.extend(operation.provides);
-            let (declared, mut run): (Vec<_>, Vec<_>) =
+            let (declared, ran): (Vec<_>, Vec<_>) =
                 (operation.code.into_iter()).partition(|statement| matches!(statement, Statement::Function(_)));
             code.extend(declared);
+            let mut run = before;
+            run.extend(ran);
+            run.extend(after);
             // what the span carries is kept for the rounds after
             if let Some(ran) = self.frames.iter().find(|frame| frame.address == state.address) {
                 for (_, field, name) in composed.kept.iter().filter(|(kept, _, _)| *kept == state.address) {
@@ -2731,6 +2821,9 @@ impl Emitter<'_> {
         };
         let property = |edge: graph::EdgeId, name: &str| graph::walking::Site::new(graph, ElementId::Edge(edge)).property(name);
         for (_, _, name) in &composed.kept {
+            code.push(mutable(name, Expr::Null));
+        }
+        for name in &belonging {
             code.push(mutable(name, Expr::Null));
         }
         code.push(mutable(&composed.actions, Expr::Array(Vec::new())));

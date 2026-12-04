@@ -335,9 +335,9 @@ fn a_provider_joined_by_a_contributor_has_the_kinds_and_functions_of_both() {
     let schema = joined.schema();
     assert_eq!((schema.id, schema.name), ("braintrust", "Braintrust mocking"));
     let sources: Vec<_> = schema.definitions.iter().map(|source| source.name).collect();
-    assert_eq!(sources, ["world.bt"]);
-    assert_eq!(schema.functions.len(), 20);
-    assert_eq!(joined.functions().len(), 24);
+    assert_eq!(sources, ["world.bt", "saying.bt"]);
+    assert_eq!(schema.functions.len(), 14);
+    assert_eq!(joined.functions().len(), 18);
     assert_eq!(joined.internal().len(), 4);
     let parts: Vec<_> = joined.parts().iter().map(|part| part.schema.id).collect();
     assert_eq!(parts, ["braintrust", "world"]);

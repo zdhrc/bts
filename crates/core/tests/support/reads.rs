@@ -138,6 +138,11 @@ pub fn agree(name: &str, model: &Model) -> usize {
             continue;
         };
         let reads = resolve(model, &plan);
+        let steps = plan.steps();
+        let composed: Vec<&Address> = (steps.iter())
+            .filter(|step| plan.composes(step.element))
+            .map(|step| &step.address)
+            .collect();
         for index in 0..3 {
             let outcome = run(model, &plan, &Plain, index);
             // a loop with no limit goes round ten thousand times under these draws, which shows nothing more
@@ -152,6 +157,10 @@ pub fn agree(name: &str, model: &Model) -> usize {
             }
             for read in &reads {
                 if matches!(read.reach.how, Resolved::Previous | Resolved::History | Resolved::Latest) {
+                    continue;
+                }
+                // a state of a composition occurs under the move that reached it, which an address does not show
+                if composed.iter().any(|address| read.reader != **address && read.reader.within(address)) {
                     continue;
                 }
                 let owner = match model.bindings[read.binding.0].owner {

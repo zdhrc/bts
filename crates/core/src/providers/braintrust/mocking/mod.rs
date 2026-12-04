@@ -1322,6 +1322,14 @@ impl<'a> AgentCheck<'a> {
                 }
                 let targets = next.entry(edge.source.node_end()).or_default();
                 if targets.iter().any(|(target, _)| *target == edge.target.node_end()) {
+                    // between two states of a member, each edge is another step the member may take
+                    let mut holder = graph.containers.get(&edge.source).copied();
+                    while let Some(outer) = holder.filter(|outer| !graph.composes(*outer)) {
+                        holder = graph.containers.get(&graph::ElementId::Node(outer)).copied();
+                    }
+                    if holder.is_some() {
+                        continue;
+                    }
                     return Err(located(
                         edge.range,
                         "multiple control edges to one target require occurrence policies",

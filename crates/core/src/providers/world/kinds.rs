@@ -16,6 +16,12 @@ impl Build {
     }
 }
 
+/// What a walk takes from each step when that is not what the step gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Takes {
+    Clauses,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Verb {
     Property,
@@ -76,6 +82,48 @@ pub(super) const SPEAKER: bts_lang::semantics::Source = bts_lang::semantics::Sou
     text: r#"+(speaker:schema{style: {type: "string", default: "conversational"}})
     -|:on|->(vertex)
     -|:provides{speaker: {type: "object", value: {wording: {style: self.props.style}}}}|->(context);"#,
+};
+
+/// What is said inside one message, and the orders a message may say it in.
+///
+/// A speaker is a graph that emits `say` actions, each a piece of the message with its words.
+/// `message` is the graph that accepts them, and it accepts only the orders that make a message,
+/// so a piece with no place is an illegal state where the shape compiles.
+pub(super) const SAYING: bts_lang::semantics::Source = bts_lang::semantics::Source {
+    name: "saying.bt",
+    text: r#"+(say:edge {text: {type: "string"}})-|:extends|->(action);
++(request:edge)-|:extends|->(say);
++(reason:edge)-|:extends|->(say);
++(outcome:edge)-|:extends|->(say);
++(current:edge)-|:extends|->(say);
++(constraint:edge)-|:extends|->(say);
++(answer:edge)-|:extends|->(say);
++(correction:edge)-|:extends|->(say);
++(acknowledgment:edge)-|:extends|->(say);
++(clarification:edge)-|:extends|->(say);
++(detail:edge)-|:extends|->(say);
++(message:graph
+    -|:entry|->(open:vertex)
+        -|:request|->(asked:vertex)
+            -|:exit|->,
+    (asked)-|:reason|->(closed:vertex)
+        -|:exit|->,
+    (open)-|:reason|->(grounded:vertex)
+        -|:request|->(closed),
+    (open)-|:outcome|->(hoped:vertex)
+        -|:request|->(closed),
+    (open)-|:current|->(placed:vertex)
+        -|:outcome|->(closed),
+    (open)-|:constraint|->(bound:vertex)
+        -|:request|->(closed),
+    (open)-|:answer|->(closed),
+    (open)-|:correction|->(closed),
+    (open)-|:acknowledgment|->(closed),
+    (open)-|:clarification|->(closed),
+    (asked)-|:detail|->(closed),
+    (closed)-|:detail|->(closed),
+)
+    -|:accepts|->(say);"#,
 };
 
 static WALK: LazyLock<VertexKind> = LazyLock::new(|| {

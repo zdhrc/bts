@@ -29,7 +29,7 @@ impl super::Bundle for Bundle {
 pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     id: "world",
     name: "World",
-    definitions: &[kinds::SPEAKER],
+    definitions: &[kinds::SPEAKER, kinds::SAYING],
     // a step of a walk is any node that gives something, so only the walk is listed beside the series
     // a relation says which walks belong together
     // a subgraph gathers walks under one name
