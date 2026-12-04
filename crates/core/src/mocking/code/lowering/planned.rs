@@ -254,6 +254,8 @@ pub(super) fn body(
         _ => None,
     };
     let mut twins = Vec::new();
+    // what the instances are handed that is not one constant, to be read once every value has its name
+    let mut handed: Vec<(usize, String, Vec<&Value>)> = Vec::new();
     for (_, steps) in written.into_iter().filter(|(_, steps)| steps.len() > 1) {
         // A name that stands for a different vertex of values at each instance, such as a brief
         // beside it, is what the instances are passed: each constant field every one of them writes.
@@ -272,13 +274,17 @@ pub(super) fn body(
                 (graph.nodes[node.0].fields.iter())
                     .map(|id| &graph.bindings[id.0])
                     .find(|binding| !binding.property && binding.path == path)
-                    .and_then(|binding| constant(&binding.value))
+                    .map(|binding| &binding.value)
             };
             for id in &graph.nodes[seen[0].0].fields {
                 let binding = &graph.bindings[id.0];
-                let values: Option<Vec<Expr>> = seen.iter().map(|node| field(*node, &binding.path)).collect();
+                let values: Option<Vec<&Value>> = seen.iter().map(|node| field(*node, &binding.path)).collect();
                 if let (false, [key], Some(values)) = (binding.property, binding.path.as_slice(), values) {
-                    passed.push((allocate(&format!("{name}_{key}"), "", lang, &mut HashSet::new()), values));
+                    let name = allocate(&format!("{name}_{key}"), "", lang, &mut HashSet::new());
+                    match values.iter().map(|value| constant(value)).collect() {
+                        Some(values) => passed.push((name, values)),
+                        None => handed.push((twins.len(), name, values)),
+                    }
                 }
             }
         }
@@ -297,13 +303,17 @@ pub(super) fn body(
                     (graph.nodes[node.0].props.iter())
                         .map(|id| &graph.bindings[id.0])
                         .find(|binding| binding.path == path)
-                        .and_then(|binding| constant(&binding.value))
+                        .map(|binding| &binding.value)
                 };
                 for id in &graph.nodes[holders[0].0].props {
                     let binding = &graph.bindings[id.0];
-                    let values: Option<Vec<Expr>> = holders.iter().map(|node| given(*node, &binding.path)).collect();
+                    let values: Option<Vec<&Value>> = holders.iter().map(|node| given(*node, &binding.path)).collect();
                     if let ([key], Some(values)) = (binding.path.as_slice(), values) {
-                        passed.push((allocate(key, "", lang, &mut HashSet::new()), values));
+                        let name = allocate(key, "", lang, &mut HashSet::new());
+                        match values.iter().map(|value| constant(value)).collect() {
+                            Some(values) => passed.push((name, values)),
+                            None => handed.push((twins.len(), name, values)),
+                        }
                     }
                 }
             }
@@ -311,9 +321,29 @@ pub(super) fn body(
                 .map(|holder| graph.containers.get(&ElementId::Node(*holder)).copied())
                 .collect();
         }
+        // what tells the instances apart by name: the nearest graphs around them that are each called something else
+        let mut told = Vec::new();
+        let mut level: Vec<Option<graph::NodeId>> = (steps.iter())
+            .map(|step| graph.containers.get(&ElementId::Node(frames[*step].node)).copied())
+            .collect();
+        while let Some(holders) = level.iter().copied().collect::<Option<Vec<graph::NodeId>>>() {
+            let called: Option<Vec<&String>> = holders.iter().map(|holder| graph.nodes[holder.0].name.as_ref()).collect();
+            if let Some(called) = called
+                && (0..called.len()).all(|index| !called[..index].contains(&called[index]))
+            {
+                told = (called.iter())
+                    .map(|name| allocate(name, "", lang, &mut HashSet::new()))
+                    .collect();
+                break;
+            }
+            level = (holders.iter())
+                .map(|holder| graph.containers.get(&ElementId::Node(*holder)).copied())
+                .collect();
+        }
         twins.push(super::Twins {
             functions: steps.iter().map(|step| frames[*step].function.clone()).collect(),
             passed,
+            told,
         });
     }
     // the rounds of instances are counted under the name of their split, or of the first step they run
@@ -653,6 +683,39 @@ pub(super) fn body(
         unkept: Vec::new(),
         bare: None,
     };
+    // A sentence an instance is handed is realized inside the step, so the step takes what the
+    // sentence is made of. Each is kept once, under the name of the vertex that states it.
+    let mut constants: Vec<(String, Expr)> = Vec::new();
+    let mut kept = HashSet::new();
+    for (group, parameter, values) in handed {
+        let lowered: Option<Vec<Expr>> = (values.iter())
+            .map(|value| emitter.value(resolved(graph, value), &at(true), &mut Vec::new()).ok())
+            .collect();
+        let Some(parts) = lowered.and_then(|lowered| super::differing(&lowered)) else {
+            continue;
+        };
+        let names = (values.iter().zip(parts))
+            .map(|(value, part)| {
+                if let Some((name, _)) = constants
+                    .iter()
+                    .find(|(_, known)| format!("{known:?}") == format!("{part:?}"))
+                {
+                    return Expr::Name(name.clone());
+                }
+                let stated = match value {
+                    Value::BindingRef(id, _) => match graph.bindings[id.0].owner {
+                        ElementId::Node(node) => graph.nodes[node.0].name.clone(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let name = allocate(stated.as_deref().unwrap_or(&parameter), "", ScorerLang::Python, &mut kept).to_uppercase();
+                constants.push((name.clone(), part));
+                Expr::Name(name)
+            })
+            .collect();
+        twins[group].passed.push((parameter, names));
+    }
     let output = (emitter.field(agent.node, "output")).ok_or("agent needs an output field")?;
     let returned = |at: &At| -> Result<Statement, String> {
         Ok(Statement::Return(Expr::call(
@@ -725,6 +788,7 @@ pub(super) fn body(
         statements,
         numbered,
         twins,
+        constants,
     })
 }
 

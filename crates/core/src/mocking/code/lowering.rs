@@ -7,6 +7,8 @@ use std::collections::HashSet;
 
 pub(crate) struct Agent {
     pub functions: Vec<code::Function>,
+    // values the functions read by name, written once above them
+    pub constants: Vec<(String, code::Expr)>,
     // the provider helpers the agent calls
     pub helpers: Vec<crate::mocking::Helper>,
     pub contracts: Vec<(String, Json)>,
@@ -639,6 +641,8 @@ struct Body {
     numbered: Vec<(String, String)>,
     // the functions of steps written once in a definition, one group for each such step
     twins: Vec<Twins>,
+    // what an instance is handed that is written out in full, such as a sentence, under the name it is kept by
+    constants: Vec<(String, Expr)>,
 }
 
 // The functions of one step that a definition writes once, one for each instance of the definition.
@@ -647,22 +651,60 @@ struct Twins {
     // What the instances read as constants from where each stands, such as the fields of a brief
     // beside it: the name it is passed under, and the value for each function.
     passed: Vec<(String, Vec<Expr>)>,
+    // a name for each function that tells its instance from the others, when the graphs around them have one
+    told: Vec<String>,
 }
 
 // A step written once in a definition runs once for each instance of the definition, and each run
 // is printed as a function. They are one function, as a person would write it, when they differ
 // only in the names of what they are passed and in constants each instance reads from where it
 // stands. Such a constant becomes a parameter under the name the definition reads it by.
-fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang) {
-    fn literal(value: &Expr) -> bool {
-        matches!(value, Expr::String(_) | Expr::Number(_) | Expr::Bool(_))
-    }
+// Returns the names among `named` that the calls now pass.
+fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String, Expr)], lang: ScorerLang) -> Vec<String> {
+    let mut handed = Vec::new();
     // a function as it reads with its parameters known by their place, and its constants taken out in order
-    fn shape(function: &code::Function, blank: bool) -> (String, Vec<Expr>) {
+    // each name a body gives a value, in the order they are given one
+    fn given(body: &mut [Statement], each: &mut impl FnMut(&mut String)) {
+        for statement in body {
+            match statement {
+                Statement::Variable(Variable::Declare { name, .. }) => each(name),
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    given(then_body, each);
+                    given(else_body, each);
+                }
+                Statement::ForRange { index, body, .. } => {
+                    each(index);
+                    given(body, each);
+                }
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } => given(body, each),
+                _ => {}
+            }
+        }
+    }
+    let shape = |function: &code::Function, blank: bool| -> (String, Vec<Expr>) {
         let mut function = function.clone();
         let parameters = function.parameters.clone();
-        let place =
-            |name: &str| (parameters.iter().position(|parameter| parameter.name == name)).map(|index| format!("\u{1}{index}"));
+        // what a function calls its own values is not part of how it reads
+        let mut locals: Vec<String> = Vec::new();
+        given(&mut function.body, &mut |name| {
+            let index = locals.iter().position(|known| known == name).unwrap_or_else(|| {
+                locals.push(name.clone());
+                locals.len() - 1
+            });
+            *name = format!("\u{2}{index}");
+        });
+        let place = |name: &str| {
+            (parameters.iter().position(|parameter| parameter.name == name))
+                .map(|index| format!("\u{1}{index}"))
+                .or_else(|| {
+                    locals
+                        .iter()
+                        .position(|local| local == name)
+                        .map(|index| format!("\u{2}{index}"))
+                })
+        };
         let mut constants = Vec::new();
         code::rewrite(&mut function.body, &mut |found| match found {
             Expr::Name(name) => {
@@ -676,17 +718,28 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang)
                     *name = placed;
                 }
             }
-            found if blank && literal(found) => {
-                constants.push(std::mem::replace(found, Expr::Name("\u{1}constant".into())));
-            }
             _ => {}
         });
+        if blank {
+            code::rewrite(&mut function.body, &mut lift(&mut constants, named));
+        }
         for (index, parameter) in function.parameters.iter_mut().enumerate() {
             parameter.name = format!("\u{1}{index}");
         }
         function.name.clear();
         (format!("{function:?}"), constants)
-    }
+    };
+    // a function with each constant it writes replaced by what stands at its place
+    let fill = |function: &mut code::Function, places: &[Expr]| {
+        code::rewrite(&mut function.body, &mut lift(&mut Vec::new(), named));
+        let mut place = 0;
+        code::rewrite(&mut function.body, &mut |found| {
+            if matches!(found, Expr::Name(name) if name == LIFTED) {
+                *found = places[place].clone();
+                place += 1;
+            }
+        });
+    };
     fn text(value: &Expr) -> Option<&str> {
         match value {
             Expr::String(text) | Expr::Number(text) => Some(text),
@@ -695,8 +748,23 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang)
     }
     // The constants at one place, one for each function, written from what the instances are
     // passed: the value itself, or a string with the value inside it.
-    fn written(constants: &[&Expr], passed: &[(String, Vec<&Expr>)], used: &mut Vec<usize>) -> Option<Expr> {
-        let same = |left: &Expr, right: &Expr| format!("{left:?}") == format!("{right:?}");
+    fn written(
+        constants: &[&Expr],
+        passed: &[(String, Vec<&Expr>)],
+        named: &[(String, Expr)],
+        used: &mut Vec<usize>,
+    ) -> Option<Expr> {
+        // a constant kept under a name is the same wherever it is written out
+        let whole = |value: &Expr| match value {
+            Expr::Name(name) => named
+                .iter()
+                .find(|(known, _)| known == name)
+                .map(|(_, value)| format!("{value:?}")),
+            _ => None,
+        };
+        let same = |left: &Expr, right: &Expr| {
+            whole(left).unwrap_or_else(|| format!("{left:?}")) == whole(right).unwrap_or_else(|| format!("{right:?}"))
+        };
         if constants.iter().all(|constant| same(constant, constants[0])) {
             return Some(constants[0].clone());
         }
@@ -705,6 +773,42 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang)
                 used.push(index);
                 return Some(Expr::Name(name.clone()));
             }
+        }
+        // a list or an object that differs inside is written from what differs in it
+        let inside = |items: Vec<Vec<&Expr>>, used: &mut Vec<usize>| -> Option<Vec<Expr>> {
+            let mut tried = used.clone();
+            let items: Option<Vec<Expr>> = (0..items[0].len())
+                .map(|place| {
+                    let each: Vec<&Expr> = items.iter().map(|items| items[place]).collect();
+                    written(&each, passed, named, &mut tried)
+                })
+                .collect();
+            *used = tried;
+            items
+        };
+        match constants[0] {
+            Expr::Array(first) => {
+                let lists: Vec<Vec<&Expr>> = (constants.iter())
+                    .map(|constant| match constant {
+                        Expr::Array(items) if items.len() == first.len() => Some(items.iter().collect()),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?;
+                return inside(lists, used).map(Expr::Array);
+            }
+            Expr::Object(first) => {
+                let objects: Vec<Vec<&Expr>> = (constants.iter())
+                    .map(|constant| match constant {
+                        Expr::Object(fields) if fields.iter().map(|(key, _)| key).eq(first.iter().map(|(key, _)| key)) => {
+                            Some(fields.iter().map(|(_, value)| value).collect())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?;
+                let values = inside(objects, used)?;
+                return Some(Expr::Object(first.iter().map(|(key, _)| key.clone()).zip(values).collect()));
+            }
+            _ => {}
         }
         // a string that differs only where a value passed as a string stands inside it
         let strings: Vec<&str> = (constants.iter())
@@ -732,17 +836,24 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang)
                 let Some(rest) = rest else { continue };
                 let mut tried = used.clone();
                 tried.push(index);
-                let Some(after) = written(&rest.iter().collect::<Vec<_>>(), passed, &mut tried) else {
+                let Some(after) = written(&rest.iter().collect::<Vec<_>>(), passed, named, &mut tried) else {
                     continue;
                 };
                 *used = tried;
-                let mut joined = Expr::Name(name.clone());
+                // the text around the value, with the value standing in it
+                let mut parts = Vec::new();
                 if !before.is_empty() {
-                    joined = Expr::String(before.to_owned()).binary(crate::dsl::BinOp::Add, joined);
+                    parts.push(Expr::String(before.to_owned()));
                 }
-                return Some(match after {
-                    Expr::String(text) if text.is_empty() => joined,
-                    after => joined.binary(crate::dsl::BinOp::Add, after),
+                parts.push(Expr::Name(name.clone()));
+                match after {
+                    Expr::String(text) if text.is_empty() => {}
+                    Expr::Template(rest) => parts.extend(rest),
+                    after => parts.push(after),
+                }
+                return Some(match parts.as_slice() {
+                    [Expr::Name(_)] => parts.remove(0),
+                    _ => Expr::Template(parts),
                 });
             }
         }
@@ -763,6 +874,32 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang)
                 }
                 Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
                     passes(body)
+                }
+                _ => {}
+            }
+        }
+    }
+    // each result a body keeps of a call to a function by name: the name it is kept under, and the function
+    fn kept_calls(body: &[Statement], each: &mut impl FnMut(&str, &str)) {
+        for statement in body {
+            match statement {
+                Statement::Variable(Variable::Declare {
+                    name,
+                    value: Expr::Call { function, .. },
+                    ..
+                }) => {
+                    if let Expr::Name(called) = &**function {
+                        each(name, called);
+                    }
+                }
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    kept_calls(then_body, each);
+                    kept_calls(else_body, each);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    kept_calls(body, each)
                 }
                 _ => {}
             }
@@ -806,6 +943,10 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang)
                 "int"
             }
             Expr::Number(_) => "int | float",
+            Expr::Object(_) if python => "dict",
+            Expr::Object(_) => "Record<string, unknown>",
+            Expr::Array(_) if python => "list",
+            Expr::Array(_) => "unknown[]",
             _ => return None,
         })
     };
@@ -833,11 +974,19 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang)
             let passed: Vec<(String, Vec<&Expr>)> = (group.passed.iter())
                 .map(|(name, values)| (name.clone(), alike.iter().map(|(index, ..)| &values[*index]).collect()))
                 .collect();
+            // what a kept constant holds says what kind of value its parameter takes
+            let holds = |value: &'_ Expr| -> Expr {
+                match value {
+                    Expr::Name(name) => (named.iter().find(|(known, _)| known == name))
+                        .map_or_else(|| value.clone(), |(_, value)| value.clone()),
+                    value => value.clone(),
+                }
+            };
             let mut used = Vec::new();
             let places: Option<Vec<Expr>> = (0..shapes[0].2.len())
                 .map(|place| {
                     let constants: Vec<&Expr> = alike.iter().map(|(_, _, constants)| &constants[place]).collect();
-                    written(&constants, &passed, &mut used)
+                    written(&constants, &passed, named, &mut used)
                 })
                 .collect();
             used.sort_unstable();
@@ -848,13 +997,7 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang)
                     return true;
                 };
                 let mut function = function.clone();
-                let mut place = 0;
-                code::rewrite(&mut function.body, &mut |found| {
-                    if literal(found) {
-                        *found = places[place].clone();
-                        place += 1;
-                    }
-                });
+                fill(&mut function, places);
                 passes(&mut function.body);
                 function.local_names().contains(&name) || declares(&function.body, name)
             };
@@ -883,25 +1026,118 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang)
                     (group.functions[*index].clone(), given)
                 })
                 .collect();
+            for (_, given) in &calls {
+                for value in given {
+                    if let Expr::Name(name) = value
+                        && named.iter().any(|(known, _)| known == name)
+                        && !handed.contains(name)
+                    {
+                        handed.push(name.clone());
+                    }
+                }
+            }
             functions.retain(|function| function.name == name || !calls.iter().any(|(dropped, _)| *dropped == function.name));
             if let Some(function) = functions.iter_mut().find(|function| function.name == name) {
                 if let Some(places) = places {
-                    let mut place = 0;
-                    code::rewrite(&mut function.body, &mut |found| {
-                        if literal(found) {
-                            *found = places[place].clone();
-                            place += 1;
-                        }
-                    });
+                    fill(function, &places);
                     passes(&mut function.body);
                 }
                 for entry in &used {
                     let (parameter, values) = &passed[*entry];
                     let parameter = code::Parameter::new(parameter.clone());
-                    function.parameters.push(match annotation(values) {
-                        Some(annotation) => parameter.typed(annotation),
-                        None => parameter,
-                    });
+                    let values: Vec<Expr> = values.iter().map(|value| holds(value)).collect();
+                    function
+                        .parameters
+                        .push(match annotation(&values.iter().collect::<Vec<_>>()) {
+                            Some(annotation) => parameter.typed(annotation),
+                            None => parameter,
+                        });
+                }
+            }
+            // A function that calls the one function for several instances keeps each result under
+            // the name that tells its instance apart, where it had only a number to tell them by.
+            let mut renames: Vec<(usize, Vec<(String, String)>)> = Vec::new();
+            for (at, function) in functions.iter().enumerate().filter(|_| !group.told.is_empty()) {
+                let mut results: Vec<(String, usize)> = Vec::new();
+                kept_calls(&function.body, &mut |result, called| {
+                    if let Some(index) = group.functions.iter().position(|known| known == called)
+                        && calls.iter().any(|(known, _)| known == called)
+                    {
+                        results.push((result.to_owned(), index));
+                    }
+                });
+                let Some((base, _)) = results.iter().find(|(_, index)| *index == kept) else {
+                    continue;
+                };
+                let renamed: Vec<(String, String)> = (results.iter())
+                    .map(|(result, index)| {
+                        let told = &group.told[*index];
+                        let new = match lang {
+                            ScorerLang::Python => format!("{told}_{base}"),
+                            ScorerLang::Typescript => format!("{told}{}{}", base[..1].to_uppercase(), &base[1..]),
+                        };
+                        (result.clone(), new)
+                    })
+                    .collect();
+                let apart = (0..renamed.len()).all(|index| {
+                    (renamed[..index].iter()).all(|(old, new)| *old != renamed[index].0 && *new != renamed[index].1)
+                });
+                if results.len() > 1 && apart {
+                    renames.push((at, renamed));
+                }
+            }
+            // a function handed such a result takes it under the same name
+            while let Some((at, renamed)) = renames.pop() {
+                let function = &mut functions[at];
+                let renamed: Vec<(String, String)> = (renamed.into_iter())
+                    .filter(|(_, new)| !function.local_names().contains(&new.as_str()) && !declares(&function.body, new))
+                    .collect();
+                let new = |name: &str| renamed.iter().find(|(old, _)| old == name).map(|(_, new)| new.clone());
+                for parameter in &mut function.parameters {
+                    if let Some(new) = new(&parameter.name) {
+                        parameter.name = new;
+                    }
+                }
+                given(&mut function.body, &mut |name| {
+                    if let Some(new) = new(name) {
+                        *name = new;
+                    }
+                });
+                let mut handed_on: Vec<(String, usize, String)> = Vec::new();
+                code::rewrite(&mut function.body, &mut |found| match found {
+                    Expr::Name(name) => {
+                        if let Some(new) = new(name) {
+                            *name = new;
+                        }
+                    }
+                    Expr::Read { dependency, .. } => {
+                        let (Dependency::Variable(name) | Dependency::Field(name, _) | Dependency::Child(name, _)) = dependency;
+                        if let Some(new) = new(name) {
+                            *name = new;
+                        }
+                    }
+                    Expr::Call { function, args, .. } => {
+                        if let Expr::Name(called) = &**function {
+                            for (place, arg) in args.iter().enumerate() {
+                                if let Expr::Name(name) = arg
+                                    && renamed.iter().any(|(_, new)| new == name)
+                                {
+                                    handed_on.push((called.clone(), place, name.clone()));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                });
+                for (called, place, name) in handed_on {
+                    let Some(next) = functions.iter().position(|function| function.name == called) else {
+                        continue;
+                    };
+                    let old = renamed.iter().find(|(_, new)| *new == name).map(|(old, _)| old.clone());
+                    let takes = functions[next].parameters.get(place).map(|parameter| parameter.name.clone());
+                    if let (Some(old), true) = (takes.filter(|takes| Some(takes) == old.as_ref()), next != at) {
+                        renames.push((next, vec![(old, name)]));
+                    }
                 }
             }
             for function in functions.iter_mut() {
@@ -920,6 +1156,89 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], lang: ScorerLang)
             break;
         }
     }
+    handed
+}
+
+// what stands where a constant was lifted out of a function
+const LIFTED: &str = "\u{1}constant";
+
+// Lifts out each constant a body writes, in the order they stand: a value written out in full, down
+// to a whole list or object with nothing read inside it, or the name of a constant in `named`.
+fn lift<'a>(constants: &'a mut Vec<Expr>, named: &'a [(String, Expr)]) -> impl FnMut(&mut Expr) + 'a {
+    let lifted = |value: &Expr| matches!(value, Expr::Name(name) if name == LIFTED);
+    move |found| {
+        let whole = match found {
+            Expr::String(_) | Expr::Number(_) | Expr::Bool(_) => true,
+            Expr::Name(name) => named.iter().any(|(known, _)| known == name),
+            // what is inside was lifted first, so a list or an object of only constants takes them back
+            Expr::Array(items) => {
+                let inside = items.iter().filter(|item| lifted(item)).count();
+                let whole = items.iter().all(|item| lifted(item) || matches!(item, Expr::Null));
+                if whole {
+                    let mut taken = constants.split_off(constants.len() - inside).into_iter();
+                    for item in items.iter_mut().filter(|item| lifted(item)) {
+                        *item = taken.next().expect("one constant was lifted for each place");
+                    }
+                }
+                whole
+            }
+            Expr::Object(fields) => {
+                let inside = fields.iter().filter(|(_, value)| lifted(value)).count();
+                let whole = fields.iter().all(|(_, value)| lifted(value) || matches!(value, Expr::Null));
+                if whole {
+                    let mut taken = constants.split_off(constants.len() - inside).into_iter();
+                    for (_, value) in fields.iter_mut().filter(|(_, value)| lifted(value)) {
+                        *value = taken.next().expect("one constant was lifted for each place");
+                    }
+                }
+                whole
+            }
+            _ => false,
+        };
+        if whole {
+            constants.push(std::mem::replace(found, Expr::Name(LIFTED.into())));
+        }
+    }
+}
+
+// What values written alike each write for themselves, when it is one list or object: a sentence
+// among sentences realized the same way. A list of one is the one.
+fn differing(values: &[Expr]) -> Option<Vec<Expr>> {
+    let lifted: Vec<(String, Vec<Expr>)> = (values.iter())
+        .map(|value| {
+            let mut value = value.clone();
+            let mut constants = Vec::new();
+            code::rewrite_expr(&mut value, &mut lift(&mut constants, &[]));
+            (format!("{value:?}"), constants)
+        })
+        .collect();
+    let (shape, first) = lifted.first()?;
+    if lifted.iter().any(|(other, _)| other != shape) {
+        return None;
+    }
+    let mut places = (0..first.len()).filter(|place| {
+        lifted
+            .iter()
+            .any(|(_, constants)| format!("{:?}", constants[*place]) != format!("{:?}", first[*place]))
+    });
+    let (Some(place), None) = (places.next(), places.next()) else {
+        return None;
+    };
+    let mut parts: Vec<Expr> = lifted.iter().map(|(_, constants)| constants[place].clone()).collect();
+    while parts
+        .iter()
+        .all(|part| matches!(part, Expr::Array(items) if items.len() == 1))
+    {
+        parts = (parts.into_iter())
+            .filter_map(|part| match part {
+                Expr::Array(mut items) => items.pop(),
+                _ => None,
+            })
+            .collect();
+    }
+    (parts.iter())
+        .all(|part| matches!(part, Expr::Array(_) | Expr::Object(_)))
+        .then_some(parts)
 }
 
 // The functions of an agent around what its entry function does. `ordered` prints statements in
@@ -938,6 +1257,7 @@ fn assemble(
             statements: mut body,
             numbered,
             twins,
+            constants,
         } = build(ordered, told)?;
         let references = code::references(&body);
         let mut helpers: Vec<crate::mocking::Helper> = Vec::new();
@@ -1067,7 +1387,8 @@ fn assemble(
         } else {
             vec![]
         };
-        share(&mut functions, &twins, lang);
+        let handed = share(&mut functions, &twins, &constants, lang);
+        let constants: Vec<(String, Expr)> = (constants.into_iter()).filter(|(name, _)| handed.contains(name)).collect();
         if seeded {
             let seeded = |source: Expr| Expr::call("seeded", vec![source, "seed".into(), "trace".into()]);
             let mut given = false;
@@ -1101,6 +1422,7 @@ fn assemble(
         Ok(Agent {
             helpers,
             functions,
+            constants,
             contracts,
         })
     }

@@ -2194,6 +2194,14 @@ pub(in crate::mocking::code) fn agent(
         .map(|item| function(item, lang, 4))
         .collect::<Vec<_>>()
         .join("\n");
+    // constants the functions read by name stand above them
+    let constants: String = (agent.constants.iter())
+        .map(|(name, value)| match lang {
+            ScorerLang::Python => format!("{name} = {}\n\n", expression(value, lang)),
+            ScorerLang::Typescript => format!("const {name} = {};\n\n", expression(value, lang)),
+        })
+        .collect();
+    let functions = format!("{constants}{functions}");
     let imports = type_names
         .iter()
         .filter(|name| crate::mocking::code::planning::mentions(&functions, name))

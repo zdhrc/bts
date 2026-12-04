@@ -5274,6 +5274,63 @@ fn a_definition_is_one_function_however_many_instances_run() {
 }
 
 #[test]
+fn a_definition_takes_the_sentence_each_instance_is_handed() {
+    let source = r#"
+(notes:list)
+    -|:control|->(security_note:statement{subject: "the branch", verb: "compare", complement: "signatures"})
+    -|:control|->(style_note:statement{subject: "two call sites", number: "plural", verb: "use", complement: "old names"});
+
++(critique:graph
+    -|:entry|->(work:task{name: "review"} {input: brief.lens, output: draft.output.content})
+        -|:calls|->(draft:llm{name: "draft"} {
+            input: [{role: "user", content: "Review this for ${brief.lens} problems."}],
+            output: {role: "assistant", content: brief.note},
+        }),
+    (work)-|:exit|->,
+);
+
+(bot:agent {input: "x", output: root.output});
+(bot)-|:control|->(root:task{name: "root"} {input: bot.input, output: [(a).(pass).(work).output, (b).(pass).(work).output]})
+    -|:calls|->(a:graph
+        -|:entry|->(brief:vars {lens: "security", note: security_note.text})
+            -|:control|->(pass:critique)
+                -|:exit|->,
+    )
+        -|:control|->(b:graph
+            -|:entry|->(brief:vars {lens: "style", note: style_note.text})
+                -|:control|->(pass:critique)
+                    -|:exit|->,
+        );
+"#;
+    let (traces, written) = agrees(source, "bot", 2, None);
+    for trace in &traces {
+        assert_eq!(named_spans(trace), ["root", "review", "draft", "review", "draft"]);
+        assert_eq!(
+            trace[0][2],
+            json!(["The branch compares signatures.", "Two call sites use old names."])
+        );
+    }
+    // the sentence is realized inside the step, so the one function takes what the sentence is made of
+    assert_eq!(written.matches("\ndef draft").count(), 1, "{written}");
+    assert_eq!(written.matches("\ndef work").count(), 1, "{written}");
+    assert!(written.contains("brief_note: dict"), "{written}");
+    assert!(
+        written.contains(r#"english("realize", [brief_note], context.random)"#),
+        "{written}"
+    );
+    assert!(written.contains(r#"f"Review this for {brief_lens} problems.""#), "{written}");
+    // each sentence is written once above the functions, under the name of the vertex that states it
+    assert_eq!(written.matches("\nSECURITY_NOTE = {").count(), 1, "{written}");
+    assert_eq!(written.matches("\nSTYLE_NOTE = {").count(), 1, "{written}");
+    assert!(written.contains(r#""security", SECURITY_NOTE)"#), "{written}");
+    assert!(written.contains(r#""style", STYLE_NOTE)"#), "{written}");
+    // each result is kept under the name of the graph its instance stands in
+    assert!(written.contains("a_work_result = work("), "{written}");
+    assert!(written.contains("b_work_result = work("), "{written}");
+    assert!(!written.contains("span_2"), "{written}");
+}
+
+#[test]
 fn a_definition_takes_what_each_instance_sets_as_a_property() {
     let source = r#"
 +(critique:graph{lens: {type: "string", required: true}}
