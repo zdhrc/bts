@@ -1,0 +1,212 @@
+# A broadband customer reports that the internet is down.
+# The line record belongs to the conversation: either the area has an outage or the line tests clean.
+# The customer has a suspicion of their own, most often that the router has died, and words the report that way.
+# The assistant answers from its knowledge base through a retrieval graph, and when the line tests clean
+# and the customer still has no service, a field service subagent books a technician.
+# The retrieval graph is written once and stands in two places, one of them inside the subagent.
+
+# the messages the two sides exchange
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(report:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(insist:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(diagnose:edge)-|:extends|->(agent_act);
++(schedule:edge)-|:extends|->(agent_act);
++(wrap_up:edge)-|:extends|->(agent_act);
+
++(subscriber:graph
+    # what the customer thinks is wrong before anyone has looked
+    (suspicion:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 3}|->(:given{value: "router"}),
+            -|:control{weight: 1}|->(:given{value: "area"}),
+        ],
+    (manner:persona{style: "text_message"})
+        -|:control|->(complaint:sentence)
+            =|:exclusive|=>[
+                -|:control{when: suspicion.value == "router"}|->(:part{
+                    subject: "my router",
+                    verb: "die",
+                    aspect: "perfect",
+                    complement: format("at {}", line.attributes.address),
+                }),
+                -|:control{when: suspicion.value == "area"}|->(:part{
+                    subject: "the internet",
+                    verb: "be",
+                    complement: format("down on {}", line.attributes.street),
+                    form: "question",
+                }),
+            ]
+        -|:control|->(relief:statement{subject: "I", person: "first", modal: "will", verb: "wait", complement: "for it to come back"})
+        -|:control|->(still_down:statement{
+            subject: "the light on the router",
+            verb: "be",
+            complement: "still red after a restart",
+        })
+        -|:control|->(visit:statement{
+            subject: "someone",
+            form: "question",
+            modal: "can",
+            verb: "come",
+            complement: "and look at it",
+        })
+        -|:control|->(thanks:statement{subject: "that", verb: "work", complement: "for me"}),
+
+    -|:entry|->(opening:vertex)
+        -|:report {content: complaint.text}|->(waiting:vertex)
+            -|:diagnose|->(deciding:vertex)
+                =|:exclusive|=>[
+                    -|:accept{when: line.attributes.status == "outage"} {content: relief.text}|->(settled:vertex),
+                    -|:insist{when: line.attributes.status != "outage"} {content: paragraph([still_down.text, visit.text])}|->(pressing:vertex),
+                ],
+    (pressing)-|:schedule|->(booked:vertex)
+        -|:accept {content: thanks.text}|->(settled),
+    (settled)-|:wrap_up|->(done:vertex)
+        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+# retrieval, written once: search the knowledge base, keep the best passages, answer from them
+# it searches `knowledge` and comes to `grounded`, two names looked up where the instance stands
++(retrieval:graph
+    -|:entry|->(search:tool{name: "search_knowledge_base"} {
+        input: {query: context.actions[len(context.actions) - 1].content, top_k: 3},
+        output: {passages: knowledge.items, scores: [decimal(range(0.82, 0.95), 2), decimal(range(0.55, 0.8), 2), decimal(range(0.2, 0.5), 2)]},
+        duration: lognormal(0.25, 0.3),
+    })
+        -|:control|->(rerank:task{name: "rerank"} {
+            input: {candidates: len(search.output.passages)},
+            output: {kept: search.output.passages[:2]},
+            duration: 0.08,
+        })
+            -|:control|->(grounding:llm{name: "answer_from_passages"} {
+                input: [
+                    {role: "system", content: compose(["Answer from these passages only.", paragraph(rerank.output.kept)])},
+                    {role: "user", content: search.input.query},
+                ],
+                output: {role: "assistant", content: grounded.text},
+                metadata: {model: "claude-haiku-4-5"},
+                duration: range(0.4, 1.1),
+            })
+                -|:exit|->,
+);
+
+# the field service subagent: find a slot, look up what a visit needs, open the ticket
++(field_service:graph
+    # the field service handbook, which the retrieval inside this graph searches in place of the support one
+    (knowledge:list)
+        -|:control|->(:policy{subject: "a technician visit", verb: "need", complement: "an adult at home"})
+        -|:control|->(:policy{subject: "a missed visit", verb: "cost", complement: "a callout fee"})
+        -|:control|->(:policy{subject: "a technician", verb: "call", complement: "before arriving"}),
+    (grounded:sentence)
+        -|:control|->(:part{
+            subject: "a technician",
+            modal: "can",
+            verb: "visit",
+            complement: format("on {} and needs an adult at home", slots.output.earliest),
+        }),
+    -|:entry|->(slots:tool{name: "find_technician_slot"} {
+        input: {address: line.attributes.address},
+        output: {earliest: line.attributes.slot},
+    })
+        -|:control|->(terms:retrieval)
+            -|:control|->(ticket:tool{name: "open_ticket"} {
+                input: {line: line.attributes.id, slot: slots.output.earliest, reason: "no service, line tests clean"},
+                output: {ticket: format("FS-{}", line.attributes.id), status: "scheduled"},
+            })
+                -|:exit|->,
+);
+
+# one reply of the assistant: a model call that sees the conversation so far
++(reply:vertex{
+    name: {default: "compose_reply"},
+    system: {type: "string", default: "You support broadband customers. Test the line before you blame the router."},
+} {
+    input: {value: [{role: "system", content: self.props.system}, ...context.actions]},
+    metadata: {value: {model: "claude-sonnet-4-5"}},
+    wait: {value: len(context.actions) == 1 ? 0 : range(10, 60)},
+    duration: {value: range(0.6, 1.6)},
+})
+    -|:extends|->(llm);
+
++(assistant:graph
+    # what the knowledge base says
+    (knowledge:list)
+        -|:control|->(:statement{subject: "an area outage", verb: "clear", complement: "without a technician visit"})
+        -|:control|->(:statement{subject: "a router", modal: "should", verb: "be", complement: "restarted before a second line test"})
+        -|:control|->(:policy{subject: "a technician visit", verb: "need", complement: "a clean line test and no service"}),
+    # what the first answer comes to, which follows the line record
+    (grounded:sentence)
+        =|:exclusive|=>[
+            -|:control{when: line.attributes.status == "outage"}|->(:part{
+                subject: "your area",
+                verb: "have",
+                complement: format("an outage that should clear by {}", line.attributes.restored),
+            }),
+            -|:control{when: line.attributes.status != "outage"}|->(:part{
+                subject: "your line",
+                verb: "test",
+                complement: "clean from our side so please restart the router",
+            }),
+        ],
+
+    -|:entry|->(idle:vertex)
+        -|:report|->(diagnosing:task{name: "diagnose_line"} {
+            input: context.actions[len(context.actions) - 1].content,
+            output: (answer).(grounding).output.content,
+        })
+            -|:calls|->(probe:tool{name: "run_line_test"} {
+                input: {line: line.attributes.id},
+                output: {status: line.attributes.status, signal_db: line.attributes.signal},
+                duration: range(1.5, 4),
+            })
+                -|:control|->(answer:retrieval),
+    (diagnosing)-|:diagnose {content: diagnosing.output}|->(diagnosed:vertex)
+        -|:accept|->(closing:reply {
+            output: {role: "assistant", content: "I'll text you when the line is back. Nothing to do on your side."},
+        })
+            -|:wrap_up {content: closing.output.content}|->(closed:vertex)
+                -|:exit|->,
+    (diagnosed)-|:insist|->(dispatching:task{name: "field_service_agent"} {
+        input: context.actions[len(context.actions) - 1].content,
+        output: {ticket: (visit).(ticket).output.ticket, message: (visit).(terms).(grounding).output.content},
+    })
+        -|:calls|->(visit:field_service),
+    (dispatching)-|:schedule {content: dispatching.output.message}|->(scheduled:vertex)
+        -|:accept|->(confirming:reply {
+            output: {role: "assistant", content: "Your ticket is ${dispatching.output.ticket}. The technician will call before arriving."},
+        })
+            -|:wrap_up {content: confirming.output.content}|->(closed),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+(broadband:agent {input: talk.opened, output: conversation.output});
+(broadband)-|:control|->(conversation:task{name: "outage_conversation"} {
+    input: broadband.input,
+    output: {message: talk.closed, turns: talk.turns},
+    metadata: {line: (talk).(line).attributes.id, status: (talk).(line).attributes.status, suspected: (talk).(caller).(suspicion).value},
+    tags: ["support", "broadband"],
+})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        # the line as the network sees it
+        (line:entity)
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:given{value: {id: "L-30418", address: "14 Canal Row", street: "Canal Row", slot: "Thursday morning"}}),
+                -|:control{weight: 1}|->(:given{value: {id: "L-77120", address: "3 Ferry Lane", street: "Ferry Lane", slot: "Friday afternoon"}}),
+            ]
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:given{value: {status: "outage", signal: -61, restored: "6 pm"}}),
+                -|:control{weight: 1}|->(:given{value: {status: "clean", signal: -14}}),
+            ],
+        (caller:subscriber),
+        (desk:assistant),
+    );

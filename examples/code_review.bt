@@ -1,0 +1,148 @@
+# A review agent for pull requests on a payments service.
+# Three reviewers read the same change, each through its own lens, and a lead posts one review.
+# A reviewer is written once as a graph, and a critique pass is a graph inside it.
+# Each lens is a small graph of its own: a brief, then one instance of the reviewer.
+# The template reads the brief of whichever lens it stands in.
+
+# the pull request under review, which every reviewer reads
+(change:entity)
+    -|:control|->(:given{value: {repo: "payments-api", base: "main", author: "dana"}})
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: {
+            number: 2114,
+            title: "Retry ledger writes on serialization failure",
+            files: ["ledger/writer.py", "ledger/retry.py", "tests/test_writer.py"],
+            additions: 86,
+            touches: "correctness",
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            number: 2120,
+            title: "Accept v2 webhook signatures",
+            files: ["webhooks/verify.py", "webhooks/handlers.py"],
+            additions: 41,
+            touches: "security",
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            number: 2127,
+            title: "Rename settlement helpers",
+            files: ["settlement/helpers.py", "settlement/batch.py", "settlement/report.py"],
+            additions: 64,
+            touches: "style",
+        }}),
+        -|:control{weight: 1}|->(:given{value: {
+            number: 2131,
+            title: "Bump the HTTP client to 4.2",
+            files: ["requirements.txt"],
+            additions: 1,
+            touches: "nothing",
+        }}),
+    ];
+
+# what a reviewer says when the change touches its lens, one sentence for each lens
+(notes:list)
+    -|:control|->(security_note:statement{
+        subject: "the v2 branch",
+        verb: "compare",
+        complement: "signatures with == and leaks timing",
+    })
+    -|:control|->(correctness_note:statement{
+        subject: "the retry",
+        verb: "run",
+        complement: "outside the transaction and can write a ledger row twice",
+    })
+    -|:control|->(style_note:statement{
+        subject: "two call sites",
+        number: "plural",
+        aspect: "progressive",
+        verb: "use",
+        complement: "the old helper names",
+    });
+
+# one critique pass: draft comments from the hunks, then keep the ones the diff supports
++(critique:graph
+    -|:entry|->(draft:llm{name: "draft_comments"} {
+        input: [
+            {role: "system", content: "Review this diff for ${brief.lens} problems only. Quote the line you object to."},
+            {role: "user", content: json(read.output)},
+        ],
+        output: {
+            role: "assistant",
+            content: brief.lens == change.attributes.touches ? brief.note : "No ${brief.lens} concerns in this diff.",
+        },
+        metadata: {model: "claude-sonnet-4-5", temperature: 0.2},
+        duration: lognormal(1.8, 0.3),
+    })
+        -|:control|->(verify:tool{name: "locate_comment"} {
+            input: {pull: change.attributes.number, comment: draft.output.content},
+            output: {anchored: brief.lens == change.attributes.touches, path: change.attributes.files[0]},
+            duration: range(0.05, 0.2),
+        })
+            -|:exit|->,
+);
+
+# a reviewer: a task that reads the diff and runs a critique pass under it
++(reviewer:graph
+    -|:entry|->(work:task{name: "review"} {
+        input: {lens: brief.lens, pull: change.attributes.number},
+        output: {lens: brief.lens, blocking: (pass).(verify).output.anchored, comment: (pass).(draft).output.content},
+    })
+        -|:calls|->(read:tool{name: "read_diff"} {
+            input: {repo: change.attributes.repo, pull: change.attributes.number, paths: change.attributes.files},
+            output: {files: change.attributes.files, additions: change.attributes.additions},
+            duration: range(0.1, 0.4),
+        })
+            -|:control|->(pass:critique),
+    (work)-|:exit|->,
+);
+
+(review_bot:agent {input: {repo: change.attributes.repo, pull: change.attributes.number}, output: request.output});
+(review_bot)-|:control|->(request:task{name: "review_pull_request"} {
+    input: review_bot.input,
+    output: post.output,
+    metadata: {title: change.attributes.title, author: change.attributes.author},
+    tags: ["code-review"],
+})
+    =|:parallel|=>[
+        -|security_review:calls|->(security:graph
+            -|:entry|->(brief:vars {lens: "security", note: security_note.text})
+                -|:control|->(lens:reviewer)
+                    -|:exit|->,
+        ),
+        -|correctness_review:calls|->(correctness:graph
+            -|:entry|->(brief:vars {lens: "correctness", note: correctness_note.text})
+                -|:control|->(lens:reviewer)
+                    -|:exit|->,
+        ),
+        -|style_review:calls|->(style:graph
+            -|:entry|->(brief:vars {lens: "style", note: style_note.text})
+                -|:control|->(lens:reviewer)
+                    -|:exit|->,
+        ),
+    ]
+        [|security_review|, |correctness_review|, |style_review|]=|:synchronize{observe: "result"}|=>(summary:llm{name: "summarize_review"} {
+            local: {
+                reviews: [(security).(lens).(work).output, (correctness).(lens).(work).output, (style).(lens).(work).output],
+                blocked: (security).(lens).(work).output.blocking || (correctness).(lens).(work).output.blocking,
+            },
+            input: [
+                {role: "system", content: "Write one review from the reviewers' findings. Request changes only for security or correctness."},
+                {role: "user", content: json(self.local.reviews)},
+            ],
+            output: {
+                role: "assistant",
+                content: self.local.blocked
+                    ? "Requesting changes on ${change.attributes.title}. See the inline comment."
+                    : "Approving ${change.attributes.title}.",
+            },
+            metadata: {model: "claude-sonnet-4-5"},
+            duration: lognormal(1.2, 0.3),
+        })
+            -|:control|->(post:tool{name: "submit_review"} {
+                input: {
+                    pull: change.attributes.number,
+                    event: summary.local.blocked ? "REQUEST_CHANGES" : "APPROVE",
+                    body: summary.output.content,
+                },
+                output: {event: self.input.event, comments: change.attributes.touches == "nothing" ? 0 : 1},
+                duration: range(0.1, 0.3),
+            });

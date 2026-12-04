@@ -133,7 +133,7 @@ The Braintrust provider interprets the `agent` `vertex` and every step its entry
 
 A `parallel` split activates every branch. An `exclusive` split with branch weights samples one alternative. An `each` split creates one instance per item, and `0..2` supplies three items. Joins such as `synchronize` and `reduce` combine results. A control edge returning to a dominating loop header can carry a guard and a traversal limit. Write it as `(body)-|retry:control|->(head)` or `(head)<-|retry:control|-(body)`.
 
-See [parallel workers](examples/fanout_parallel_workers.bt), [tool loops](examples/agent_tool_loop.bt), [multi-turn conversations](examples/multi_turn_conversation.bt), and [supervisor delegation](examples/supervisor_and_subagents.bt). The generated skill documents the available kinds, their properties, and runtime constraints.
+A graph is a step wherever a vertex is, so a subagent or a retrieval pipeline is declared once and stands between two edges as an instance, to any depth. See [parallel reviewers](examples/code_review.bt), [tool loops and escalation](examples/incident_response.bt), [a conversation with a subagent](examples/parcel_pickup.bt), and [supervisor delegation](examples/market_research_brief.bt). The generated skill documents the available kinds, their properties, and runtime constraints.
 
 ### Extend a kind
 
@@ -154,13 +154,13 @@ A field descriptor can also carry `value`, an expression that computes the field
 
 The expression reads `self` and `context` only, so the kind works in any shape. An instance that writes the field replaces the computed value. When both are objects they are merged by key, and the instance's keys win.
 
-The provider's `llm` kind uses this to count tokens. Every `llm` step gets `prompt_tokens`, `completion_tokens` and `tokens` in its `metrics` without writing them, and `metrics: {time_to_first_token: 0.2}` adds to those counts. See [computed fields](examples/computed_fields.bt).
+The provider's `llm` kind uses this to count tokens. Every `llm` step gets `prompt_tokens`, `completion_tokens` and `tokens` in its `metrics` without writing them, and `metrics: {time_to_first_token: 0.2}` adds to those counts. See [mortgage prequalification](examples/mortgage_prequalification.bt).
 
-The world provider builds the setting an agent works in. A `walk` stands beside the agent, and the steps under it say how one instance is put together. A `sentence` is a walk whose parts add up to one clause, with a split wherever there is more than one way to say it. A `list` has one item for each step, such as the policies an agent works under. The agent reads them by name, a walk emits no spans, and the same seed builds the same world in generated data and in a generated agent. See [flight change](examples/flight_change.bt).
+The world provider builds the setting an agent works in. A `walk` stands beside the agent, and the steps under it say how one instance is put together. A `sentence` is a walk whose parts add up to one clause, with a split wherever there is more than one way to say it. A `list` has one item for each step, such as the policies an agent works under. The agent reads them by name, a walk emits no spans, and the same seed builds the same world in generated data and in a generated agent. See [subscription billing support](examples/subscription_billing_support.bt).
 
-A world holds more than sentences. A `fact` is one value and an `entity` has attributes, so a tool result and the reply that quotes it come from the same place, and a `relation` joins entities that belong together. A walk can be a step of another walk, a `persona` says its sentences its own way, and a world reads the agent's input, so the world a caller meets depends on who is calling. A `series` is several traces in a row that share an identifier, such as the turns of one conversation, of a fixed or a varying number of turns. See [windowed session](examples/windowed_session.bt) and [customer support](examples/customer_support_agent.bt). A generated agent that reads a world takes `seed` and `trace`, and with those of a data run it is that trace.
+A world holds more than sentences. A `fact` is one value and an `entity` has attributes, so a tool result and the reply that quotes it come from the same place, and a `hyperedge` joins entities that belong together. A walk can be a step of another walk, a `persona` says its sentences its own way, and a world reads the agent's input, so the world a caller meets depends on who is calling. A `series` is several traces in a row that share an identifier, such as the turns of one conversation, of a fixed or a varying number of turns. See [subscription billing support](examples/subscription_billing_support.bt) and [invoice extraction](examples/invoice_extraction.bt). A generated agent that reads a world takes `seed` and `trace`, and with those of a data run it is that trace.
 
-The provider writes what people say as graph. A `statement` is one sentence written as its grammar, and a `sentence` is built from parts, with a split wherever there is more than one way to say it, so it is worded differently from trace to trace. A `compound` joins sentences, and a `condition` gives one an `if` clause. A message with several pieces, such as a request and the reason for it, is a composition: a speaker graph says each piece as a `say` action and the `message` graph accepts the orders that make a message. None of these emits a span. See [flight change](examples/flight_change.bt) and [bike repair booking](examples/bike_repair_booking.bt).
+The provider writes what people say as graph. A `statement` is one sentence written as its grammar, and a `sentence` is built from parts, with a split wherever there is more than one way to say it, so it is worded differently from trace to trace. A `compound` joins sentences, and a `condition` gives one an `if` clause. A message with several pieces, such as a request and the reason for it, is a composition: a speaker graph says each piece as a `say` action and the `message` graph accepts the orders that make a message. None of these emits a span. See [flight change](examples/flight_change.bt) and [hotel late arrival](examples/hotel_late_arrival.bt).
 
 ### Compose graphs
 
@@ -255,7 +255,7 @@ bts build agent --from support.bt --lang python --out generated/python
 bts build agent --from support.bt --lang typescript --out generated/typescript
 ```
 
-Builds use `uvx` for pinned Ruff formatting or `npx` for pinned Prettier formatting. The first uncached build needs network access. Generated Python requires Python 3.10 or newer, and generated TypeScript requires `Vertex`.js 24.2 or newer.
+Builds use `uvx` for pinned Ruff formatting or `npx` for pinned Prettier formatting. The first uncached build needs network access. Generated Python requires Python 3.10 or newer, and generated TypeScript requires Node.js 24.2 or newer.
 
 For Python:
 
@@ -290,9 +290,9 @@ Append these definitions to `support.bt`:
 });
 ```
 
-The experiment supplies each case's input to the task and scores its result. Scorers read `context.input`, `context.output`, `context.expected`, and `context.metadata`. A scorer can also define a `judge` object with a model, prompt, and scored options, as shown in [judge_scorer.bt](examples/judge_scorer.bt).
+The experiment supplies each case's input to the task and scores its result. Scorers read `context.input`, `context.output`, `context.expected`, and `context.metadata`. A scorer can also define a `judge` object with a model, prompt, and scored options, as shown in [password_recovery.bt](examples/password_recovery.bt).
 
-Cases can use inline values or capture a graph `vertex` through `source: (search)`. See [dataset cases](examples/dataset_cases.bt) for whole traces, individual spans, and field references. [experiments.bt](examples/experiments.bt) compares basic and improved account recovery against the same five cases, linking the improved experiment with `baseline: ("recovery-baseline")`.
+Cases can use inline values or capture a graph `vertex` through `source: (search)`. [password_recovery.bt](examples/password_recovery.bt) has a dataset of inline cases and one captured from a trace, and compares basic and improved account recovery against the same cases, linking the improved experiment with `baseline: (recovery_baseline)`.
 
 ```sh
 bts write experiments --from support.bt --dry-run
@@ -308,15 +308,15 @@ Agent builds also emit local eval entrypoints when experiments are present. Sele
 uv run bt eval --runner python src/evals/support_check_eval.py --no-send-logs
 ```
 
-`--no-send-logs` prevents uploading results. Code scorers run locally, while judge scorers still call models and incur inference costs. Eval datasets are sampled at build time with `--seed` (default `42`). Rebuild after changing cases or scorers. The [customer-support example](examples/customer_support_agent.bt) shows a larger agent with dataset cases and multiple scorers.
+`--no-send-logs` prevents uploading results. Code scorers run locally, while judge scorers still call models and incur inference costs. Eval datasets are sampled at build time with `--seed` (default `42`). Rebuild after changing cases or scorers. The [password recovery example](examples/password_recovery.bt) shows two agents with datasets, several scorers and both automations.
 
 ### Apply automations
 
 Scorer automations select spans for deployed scoring functions. Topics automations connect facet prompts to conversation analysis. Both are graph `vertex` definitions managed by the Braintrust provider.
 
 ```sh
-bts sync automation scorers --from examples/scoring_automations.bt --dry-run
-bts sync automation topics --from examples/topics_automations.bt --dry-run
+bts sync automation scorers --from examples/password_recovery.bt --dry-run
+bts sync automation topics --from examples/password_recovery.bt --dry-run
 ```
 
 These previews require Braintrust access to compare against existing resources. Omit `--dry-run` to apply the changes. Deploy scorer functions before syncing scorer automations, and sync Topics automations before generating their trace population.

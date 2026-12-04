@@ -1,0 +1,169 @@
+# A research agent writes a market brief for a strategy team.
+# A supervisor splits the question into three threads and hands each to a researcher subagent.
+# The researchers run side by side, the supervisor joins what they found into one brief,
+# and for a client who asked for it a checker goes back to the sources.
+# A researcher is one graph written once. Gathering sources is a graph inside it,
+# and the checker uses that same gathering graph on its own.
+
+# the market the client asked about
+(market:entity)
+    =|:exclusive|=>[
+        -|:control{weight: 2}|->(:given{value: {
+            name: "home battery storage in Germany",
+            size: "4.1 billion euros",
+            growth: "22 percent",
+            leader: "Sonnen",
+            share: "a fifth",
+            need: "installers who handle the grid paperwork",
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            name: "payroll software for independent restaurants",
+            size: "1.3 billion dollars",
+            growth: "9 percent",
+            leader: "Toast",
+            share: "a third",
+            need: "tip pooling that matches state rules",
+        }}),
+        -|:control{weight: 1}|->(:given{value: {
+            name: "telehealth for veterinary clinics",
+            size: "620 million dollars",
+            growth: "17 percent",
+            leader: "Vetster",
+            share: "a quarter",
+            need: "prescriptions that reach the local pharmacy",
+        }}),
+    ];
+# whether this client asks for the claims to be checked against the sources again
+(scrutiny:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: false}),
+        -|:control{weight: 2}|->(:given{value: true}),
+    ];
+
+# the request as the client writes it
+(client:persona{style: "professional"})
+    -|:control|->(ask:sentence {defaults: {subject: "we", person: "first", number: "plural"}})
+        -|:control|->(:part{complement: format("the market for {}", market.attributes.name)})
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:part{verb: "consider", aspect: "progressive"}),
+            -|:control{weight: 1}|->(:part{verb: "need", complement: format("a brief on the market for {}", market.attributes.name)}),
+        ];
+
+# what each thread comes to, one sentence for each
+(findings:list)
+    -|:control|->(size_note:statement{
+        subject: "the market",
+        verb: "be",
+        complement: format("worth {} and growing {} a year", market.attributes.size, market.attributes.growth),
+    })
+    -|:control|->(rival_note:statement{
+        subject: market.attributes.leader,
+        verb: "hold",
+        complement: format("about {} of the market", market.attributes.share),
+    })
+    -|:control|->(buyer_note:statement{
+        subject: "buyers",
+        number: "plural",
+        verb: "want",
+        complement: market.attributes.need,
+    });
+
+# gathering sources for the brief it stands behind: search, then read the best result
++(gathering:graph
+    -|:entry|->(search:tool{name: "web_search"} {
+        input: {query: format("{} {}", market.attributes.name, brief.angle)},
+        output: {results: [
+            {url: format("https://research.example/{}/overview", brief.angle), rank: 1},
+            {url: format("https://research.example/{}/report-2026", brief.angle), rank: 2},
+        ]},
+        duration: lognormal(0.8, 0.4),
+    })
+        -|:control|->(read:tool{name: "fetch_page"} {
+            input: {url: search.output.results[0].url},
+            output: {url: self.input.url, excerpt: brief.finding},
+            duration: lognormal(1.1, 0.4),
+        })
+            -|:exit|->,
+);
+
+# a researcher: one task that gathers sources and summarises what they say
++(researcher:graph
+    -|:entry|->(work:task{name: "research_thread"} {input: {angle: brief.angle, market: market.attributes.name}, output: digest.output.content})
+        -|:calls|->(sources:gathering)
+            -|:control|->(digest:llm{name: "summarize_sources"} {
+                input: [
+                    {role: "system", content: "Summarise what the source says about ${brief.angle}. Cite the page."},
+                    {role: "user", content: json((sources).(read).output)},
+                ],
+                output: {role: "assistant", content: (sources).(read).output.excerpt},
+                metadata: {model: "claude-sonnet-4-5"},
+                duration: lognormal(1.5, 0.3),
+            }),
+    (work)-|:exit|->,
+);
+
+(research:agent {input: ask.text, output: request.output});
+(research)-|:control|->(request:task{name: "write_market_brief"} {
+    input: research.input,
+    output: synthesis.output.content,
+    metadata: {market: market.attributes.name, fact_checked: scrutiny.value},
+    tags: ["research"],
+})
+    -|:calls|->(plan:llm{name: "plan_research"} {
+        input: [
+            {role: "system", content: "Split the request into research threads: market size, competitors and buyers."},
+            {role: "user", content: request.input},
+        ],
+        output: {role: "assistant", content: json({threads: ["market size", "competitors", "buyers"]})},
+        metadata: {model: "claude-opus-4-5"},
+        duration: lognormal(1.2, 0.3),
+    })
+        =|:parallel|=>[
+            -|sizing_done:control|->(sizing:graph
+                -|:entry|->(brief:vars {angle: "market-size", finding: size_note.text})
+                    -|:control|->(thread:researcher)
+                        -|:exit|->,
+            ),
+            -|rivals_done:control|->(rivals:graph
+                -|:entry|->(brief:vars {angle: "competitors", finding: rival_note.text})
+                    -|:control|->(thread:researcher)
+                        -|:exit|->,
+            ),
+            -|buyers_done:control|->(buyers:graph
+                -|:entry|->(brief:vars {angle: "buyers", finding: buyer_note.text})
+                    -|:control|->(thread:researcher)
+                        -|:exit|->,
+            ),
+        ]
+            [|sizing_done|, |rivals_done|, |buyers_done|]=|:synchronize{observe: "result"}|=>(synthesis:llm{name: "write_brief"} {
+                local: {threads: [(sizing).(thread).(work).output, (rivals).(thread).(work).output, (buyers).(thread).(work).output]},
+                input: [
+                    {role: "system", content: "Write a three sentence brief from the research threads. Keep every figure as the thread gave it."},
+                    {role: "user", content: json({request: request.input, threads: self.local.threads})},
+                ],
+                output: {role: "assistant", content: paragraph(self.local.threads)},
+                metadata: {model: "claude-opus-4-5"},
+                duration: lognormal(2.2, 0.3),
+            });
+# the checker follows the brief when the client asked for it, and the brief does not wait on it
+(synthesis)
+    =|:inclusive|=>[
+        -|:control{when: scrutiny.value}|->(checking:task{name: "fact_check"} {
+            input: {claim: (sizing).(thread).(work).output},
+            output: {claim: self.input.claim, supported: verdict.output.content},
+        }),
+    ]
+        ->(checking)-|:calls|->(recheck:graph
+            -|:entry|->(brief:vars {angle: "market-size", finding: size_note.text})
+                -|:control|->(sources:gathering)
+                    -|:exit|->,
+        )
+            -|:control|->(verdict:llm{name: "verify_claim"} {
+                input: [
+                    {role: "system", content: "Say whether the source supports the claim."},
+                    {role: "user", content: json({claim: checking.input.claim, source: (recheck).(sources).(read).output})},
+                ],
+                output: {role: "assistant", content: "Supported by the source."},
+                metadata: {model: "claude-haiku-4-5"},
+                duration: range(0.4, 0.9),
+            });

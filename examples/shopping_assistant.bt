@@ -1,0 +1,199 @@
+# A shopper asks an outdoor shop's assistant what to buy, then takes the suggestion or asks for
+# something cheaper.
+# The catalogue belongs to the conversation, so the search, the stock check and the reply are about
+# the same two products. The shopper's budget is their own, and the assistant learns of it only
+# when the shopper turns the first suggestion down.
+# A recommendation is a graph that holds a retrieval graph, and the assistant uses it twice.
+
+# the messages the two sides exchange
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(haggle:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}, sku: {type: "string"}})
+    -|:extends|->(action);
++(offer:edge)-|:extends|->(agent_act);
++(confirm:edge)-|:extends|->(agent_act);
+
+# an opening message says what the shopper wants and why, in the order they tend to use
++(opener:graph
+    -|:entry|->(silent:vertex)
+        =|:exclusive|=>[
+            -|:request{when: habit.value == "asks first"} {text: want.text}|->(asked:vertex),
+            -|:reason{when: habit.value == "explains first"} {text: need.value.why}|->(explained:vertex),
+        ],
+    (asked)-|:reason {text: need.value.why}|->(told:vertex)
+        -|:exit|->,
+    (explained)-|:request {text: want.text}|->(told),
+)
+    -|:emits|->(say);
+
++(shopper:graph
+    # what the shopper can spend, and so whether the first suggestion fits
+    (budget:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 3}|->(:given{value: 300}),
+            -|:control{weight: 2}|->(:given{value: 70}),
+        ],
+    (verdict:fact)
+        -|:control|->(:given{value: budget.value >= top.attributes.price ? "within budget" : "over budget"}),
+    (habit:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 1}|->(:given{value: "asks first"}),
+            -|:control{weight: 1}|->(:given{value: "explains first"}),
+        ],
+    # what the shopper may say, typed on a phone
+    (manner:persona{style: "text_message"})
+        -|:control|->(want:sentence {defaults: {subject: "I", person: "first"}})
+            -|:control|->(:part{complement: need.value.thing})
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:part{verb: "look", aspect: "progressive", complement: format("for {}", need.value.thing)}),
+                -|:control{weight: 1}|->(:part{verb: "need"}),
+                -|:control{weight: 1}|->(:part{modal: "would", verb: "like"}),
+            ]
+        -|:control|->(cheaper:statement{
+            subject: "you",
+            person: "second",
+            form: "question",
+            verb: "have",
+            complement: format("anything under {} dollars", budget.value),
+        })
+        -|:control|->(take:statement{subject: "I", person: "first", modal: "will", verb: "take", complement: "that one"}),
+
+    -|:entry|->(opening:vertex)
+        -|:calls|->(words:composition {text: paragraph(context.actions)}
+            (teller:opener),
+            (form:message),
+        ),
+    (opening)-|:ask {content: words.text}|->(waiting:vertex)
+        -|:offer|->(weighing:vertex)
+            =|:exclusive|=>[
+                -|:accept{when: verdict.value == "within budget"} {content: take.text}|->(buying:vertex),
+                -|:haggle{when: verdict.value != "within budget"} {content: cheaper.text}|->(hoping:vertex),
+            ],
+    (hoping)-|:offer|->(relieved:vertex)
+        -|:accept {content: take.text}|->(buying),
+    (buying)-|:confirm|->(done:vertex)
+        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+# one reply of the assistant: a model call that sees the conversation so far
++(reply:vertex{
+    name: {default: "compose_reply"},
+    system: {type: "string", default: "You help shoppers of an outdoor shop choose gear. Suggest only what the catalogue lists as in stock."},
+} {
+    input: {value: [{role: "system", content: self.props.system}, ...context.actions]},
+    metadata: {value: {model: "claude-sonnet-4-5"}},
+    wait: {value: len(context.actions) == 1 ? 0 : range(6, 40)},
+    duration: {value: range(0.6, 1.6)},
+})
+    -|:extends|->(llm);
+
+# retrieval: search the catalogue, rank what came back for this shopper, and check the winner is in stock
+# pick is not declared here, so each use reads the pick that stands beside it
++(retrieval:graph
+    -|:entry|->(search:tool{name: "search_catalogue"} {
+        input: {query: need.value.thing, limit: 5},
+        output: {skus: [top.attributes.sku, runner_up.attributes.sku]},
+        duration: lognormal(0.3, 0.3),
+    })
+        -|:control|->(rerank:llm{name: "rerank_candidates"} {
+            input: [
+                {role: "system", content: "Rank the candidates for this shopper. Return the best sku."},
+                {role: "user", content: json({candidates: search.output.skus, said: context.actions[len(context.actions) - 1].content})},
+            ],
+            output: {best: pick.attributes.sku},
+            metadata: {model: "claude-haiku-4-5"},
+            duration: range(0.2, 0.6),
+        })
+            -|:control|->(stock:tool{name: "check_stock"} {
+                input: {sku: rerank.output.best},
+                output: {sku: rerank.output.best, in_stock: true, price: pick.attributes.price},
+                duration: range(0.05, 0.2),
+            })
+                -|:exit|->,
+);
+
+# a recommendation: retrieve, then say what was found
++(recommend:graph
+    -|:entry|->(found:retrieval)
+        -|:control|->(pitch:reply {
+            output: {
+                role: "assistant",
+                content: format(
+                    "I'd suggest {} at {} dollars. It's in stock and can ship today.",
+                    pick.attributes.label,
+                    (found).(stock).output.price,
+                ),
+            },
+        })
+            -|:exit|->,
+);
+
++(assistant:graph
+    -|:entry|->(idle:vertex)
+        -|:ask|->(suggesting:task{name: "recommend"} {input: need.value.thing, output: (lead).(body).(pitch).output.content})
+            -|:calls|->(lead:graph
+                (pick:entity)
+                    -|:control|->(:given{value: top.attributes}),
+                -|:entry|->(body:recommend)
+                    -|:exit|->,
+            ),
+    (suggesting)-|:offer {content: suggesting.output, sku: top.attributes.sku}|->(offered:vertex)
+        -|:accept|->(adding:tool{name: "add_to_basket"} {
+            input: {sku: context.actions[len(context.actions) - 2].sku, quantity: 1},
+            output: {basket: format("bsk_{}", hex(8)), items: 1},
+        })
+            -|:control|->(closing:reply {
+                output: {role: "assistant", content: "It's in your basket. Checkout is one tap from there."},
+            })
+                -|:confirm {content: closing.output.content, sku: adding.input.sku}|->(closed:vertex)
+                    -|:exit|->,
+    # the shopper wants something cheaper, so the same recommendation runs again for the runner-up
+    (offered)-|:haggle|->(retrying:task{name: "recommend"} {input: need.value.thing, output: (fallback).(body).(pitch).output.content})
+        -|:calls|->(fallback:graph
+            (pick:entity)
+                -|:control|->(:given{value: runner_up.attributes}),
+            -|:entry|->(body:recommend)
+                -|:exit|->,
+        ),
+    (retrying)-|:offer {content: retrying.output, sku: runner_up.attributes.sku}|->(reoffered:vertex)
+        -|:accept|->(adding),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+(storefront:agent {input: talk.opened, output: conversation.output});
+(storefront)-|:control|->(conversation:task{name: "shopping_conversation"} {
+    input: storefront.input,
+    output: {message: talk.closed, turns: talk.turns},
+    metadata: {looking_for: (talk).(need).value.thing, budget: (talk).(visitor).(budget).value},
+})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        # what the shopper came for
+        (need:fact)
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:given{value: {kind: "pack", thing: "a daypack for my commute", why: "My old one split at the seam."}}),
+                -|:control{weight: 1}|->(:given{value: {kind: "tent", thing: "a tent for two people", why: "We're camping for a week in June."}}),
+            ],
+        # the two products the catalogue has for it, the better one and the cheaper one
+        (top:entity)
+            =|:exclusive|=>[
+                -|:control{when: need.value.kind == "pack"}|->(:given{value: {sku: "PK-2204", label: "the Ridgeline 22 daypack", price: 89}}),
+                -|:control{when: need.value.kind != "pack"}|->(:given{value: {sku: "TN-0612", label: "the Larkspur two-person tent", price: 249}}),
+            ],
+        (runner_up:entity)
+            =|:exclusive|=>[
+                -|:control{when: need.value.kind == "pack"}|->(:given{value: {sku: "PK-1180", label: "the Harbor 18 daypack", price: 59}}),
+                -|:control{when: need.value.kind != "pack"}|->(:given{value: {sku: "TN-0377", label: "the Sparrow two-person tent", price: 65}}),
+            ],
+        (visitor:shopper),
+        (clerk:assistant),
+    );

@@ -1,0 +1,207 @@
+# A commercial insurer triages the submissions brokers send for small business property cover.
+# The submission is read and checked against the insurer's appetite, the broker is asked for
+# each thing that is missing, one request at a time, and the account is quoted, referred to an
+# underwriter or declined. Reading holds the appetite check inside it, and each request to the
+# broker is an instance of one exchange graph.
+
+# the account a broker submits, and what the submission left out
+(submission:entity)
+    -|:control|->(:given{value: {broker: "Hallam & Pryce", reference: "SUB-33170"}})
+    =|:exclusive|=>[
+        -|:control{weight: 4}|->(:given{value: {
+            insured: "Crumb & Crust Bakery",
+            trade: "retail bakery",
+            class: "retail",
+            insured_value: 850000,
+            losses: 0,
+            missing: [],
+        }}),
+        -|:control{weight: 3}|->(:given{value: {
+            insured: "Fenwick Precision",
+            trade: "machine shop",
+            class: "light manufacturing",
+            insured_value: 2400000,
+            losses: 1,
+            missing: ["five years of loss runs", "sprinkler details"],
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            insured: "Ember Street Kitchen",
+            trade: "restaurant",
+            class: "hospitality",
+            insured_value: 1200000,
+            losses: 3,
+            missing: ["the hood cleaning contract"],
+        }}),
+        -|:control{weight: 1}|->(:given{value: {
+            insured: "Ridgeline Roofing",
+            trade: "roofing contractor",
+            class: "roofing",
+            insured_value: 400000,
+            losses: 0,
+            missing: [],
+        }}),
+    ];
+
+# what the insurer will and will not write
+(appetite:list)
+    -|:control|->(:policy{
+        subject: "we",
+        person: "first",
+        number: "plural",
+        verb: "write",
+        complement: "retail and light manufacturing and hospitality",
+    })
+    -|:control|->(:policy{subject: "roofing and demolition", number: "plural", verb: "be", complement: "declined"})
+    -|:control|->(:policy{
+        subject: "an account with more than two losses in five years",
+        verb: "go",
+        complement: "to an underwriter",
+    });
+
+# the broker's covering note
+(broker:persona{style: "professional"})
+    -|:control|->(cover:sentence {defaults: {subject: "I", person: "first"}})
+        -|:control|->(:part{complement: format("a property submission for {}", submission.attributes.insured)})
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:part{verb: "attach", aspect: "perfect"}),
+            -|:control{weight: 1}|->(:part{verb: "send", aspect: "progressive"}),
+        ]
+    -|:control|->(deadline:statement{subject: "the client", verb: "need", complement: "terms by the end of the month"});
+
+# checking appetite: the class of business, the guide for it, then a fit
++(appetite_check:graph
+    -|:entry|->(classify:tool{name: "classify_trade"} {
+        input: {trade: submission.attributes.trade},
+        output: {class: submission.attributes.class},
+    })
+        -|:control|->(guide:tool{name: "lookup_appetite"} {
+            input: {class: classify.output.class},
+            output: {rules: appetite.items},
+        })
+            -|:control|->(fit:llm{name: "judge_appetite"} {
+                input: [
+                    {role: "system", content: compose(["Say whether the account is in appetite.", appetite.text])},
+                    {role: "user", content: json(classify.output)},
+                ],
+                output: {role: "assistant", content: classify.output.class == "roofing" ? "out of appetite" : "in appetite"},
+                metadata: {model: "claude-haiku-4-5"},
+            })
+                -|:exit|->,
+);
+
+# reading a submission: the fields a model pulls from it, then the appetite check
++(reading:graph
+    -|:entry|->(extract:llm{name: "extract_submission"} {
+        input: [
+            {role: "system", content: "Extract the insured, the trade, the insured value and the loss count from the submission."},
+            {role: "user", content: request.input.note},
+        ],
+        output: {
+            role: "assistant",
+            content: json({
+                insured: submission.attributes.insured,
+                trade: submission.attributes.trade,
+                insured_value: submission.attributes.insured_value,
+                losses: submission.attributes.losses,
+            }),
+        },
+        metadata: {model: "claude-sonnet-4-5"},
+    })
+        -|:control|->(match:appetite_check)
+            -|:exit|->,
+);
+
+# one exchange with the broker: the request, then the broker's reply
++(exchange:graph
+    -|:entry|->(ask:llm{name: "draft_broker_request"} {
+        input: [
+            {role: "system", content: "Ask the broker for one missing item."},
+            {role: "user", content: context.item},
+        ],
+        output: {role: "assistant", content: format("To quote {} we need {}.", submission.attributes.insured, context.item)},
+        metadata: {model: "claude-haiku-4-5"},
+    })
+        -|:control|->(answer:tool{name: "await_broker_reply"} {
+            input: {reference: submission.attributes.reference, item: context.item},
+            output: {item: context.item, received: true},
+            wait: range(60, 600),
+        })
+            -|:exit|->,
+);
+
+(triage:agent {
+    input: {reference: submission.attributes.reference, broker: submission.attributes.broker, note: paragraph([cover.text, deadline.text])},
+    output: reply.output.content,
+});
+(triage)-|:control|->(request:task{name: "triage_submission"} {
+    input: triage.input,
+    output: reply.output.content,
+    metadata: {trade: submission.attributes.trade, requests: len(submission.attributes.missing)},
+    tags: ["underwriting", "property"],
+})
+    -|:calls|->(intake:reading)
+        -|:control|->(underwrite:task{name: "underwrite_account"} {
+            input: {fit: (intake).(match).(fit).output.content, missing: submission.attributes.missing},
+            output: reply.output.content,
+        })
+            =|:each{items: underwrite.input.missing}|=>[
+                -|asked:calls|->(chase:task{name: "request_information"} {
+                    input: context.item,
+                    output: (round).(answer).output,
+                }),
+            ]
+                ->(chase)-|:calls|->(round:exchange)
+                [|asked|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(file:task{name: "complete_file"} {
+                    input: context.accumulator,
+                    output: {received: len(context.accumulator), fit: underwrite.input.fit},
+                });
+(file)
+    =|:exclusive|=>[
+        -|unwanted:control{when: file.output.fit == "out of appetite"}|->(decline:tool{
+            name: "decline_submission",
+        } {
+            input: {reference: submission.attributes.reference, reason: "class out of appetite"},
+            output: {
+                message: format(
+                    "We do not write {} risks, so we are declining {}.",
+                    submission.attributes.class,
+                    submission.attributes.insured,
+                ),
+            },
+        }),
+        -|heavy:control{when: file.output.fit != "out of appetite" && submission.attributes.losses > 2}|->(refer:tool{
+            name: "refer_to_underwriter",
+        } {
+            input: {reference: submission.attributes.reference, losses: submission.attributes.losses},
+            output: {
+                message: format(
+                    "{} has {} losses in five years, so an underwriter will review it this week.",
+                    submission.attributes.insured,
+                    submission.attributes.losses,
+                ),
+            },
+        }),
+        -|wanted:control{when: file.output.fit != "out of appetite" && submission.attributes.losses <= 2}|->(rate:tool{
+            name: "rate_account",
+        } {
+            input: {class: submission.attributes.class, insured_value: submission.attributes.insured_value},
+            output: {
+                premium: round(submission.attributes.insured_value * 0.0042),
+                message: format(
+                    "We can offer terms for {} at an annual premium of {} dollars.",
+                    submission.attributes.insured,
+                    format_number(round(submission.attributes.insured_value * 0.0042)),
+                ),
+            },
+        }),
+    ]
+        [|unwanted|, |heavy|, |wanted|]=|:discriminator{observe: "result"}|=>(reply:llm{name: "reply_to_broker"} {
+            input: [
+                {role: "system", content: "Write the broker a short reply with the outcome."},
+                {role: "user", content: request.input.note},
+                {role: "user", content: json(context.arrivals[0].value)},
+            ],
+            output: {role: "assistant", content: context.arrivals[0].value.message},
+            metadata: {model: "claude-sonnet-4-5"},
+            duration: range(0.6, 1.5),
+        });

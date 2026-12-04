@@ -1,0 +1,166 @@
+# A borrower asks a lender's assistant what they could borrow before they look at houses.
+# Income, debts and savings are the borrower's situation, and the rate is the market's.
+# The sizing is a kind of its own that computes its result from what it is given, so the
+# arithmetic is written once. It sits in a graph that holds another graph, and the reply
+# quotes the same numbers the tools returned.
+
+# the borrower's finances
+(income:entity)
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: {annual: 84000, employment: "salaried"}}),
+        -|:control{weight: 2}|->(:given{value: {annual: 61000, employment: "salaried"}}),
+        -|:control{weight: 1}|->(:given{value: {annual: 132000, employment: "self-employed"}}),
+    ];
+(debts:entity)
+    =|:exclusive|=>[
+        -|:control{weight: 2}|->(:given{value: {monthly: 450, accounts: ["car loan"]}}),
+        -|:control{weight: 1}|->(:given{value: {monthly: 1150, accounts: ["car loan", "student loan", "credit card"]}}),
+        -|:control{weight: 1}|->(:given{value: {monthly: 0, accounts: []}}),
+    ];
+(savings:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 2}|->(:given{value: 40000}),
+        -|:control{weight: 1}|->(:given{value: 18000}),
+    ];
+
+# today's thirty-year rate, with the monthly payment it means for each thousand dollars borrowed
+(market:entity)
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: {rate: 6.5, per_thousand: 6.32}}),
+        -|:control{weight: 1}|->(:given{value: {rate: 7.0, per_thousand: 6.65}}),
+    ];
+
+# the rules the lender sizes a loan under
+(rules:list)
+    -|:control|->(:policy{
+        subject: "housing costs",
+        number: "plural",
+        modal: "must",
+        verb: "stay",
+        complement: "under 28 percent of gross monthly income",
+    })
+    -|:control|->(:policy{
+        subject: "all debt payments",
+        number: "plural",
+        modal: "must",
+        verb: "stay",
+        complement: "under 43 percent of gross monthly income",
+    })
+    -|:control|->(:policy{
+        subject: "a self-employed borrower",
+        modal: "must",
+        verb: "provide",
+        complement: "two years of accounts",
+    });
+
+# what the borrower writes
+(borrower:persona)
+    -|:control|->(wish:sentence {defaults: {subject: "I", person: "first"}})
+        -|:control|->(:part{complement: "to know what I could borrow for a first home"})
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:part{modal: "would", verb: "like"}),
+            -|:control{weight: 1}|->(:part{verb: "want"}),
+            -|:control{weight: 1}|->(:part{verb: "need"}),
+        ]
+    -|:control|->(pay:statement{
+        subject: "I",
+        person: "first",
+        verb: "earn",
+        complement: format("{} thousand dollars a year", income.attributes.annual / 1000),
+    });
+
+# sizing a loan: what the two rules leave for a payment, and the loan that payment carries
++(sizing:vertex {
+    local: {
+        type: "object",
+        value: {
+            income: round(self.input.annual_income / 12),
+            housing_cap: round(self.input.annual_income / 12 * 0.28),
+            debt_cap: round(self.input.annual_income / 12 * 0.43) - self.input.monthly_debts,
+        },
+    },
+    output: {
+        type: "object",
+        value: {
+            monthly_income: self.local.income,
+            payment: max(0, min(self.local.housing_cap, self.local.debt_cap)),
+            loan: floor(max(0, min(self.local.housing_cap, self.local.debt_cap)) / self.input.per_thousand) * 1000,
+            bound_by: self.local.debt_cap < self.local.housing_cap ? "debts" : "income",
+        },
+    },
+})
+    -|:extends|->(tool);
+
+# the borrower's file: income from payroll, debts from the credit bureau
++(file:graph
+    -|:entry|->(payroll:tool{name: "verify_income"} {
+        input: {applicant: request.input.applicant},
+        output: income.attributes,
+        duration: range(0.3, 0.9),
+    })
+        -|:control|->(bureau:tool{name: "pull_credit_report"} {
+            input: {applicant: request.input.applicant, inquiry: "soft"},
+            output: debts.attributes,
+            duration: range(0.5, 1.4),
+        })
+            -|:exit|->,
+);
+
+# a prequalification: the file, today's rate, then the sizing
++(prequalification:graph
+    -|:entry|->(profile:file)
+        -|:control|->(rates:tool{name: "lookup_rates"} {
+            input: {product: "30 year fixed"},
+            output: market.attributes,
+        })
+            -|:control|->(size:sizing{name: "size_loan"} {
+                input: {
+                    annual_income: (profile).(payroll).output.annual,
+                    monthly_debts: (profile).(bureau).output.monthly,
+                    per_thousand: rates.output.per_thousand,
+                },
+            })
+                -|:exit|->,
+);
+
+(lending:agent {input: {applicant: "APP-20871", message: paragraph([wish.text, pay.text])}, output: reply.output.content});
+(lending)-|:control|->(request:task{name: "prequalify"} {
+    input: lending.input,
+    output: reply.output.content,
+    metadata: {employment: income.attributes.employment, bound_by: (assessment).(size).output.bound_by},
+    tags: ["mortgage", "prequalification"],
+})
+    -|:calls|->(assessment:prequalification)
+        =|:exclusive|=>[
+            -|plain:control{when: income.attributes.employment == "salaried"}|->(letter:tool{name: "draft_prequalification_letter"} {
+                input: {applicant: request.input.applicant, loan: (assessment).(size).output.loan},
+                output: {status: "drafted", valid_days: 90},
+            }),
+            -|referred:control{when: income.attributes.employment != "salaried"}|->(referral:tool{name: "refer_to_loan_officer"} {
+                input: {applicant: request.input.applicant, reason: "self-employed income"},
+                output: {status: "referred", needs: "two years of accounts"},
+            }),
+        ]
+            [|plain|, |referred|]=|:discriminator{observe: "result"}|=>(reply:llm{name: "compose_reply"} {
+                input: [
+                    {role: "system", content: compose(["You prequalify borrowers for a home loan.", rules.text])},
+                    {role: "user", content: request.input.message},
+                ],
+                output: {
+                    role: "assistant",
+                    content: format(
+                        "On {} dollars a month you could borrow about {} dollars at {} percent, a payment near {} dollars. With your {} dollars saved that is a home around {} dollars. {}",
+                        format_number((assessment).(size).output.monthly_income),
+                        format_number((assessment).(size).output.loan),
+                        (assessment).(rates).output.rate,
+                        format_number((assessment).(size).output.payment),
+                        format_number(savings.value),
+                        format_number((assessment).(size).output.loan + savings.value),
+                        income.attributes.employment == "salaried"
+                            ? "Your letter is good for 90 days."
+                            : "A loan officer will ask for two years of accounts first.",
+                    ),
+                },
+                metadata: {model: "claude-sonnet-4-5"},
+                duration: range(0.8, 1.9),
+            });

@@ -1,0 +1,285 @@
+# A passenger asks a regional railway how to reach their destination while their train is disrupted.
+# The departure's status changes during the conversation. Its opening status is a fact, and when the
+# passenger asks again a notice step returns what dispatch has issued since. Control then returns to the
+# lookup, which reads the notice once there is one, so the first answer says delayed and the second may
+# say cancelled.
+# A cancelled train is rerouted by a graph used as one step, with a step-free access check nested inside it.
+
+# the messages the two sides exchange
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(check:edge)-|:extends|->(user_act);
++(assist:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(answer:edge)-|:extends|->(agent_act);
++(offer:edge)-|:extends|->(agent_act);
++(confirm:edge)-|:extends|->(agent_act);
++(wrap_up:edge)-|:extends|->(agent_act);
+
+# some passengers say when they have to arrive before they ask, and some only ask
++(opener:graph
+    -|:entry|->(silent:vertex)
+        =|:exclusive|=>[
+            -|:constraint{when: habit.value == "deadline first"} {text: deadline.text}|->(pressed:vertex),
+            -|:request{when: habit.value != "deadline first"} {text: how.text, about: ["route"]}|->(told:vertex),
+        ],
+    (pressed)-|:request {text: how.text, about: ["route"]}|->(told)
+        -|:exit|->,
+)
+    -|:emits|->(say);
+
++(passenger:graph
+    # whether the passenger needs help boarding, and how they tend to open
+    (needs:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 5}|->(:given{value: "none"}),
+            -|:control{weight: 2}|->(:given{value: "ramp"}),
+        ],
+    (habit:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 1}|->(:given{value: "deadline first"}),
+            -|:control{weight: 2}|->(:given{value: "asks"}),
+        ],
+    (voice:persona{style: "text_message"})
+        -|:control|->(how:sentence {defaults: {subject: "I", person: "first", form: "question", asks: "how", verb: "get"}})
+            -|:control|->(:part{complement: format("to {}", service.attributes.destination)})
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:either),
+                -|:control{weight: 1}|->(:part{modal: "can"}),
+            ]
+        -|:control|->(deadline:statement{subject: "I", person: "first", modal: "must", verb: "be", complement: "there by seven"})
+        -|:control|->(changed:statement{subject: "the board", verb: "change", tense: "past", complement: "again"})
+        -|:control|->(running:statement{subject: "the train", form: "question", aspect: "progressive", verb: "run"})
+        -|:control|->(stay:statement{subject: "I", person: "first", modal: "will", verb: "wait", complement: "on the platform"})
+        -|:control|->(ride:statement{subject: "I", person: "first", modal: "will", verb: "take", complement: "the coach"})
+        -|:control|->(ramp:statement{
+            subject: "staff",
+            number: "plural",
+            form: "question",
+            modal: "can",
+            verb: "meet",
+            complement: "me at the coach with a ramp",
+        })
+        -|:control|->(thanks:statement{subject: "that", verb: "be", complement: "a relief"}),
+
+    -|:entry|->(opening:vertex)
+        -|:calls|->(words:composition {text: paragraph(context.actions)}
+            (teller:opener),
+            (form:message),
+        ),
+    # the passenger asks again only when the board on the platform has changed
+    (opening)-|:ask {content: words.text}|->(waiting:vertex)
+        -|:answer|->(told:vertex)
+            =|:exclusive|=>[
+                -|:accept{when: update.value.issued != true} {content: stay.text}|->(settled:vertex),
+                -|:check{when: update.value.issued == true} {content: paragraph([changed.text, running.text])}|->(rechecking:vertex),
+            ],
+    # a train that is already cancelled when the passenger writes is rerouted at once
+    (waiting)-|:offer|->(rerouted:vertex),
+    (rechecking)-|:answer|->(reassured:vertex)
+        -|:accept {content: stay.text}|->(settled),
+    (rechecking)-|:offer|->(rerouted)
+        =|:exclusive|=>[
+            -|:accept{when: needs.value == "none"} {content: ride.text}|->(settled),
+            -|:assist{when: needs.value != "none"} {content: ramp.text}|->(arranging:vertex),
+        ],
+    (arranging)-|:confirm|->(grateful:vertex)
+        -|:accept {content: thanks.text}|->(settled),
+    (settled)-|:wrap_up|->(done:vertex)
+        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+# one reply of the assistant: a model call that sees the conversation so far
++(reply:vertex{
+    name: {default: "compose_reply"},
+    system: {
+        type: "string",
+        default: "You help passengers of a regional railway during disruption. Check the departure before you answer, and never promise a train that dispatch has cancelled.",
+    },
+} {
+    input: {value: [{role: "system", content: self.props.system}, ...context.actions]},
+    metadata: {value: {model: "claude-sonnet-4-5"}},
+    wait: {value: len(context.actions) == 1 ? 0 : range(6, 40)},
+    duration: {value: range(0.6, 1.6)},
+})
+    -|:extends|->(llm);
+
+# whether a passenger who cannot use steps can reach and board the coach
++(access_check:graph
+    -|:entry|->(stop:tool{name: "lookup_stop_access"} {
+        input: {stop: service.attributes.coach_stop},
+        output: forecourt.attributes,
+    })
+        -|:control|->(vehicle:tool{name: "lookup_vehicle"} {
+            input: {departure: service.attributes.coach_departs},
+            output: {low_floor: true, wheelchair_spaces: 1},
+        })
+            -|:exit|->,
+);
+
+# rerouting finds the replacement coach, checks access to it, and words the route
++(routing:graph
+    -|:entry|->(coach:tool{name: "find_replacement"} {
+        input: {departure: lookup.output.departure, destination: service.attributes.destination},
+        output: {
+            mode: "coach",
+            from: service.attributes.coach_stop,
+            departs: service.attributes.coach_departs,
+            arrives: service.attributes.coach_arrives,
+        },
+    })
+        -|:control|->(access:access_check)
+            -|:control|->(plan:reply{name: "draft_route"} {
+                output: {
+                    role: "assistant",
+                    content: format(
+                        "{} is cancelled. A replacement coach leaves the {} at {} and reaches {} at {}. {}",
+                        lookup.output.train,
+                        coach.output.from,
+                        format_time(coach.output.departs),
+                        service.attributes.destination,
+                        format_time(coach.output.arrives),
+                        way.text,
+                    ),
+                },
+            })
+                -|:exit|->,
+);
+
++(assistant:graph
+    -|:entry|->(idle:vertex)
+        # the lookup reads the notice dispatch has issued, and the opening status until one arrives
+        -|:ask|->(lookup:tool{name: "lookup_departure"} {
+            local: {
+                latest: notice.output == null ? opening.value : notice.output,
+            },
+            input: {departure: service.attributes.id},
+            output: {
+                departure: service.attributes.id,
+                train: service.attributes.train,
+                platform: service.attributes.platform,
+                status: self.local.latest.status,
+                expected: self.local.latest.expected,
+            },
+        })
+            =|:exclusive|=>[
+                -|:control{when: lookup.output.status != "cancelled"}|->(answering:reply {
+                    output: {
+                        role: "assistant",
+                        content: format(
+                            "{} is delayed. It is now expected at {} from platform {}.",
+                            lookup.output.train,
+                            format_time(lookup.output.expected),
+                            lookup.output.platform,
+                        ),
+                    },
+                }),
+                -|:control{when: lookup.output.status == "cancelled"}|->(rerouting:task{name: "rerouting_agent"} {
+                    input: lookup.output,
+                    output: (route).(plan).output.content,
+                }),
+            ],
+    (answering)-|:answer {content: answering.output.content}|->(answered:vertex)
+        -|:accept|->(closing:reply {
+            output: {role: "assistant", content: "Safe travels. Updates for this departure will reach you in the app."},
+        })
+            -|:wrap_up {content: closing.output.content}|->(closed:vertex)
+                -|:exit|->,
+    # the passenger asks again: dispatch is polled, and control returns to the lookup
+    (answered)-|:check|->(notice:tool{name: "poll_dispatch"} {
+        input: {departure: service.attributes.id},
+        output: {departure: service.attributes.id, status: update.value.status, expected: update.value.expected},
+    })
+        -|:control|->(lookup),
+    (rerouting)-|:calls|->(route:routing),
+    (rerouting)-|:offer {content: rerouting.output}|->(offered:vertex)
+        -|:accept|->(closing),
+    # the booking reads the stop the access check found, inside the routing graph an earlier state called
+    (offered)-|:assist|->(booking:tool{name: "book_boarding_assistance"} {
+        input: {stop: (route).(access).(stop).output.name, departs: service.attributes.coach_departs, need: "ramp"},
+        output: {status: "booked", meet_at: (route).(access).(stop).output.meeting_point},
+    })
+        -|:control|->(confirming:reply {
+            output: {
+                role: "assistant",
+                content: format("Done. Staff will meet you at the {} ten minutes before the coach leaves.", booking.output.meet_at),
+            },
+        })
+            -|:confirm {content: confirming.output.content}|->(confirmed:vertex)
+                -|:accept|->(closing),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+(disruption:agent {input: chat.opened, output: conversation.output});
+(disruption)-|:control|->(conversation:task{name: "disruption_assistant"} {
+    input: disruption.input,
+    output: {message: chat.closed, turns: chat.turns},
+    metadata: {departure: (chat).(service).attributes.id, dispatch_update: (chat).(update).value.issued},
+})
+    -|:calls|->(chat:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        # the train the passenger is waiting for, and the coach that replaces it if it is cancelled
+        (service:entity)
+            -|:control|->(:given{value: {platform: 2, coach_stop: "junction forecourt"}})
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:given{value: {
+                    id: "RG-1742",
+                    train: "The 17:42 to Harrow Quay",
+                    destination: "Harrow Quay",
+                    coach_departs: "18:05",
+                    coach_arrives: "18:40",
+                }}),
+                -|:control{weight: 1}|->(:given{value: {
+                    id: "RG-1751",
+                    train: "The 17:51 to Marsh Lane",
+                    destination: "Marsh Lane",
+                    coach_departs: "18:15",
+                    coach_arrives: "18:35",
+                }}),
+            ],
+        # what the departure board says when the conversation opens
+        (opening:fact)
+            =|:exclusive|=>[
+                -|:control{weight: 5}|->(:given{value: {status: "delayed", expected: "17:58"}}),
+                -|:control{weight: 1}|->(:given{value: {status: "cancelled", expected: ""}}),
+            ],
+        # what dispatch issues while the passenger is talking, if anything
+        (update:fact)
+            =|:exclusive|=>[
+                -|:control{weight: 3}|->(:given{value: {issued: true, status: "cancelled", expected: ""}}),
+                -|:control{weight: 2}|->(:given{value: {issued: true, status: "delayed", expected: "18:12"}}),
+                -|:control{weight: 3}|->(:given{value: {issued: false, status: "delayed", expected: "17:58"}}),
+            ],
+        # the stop the coach leaves from, which is not always step-free
+        (forecourt:entity)
+            -|:control|->(:given{value: {name: "junction forecourt", meeting_point: "forecourt help point"}})
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:given{value: {step_free: true}}),
+                -|:control{weight: 1}|->(:given{value: {step_free: false}}),
+            ],
+        # how the route to the coach is described, which follows the stop
+        (way:sentence)
+            =|:exclusive|=>[
+                -|:control{when: forecourt.attributes.step_free == true}|->(:part{
+                    subject: "the way to the forecourt",
+                    verb: "be",
+                    complement: "step-free",
+                }),
+                -|:control{when: forecourt.attributes.step_free != true}|->(:part{
+                    subject: "the way to the forecourt",
+                    verb: "have",
+                    complement: "four steps and staff can bring a ramp",
+                }),
+            ],
+        (traveler:passenger),
+        (helper:assistant),
+    );

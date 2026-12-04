@@ -1,0 +1,194 @@
+# A motor insurer takes a first notice of loss and decides what happens to the claim.
+# A supervisor hands the claim to specialists that work at the same time. Each specialist
+# is a graph declared once, and the assessment graph holds the coverage graph and the
+# estimate graph inside it. The claim number is stated once on the intake and every step
+# under it reads it from context.
+
+# the policy the claim is made on
+(policy:entity)
+    -|:control|->(:given{value: {number: "MTR-558201", holder: "Dana Whitlock", vehicle: "2021 Subaru Outback"}})
+    =|:exclusive|=>[
+        -|:control{weight: 6}|->(:given{value: {collision: true, comprehensive: true, deductible: 500, months_in_force: 31}}),
+        -|:control{weight: 2}|->(:given{value: {collision: false, comprehensive: true, deductible: 1000, months_in_force: 14}}),
+        -|:control{weight: 1}|->(:given{value: {collision: true, comprehensive: true, deductible: 500, months_in_force: 0}}),
+    ];
+
+# what happened, and what a repair shop would find
+(claim:entity)
+    -|:control|->(:given{value: {number: "CLM-90417"}})
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: {peril: "collision", damage: "rear bumper and tailgate", parts: 1450, labor_hours: 9}}),
+        -|:control{weight: 2}|->(:given{value: {peril: "hail", damage: "hood and roof panels", parts: 600, labor_hours: 7}}),
+        -|:control{weight: 1}|->(:given{value: {peril: "collision", damage: "front quarter panel and headlight", parts: 2900, labor_hours: 16}}),
+    ];
+
+# a claim is made on one policy
+(covers:hyperedge);
+(covers)-|:incidence{role: "input"}|-(policy);
+(covers)-|:incidence{role: "output"}|-(claim);
+
+# the claimant's account of what happened, in their own words
+(claimant:persona)
+    -|:control|->(account:sentence {defaults: {tense: "past"}})
+        =|:exclusive|=>[
+            -|:control{when: claim.attributes.peril == "collision"}|->(:part{
+                subject: "another driver",
+                verb: "hit",
+                complement: "my car at a junction",
+            }),
+            -|:control{when: claim.attributes.peril != "collision"}|->(:part{
+                subject: "a hailstorm",
+                verb: "damage",
+                complement: "my car while it was parked",
+            }),
+        ]
+    -|:control|->(extent:statement{
+        subject: "the damage",
+        verb: "be",
+        complement: format("to the {}", claim.attributes.damage),
+    })
+    -|:control|->(plea:statement{subject: "I", person: "first", verb: "need", complement: "the car for work"});
+
+# an intake states its claim number, and every step it leads to reads it
++(claimed:schema{claim: {type: "string", required: true}})
+    -|:on|->(vertex)
+    -|:provides{claim: {type: "string", value: self.props.claim}}|->(context);
++(intake:vertex)
+    -|:extends|->(task)
+    -|:has|->(claimed);
+
+# coverage: the policy terms, then whether this peril is covered
++(coverage:graph
+    -|:entry|->(terms:tool{name: "lookup_policy"} {
+        input: {claim: context.claim},
+        output: claim.related.covers[0],
+    })
+        -|:control|->(finding:llm{name: "decide_coverage"} {
+            input: [
+                {role: "system", content: "Decide whether the policy covers the reported peril."},
+                {role: "user", content: json({peril: claim.attributes.peril, terms: terms.output})},
+            ],
+            output: {
+                role: "assistant",
+                content: claim.attributes.peril == "collision" ? terms.output.collision : terms.output.comprehensive,
+            },
+            metadata: {model: "claude-haiku-4-5"},
+        })
+            -|:exit|->,
+);
+
+# the estimate: what the photos show, then the price of the repair
++(estimate:graph
+    -|:entry|->(photos:tool{name: "analyze_photos"} {
+        input: {claim: context.claim, count: 6},
+        output: {damage: claim.attributes.damage, drivable: claim.attributes.labor_hours < 12},
+        duration: range(1.2, 3.0),
+    })
+        -|:control|->(price:tool{name: "price_repair"} {
+            input: {damage: photos.output.damage, vehicle: policy.attributes.vehicle},
+            output: {
+                parts: claim.attributes.parts,
+                labor: claim.attributes.labor_hours * 95,
+                total: claim.attributes.parts + claim.attributes.labor_hours * 95,
+            },
+        })
+            -|:exit|->,
+);
+
+# an assessment is the coverage decision followed by the estimate
++(assessment:graph
+    -|:entry|->(cover:coverage)
+        -|:control|->(repair:estimate)
+            -|:exit|->,
+);
+
+# fraud signals: the claimant's history, then a score
++(signals:graph
+    -|:entry|->(history:tool{name: "list_prior_claims"} {
+        input: {claim: context.claim, holder: policy.attributes.holder},
+        output: {prior_claims: policy.attributes.months_in_force == 0 ? 2 : 0, months_in_force: policy.attributes.months_in_force},
+    })
+        -|:control|->(score:llm{name: "score_fraud_signals"} {
+            input: [
+                {role: "system", content: "Score the claim for fraud signals as low or high."},
+                {role: "user", content: json(history.output)},
+            ],
+            output: {role: "assistant", content: history.output.months_in_force == 0 ? "high" : "low"},
+            metadata: {model: "claude-haiku-4-5"},
+        })
+            -|:exit|->,
+);
+
+(claims:agent {
+    input: {policy: policy.attributes.number, account: paragraph([account.text, extent.text, plea.text])},
+    output: notice.output.content,
+});
+(claims)-|:control|->(fnol:intake{name: "first_notice_of_loss", claim: claim.attributes.number} {
+    input: claims.input,
+    output: notice.output.content,
+    metadata: {claim: self.props.claim, peril: claim.attributes.peril},
+    tags: ["claims", "motor"],
+})
+    -|:calls|->(supervisor:llm{name: "plan_claim"} {
+        input: [
+            {role: "system", content: "You supervise a motor claim. Send it to the assessment and fraud specialists."},
+            {role: "user", content: fnol.input.account},
+        ],
+        output: {role: "assistant", content: "Assess coverage and damage, and screen for fraud signals."},
+        metadata: {model: "claude-sonnet-4-5"},
+    })
+        =|:parallel|=>[
+            -|assessed:control|->(assessor:task{name: "assessment_agent"} {
+                input: supervisor.output.content,
+                output: {
+                    covered: (review).(cover).(finding).output.content,
+                    deductible: (review).(cover).(terms).output.deductible,
+                    repair: (review).(repair).(price).output.total,
+                    drivable: (review).(repair).(photos).output.drivable,
+                },
+            }),
+            -|screened:control|->(screener:task{name: "fraud_agent"} {
+                input: supervisor.output.content,
+                output: {risk: (check).(score).output.content, prior_claims: (check).(history).output.prior_claims},
+            }),
+        ]
+            ->(assessor)-|:calls|->(review:assessment)
+            ->(screener)-|:calls|->(check:signals)
+            [|assessed|, |screened|]=|:synchronize{observe: "result"}|=>(decision:task{name: "decide_claim"} {
+                input: context.arrivals,
+                local: {payable: max(0, assessor.output.repair - assessor.output.deductible)},
+                output: {payable: self.local.payable, covered: assessor.output.covered, risk: screener.output.risk},
+            });
+(decision)
+    =|:exclusive|=>[
+        -|suspect:control{when: screener.output.risk == "high"}|->(refer:tool{name: "refer_to_investigations"} {
+            input: {claim: context.claim, prior_claims: screener.output.prior_claims},
+            output: {status: "referred", message: "An investigator will call you within two working days before we go further."},
+        }),
+        -|excluded:control{when: screener.output.risk != "high" && !assessor.output.covered}|->(decline:tool{name: "record_denial"} {
+            input: {claim: context.claim, reason: "peril not covered"},
+            output: {status: "denied", message: "Your policy does not include collision cover, so we cannot pay for this repair."},
+        }),
+        -|payable:control{when: screener.output.risk != "high" && assessor.output.covered}|->(settle:tool{name: "approve_repair"} {
+            input: {claim: context.claim, amount: decision.local.payable},
+            output: {
+                status: decision.local.payable < 2500 ? "fast track" : "adjuster review",
+                message: format(
+                    "The repair is estimated at {} dollars and we pay {} after your {} dollar deductible.",
+                    format_number(assessor.output.repair),
+                    format_number(decision.local.payable),
+                    assessor.output.deductible,
+                ),
+            },
+        }),
+    ]
+        [|suspect|, |excluded|, |payable|]=|:discriminator{observe: "result"}|=>(notice:llm{name: "notify_claimant"} {
+            input: [
+                {role: "system", content: "Tell the claimant what happens to their claim in two sentences."},
+                {role: "user", content: fnol.input.account},
+                {role: "user", content: json(context.arrivals)},
+            ],
+            output: {role: "assistant", content: format("Claim {} is open. {}", context.claim, context.arrivals[0].value.message)},
+            metadata: {model: "claude-sonnet-4-5"},
+            duration: range(0.7, 1.8),
+        });

@@ -1,0 +1,193 @@
+# A customer asks a courier how to collect a parcel that is waiting at a pickup counter.
+# The parcel record belongs to the conversation, so the lookup and the question are about one parcel.
+# Who will go to the counter is the customer's own business until they say so.
+# When it is a housemate, the assistant hands the question to a subagent that rules on it.
+
+# the messages the two sides exchange
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(nominate:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(answer:edge)-|:extends|->(agent_act);
++(authorize:edge)-|:extends|->(agent_act);
++(wrap_up:edge)-|:extends|->(agent_act);
+
+# an opening message is a request and the reason for it, in the order this customer tends to use
++(opener:graph
+    -|:entry|->(silent:vertex)
+        =|:exclusive|=>[
+            -|:request{when: habit.value == "asks first"} {text: how.text, about: [parcel.attributes]}|->(asked:vertex),
+            -|:reason{when: habit.value == "explains first"} {text: card.text}|->(explained:vertex),
+        ],
+    (asked)-|:reason {text: card.text}|->(told:vertex)
+        -|:exit|->,
+    (explained)-|:request {text: how.text, about: [parcel.attributes]}|->(told),
+)
+    -|:emits|->(say);
+
++(customer:graph
+    # who will go to the counter
+    (errand:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:given{value: "self"}),
+            -|:control{weight: 1}|->(:given{value: "housemate"}),
+        ],
+    (habit:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 1}|->(:given{value: "asks first"}),
+            -|:control{weight: 1}|->(:given{value: "explains first"}),
+        ],
+    # what the customer may say, typed on a phone
+    (manner:persona{style: "text_message"})
+        -|:control|->(how:sentence {defaults: {subject: "I", person: "first", form: "question", asks: "how"}})
+            -|:control|->(:part{complement: format("my {}", parcel.attributes.item)})
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:part{verb: "collect"}),
+                -|:control{weight: 1}|->(:part{verb: "get"}),
+                -|:control{weight: 1}|->(:part{modal: "can", verb: "collect"}),
+            ]
+        -|:control|->(card:statement{
+            subject: "the card through my door",
+            verb: "say",
+            complement: format("it is at {}", parcel.attributes.counter),
+        })
+        -|:control|->(away:statement{subject: "I", person: "first", verb: "be", complement: "away until the weekend"})
+        -|:control|->(proxy:statement{
+            subject: "my housemate",
+            form: "question",
+            modal: "can",
+            verb: "collect",
+            complement: "it for me",
+        })
+        -|:control|->(thanks:statement{subject: "that", verb: "be", complement: "all I needed"}),
+
+    -|:entry|->(opening:vertex)
+        -|:calls|->(words:composition {text: paragraph(context.actions)}
+            (teller:opener),
+            (form:message),
+        ),
+    (opening)-|:ask {content: words.text}|->(waiting:vertex)
+        -|:answer|->(deciding:vertex)
+            =|:exclusive|=>[
+                -|:accept{when: errand.value == "self"} {content: thanks.text}|->(settled:vertex),
+                -|:nominate{when: errand.value == "housemate"} {content: paragraph([away.text, proxy.text])}|->(asked:vertex),
+            ],
+    (asked)-|:authorize|->(cleared:vertex)
+        -|:accept {content: thanks.text}|->(settled),
+    (settled)-|:wrap_up|->(done:vertex)
+        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+# one reply of the assistant: a model call that sees the conversation so far
++(reply:vertex{
+    name: {default: "compose_reply"},
+    system: {type: "string", default: "You help customers of a courier collect parcels from pickup counters. Look the parcel up before you answer."},
+} {
+    input: {value: [{role: "system", content: self.props.system}, ...context.actions]},
+    metadata: {value: {model: "claude-sonnet-4-5"}},
+    wait: {value: len(context.actions) == 1 ? 0 : range(8, 45)},
+    duration: {value: range(0.6, 1.6)},
+})
+    -|:extends|->(llm);
+
+# the subagent that rules on someone else collecting: a graph with a tool and a model call of its own
++(proxy_desk:graph
+    -|:entry|->(rules:tool{name: "lookup_collection_rules"} {
+        input: {counter: parcel.attributes.counter},
+        output: {rules: handbook.items},
+    })
+        -|:control|->(ruling:llm{name: "rule_on_collection"} {
+            input: [
+                {role: "system", content: compose(["Decide whether someone else may collect the parcel.", handbook.text])},
+                {role: "user", content: context.actions[len(context.actions) - 1].content},
+            ],
+            output: {
+                role: "assistant",
+                content: "Yes. Your housemate needs the code ${parcel.attributes.code} and their own photo ID.",
+            },
+            metadata: {model: "claude-haiku-4-5"},
+            duration: range(0.3, 0.8),
+        })
+            -|:exit|->,
+);
+
++(assistant:graph
+    # what the courier has on file about collecting
+    (handbook:list)
+        -|:control|->(:policy{subject: "a counter", verb: "hold", complement: "a parcel for seven days"})
+        -|:control|->(:policy{
+            subject: "another adult",
+            modal: "can",
+            verb: "collect",
+            complement: "a parcel with its code and their own photo ID",
+        }),
+
+    -|:entry|->(idle:vertex)
+        -|:ask|->(lookup:tool{name: "lookup_parcel"} {
+            input: {code: parcel.attributes.code},
+            output: parcel.attributes,
+        })
+            -|:control|->(answering:reply {
+                output: {
+                    role: "assistant",
+                    content: "Your ${lookup.output.item} is at ${lookup.output.counter} on ${lookup.output.street}. Show the code ${lookup.output.code} before they close at ${lookup.output.closes}.",
+                },
+            })
+                -|:answer {content: answering.output.content}|->(answered:vertex)
+                    -|:accept|->(closing:reply {
+                        output: {role: "assistant", content: "The counter holds it until ${lookup.output.held_until}."},
+                    })
+                        -|:wrap_up {content: closing.output.content}|->(closed:vertex)
+                            -|:exit|->,
+    # someone else collecting is ruled on by a subagent
+    (answered)-|:nominate|->(vetting:task{name: "proxy_agent"} {
+        input: context.actions[len(context.actions) - 1].content,
+        output: (check).(ruling).output.content,
+    })
+        -|:calls|->(check:proxy_desk),
+    (vetting)-|:authorize {content: vetting.output}|->(authorized:vertex)
+        -|:accept|->(closing),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+(courier:agent {input: talk.opened, output: conversation.output});
+(courier)-|:control|->(conversation:task{name: "pickup_conversation"} {
+    input: courier.input,
+    output: {message: talk.closed, turns: talk.turns},
+    metadata: {parcel: (talk).(parcel).attributes.code, collector: (talk).(sender).(errand).value},
+})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        # the parcel as the courier recorded it
+        (parcel:entity)
+            -|:control|->(:given{value: {id: "parcel", label: "my parcel"}})
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:given{value: {
+                    code: "PK-2291",
+                    item: "lamp",
+                    counter: "The Paper Mill",
+                    street: "Birch Street",
+                    closes: "six",
+                    held_until: "Saturday",
+                }}),
+                -|:control{weight: 1}|->(:given{value: {
+                    code: "PK-7740",
+                    item: "kettle",
+                    counter: "Oak Pharmacy",
+                    street: "Market Street",
+                    closes: "eight",
+                    held_until: "Monday",
+                }}),
+            ],
+        (sender:customer),
+        (desk:assistant),
+    );

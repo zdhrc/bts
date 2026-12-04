@@ -1,0 +1,153 @@
+# A scribe turns the transcript of a primary care visit into a structured note.
+# The encounter is one entity of the world, so what was said, what the note states and what the
+# formulary is asked about are the same visit.
+# Each section of the note is written by one graph definition, used three times side by side.
+# A section is a graph that holds a graph: it grounds itself in the transcript before it drafts.
+
+# the visit: what brought the patient in, what the exam found, what was agreed and what they take
+(encounter:entity)
+    -|:control|->(:given{value: {id: "ENC-30418", setting: "primary care follow-up"}})
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: {
+            complaint: "a dry cough for three weeks",
+            finding: "clear lungs and no fever",
+            agreed: "a chest film if the cough lasts two more weeks",
+            medications: ["lisinopril", "albuterol"],
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            complaint: "knee pain since a fall on the stairs",
+            finding: "mild swelling with a full range of motion",
+            agreed: "rest and a review in ten days",
+            medications: ["ibuprofen"],
+        }}),
+        -|:control{weight: 1}|->(:given{value: {
+            complaint: "poor sleep since a change of shift",
+            finding: "normal blood pressure and no low mood",
+            agreed: "a sleep diary and a review in four weeks",
+            medications: ["melatonin", "sertraline", "lisinopril"],
+        }}),
+    ];
+
+# how the plan pays for each medication
+(formulary:fact)
+    -|:control|->(:given{value: {
+        lisinopril: "preferred",
+        albuterol: "preferred",
+        sertraline: "preferred",
+        ibuprofen: "over the counter",
+        melatonin: "not covered",
+    }});
+
+# what was said in the room, each speaker in their own way
+(patient:persona)
+    -|:control|->(told:statement{subject: "I", person: "first", verb: "have", aspect: "perfect", complement: encounter.attributes.complaint})
+    -|:control|->(asked:statement{subject: "it", form: "question", verb: "be", complement: "anything serious"});
+(clinician:persona{style: "professional"})
+    -|:control|->(examined:statement{subject: "the exam", verb: "show", complement: encounter.attributes.finding})
+    -|:control|->(advised:statement{subject: "we", person: "first", number: "plural", modal: "will", verb: "arrange", complement: encounter.attributes.agreed});
+
+# what the note states, in the third person
+(chart:list)
+    -|:control|->(history:statement{subject: "the patient", verb: "report", complement: encounter.attributes.complaint})
+    -|:control|->(assessment:statement{subject: "examination", verb: "find", tense: "past", complement: encounter.attributes.finding})
+    -|:control|->(plan:statement{subject: "the plan", verb: "be", complement: encounter.attributes.agreed});
+
+# grounding finds the lines of the transcript a section rests on
++(grounding:graph
+    -|:entry|->(spans:tool{name: "find_transcript_spans"} {
+        input: {section: topic.attributes.heading},
+        output: {lines: topic.attributes.lines},
+        duration: range(0.05, 0.2),
+    })
+        -|:exit|->,
+);
+
+# a section grounds itself and then drafts, under one task
+# topic is not declared here, so each instance reads the topic that stands beside it
++(section:graph
+    -|:entry|->(write:task{name: "write_section"} {input: topic.attributes.heading, output: draft.output.content})
+        -|:calls|->(evidence:grounding)
+            -|:control|->(draft:llm{name: "draft_section"} {
+                input: [
+                    {role: "system", content: format("Write the {} section of a visit note from these lines only.", topic.attributes.heading)},
+                    {role: "user", content: json((evidence).(spans).output.lines)},
+                ],
+                output: {role: "assistant", content: topic.attributes.states},
+                metadata: {model: "claude-sonnet-4-5"},
+                duration: range(0.5, 1.4),
+            }),
+    (write)-|:exit|->,
+);
+
+(scribe:agent {
+    input: {
+        encounter: encounter.attributes.id,
+        transcript: [
+            {speaker: "patient", text: told.text},
+            {speaker: "clinician", text: examined.text},
+            {speaker: "patient", text: asked.text},
+            {speaker: "clinician", text: advised.text},
+        ],
+    },
+    output: note.output,
+});
+(scribe)-|:control|->(note:task{name: "draft_visit_note"} {
+    input: scribe.input,
+    output: signoff.output,
+    metadata: {setting: encounter.attributes.setting},
+    tags: ["clinical-documentation"],
+})
+    # three instances of one definition, each beside the topic it writes about
+    =|:parallel|=>[
+        -|past:calls|->(subjective:graph
+            (topic:entity)
+                -|:control|->(:given{value: {heading: "history", lines: [told.text, asked.text], states: history.text}}),
+            -|:entry|->(body:section)
+                -|:exit|->,
+        ),
+        -|present:calls|->(objective:graph
+            (topic:entity)
+                -|:control|->(:given{value: {heading: "assessment", lines: [examined.text], states: assessment.text}}),
+            -|:entry|->(body:section)
+                -|:exit|->,
+        ),
+        -|future:calls|->(next:graph
+            (topic:entity)
+                -|:control|->(:given{value: {heading: "plan", lines: [advised.text], states: plan.text}}),
+            -|:entry|->(body:section)
+                -|:exit|->,
+        ),
+    ]
+        [|past|, |present|, |future|]=|:synchronize{observe: "result"}|=>(assemble:task{name: "assemble_note"} {
+            input: {sections: 3},
+            output: {
+                history: (subjective).(body).(write).output,
+                assessment: (objective).(body).(write).output,
+                plan: (next).(body).(write).output,
+            },
+        })
+            # each medication the patient takes is checked for itself
+            =|:each{items: encounter.attributes.medications}|=>[
+                -|checked:calls|->(coverage:tool{name: "check_formulary"} {
+                    input: {drug: context.item},
+                    output: {drug: context.item, tier: formulary.value[context.item]},
+                    duration: range(0.05, 0.25),
+                }),
+            ]
+                [|checked|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(reconcile:llm{name: "reconcile_medications"} {
+                    input: [
+                        {role: "system", content: "List the medications and flag any the plan does not cover."},
+                        {role: "user", content: json(context.accumulator)},
+                    ],
+                    output: {
+                        role: "assistant",
+                        content: format("Medications checked against the formulary: {}.", len(context.accumulator)),
+                    },
+                    metadata: {model: "claude-haiku-4-5"},
+                    duration: range(0.3, 0.8),
+                })
+                    -|:control|->(signoff:task{name: "clinician_review"} {
+                        input: assemble.output,
+                        output: {note: assemble.output, medications: reconcile.output.content, status: "awaiting signature"},
+                        wait: range(30, 240),
+                    });

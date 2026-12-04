@@ -1,0 +1,222 @@
+# A hotel guest writes that they will arrive late and asks whether they can still check in.
+# The reservation belongs to the conversation, so the guest and the assistant talk about one booking.
+# When the guest expects to land is the guest's own, and the assistant hears it only in the message.
+# The opening is said piece by piece: a reason, a request and a detail, in the order this guest tends to use.
+# The arrival rules are graph too, one of them a sentence with a condition.
+# A note to the front desk is a graph written once. It stands on the ordinary path and again inside the
+# late handoff, which is itself a graph the assistant calls when the desk will be closed.
+
+# the messages the two sides exchange
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(press:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(answer:edge)-|:extends|->(agent_act);
++(arrange:edge)-|:extends|->(agent_act);
++(wrap_up:edge)-|:extends|->(agent_act);
+
+# the opening message: why, what is asked, and when the guest lands
++(opener:graph
+    -|:entry|->(silent:vertex)
+        =|:exclusive|=>[
+            -|:reason{when: habit.value == "explains first"} {text: delay.text}|->(explained:vertex),
+            -|:request{when: habit.value == "asks first"} {text: check_in.text, about: [stay.attributes]}|->(asked:vertex),
+        ],
+    (explained)-|:request {text: check_in.text, about: [stay.attributes]}|->(both:vertex)
+        -|:detail {text: landing.text}|->(told:vertex)
+            -|:exit|->,
+    (asked)-|:reason {text: delay.text}|->(both),
+)
+    -|:emits|->(say);
+
++(guest:graph
+    # when the guest expects to reach the hotel
+    (eta:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:given{value: "around 1 am"}),
+            -|:control{weight: 1}|->(:given{value: "just before midnight"}),
+        ],
+    (habit:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:given{value: "explains first"}),
+            -|:control{weight: 1}|->(:given{value: "asks first"}),
+        ],
+    (manner:persona)
+        -|:control|->(delay:sentence {defaults: {subject: "my flight"}})
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:part{verb: "be", complement: "delayed"}),
+                -|:control{weight: 1}|->(:part{verb: "leave", tense: "past", complement: "two hours late"}),
+            ]
+        -|:control|->(check_in:sentence {defaults: {subject: "I", person: "first", form: "question"}})
+            -|:control|->(:part{verb: "check", complement: "in tonight"})
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:part{modal: "can"}),
+                -|:control{weight: 1}|->(:part{modal: "will", complement: "in when I get there"}),
+            ]
+        -|:control|->(landing:statement{
+            subject: "I",
+            person: "first",
+            modal: "should",
+            verb: "reach",
+            complement: format("the hotel {}", eta.value),
+        })
+        -|:control|->(locked_out:statement{
+            subject: "I",
+            person: "first",
+            form: "question",
+            asks: "how",
+            verb: "get",
+            complement: "in if nobody is there",
+        })
+        -|:control|->(relieved:statement{subject: "that", verb: "be", complement: "a relief"})
+        -|:control|->(noted:statement{subject: "I", person: "first", modal: "will", verb: "look", complement: "for the key safe"}),
+
+    -|:entry|->(opening:vertex)
+        -|:calls|->(words:composition {text: paragraph(context.actions)}
+            (teller:opener),
+            (form:message),
+        ),
+    (opening)-|:ask {content: words.text}|->(waiting:vertex)
+        -|:answer|->(deciding:vertex)
+            =|:exclusive|=>[
+                -|:accept{when: stay.attributes.desk == "overnight"} {content: relieved.text}|->(settled:vertex),
+                -|:press{when: stay.attributes.desk != "overnight"} {content: locked_out.text}|->(pressing:vertex),
+            ],
+    (pressing)-|:arrange|->(arranged:vertex)
+        -|:accept {content: noted.text}|->(settled),
+    (settled)-|:wrap_up|->(done:vertex)
+        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+# a note left for the front desk, written once
++(desk_note:graph
+    -|:entry|->(note:tool{name: "leave_desk_note"} {
+        input: {reservation: stay.attributes.id, note: context.actions[0].content},
+        output: {status: "posted", shift: stay.attributes.desk == "overnight" ? "night" : "evening"},
+        duration: range(0.1, 0.3),
+    })
+        -|:exit|->,
+);
+
+# the late handoff: leave the note, then set a key aside
++(late_handoff:graph
+    -|:entry|->(memo:desk_note)
+        -|:control|->(key:tool{name: "assign_key_safe"} {
+            input: {room: stay.attributes.room},
+            output: {safe: stay.attributes.safe, code: format("{}", range(1000, 9999))},
+        })
+            -|:exit|->,
+);
+
+# one reply of the assistant: a model call that is given its rules and sees the conversation so far
++(reply:vertex{name: {default: "compose_reply"}, rules: {type: "string", required: true}} {
+    input: {value: [{role: "system", content: self.props.rules}, ...context.actions]},
+    metadata: {value: {model: "claude-sonnet-4-5"}},
+    wait: {value: len(context.actions) == 1 ? 0 : range(10, 70)},
+    duration: {value: range(0.6, 1.5)},
+})
+    -|:extends|->(llm);
+
++(concierge:graph
+    # the arrival rules the hotel works under
+    (arrival_rules:list)
+        -|:control|->(:policy{subject: "check-in", verb: "open", complement: "at 3 pm"})
+        -|:control|->(any_hour:sentence)
+            -|:control|->(:part{subject: "a guest", modal: "can", verb: "check", complement: "in at any hour"})
+            -|:control|->(:condition{subject: "the front desk", verb: "be", complement: "staffed overnight"})
+        -|:control|->(:policy{
+            subject: "a guest who arrives after the desk closes",
+            verb: "collect",
+            complement: "a key from the safe by the door",
+        }),
+    # what the assistant says first, which follows the reservation
+    (hours:sentence)
+        =|:exclusive|=>[
+            -|:control{when: stay.attributes.desk == "overnight"}|->(:part{
+                subject: "our front desk",
+                verb: "be",
+                complement: "staffed all night so you can check in whenever you arrive",
+            }),
+            -|:control{when: stay.attributes.desk != "overnight"}|->(:part{
+                subject: "our front desk",
+                verb: "close",
+                complement: format("at {} tonight", stay.attributes.closes),
+            }),
+        ],
+
+    -|:entry|->(idle:vertex)
+        -|:ask|->(lookup:tool{name: "lookup_reservation"} {
+            input: {reservation: stay.attributes.id},
+            output: stay.attributes,
+        })
+            -|:control|->(answering:reply{rules: arrival_rules.text} {
+                output: {role: "assistant", content: format("{} {}", hours.text, "Your room is held either way.")},
+            })
+                -|:answer {content: answering.output.content}|->(answered:vertex)
+                    -|:accept|->(noting:vertex)
+                        -|:calls|->(memo:desk_note),
+    (noting)-|:control|->(closing:reply{rules: arrival_rules.text} {
+        output: {role: "assistant", content: "I've told the night team to expect you. Safe travels."},
+    })
+        -|:wrap_up {content: closing.output.content}|->(closed:vertex)
+            -|:exit|->,
+    # the desk will be closed, so the handoff graph runs under this state as one unit of the trace
+    (answered)-|:press|->(arranging:task{name: "front_desk_handoff"} {
+        input: {reservation: stay.attributes.id, desk_closes: stay.attributes.closes},
+        output: {
+            safe: (handoff).(key).output.safe,
+            code: (handoff).(key).output.code,
+            note: (handoff).(memo).(note).output.status,
+        },
+    })
+        -|:calls|->(handoff:late_handoff),
+    (arranging)-|:control|->(explaining:reply{rules: arrival_rules.text} {
+        output: {
+            role: "assistant",
+            content: format(
+                "Your key will be in safe {} by the door. The code is {}.",
+                arranging.output.safe,
+                arranging.output.code,
+            ),
+        },
+    })
+        -|:arrange {content: explaining.output.content}|->(explained:vertex)
+            -|:accept|->(farewell:reply{rules: arrival_rules.text} {
+                output: {role: "assistant", content: "The evening team has your note. Safe travels."},
+            })
+                -|:wrap_up {content: farewell.output.content}|->(closed),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+(front_office:agent {input: talk.opened, output: conversation.output});
+(front_office)-|:control|->(conversation:task{name: "late_arrival_conversation"} {
+    input: front_office.input,
+    output: {message: talk.closed, turns: talk.turns},
+    metadata: {reservation: (talk).(stay).attributes.id, desk: (talk).(stay).attributes.desk, eta: (talk).(traveler).(eta).value},
+    tags: ["hospitality", "late-arrival"],
+})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        # the reservation as the hotel holds it
+        (stay:entity)
+            -|:control|->(:given{value: {label: "my reservation"}})
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:given{value: {id: "HTL-4821", room: "214", safe: "B"}}),
+                -|:control{weight: 1}|->(:given{value: {id: "HTL-7390", room: "108", safe: "D"}}),
+            ]
+            =|:exclusive|=>[
+                -|:control{weight: 3}|->(:given{value: {desk: "overnight", closes: "never"}}),
+                -|:control{weight: 2}|->(:given{value: {desk: "evening", closes: "11 pm"}}),
+            ],
+        (traveler:guest),
+        (desk:concierge),
+    );

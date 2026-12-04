@@ -1,0 +1,181 @@
+# A data analyst agent answers a business question from the sales warehouse.
+# It plans, drafts SQL against the table it looked up, runs it, and narrates the result.
+# Now and then the first draft names a column that does not exist, the warehouse refuses it,
+# and the agent drafts again with the error in hand.
+# A draft is a graph that holds a schema lookup, which is a graph too, and the first draft
+# and the repair are two instances of it, each standing behind a brief of its own.
+
+# what is being asked about, with the table that answers it and what the warehouse holds
+(subject:entity)
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: {
+            metric: "revenue",
+            dimension: "region",
+            period: "last quarter",
+            table: "orders",
+            columns: ["order_id", "region", "net_amount", "ordered_at"],
+            measure: "SUM(net_amount)",
+            mistaken: "SUM(amount)",
+            missing: "amount",
+            rows: [{region: "EMEA", value: 1840200}, {region: "AMER", value: 1512750}, {region: "APAC", value: 604300}],
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            metric: "active customers",
+            dimension: "plan",
+            period: "last month",
+            table: "subscriptions",
+            columns: ["subscription_id", "customer_id", "plan", "status", "period_start"],
+            measure: "COUNT(DISTINCT customer_id)",
+            mistaken: "COUNT(DISTINCT user_id)",
+            missing: "user_id",
+            rows: [{plan: "team", value: 4120}, {plan: "starter", value: 3875}, {plan: "enterprise", value: 310}],
+        }}),
+        -|:control{weight: 1}|->(:given{value: {
+            metric: "refunds",
+            dimension: "channel",
+            period: "last week",
+            table: "refunds",
+            columns: ["refund_id", "order_id", "channel", "refund_amount", "refunded_at"],
+            measure: "SUM(refund_amount)",
+            mistaken: "SUM(amount)",
+            missing: "amount",
+            rows: [{channel: "web", value: 18240}, {channel: "marketplace", value: 9615}, {channel: "retail", value: 2090}],
+        }}),
+    ];
+
+# whether the first draft reaches for a column the table does not have
+(slip:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: false}),
+        -|:control{weight: 1}|->(:given{value: true}),
+    ];
+
+# the person asking, who either asks a question or states what they need
+(stakeholder:persona{style: "professional"})
+    -|:control|->(question:sentence)
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:part{
+                form: "question",
+                asks: "how",
+                subject: subject.attributes.metric,
+                verb: "compare",
+                tense: "past",
+                complement: format("by {} {}", subject.attributes.dimension, subject.attributes.period),
+            }),
+            -|:control{weight: 1}|->(:part{
+                subject: "I",
+                person: "first",
+                verb: "need",
+                complement: format("{} by {} for {}", subject.attributes.metric, subject.attributes.dimension, subject.attributes.period),
+            }),
+        ];
+
+# a warehouse query: every instance carries the warehouse it ran on and what kind of statement it was
++(warehouse_query:vertex{name: {default: "run_sql"}} {
+    metadata: {value: {warehouse: "analytics_wh", statement: upper(split(trim(self.input.sql), " ")[0])}},
+    duration: {value: lognormal(1.4, 0.5)},
+})
+    -|:extends|->(tool);
+
+# finding the table: search the catalog, then read the table's columns
++(schema_lookup:graph
+    -|:entry|->(search:tool{name: "search_catalog"} {
+        input: {query: subject.attributes.metric},
+        output: {tables: [subject.attributes.table]},
+        duration: range(0.1, 0.3),
+    })
+        -|:control|->(describe:tool{name: "describe_table"} {
+            input: {table: search.output.tables[0]},
+            output: {table: search.output.tables[0], columns: subject.attributes.columns},
+            duration: range(0.1, 0.3),
+        })
+            -|:exit|->,
+);
+
+# one draft of the query: a task that looks the schema up and writes SQL for its brief
++(drafting:graph
+    -|:entry|->(work:task{name: "draft_query"} {input: {question: request.input, feedback: brief.feedback}, output: write.output.content})
+        -|:calls|->(schema:schema_lookup)
+            -|:control|->(write:llm{name: "generate_sql"} {
+                input: [
+                    {role: "system", content: "Write one SQL query for the question. Use only the columns listed."},
+                    {role: "user", content: json({
+                        question: work.input.question,
+                        schema: (schema).(describe).output,
+                        previous_error: work.input.feedback,
+                    })},
+                ],
+                output: {
+                    role: "assistant",
+                    content: format(
+                        "SELECT {}, {} AS value FROM {} GROUP BY 1 ORDER BY 2 DESC",
+                        subject.attributes.dimension,
+                        brief.measure,
+                        (schema).(describe).output.table,
+                    ),
+                },
+                metadata: {model: "claude-sonnet-4-5", temperature: 0},
+                duration: lognormal(1.6, 0.3),
+            }),
+    (work)-|:exit|->,
+);
+
+(analyst:agent {input: question.text, output: request.output});
+(analyst)-|:control|->(request:task{name: "answer_question"} {
+    input: analyst.input,
+    output: answer.output.content,
+    metadata: {table: subject.attributes.table, repaired: slip.value},
+    tags: ["analytics"],
+})
+    -|:calls|->(plan:llm{name: "plan_analysis"} {
+        input: [
+            {role: "system", content: "Restate the question as a metric, a dimension and a period."},
+            {role: "user", content: request.input},
+        ],
+        output: {
+            role: "assistant",
+            content: json({metric: subject.attributes.metric, dimension: subject.attributes.dimension, period: subject.attributes.period}),
+        },
+        metadata: {model: "claude-haiku-4-5"},
+        duration: range(0.4, 0.9),
+    })
+        -|:control|->(first:graph
+            -|:entry|->(brief:vars {measure: slip.value ? subject.attributes.mistaken : subject.attributes.measure, feedback: null})
+                -|:control|->(draft:drafting)
+                    -|:exit|->,
+        )
+            =|:exclusive|=>[
+                -|broken:control{when: slip.value}|->(refused:warehouse_query {
+                    input: {sql: (first).(draft).(work).output},
+                    output: null,
+                    error: format("column {} does not exist in {}", subject.attributes.missing, subject.attributes.table),
+                }),
+                -|sound:control{when: !slip.value}|->(accepted:vars {sql: (first).(draft).(work).output}),
+            ]
+                ->(refused)-|:control|->(repair:graph
+                    -|:entry|->(brief:vars {measure: subject.attributes.measure, feedback: refused.error})
+                        -|:control|->(draft:drafting)
+                            -|:exit|->,
+                )
+                [|broken|, |sound|]=|:discriminator{observe: "result"}|=>(run:warehouse_query {
+                    input: {sql: slip.value ? (repair).(draft).(work).output : (first).(draft).(work).output},
+                    output: {rows: subject.attributes.rows, row_count: len(subject.attributes.rows)},
+                })
+                    -|:control|->(answer:llm{name: "narrate_answer"} {
+                        input: [
+                            {role: "system", content: "Answer the question from the rows. Lead with the largest value."},
+                            {role: "user", content: json({question: request.input, rows: run.output.rows})},
+                        ],
+                        output: {
+                            role: "assistant",
+                            content: format(
+                                "For {}, {} had the highest {} at {}.",
+                                subject.attributes.period,
+                                run.output.rows[0][subject.attributes.dimension],
+                                subject.attributes.metric,
+                                format_number(run.output.rows[0].value),
+                            ),
+                        },
+                        metadata: {model: "claude-sonnet-4-5"},
+                        duration: lognormal(1.1, 0.3),
+                    });

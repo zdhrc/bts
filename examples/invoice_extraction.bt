@@ -1,0 +1,169 @@
+# An accounts payable agent processes a supplier invoice that arrives as a PDF.
+# It reads the document, checks each line against the purchase order the invoice bills,
+# and either posts the invoice for payment or opens an exception for the buyer.
+# The invoice and its purchase order are two entities joined by a hyperedge.
+# The vendor is stated once on the entry task and reaches every step through context.
+# Reading the document is a graph, and the page pass inside it is another.
+
+# the invoice as the supplier sent it
+(invoice:entity)
+    -|:control|->(:given{value: {currency: "USD", terms: "net 30"}})
+    =|:exclusive|=>[
+        -|:control{weight: 2}|->(:given{value: {
+            vendor: "Harlow Packaging",
+            number: "HP-88213",
+            po_number: "PO-50417",
+            pages: 2,
+            lines: [
+                {sku: "CTN-12x9", quantity: 400, unit_price: 0.62},
+                {sku: "TAPE-48", quantity: 36, unit_price: 2.15},
+                {sku: "LBL-4x6", quantity: 10, unit_price: 11.4},
+            ],
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            vendor: "Northline Freight",
+            number: "NF-2026-1190",
+            po_number: "PO-50502",
+            pages: 1,
+            lines: [
+                {sku: "LTL-CHI-DEN", quantity: 3, unit_price: 412.0},
+                {sku: "LIFTGATE", quantity: 3, unit_price: 45.0},
+            ],
+        }}),
+        -|:control{weight: 1}|->(:given{value: {
+            vendor: "Brightwell Janitorial",
+            number: "BW-7741",
+            po_number: "PO-50388",
+            pages: 1,
+            lines: [{sku: "CLEAN-MONTHLY", quantity: 1, unit_price: 1850.0}],
+        }}),
+    ];
+
+# the purchase order it bills: most often the same lines, sometimes fewer units of the first
+(order:entity)
+    -|:control|->(:given{value: {number: invoice.attributes.po_number, buyer: "facilities"}})
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: {lines: invoice.attributes.lines}}),
+        -|:control{weight: 1}|->(:given{value: {lines: [
+            {
+                sku: invoice.attributes.lines[0].sku,
+                quantity: invoice.attributes.lines[0].quantity - 1,
+                unit_price: invoice.attributes.lines[0].unit_price,
+            },
+            ...invoice.attributes.lines[1:],
+        ]}}),
+    ];
+(bills:hyperedge);
+(bills)-|:incidence|-(invoice);
+(bills)-|:incidence|-(order);
+
+# the controls the agent works under
+(controls:list)
+    -|:control|->(:policy{
+        subject: "an invoice",
+        modal: "must",
+        verb: "match",
+        complement: "its purchase order line by line before it is posted",
+    })
+    -|:control|->(:policy{subject: "a mismatch", verb: "go", complement: "to the buyer as an exception"});
+
+# a step that works for one vendor says so once, and everything it leads to reads context.vendor
++(vendor_scoped:schema{vendor: {type: "string", required: true}})
+    -|:on|->(vertex)
+    -|:provides{vendor: {type: "string", value: self.props.vendor}}|->(context);
++(vendor_task:vertex)
+    -|:extends|->(task)
+    -|:has|->(vendor_scoped);
+
+# one pass over the pages: render them, then recognise the text
++(page_pass:graph
+    -|:entry|->(render:tool{name: "render_pages"} {
+        input: {document: format("{}.pdf", invoice.attributes.number)},
+        output: {pages: invoice.attributes.pages, dpi: 300},
+        duration: range(0.3, 0.9),
+    })
+        -|:control|->(recognise:tool{name: "ocr_pages"} {
+            input: {pages: render.output.pages},
+            output: {characters: render.output.pages * poisson(1800), confidence: decimal(range(0.93, 0.99), 2)},
+            duration: range(0.6, 2.4),
+        })
+            -|:exit|->,
+);
+
+# reading the document: a task that runs a page pass and pulls the fields out of the text
++(extraction:graph
+    -|:entry|->(work:task{name: "extract_invoice"} {input: {vendor: context.vendor}, output: fields.output})
+        -|:calls|->(scan:page_pass)
+            -|:control|->(fields:llm{name: "extract_fields"} {
+                input: [
+                    {role: "system", content: "Extract the invoice number, purchase order number and line items as JSON."},
+                    {role: "user", content: format("OCR text of {} pages from {}", (scan).(render).output.pages, context.vendor)},
+                ],
+                output: {
+                    invoice_number: invoice.attributes.number,
+                    po_number: invoice.attributes.po_number,
+                    lines: invoice.attributes.lines,
+                },
+                metadata: {model: "claude-sonnet-4-5", ocr_confidence: (scan).(recognise).output.confidence},
+                duration: lognormal(2.1, 0.3),
+            }),
+    (work)-|:exit|->,
+);
+
+(payables:agent {input: {document: format("{}.pdf", invoice.attributes.number)}, output: request.output});
+(payables)-|:control|->(request:vendor_task{name: "process_invoice", vendor: invoice.attributes.vendor} {
+    input: payables.input,
+    output: record.output,
+    metadata: {vendor: self.props.vendor, po_number: invoice.attributes.po_number},
+    tags: ["accounts-payable"],
+})
+    -|:calls|->(intake:extraction)
+        -|:control|->(find:tool{name: "find_purchase_order"} {
+            input: {po_number: (intake).(work).output.po_number, vendor: context.vendor},
+            # the order the invoice is joined to, so the lines compared are the lines on file
+            output: invoice.related.bills[0],
+            duration: range(0.1, 0.3),
+        })
+            # reconciling: compare each line with the order, then route on whether all of them match
+            -|:control|->(reconcile:task{name: "reconcile_invoice"} {
+                input: {invoice: (intake).(work).output.invoice_number, order: find.output.number},
+                output: record.output,
+            })
+                =|:each{items: 0..len(invoice.attributes.lines) - 1}|=>[
+                    -|lines:calls|->(compare:tool{name: "match_line"} {
+                        local: {billed: (intake).(work).output.lines[context.item], ordered: find.output.lines[context.item]},
+                        input: {sku: self.local.billed.sku, billed: self.local.billed.quantity, ordered: self.local.ordered.quantity},
+                        output: self.local.billed.quantity == self.local.ordered.quantity,
+                        duration: range(0.02, 0.08),
+                    }),
+                ]
+                    [|lines|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(decide:llm{name: "decide_route"} {
+                        local: {matched: !contains(context.accumulator, false)},
+                        input: [
+                            {role: "system", content: controls.text},
+                            {role: "user", content: json({vendor: context.vendor, lines_matched: context.accumulator})},
+                        ],
+                        output: {
+                            role: "assistant",
+                            content: self.local.matched
+                                ? "Every line matches. Post for payment."
+                                : "A line does not match the order. Open an exception.",
+                        },
+                        metadata: {model: "claude-haiku-4-5"},
+                        duration: range(0.4, 0.9),
+                    })
+                        =|:exclusive|=>[
+                            -|clean:control{when: decide.local.matched}|->(post:tool{name: "post_to_ledger"} {
+                                input: {invoice: invoice.attributes.number, vendor: context.vendor, terms: invoice.attributes.terms},
+                                output: {status: "scheduled", batch: format("AP-{}", alphanum(6))},
+                            }),
+                            -|held:control{when: !decide.local.matched}|->(exception:task{name: "open_exception"} {
+                                input: {invoice: invoice.attributes.number, assignee: find.output.buyer},
+                                output: {status: "awaiting buyer", assignee: self.input.assignee},
+                            }),
+                        ]
+                            [|clean|, |held|]=|:discriminator{observe: "result"}|=>(record:tool{name: "update_invoice_status"} {
+                                input: {invoice: invoice.attributes.number, matched: decide.local.matched},
+                                output: {invoice: self.input.invoice, status: self.input.matched ? "approved" : "exception"},
+                                duration: range(0.05, 0.2),
+                            });

@@ -1,0 +1,220 @@
+# A cardholder questions a charge on their statement in a bank's chat.
+# The charge as the bank recorded it belongs to the conversation. What the cardholder
+# makes of it is their own, and the assistant learns it only from what they say.
+# The assistant hands the charge to a fraud check, a graph that holds another graph,
+# and the ruling decides which of three ways the conversation ends.
+# The replies quote what the steps inside that graph found, read through the instance.
+
+# the messages the two sides exchange
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(report:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(explain:edge)-|:extends|->(agent_act);
++(credit:edge)-|:extends|->(agent_act);
++(block:edge)-|:extends|->(agent_act);
++(wrap_up:edge)-|:extends|->(agent_act);
+
++(cardholder:graph
+    # what the cardholder makes of the charge: a second charge they did not expect, or a name they do not know
+    (concern:fact)
+        =|:exclusive|=>[
+            -|:control{when: charge.attributes.finding == "duplicate"}|->(:given{value: "charged twice"}),
+            -|:control{when: charge.attributes.finding != "duplicate"}|->(:given{value: "unknown name"}),
+        ],
+    (manner:persona)
+        -|:control|->(twice:sentence {defaults: {tense: "past"}})
+            -|:control|->(:part{complement: format("me twice for {} dollars", charge.attributes.amount)})
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:part{subject: charge.attributes.merchant, verb: "charge"}),
+                -|:control{weight: 1}|->(:part{subject: "someone", verb: "bill"}),
+            ]
+        -|:control|->(unknown:sentence {defaults: {subject: "I", person: "first", polarity: "negative"}})
+            -|:control|->(:part{complement: format("a charge from {}", charge.attributes.descriptor)})
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:part{verb: "recognize"}),
+                -|:control{weight: 1}|->(:part{verb: "remember", aspect: "progressive"}),
+            ]
+        -|:control|->(relief:statement{subject: "that", verb: "explain", complement: "it"})
+        -|:control|->(thanks:statement{subject: "I", person: "first", modal: "will", verb: "watch", complement: "for it"}),
+
+    -|:entry|->(noticing:vertex)
+        =|:exclusive|=>[
+            -|:report{when: concern.value == "charged twice"} {content: twice.text}|->(waiting:vertex),
+            -|:report{when: concern.value != "charged twice"} {content: unknown.text}|->(waiting),
+        ],
+    (waiting)-|:explain|->(reassured:vertex)
+        -|:accept {content: relief.text}|->(settled:vertex)
+            -|:wrap_up|->(done:vertex)
+                -|:exit|->,
+    (waiting)-|:credit|->(credited:vertex)
+        -|:accept {content: thanks.text}|->(settled),
+    (waiting)-|:block|->(protected:vertex)
+        -|:accept {content: thanks.text}|->(settled),
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+# who is behind a statement descriptor: the directory, then the cardholder's own history with that merchant
++(merchant_trace:graph
+    -|:entry|->(directory:tool{name: "lookup_merchant"} {
+        input: {descriptor: charge.attributes.descriptor},
+        output: {name: charge.attributes.merchant, category: charge.attributes.category, country: charge.attributes.country},
+    })
+        -|:control|->(history:tool{name: "list_card_transactions"} {
+            input: {card: charge.attributes.card, merchant: directory.output.name, days: 90},
+            output: {earlier_visits: charge.attributes.earlier_visits, same_day_charges: charge.attributes.same_day_charges},
+        })
+            -|:exit|->,
+);
+
+# the fraud check: the trace of the merchant, then a ruling a model makes from it
++(fraud_check:graph
+    -|:entry|->(evidence:merchant_trace)
+        -|:control|->(ruling:llm{name: "rule_on_charge"} {
+            input: [
+                {role: "system", content: compose(["Rule on a questioned card charge.", playbook.text])},
+                {role: "user", content: json({merchant: (evidence).(directory).output, history: (evidence).(history).output})},
+            ],
+            output: {role: "assistant", content: charge.attributes.finding},
+            metadata: {model: "claude-haiku-4-5"},
+            duration: range(0.3, 0.9),
+        })
+            -|:exit|->,
+);
+
+# one reply of the assistant: a model call that sees the conversation so far
++(reply:vertex{
+    name: {default: "compose_reply"},
+    system: {type: "string", default: "You help cardholders with charges they question. Check the charge before you answer and say what happens next."},
+} {
+    input: {value: [{role: "system", content: self.props.system}, ...context.actions]},
+    metadata: {value: {model: "claude-sonnet-4-5"}},
+    wait: {value: len(context.actions) == 1 ? 0 : range(8, 45)},
+    duration: {value: range(0.6, 1.6)},
+})
+    -|:extends|->(llm);
+
++(assistant:graph
+    # the rules the bank rules on a questioned charge by, which the fraud check reads where it stands
+    (playbook:list)
+        -|:control|->(:policy{subject: "a known merchant under another name", verb: "be", complement: "explained to the cardholder"})
+        -|:control|->(:policy{subject: "a repeated charge on one day", verb: "be", complement: "a duplicate and is credited while it is reviewed"})
+        -|:control|->(:policy{
+            subject: "a charge from a country the card has never visited",
+            verb: "be",
+            complement: "fraud and the card is blocked",
+        }),
+
+    -|:entry|->(idle:vertex)
+        -|:report|->(investigating:task{name: "fraud_check"} {
+            input: {card: charge.attributes.card, descriptor: charge.attributes.descriptor, amount: charge.attributes.amount},
+            output: {finding: (probe).(ruling).output.content},
+        })
+            -|:calls|->(probe:fraud_check),
+    (investigating)
+        =|:exclusive|=>[
+            -|:control{when: investigating.output.finding == "known merchant"}|->(explaining:reply {
+                output: {
+                    role: "assistant",
+                    content: format(
+                        "{} is how {} appears on a statement. You have paid them {} times in the last 90 days.",
+                        charge.attributes.descriptor,
+                        (probe).(evidence).(directory).output.name,
+                        (probe).(evidence).(history).output.earlier_visits,
+                    ),
+                },
+            }),
+            -|:control{when: investigating.output.finding == "duplicate"}|->(refund:tool{name: "issue_provisional_credit"} {
+                input: {card: charge.attributes.card, amount: charge.attributes.amount},
+                output: {status: "credited", amount: charge.attributes.amount, review_days: 10},
+            }),
+            -|:control{when: investigating.output.finding == "fraud"}|->(freeze:tool{name: "block_card"} {
+                input: {card: charge.attributes.card, reason: "charge not made by cardholder"},
+                output: {status: "blocked", replacement_days: 5},
+            }),
+        ],
+    (explaining)-|:explain {content: explaining.output.content}|->(answered:vertex)
+        -|:accept|->(closing:reply {
+            output: {role: "assistant", content: "Anything else on the statement, just ask."},
+        })
+            -|:wrap_up {content: closing.output.content}|->(closed:vertex)
+                -|:exit|->,
+    (refund)-|:control|->(crediting:reply {
+        output: {
+            role: "assistant",
+            content: format(
+                "I see {} charges that day. I have credited {} dollars back while we review it, which takes up to {} days.",
+                (probe).(evidence).(history).output.same_day_charges,
+                format_number(refund.output.amount),
+                refund.output.review_days,
+            ),
+        },
+    })
+        -|:credit {content: crediting.output.content}|->(answered),
+    (freeze)-|:control|->(blocking:reply {
+        output: {
+            role: "assistant",
+            content: format(
+                "That charge came from {}, where this card has never been used. I have blocked the card and a new one arrives in {} days.",
+                (probe).(evidence).(directory).output.country,
+                freeze.output.replacement_days,
+            ),
+        },
+    })
+        -|:block {content: blocking.output.content}|->(answered),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+(disputes:agent {input: talk.opened, output: conversation.output});
+(disputes)-|:control|->(conversation:task{name: "dispute_conversation"} {
+    input: disputes.input,
+    output: {message: talk.closed, turns: talk.turns},
+    metadata: {card: (talk).(charge).attributes.card, finding: (talk).(charge).attributes.finding},
+})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        # the charge as the bank recorded it, and what a full investigation would find
+        (charge:entity)
+            -|:control|->(:given{value: {card: "4417"}})
+            =|:exclusive|=>[
+                -|:control{weight: 5}|->(:given{value: {
+                    finding: "known merchant",
+                    descriptor: "SQ *BLUEDOOR 0412",
+                    merchant: "Blue Door Bakery",
+                    category: "bakery",
+                    country: "the United States",
+                    amount: 18.4,
+                    earlier_visits: 6,
+                    same_day_charges: 1,
+                }}),
+                -|:control{weight: 3}|->(:given{value: {
+                    finding: "duplicate",
+                    descriptor: "HARBOR FITNESS",
+                    merchant: "Harbor Fitness",
+                    category: "gym",
+                    country: "the United States",
+                    amount: 54,
+                    earlier_visits: 3,
+                    same_day_charges: 2,
+                }}),
+                -|:control{weight: 2}|->(:given{value: {
+                    finding: "fraud",
+                    descriptor: "NV*GAMETOPUP",
+                    merchant: "Nova Game Credits",
+                    category: "digital goods",
+                    country: "Lithuania",
+                    amount: 212.99,
+                    earlier_visits: 0,
+                    same_day_charges: 1,
+                }}),
+            ],
+        (holder:cardholder),
+        (desk:assistant),
+    );
