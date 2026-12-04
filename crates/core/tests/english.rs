@@ -1999,4 +1999,44 @@ fn a_shape_reads_its_sentences_and_does_not_call_what_words_them() {
 (reply)-|:calls|->(said:statement{subject: "the guest", verb: "check", complement: "in"});"#,
     );
     assert!(model.is_ok(), "{:?}", model.err());
+    // a scorer is given only what it scores, so a sentence it reads is written into it
+    let scored = |world: &str, read: &str| {
+        compile(&format!(
+            r#"{world}
+(desk:agent {{input: "hi", output: reply.output}});
+(desk)-|:control|->(reply:task{{name: "reply"}} {{input: desk.input, output: "The guest can check in."}});
+("worded":scorer {{score: context.output == {read} ? 1 : 0}});"#
+        ))
+    };
+    for (world, read) in [
+        (
+            r#"(said:statement{subject: "the guest", verb: "check", complement: "in", modal: "can"});"#,
+            "said.text",
+        ),
+        (
+            r#"(said:sentence)
+    -|:control|->(:part{subject: "the guest", verb: "check", complement: "in", modal: "can"});"#,
+            "said.text",
+        ),
+        (
+            r#"(said:compound{relation: "but"})
+    -|:control|->(:statement{subject: "the guest", verb: "arrive", tense: "future"})
+    -|:control|->(:statement{subject: "the desk", verb: "be", complement: "closed"});"#,
+            "said.text",
+        ),
+    ] {
+        let model = scored(world, read);
+        assert!(model.is_ok(), "{world}\n{:?}", model.err());
+    }
+    // one that is drawn differs from trace to trace, and the scorer could not know which was said
+    let drawn = scored(
+        r#"(said:sentence {defaults: {subject: "the guest", verb: "check", complement: "in"}})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{modal: "can"}),
+        -|:control{weight: 1}|->(:part{modal: "must"}),
+    ];"#,
+        "said.text",
+    );
+    let errors = drawn.unwrap_err();
+    assert!(errors.contains("a walk that draws nothing"), "{errors}");
 }

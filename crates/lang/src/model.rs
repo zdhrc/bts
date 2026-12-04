@@ -1759,6 +1759,101 @@ impl Value {
             },
         }
     }
+
+    /// The same values as [`Value::operands`], to change in place.
+    pub fn operands_mut(&mut self) -> Vec<&mut Value> {
+        match self {
+            Value::Input { .. }
+            | Value::FieldRef(_)
+            | Value::Str(_)
+            | Value::Num(_)
+            | Value::Bool(_)
+            | Value::Null
+            | Value::Context { .. }
+            | Value::BindingRef(..)
+            | Value::DefinitionRef { .. }
+            | Value::GraphRef { .. } => Vec::new(),
+            Value::Template(template) => (template.parts.iter_mut())
+                .filter_map(|part| match part {
+                    Part::Dynamic(value) => Some(value),
+                    _ => None,
+                })
+                .collect(),
+            Value::Array(array) => (array.elem.iter_mut())
+                .map(|(ArrayElem::Item(value) | ArrayElem::Spread(value))| value)
+                .collect(),
+            Value::Object(object) => object.elem.iter_mut().map(|field| &mut field.value).collect(),
+            Value::Unary { operand, .. } => vec![operand],
+            Value::Binary { lhs, rhs, .. } => vec![lhs, rhs],
+            Value::Cond { cond, then, otherwise } => vec![cond, then, otherwise],
+            Value::Index { target, index, .. } => vec![target, index],
+            Value::Slice { target, start, end, .. } => {
+                let mut operands: Vec<&mut Value> = vec![target];
+                operands.extend(start.iter_mut().chain(end.iter_mut()).map(|bound| &mut **bound));
+                operands
+            }
+            Value::Func { func, .. } => match func {
+                Func::Call { args, .. } | Func::Format { args, .. } => args.iter_mut().collect(),
+                Func::Choice(values) | Func::Min(values) | Func::Max(values) => values.iter_mut().collect(),
+                Func::Weighted(options) => options.iter_mut().map(|option| &mut option.value).collect(),
+                Func::Range(_)
+                | Func::Normal { .. }
+                | Func::Lognormal { .. }
+                | Func::Exponential { .. }
+                | Func::Pareto { .. }
+                | Func::Beta { .. }
+                | Func::Poisson { .. }
+                | Func::Chance { .. }
+                | Func::Uuid
+                | Func::Hex { .. }
+                | Func::Alphanum { .. } => Vec::new(),
+                Func::Upper { text } | Func::Lower { text } | Func::Trim { text } => vec![text],
+                Func::Len { target: value }
+                | Func::Round { value }
+                | Func::Floor { value }
+                | Func::Ceil { value }
+                | Func::Abs { value } => vec![value],
+                Func::Replace { text, from, to } => vec![text, from, to],
+                Func::Clamp { value, min, max } => vec![value, min, max],
+                Func::Split {
+                    text: first,
+                    separator: second,
+                }
+                | Func::Join {
+                    array: first,
+                    separator: second,
+                }
+                | Func::Compose {
+                    array: first,
+                    separator: second,
+                }
+                | Func::Render {
+                    template: first,
+                    values: second,
+                }
+                | Func::Sample {
+                    array: first,
+                    count: second,
+                }
+                | Func::Sequence {
+                    start: first,
+                    end: second,
+                }
+                | Func::Contains {
+                    target: first,
+                    needle: second,
+                }
+                | Func::StartsWith {
+                    text: first,
+                    prefix: second,
+                }
+                | Func::EndsWith {
+                    text: first,
+                    suffix: second,
+                } => vec![first, second],
+            },
+        }
+    }
 }
 
 impl From<&str> for Value {

@@ -31,6 +31,8 @@ The grammar of a `statement`, and of each `part` of a `sentence`, is these prope
 
 Write a subject in lowercase unless it is a name. A sentence starts with a capital when its first word is an ordinary lowercase word, so `subject: "refunds"` reads `Refunds return to the card.` as a statement and `Do refunds return to the card?` as a question. A first word with a capital, a digit or other marks is a name or an identifier and stays as written. A `verb` is a word the provider has forms for, or its five forms written out as `{base: "reconcile", third_person_singular: "reconciles", past: "reconciled", past_participle: "reconciled", present_participle: "reconciling"}`. The provider has forms for a few hundred common verbs, and this skill does not list them. To find out whether it has one, write the verb as a word and run `bts check syntax`. It reports a word without forms where it is written and prints the object to fill in. A verb that is computed, such as one read from a `fact`, is looked up when a trace reads the sentence, so a word without forms fails the run there and the error points at the sentence.
 
+A scorer reads a sentence the same way, by name, as in `score: context.output == expected.text ? 1 : 0`. A scorer is given only what it scores, so the sentence is written into it, and it has to be the same in every trace: a `statement`, or a `sentence` or `compound` with no split that draws and no speaker.
+
 ### Building a world beside the agent
 
 A `walk` is something the provider builds by walking a graph. Write it as its own root statement, beside the agent and not on its path. The steps it leads to say how one instance is put together.

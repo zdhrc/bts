@@ -430,8 +430,8 @@ pub static FUNCTIONS: &[Function] = &[
         name: "merge",
         check: None,
         data: Some(super::walk::merge),
-        python: Some(walked("_world_merge", "merge_objects", super::walk::PY_MERGE).known(merges, merged)),
-        typescript: Some(walked("_world_merge", "mergeObjects", super::walk::TS_MERGE).known(merges, merged)),
+        python: Some(scored(walked("_world_merge", "merge_objects", super::walk::PY_MERGE)).known(merges, merged)),
+        typescript: Some(scored(walked("_world_merge", "mergeObjects", super::walk::TS_MERGE)).known(merges, merged)),
     },
     Function {
         name: "conversation",
@@ -573,6 +573,56 @@ const fn walked(name: &'static str, reads_as: &'static str, text: &'static str) 
         runtime: None,
         scorer: None,
     }
+}
+
+// `merge` also runs in a scorer, which reads a sentence as its grammar written out
+const fn scored(mut helper: Helper) -> Helper {
+    helper.runtime = Some(Runtime {
+        name: "world_merge",
+        source: merge_alone,
+    });
+    helper.scorer = Some("_world_merge_alone");
+    // the runtime carries the text for an agent too
+    helper.text = "";
+    helper
+}
+
+// the text of `merge`: over the agent runtime's values in an agent, and standing alone in a scorer file
+fn merge_alone(lang: crate::mocking::ScorerLang, agent: bool) -> String {
+    if agent {
+        return match lang {
+            crate::mocking::ScorerLang::Python => super::walk::PY_MERGE,
+            crate::mocking::ScorerLang::Typescript => super::walk::TS_MERGE,
+        }
+        .to_owned();
+    }
+    match lang {
+        crate::mocking::ScorerLang::Python => {
+            r#"
+def _world_merge_alone(base, objects):
+    merged = dict(base)
+    for item in objects:
+        if item is None: continue
+        if not isinstance(item, dict): raise TypeError("merge: every item is an object or null")
+        merged.update({key: value for key, value in item.items() if value is not None})
+    return merged
+"#
+        }
+        crate::mocking::ScorerLang::Typescript => {
+            r#"
+function _world_merge_alone(base: Record<string, any>, objects: unknown[]): Record<string, any> {
+    const merged: Record<string, any> = { ...base };
+    for (const item of objects) {
+        if (item === null || item === undefined) continue;
+        if (typeof item !== "object" || Array.isArray(item)) throw new TypeError("merge: every item is an object or null");
+        for (const [key, value] of Object.entries(item)) if (value !== null && value !== undefined) merged[key] = value;
+    }
+    return merged;
+}
+"#
+        }
+    }
+    .to_owned()
 }
 
 // an object, or nothing where an object may be left out

@@ -176,6 +176,8 @@ fn lower_model(
     functions: &'static [crate::mocking::Function],
     supplied: &Supplied,
 ) -> Result<execution::Model, Error> {
+    let scored = scored(model, functions, supplied)?;
+    let model = &scored;
     let mut result = execution::Model {
         ordered: true,
         functions,
@@ -220,6 +222,158 @@ fn lower_model(
         ));
     }
     Ok(result)
+}
+
+// A scorer is given what it scores and nothing else, so what it reads from another vertex is written into it.
+// That holds for a vertex whose value is the same wherever it is read: a statement, or a walk that draws nothing.
+fn scored(model: &graph::Model, functions: &[crate::mocking::Function], supplied: &Supplied) -> Result<graph::Model, Error> {
+    let mut scored = model.clone();
+    for (index, node) in model.nodes.iter().enumerate() {
+        if node.def.detail::<Output>() != Some(&Output::Score) {
+            continue;
+        }
+        let mut written = Inlined {
+            model,
+            functions,
+            supplied,
+            scorer: graph::NodeId(index),
+            reading: Vec::new(),
+        };
+        for id in node.fields.iter().chain(&node.props) {
+            let binding = &mut scored.bindings[id.0];
+            written.value(&mut binding.value, false).at(binding.range)?;
+        }
+    }
+    Ok(scored)
+}
+
+struct Inlined<'a> {
+    model: &'a graph::Model,
+    functions: &'a [crate::mocking::Function],
+    supplied: &'a Supplied,
+    scorer: graph::NodeId,
+    // the fields being written in, outermost first
+    reading: Vec<graph::BindingId>,
+}
+
+impl Inlined<'_> {
+    // the value of a field of another vertex, written out, or none when the field is the scorer's own
+    fn field(&mut self, id: graph::BindingId) -> Result<Option<graph::Value>, Error> {
+        let binding = &self.model.bindings[id.0];
+        let graph::ElementId::Node(owner) = binding.owner else {
+            return Ok(None);
+        };
+        if owner == self.scorer || self.model.nodes[owner.0].def.detail::<Output>().is_some() {
+            return Ok(None);
+        }
+        if self.reading.contains(&id) {
+            return Err(located(binding.range, "circular value propagation"));
+        }
+        self.reading.push(id);
+        let mut value = binding.value.clone();
+        let written = self.value(&mut value, true);
+        self.reading.pop();
+        written.map(|()| Some(value))
+    }
+
+    // `inside` says the value belongs to another vertex, where nothing may depend on a trace
+    fn value(&mut self, value: &mut graph::Value, inside: bool) -> Result<(), Error> {
+        use graph::Value as G;
+        let fixed = "a scorer is given only what it scores, so what it reads from another vertex is the same in every trace: a statement, or a walk that draws nothing";
+        match value {
+            G::BindingRef(id, _) | G::FieldRef(id) => {
+                if let Some(written) = self.field(*id)? {
+                    *value = written;
+                }
+                return Ok(());
+            }
+            G::Template(template) => {
+                for part in &mut template.parts {
+                    if let graph::Part::BindingRef(id) = part
+                        && let Some(written) = self.field(*id)?
+                    {
+                        *part = graph::Part::Dynamic(written);
+                    }
+                }
+            }
+            G::Context {
+                owner: graph::ElementId::Node(node),
+                path,
+            } if inside => {
+                let Some(supplied) = path.first().and_then(|key| self.supplied.value(*node, key)) else {
+                    return Err(fixed.into());
+                };
+                let mut written = supplied.clone();
+                self.value(&mut written, true)?;
+                let range = self.model.nodes[node.0].range;
+                for key in &path[1..] {
+                    written = G::Index {
+                        target: Box::new(written),
+                        index: Box::new(G::Str(key.clone())),
+                        range,
+                    };
+                }
+                *value = written;
+                return Ok(());
+            }
+            G::Input { .. } if inside => return Err(fixed.into()),
+            // a condition that is already decided leaves only the branch it takes
+            G::Cond { cond, then, otherwise } if inside => {
+                self.value(cond, true)?;
+                let nothing = |value: &G| matches!(value, G::Null);
+                let decided = match &**cond {
+                    G::Binary { op, lhs, rhs, .. } if nothing(lhs) && nothing(rhs) => match op {
+                        graph::BinOp::Eq => Some(true),
+                        graph::BinOp::Ne => Some(false),
+                        _ => None,
+                    },
+                    G::Bool(decided) => Some(*decided),
+                    _ => None,
+                };
+                if let Some(decided) = decided {
+                    let mut taken = if decided { (**then).clone() } else { (**otherwise).clone() };
+                    self.value(&mut taken, true)?;
+                    *value = taken;
+                    return Ok(());
+                }
+            }
+            G::Func { func, .. } if inside => {
+                let draws = match func {
+                    graph::Func::Call { function, args, .. } => (self.functions.iter())
+                        .find(|known| known.name == function)
+                        .and_then(|known| known.python.as_ref())
+                        .is_some_and(|helper| {
+                            // a seeded helper draws for the trace it is called in
+                            let handed = vec![crate::mocking::Known::Unknown; args.len()];
+                            helper.seeded || helper.draws.is_some_and(|draws| draws(&handed))
+                        }),
+                    graph::Func::Choice(_)
+                    | graph::Func::Weighted(_)
+                    | graph::Func::Range(_)
+                    | graph::Func::Normal { .. }
+                    | graph::Func::Lognormal { .. }
+                    | graph::Func::Exponential { .. }
+                    | graph::Func::Pareto { .. }
+                    | graph::Func::Beta { .. }
+                    | graph::Func::Poisson { .. }
+                    | graph::Func::Chance { .. }
+                    | graph::Func::Uuid
+                    | graph::Func::Hex { .. }
+                    | graph::Func::Alphanum { .. }
+                    | graph::Func::Sample { .. } => true,
+                    _ => false,
+                };
+                if draws {
+                    return Err(fixed.into());
+                }
+            }
+            _ => {}
+        }
+        value
+            .operands_mut()
+            .into_iter()
+            .try_for_each(|operand| self.value(operand, inside))
+    }
 }
 
 fn field<'a>(graph: &'a graph::Model, node: graph::NodeId, name: &str) -> Option<&'a graph::Value> {

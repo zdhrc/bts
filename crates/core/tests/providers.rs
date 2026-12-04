@@ -321,8 +321,9 @@ fn world_conforms_to_the_provider_contract() {
         assert!(function.runs(Consumer::Data), "{}", function.name);
         assert!(function.runs(Consumer::Agent(ScorerLang::Python)), "{}", function.name);
         assert!(function.runs(Consumer::Agent(ScorerLang::Typescript)), "{}", function.name);
-        // the English functions run in scorers too, and what serves a walk does not
-        let walks = ["merge", "conversation", "paragraph", "mentioned", "reference"].contains(&function.name) || internal.contains(&function.name);
+        // the English functions and merge run in scorers too, which read a sentence written out, and what else serves a walk does not
+        let walks = ["conversation", "paragraph", "mentioned", "reference"].contains(&function.name)
+            || internal.contains(&function.name);
         assert_eq!(function.runs(Consumer::Scorer), !walks, "{}", function.name);
     }
 }
@@ -391,6 +392,7 @@ fn a_function_two_providers_declare_fails_the_conformance_check() {
                 context: &[],
                 functions: DECLARED,
                 kinds: &[],
+                joined: &[],
             }
         }
         fn functions(&self) -> &'static [Function] {
@@ -529,6 +531,7 @@ impl Contributor for Inconsistent {
             context: &[],
             functions: INCONSISTENT_DESCRIPTORS,
             kinds: &[],
+            joined: &[],
         }
     }
 
@@ -596,6 +599,7 @@ fn the_conformance_check_locates_definitions_that_do_not_compile() {
                 context: &[],
                 functions: &[],
                 kinds: &[],
+                joined: &[],
             }
         }
         fn guidance(&self) -> Guidance {
