@@ -348,7 +348,7 @@ mod writing_tests {
 
     #[test]
     fn packs_scorers_sharing_a_file_stem() {
-        let model = compile(include_str!("../../../../../../../examples/code_scorer.bt")).unwrap();
+        let model = compile(include_str!("../../../../../tests/fixtures/code_scorer.bt")).unwrap();
         let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir();
 
@@ -367,7 +367,7 @@ mod writing_tests {
 
     #[test]
     fn creates_the_output_directory() {
-        let model = compile(include_str!("../../../../../../../examples/code_scorer.bt")).unwrap();
+        let model = compile(include_str!("../../../../../tests/fixtures/code_scorer.bt")).unwrap();
         let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir().join("nested");
 

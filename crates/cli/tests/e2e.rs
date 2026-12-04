@@ -966,7 +966,7 @@ fn emits_a_json_summary_when_requested() {
 // run from the temp dir so run logs land in a throwaway .bt, not the repo
 #[test]
 fn build_writes_scorer_sources_without_credentials() {
-    let shape = write_shape(include_str!("../../../examples/scoring_automations.bt"));
+    let shape = write_shape(include_str!("../../core/tests/fixtures/scoring_automations.bt"));
     let root = write_project_context(Uuid::new_v4());
     let out = root.join("generated");
     let output = bts()
@@ -1008,7 +1008,7 @@ fn build_writes_scorer_sources_without_credentials() {
     assert!(!out.join("package.json").exists());
 
     // the language override flips the extension
-    let shape = write_shape(include_str!("../../../examples/scoring_automations.bt"));
+    let shape = write_shape(include_str!("../../core/tests/fixtures/scoring_automations.bt"));
     let output = bts()
         .current_dir(&root)
         .args(["build", "--from"])
@@ -1049,7 +1049,7 @@ fn build_writes_scorer_sources_without_credentials() {
 
 #[test]
 fn scoring_example_generates_each_reset_outcome_and_scored_span() {
-    let shape = write_shape(include_str!("../../../examples/scoring_automations.bt"));
+    let shape = write_shape(include_str!("../../core/tests/fixtures/scoring_automations.bt"));
     let output = bts()
         .args(["write", "--from"])
         .arg(&shape)
@@ -2103,7 +2103,7 @@ fn sync_datasets_recovers_an_ambiguous_create_without_creating_a_duplicate() {
 #[test]
 fn syntax_check_validates_files_and_stdin_semantics() {
     let tree = r#"(tree_fixture:graph{class:["tree"]} (a:vertex)-|road:link|-(b:vertex));"#;
-    let scorer = include_str!("../../../examples/code_scorer.bt");
+    let scorer = include_str!("../../core/tests/fixtures/code_scorer.bt");
     let plain = tree.replace(r#"{class:["tree"]}"#, "");
     for source in [
         tree.to_owned(),
@@ -2343,7 +2343,7 @@ assert.equal(literals().values.length, 6);
 fn agent_example_preserves_child_data_flow_in_both_languages() {
     let root = write_project_context(Uuid::new_v4());
     fs::create_dir_all(&root).unwrap();
-    let source = include_str!("../../../examples/customer_support_agent.bt");
+    let source = include_str!("../../core/tests/fixtures/customer_support_agent.bt");
     let shape = root.join("customer_support_agent.bt");
     fs::write(&shape, source).unwrap();
     for lang in ["python", "typescript"] {
@@ -3652,7 +3652,7 @@ fn agent_evals_register_and_run_with_braintrust_sdks() {
         root.join("support.bt"),
         format!(
             "{}\n{}",
-            include_str!("../../../examples/customer_support_agent.bt"),
+            include_str!("../../core/tests/fixtures/customer_support_agent.bt"),
             r#"(class:scorer {
     score: 1
 });
@@ -4178,7 +4178,7 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
 
 #[test]
 fn recovery_example_previews_both_versions_against_all_cases() {
-    let shape = write_shape(include_str!("../../../examples/experiments.bt"));
+    let shape = write_shape(include_str!("../../core/tests/fixtures/experiments.bt"));
     let output = bts()
         .args(["write", "experiments", "--from"])
         .arg(&shape)

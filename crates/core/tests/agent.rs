@@ -2233,7 +2233,7 @@ fn shapes_without_a_nested_form_are_refused_with_a_location() {
 #[test]
 fn the_world_example_agrees_in_data_and_code() {
     // the policies, the flight and what the traveler asks are built beside the agent, and none of it emits a span
-    let source = include_str!("../../../examples/flight_change.bt");
+    let source = include_str!("fixtures/flight_change.bt");
     let model = lower(source).unwrap();
     // the last seed is past what a TypeScript number holds exactly
     let seeds: Vec<u64> = (1..=12).chain([u64::MAX]).collect();
@@ -2378,7 +2378,7 @@ fn the_world_example_agrees_in_data_and_code() {
         assert!(agent.contents.contains(seeded), "{}", agent.contents);
     }
     // an agent that walks nothing takes no seed
-    let plain = lower(include_str!("../../../examples/computed_fields.bt")).unwrap();
+    let plain = lower(include_str!("fixtures/computed_fields.bt")).unwrap();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let assembly = code::assemble_agents(&plain, lang, &CodeTarget::new("local-test")).unwrap();
         assert!(assembly.files.iter().all(|file| !file.contents.contains("seed")));
@@ -3005,23 +3005,23 @@ fn a_conversation_agrees_in_data_and_code() {
 }
 
 #[test]
-fn every_example_agent_reads_as_written_by_hand() {
+fn every_fixture_agent_reads_as_written_by_hand() {
     // no deferred values, no span bookkeeping, and no helper under a private name
     for source in [
-        include_str!("../../../examples/agent_tool_loop.bt"),
-        include_str!("../../../examples/computed_fields.bt"),
-        include_str!("../../../examples/customer_support_agent.bt"),
-        include_str!("../../../examples/dataset_cases.bt"),
-        include_str!("../../../examples/error_and_escalation.bt"),
-        include_str!("../../../examples/experiments.bt"),
-        include_str!("../../../examples/fanout_parallel_workers.bt"),
-        include_str!("../../../examples/flight_change.bt"),
-        include_str!("../../../examples/multi_turn_conversation.bt"),
-        include_str!("../../../examples/rag_pipeline.bt"),
-        include_str!("../../../examples/scoring_automations.bt"),
-        include_str!("../../../examples/supervisor_and_subagents.bt"),
-        include_str!("../../../examples/topics_automations.bt"),
-        include_str!("../../../examples/windowed_session.bt"),
+        include_str!("fixtures/agent_tool_loop.bt"),
+        include_str!("fixtures/computed_fields.bt"),
+        include_str!("fixtures/customer_support_agent.bt"),
+        include_str!("fixtures/dataset_cases.bt"),
+        include_str!("fixtures/error_and_escalation.bt"),
+        include_str!("fixtures/experiments.bt"),
+        include_str!("fixtures/fanout_parallel_workers.bt"),
+        include_str!("fixtures/flight_change.bt"),
+        include_str!("fixtures/multi_turn_conversation.bt"),
+        include_str!("fixtures/rag_pipeline.bt"),
+        include_str!("fixtures/scoring_automations.bt"),
+        include_str!("fixtures/supervisor_and_subagents.bt"),
+        include_str!("fixtures/topics_automations.bt"),
+        include_str!("fixtures/windowed_session.bt"),
     ] {
         let model = lower(source).unwrap();
         for lang in [ScorerLang::Python, ScorerLang::Typescript] {

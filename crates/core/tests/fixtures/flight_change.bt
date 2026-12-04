@@ -1,0 +1,68 @@
+# the world an agent works in stands beside it, and the world provider builds it by walking
+# a walk is built by the steps under it, taken in the order written, and neither it nor its steps emit a span
+
+# the policies the agent works under, defined once, each a step of the list
+# the fee is a sentence of its own, so it can differ from trace to trace and still be read by name
+(policies:list)
+    -|:control|->(fee:sentence)
+        -|:control|->(:part{subject: "a same-day change", verb: "cost"})
+        =|:exclusive|=>[
+            -|:control{weight: 3}|->(:part{complement: "75 USD"}),
+            -|:control{weight: 1}|->(:part{complement: "50 USD"}),
+        ]
+    -|:control|->(window:policy{subject: "the change window", verb: "close", complement: "two hours before departure"})
+    -|:control|->(payment:policy{subject: "the fare difference", verb: "be", modal: "must", complement: "paid before the new ticket is issued"});
+
+# the later flight the search finds: the date never changes, and the departure and its fare are drawn together
+(later:entity)
+    -|:control|->(:given{value: {date: "2026-11-20"}})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: {departs: "17:30", fare_difference: 1240.5}}),
+        -|:control{weight: 1}|->(:given{value: {departs: "19:05", fare_difference: 980}}),
+    ];
+
+# the traveler writes in text messages, and each split chooses one part of what they ask
+(traveler:persona{style: "text_message"})
+    -|:control|->(ask:sentence)
+        -|:control|->(:part{subject: "I", person: "first"})
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:part{modal: "can", form: "question"}),
+            -|:control{weight: 1}|->(:part{modal: "could", form: "question"}),
+            -|:control{weight: 1}|->(:part{modal: "must"}),
+        ]
+        =|:exclusive|=>[
+            -|:control{weight: 1}|->(:part{verb: "change", complement: "my flight"}),
+            -|:control{weight: 1}|->(:part{verb: "switch", complement: "to a later flight"}),
+        ];
+
+# what the agent found and what it costs, joined into one sentence
+# a compound takes the grammar of each sentence under it, so the fee it quotes is the fee the policies state
+(offer:compound{relation: "and"})
+    -|:control|->(:statement{subject: "I", person: "first", verb: "find", complement: "a later flight", tense: "past"})
+    -|:control|->(fee);
+
+# the agent reads the world by name
+(flight_change:agent {input: {booking: "AB42"}, output: reply.output.content});
+(flight_change)-|:control|->(request:task{name: "flight-change"} {
+    input: flight_change.input,
+    output: reply.output.content,
+    tags: ["flight-change"],
+});
+(request)-|:calls|->(search:tool{name: "search_flights"} {
+        input: {booking: request.input.booking},
+        # the tool returns the flight the world holds, so the reply quotes the same one
+        output: later.attributes,
+    })
+    # the reply quotes the compound and formats what the search returned
+    -|:control|->(reply:llm{name: "Chat Completion"} {
+        input: [
+            {role: "system", content: compose(["Follow the change policies.", policies.text])},
+            {role: "user", content: ask.text},
+        ],
+        output: {role: "assistant", content: format("{} It leaves on {} at {}. {}",
+            offer.text,
+            format_date(search.output.date, {style: "long"}),
+            format_time(search.output.departs),
+            payment.text)},
+        metadata: {model: "gpt-4o-mini", provider: "openai"},
+    });
