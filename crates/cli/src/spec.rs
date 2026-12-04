@@ -30,7 +30,9 @@ pub(crate) static SPEC: Spec = Spec {
         CommandDesc {
             tags: &[],
             path: &["check", "syntax"],
-            guidance: &["Validate a shape after changing it. It checks the syntax, the definitions and everything generation would refuse, such as a step with no parent span or a verb with no forms. Pass `-` to read source from stdin."],
+            guidance: &[
+                "Validate a shape after changing it. It checks the syntax, the definitions and everything generation would refuse, such as a step with no parent span or a verb with no forms. Pass `-` to read source from stdin.",
+            ],
             examples: &["bts check syntax shape.bt"],
         },
         CommandDesc {
