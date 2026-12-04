@@ -2957,7 +2957,8 @@ impl Emitter<'_> {
     fn taken(&self, split: &Split, index: usize, at: &At) -> Result<Option<Expr>, String> {
         let index = split.routing_index(index);
         Ok(match &split.routing {
-            Routing::All => None,
+            // what follows a graph follows it once its exits are reached, which a path through it always does
+            Routing::All | Routing::Exited => None,
             Routing::Where { conditions, .. } => {
                 let mut all: Option<Expr> = None;
                 // a condition written again on another edge of the branch is tested once
@@ -3581,7 +3582,7 @@ impl Emitter<'_> {
                 };
                 let at = |held: Held| (held, split.address.clone());
                 match &split.routing {
-                    Routing::All => {}
+                    Routing::All | Routing::Exited => {}
                     Routing::Where { conditions, .. } => {
                         found.extend(conditions.iter().flatten().map(|id| at(Held::Value(*id))));
                     }

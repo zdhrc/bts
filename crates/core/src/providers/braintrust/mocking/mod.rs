@@ -26,7 +26,7 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     definitions: &[],
     // a span and the kinds derived from it emit spans, node and vars carry values without one
     // a composition walks its members together, and each state of a member is a step like any other
-    nodes: &["span", "vertex", "vars", "composition"],
+    nodes: &["span", "vertex", "vars", "composition", "graph"],
     // calls derives from next
     edges: &["control", "data"],
     splits: &["parallel", "inclusive", "exclusive", "each"],
@@ -129,6 +129,23 @@ pub fn lower(
         what: error.what,
         r#where: error.range.unwrap_or(graph::SrcRange::new(0, 0)),
     })
+}
+
+// whether a vertex is a graph that is a step: control that arrives starts its entries, and it follows its exits
+fn scoped(graph: &graph::Model, node: graph::NodeId) -> bool {
+    (graph.nodes[node.0].def.container()).is_some_and(|container| !container.composes())
+}
+
+// where control that arrives at a step starts: the step itself, or what the entries of a graph lead to
+fn started(graph: &graph::Model, node: graph::NodeId) -> Vec<graph::NodeId> {
+    if !scoped(graph, node) {
+        return vec![node];
+    }
+    (graph.edges.iter())
+        .filter(|edge| edge.source == graph::ElementId::Node(node) && edge.def.derives(graph::kinds::Entry))
+        .filter_map(|edge| edge.target.node())
+        .flat_map(|target| started(graph, target))
+        .collect()
 }
 
 // a lowering failure, with the range of the graph element it concerns once one is known
@@ -1442,6 +1459,10 @@ impl<'a> AgentCheck<'a> {
             if !edge.target.node().is_some_and(|target| members.contains(&target)) {
                 return Err(located(edge.range, "agent edges must target a member of the same agent"));
             }
+            if edge.def.derives(graph::kinds::Entry) && edge.source.node().is_some_and(|source| scoped(graph, source)) {
+                // an entry is where control that arrives at its graph starts, so it is no step from the graph
+                continue;
+            }
             if edge.def.control().is_some() {
                 let mut guards = Vec::new();
                 for id in &edge.props {
@@ -1490,7 +1511,11 @@ impl<'a> AgentCheck<'a> {
                         "multiple control edges to one target require occurrence policies",
                     ));
                 }
-                targets.push((edge.target.node_end(), guards));
+                if edge.def.derives(graph::kinds::Exit) {
+                    targets.push((edge.target.node_end(), guards));
+                } else {
+                    targets.extend((started(graph, edge.target.node_end()).into_iter()).map(|start| (start, guards.clone())));
+                }
             } else if edge.def.data().is_some() {
                 for id in &edge.props {
                     let binding = &graph.bindings[id.0];

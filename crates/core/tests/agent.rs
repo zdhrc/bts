@@ -4717,3 +4717,130 @@ fn a_piece_the_message_form_has_no_place_for_is_refused() {
         ]
     );
 }
+// a graph is a step wherever a vertex is: a check is two steps, a review holds two checks and a
+// graph that rules on them, and the agent runs two reviews
+const NESTED: &str = r#"
+(load:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: 6}),
+        -|:control{weight: 1}|->(:given{value: 2}),
+    ];
++(check:graph
+    -|:entry|->(fetch:tool{name: "fetch"} {input: request.input, output: {n: load.value}})
+        -|:control|->(judge:llm{name: "judge"} {input: fetch.output, output: {role: "assistant", content: "ok"}})
+            -|:exit|->,
+);
++(review:graph
+    -|:entry|->(work:task{name: "review"} {input: request.input, output: (verdict).(ruling).output})
+        -|:calls|->(first:check)
+            -|:control|->(second:check)
+                -|:control|->(verdict:graph
+                    -|:entry|->(weigh:vertex)
+                        =|:exclusive|=>[
+                            -|hard:control{when: (first).(fetch).output.n > 4}|->(strict:tool{name: "strict"} {
+                                input: (first).(fetch).output.n,
+                                output: "strict",
+                            }),
+                            -|soft:control{when: (first).(fetch).output.n <= 4}|->(lenient:tool{name: "lenient"} {
+                                input: (first).(fetch).output.n,
+                                output: "lenient",
+                            }),
+                        ]
+                            [|hard|, |soft|]=|:discriminator{observe: "result"}|=>(ruling:llm{name: "ruling"} {
+                                input: (second).(judge).output,
+                                output: "ruled",
+                            })
+                                -|:exit|->,
+                ),
+    (work)-|:exit|->,
+);
+(desk:agent {input: "hi", output: request.output});
+(desk)-|:control|->(request:task{name: "request"} {input: desk.input, output: closing.output})
+    -|:calls|->(early:review)
+        -|:control|->(late:review)
+            -|:control|->(closing:llm{name: "closing"} {
+                input: [(early).(work).output, (late).(work).output],
+                output: "closed",
+            });
+"#;
+
+#[test]
+fn a_graph_is_a_step_and_its_steps_run_where_it_stands() {
+    let model = lower(NESTED).unwrap();
+    let seed = 3u64;
+    let batch = data::generate(
+        model.clone(),
+        4,
+        Duration::from_secs(3600),
+        data::Distribution::Linear,
+        UNIX_EPOCH + Duration::from_secs(7200),
+        seed,
+        &(),
+    )
+    .unwrap();
+    let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
+    let mut traces: Vec<Vec<Value>> = Vec::new();
+    for event in &batch.events {
+        if event.span_parents.is_empty() {
+            traces.push(Vec::new());
+        }
+        let span = json!([event.name, json(&event.input), json(&event.output)]);
+        traces.last_mut().unwrap().push(span);
+    }
+    let mut rulings = std::collections::BTreeSet::new();
+    for trace in &traces {
+        let names: Vec<&str> = trace.iter().map(|span| span[0].as_str().unwrap()).collect();
+        let ruled = names[6];
+        rulings.insert(ruled.to_owned());
+        // no span stands for a graph: each review is its task with two checks and a ruling under it
+        let review = ["review", "fetch", "judge", "fetch", "judge", ruled, "ruling"];
+        assert_eq!(names, [&["request"][..], &review, &review, &["closing"]].concat());
+        // the ruling is given what the second check of its own review judged
+        assert_eq!(trace[7][1], json!({"role": "assistant", "content": "ok"}));
+        assert_eq!(trace[15][1], json!(["ruled", "ruled"]));
+    }
+    // both ways through the innermost graph are taken
+    assert_eq!(rulings.len(), 2, "{rulings:?}");
+    let reviews: Vec<usize> = (batch.events.iter().enumerate())
+        .filter(|(_, event)| event.name == "review")
+        .map(|(index, _)| index)
+        .collect();
+    for pair in reviews.chunks(2) {
+        // what a review holds is under its task, and the second review follows the first beside it
+        assert_eq!(
+            &*batch.events[pair[0] + 1].span_parents,
+            [batch.events[pair[0]].span_id.clone()]
+        );
+        assert_eq!(
+            &*batch.events[pair[0] + 6].span_parents,
+            [batch.events[pair[0]].span_id.clone()]
+        );
+        assert_eq!(batch.events[pair[1]].span_parents, batch.events[pair[0]].span_parents);
+    }
+    let python = execute_generated(
+        &model,
+        ScorerLang::Python,
+        "python3",
+        "check.py",
+        &format!(
+            "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(4)]))"
+        ),
+    );
+    let typescript = execute_generated(
+        &model,
+        ScorerLang::Typescript,
+        "node",
+        "check.mts",
+        &format!(
+            "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify([...Array(4).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+        ),
+    );
+    for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
+        for (index, trace) in traces.iter().enumerate() {
+            let spans: Vec<Value> = (runs[index]["spans"].as_array().unwrap().iter())
+                .map(|span| json!([span["name"], span["input"], span["output"]]))
+                .collect();
+            assert_eq!(&spans, trace, "{lang}, trace {index}");
+        }
+    }
+}
