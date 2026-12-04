@@ -625,8 +625,8 @@ impl Modeler {
         let name = header.name.as_ref().unwrap();
         let key = (self.container, name.clone());
         let range = header.name_range.unwrap();
-        if reserved_name(name) {
-            self.errors.extend(error(range, format!("reserved graph name `{name}`")));
+        if let Some(reads) = reserved_for(name) {
+            self.errors.extend(error(range, reserved_error(name, reads)));
         }
         if let Some(previous) = self.declarations.get(&key) {
             if *previous != range || !self.families.contains_key(&key) {
@@ -765,11 +765,8 @@ impl Modeler {
             }
         }
         if let Some(name) = name {
-            if matches!(
-                name.as_str(),
-                "self" | "source" | "target" | "left" | "right" | "context" | "true" | "false" | "null"
-            ) {
-                self.errors.extend(error(range, format!("reserved graph name `{name}`")));
+            if let Some(reads) = reserved_for(name) {
+                self.errors.extend(error(range, reserved_error(name, reads)));
                 return;
             }
             let key = (self.container, name.clone());
@@ -3925,10 +3922,25 @@ fn absent(value: &mut Value, owner: ElementId, key: &str, default: &Value) {
 }
 
 fn reserved_name(name: &str) -> bool {
-    matches!(
-        name,
-        "self" | "source" | "target" | "left" | "right" | "context" | "true" | "false" | "null"
-    )
+    reserved_for(name).is_some()
+}
+
+/// What a reserved name already reads, which says why a declaration cannot take it.
+fn reserved_for(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "self" => "the element an expression is written on",
+        "source" => "the vertex a directed edge leaves",
+        "target" => "the vertex a directed edge enters",
+        "left" => "the vertex an undirected edge is written after",
+        "right" => "the vertex an undirected edge is written before",
+        "context" => "what the surroundings supply",
+        "true" | "false" | "null" => "a literal",
+        _ => return None,
+    })
+}
+
+fn reserved_error(name: &str, reads: &str) -> String {
+    format!("reserved graph name `{name}`, which reads {reads}, so give this another name")
 }
 
 fn builtin_construct(name: &str) -> Option<Construct> {

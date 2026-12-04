@@ -1992,6 +1992,13 @@ fn reserves_contextual_names_without_reserving_field_keys() {
             assert!(errors.iter().any(|error| error.what.contains("reserved graph name")));
         }
     }
+    // the error says what the name already reads
+    let errors = compile("(target:task);").unwrap_err();
+    assert!(
+        (errors.iter()).any(|error| error.what
+            == "reserved graph name `target`, which reads the vertex a directed edge enters, so give this another name"),
+        "{errors:?}"
+    );
     // a value whose type is not known until it is computed may be interpolated, and one known to be no scalar may not
     let table = r#"(table:vars {rows: {a: "one", b: "two"}, key: choice("a", "b")});"#;
     assert!(compile(&format!("{table}\n(v:vars {{said: \"it is ${{table.rows[table.key]}}\"}});")).is_ok());
