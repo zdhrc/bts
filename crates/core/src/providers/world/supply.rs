@@ -21,7 +21,7 @@
 //! A walk that is a step of another and does not say is drawn for what that walk is
 //! drawn for, so what is nested in a walk stays the same as long as the walk does.
 
-use super::kinds::{Build, Verb};
+use super::kinds::{Build, Takes, Verb};
 use crate::mocking::data::Value;
 use crate::mocking::{EvaluateError, Evaluation, Known};
 use crate::providers::{Supplied, Supply};
@@ -53,6 +53,8 @@ pub const PICK: &str = "world.pick";
 /// The kind of several traces in a row that belong together.
 pub const SERIES: &str = "series";
 const VERB: &str = "verb";
+// the field a sentence holds its grammar in
+const CLAUSE: &str = "clause";
 const DEFAULTS: &str = "defaults";
 /// The context key a series reads its identifier through.
 pub const IDENTITY: &str = "identity";
@@ -315,8 +317,8 @@ pub fn samples(model: &Model) -> Diags {
             let mut found = Vec::new();
             sampled(&binding.value, &mut found);
             for (function, range) in found {
-                // a kind the provider ships samples by its draws
-                if range.source >= model.user_sources {
+                // a kind the provider ships samples by its draws, and a call that is not allowed is reported for itself
+                if range.source >= model.user_sources || PRIVATE.contains(&function) {
                     continue;
                 }
                 diags.push(fail(
@@ -331,7 +333,41 @@ pub fn samples(model: &Model) -> Diags {
     diags
 }
 
-// the functions in a value that sample, each with where it is written
+// the functions the provider's kinds compute with
+const PRIVATE: [&str; 3] = ["realize", "vary", "combine"];
+
+/// Reports each call a shape makes to a function that belongs to the provider's kinds.
+///
+/// A sentence is a graph. Its kinds put it into words, and a shape reads what they give. A kind an author
+/// defines is one of those kinds, so its definition may call them.
+pub fn private(model: &Model) -> Diags {
+    let mut diags = Diags::new();
+    for binding in &model.bindings {
+        let mut found = Vec::new();
+        sampled(&binding.value, &mut found);
+        for (function, range) in found {
+            if range.source >= model.user_sources || !PRIVATE.contains(&function) {
+                continue;
+            }
+            // a kind an author defines states what it computes, the way the provider's kinds do
+            let defined = |kind: &bts_lang::Kind| {
+                kind.range.source == range.source && kind.range.start <= range.start && range.end <= kind.range.end
+            };
+            if model.kinds.iter().any(defined) {
+                continue;
+            }
+            let instead = match function {
+                "combine" => "Join sentences with a `compound` and read its `text`",
+                "vary" => "A `persona` says its sentences its way, read `text` on the sentence",
+                _ => "Write a `sentence` or a `statement` and read its `text`",
+            };
+            diags.push(fail(range, format!("`{function}` is not called in a shape. {instead}")));
+        }
+    }
+    diags
+}
+
+// the functions in a value that sample or belong to the provider's kinds, each with where it is written
 fn sampled(value: &Graph, found: &mut Vec<(&'static str, SrcRange)>) {
     fn each(values: &[&Graph], found: &mut Vec<(&'static str, SrcRange)>) {
         values.iter().for_each(|value| sampled(value, found));
@@ -372,13 +408,8 @@ fn sampled(value: &Graph, found: &mut Vec<(&'static str, SrcRange)>) {
         }
         Graph::Func { func, range } => {
             let name = match func {
-                // `vary` handed its draws takes its choices from them
-                Func::Call { function, args, .. } => match function.as_str() {
-                    "express" => Some("express"),
-                    "expression" => Some("expression"),
-                    "vary" if args.len() < 3 => Some("vary"),
-                    _ => None,
-                },
+                // what the provider's own kinds compute with, which a kind hands its draws
+                Func::Call { function, .. } => PRIVATE.iter().copied().find(|name| *name == function),
                 Func::Choice(_) => Some("choice"),
                 Func::Range(_) => Some("range"),
                 Func::Weighted(_) => Some("weighted"),
@@ -483,6 +514,8 @@ struct Walker<'a> {
     rounds: Vec<usize>,
     // the walks that are steps of this one
     inner: Vec<NodeId>,
+    // the field of a step the walk takes: what it gives, or its grammar for a walk that joins sentences
+    takes: &'static str,
 }
 
 impl Walker<'_> {
@@ -499,11 +532,15 @@ impl Walker<'_> {
         let node = &self.model.nodes[step.0];
         let binding = (node.fields.iter())
             .map(|id| &self.model.bindings[id.0])
-            .find(|binding| binding.path == [GIVES])
+            .find(|binding| binding.path == [self.takes])
             .ok_or_else(|| {
                 fail(
                     node.range,
-                    format!("this step gives nothing to `{}`, its kind needs a `{GIVES}` field", self.name),
+                    if self.takes == CLAUSE {
+                        format!("`{}` joins sentences, and this step is not one", self.name)
+                    } else {
+                        format!("this step gives nothing to `{}`, its kind needs a `{GIVES}` field", self.name)
+                    },
                 )
             })?;
         Ok(match &binding.value {
@@ -890,6 +927,10 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             splits: Vec::new(),
             rounds: Vec::new(),
             inner: Vec::new(),
+            takes: match node.def.detail::<Takes>() {
+                Some(Takes::Clauses) => CLAUSE,
+                None => GIVES,
+            },
         };
         let plan = walking::unfold_until(model, ElementId::Node(root), |node| {
             model.nodes[node.0].def.detail::<Build>() == Some(&Build::Steps)
@@ -1791,10 +1832,6 @@ mod tests {
                 r#"(ask:sentence{per: "run"})
         -|:control|->(:part{subject: "I", person: "first", verb: "need", complement: uuid()});"#,
                 "uuid",
-            ),
-            (
-                r#"(mood:fact{per: "run"}) -|:control|->(:given{value: vary("I am calm.")});"#,
-                "vary",
             ),
         ] {
             let source = shape(world);

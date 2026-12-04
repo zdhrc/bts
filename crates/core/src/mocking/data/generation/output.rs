@@ -1522,8 +1522,15 @@ mod tests {
     }
 
     #[test]
-    fn english_functions_materialize_composable_grammar_and_explicit_context() {
-        let source = r#"(t_root:task{name: "t"} {output: {sentence: realize(t_root.local.arrival), combined: combine([t_root.local.arrival, t_root.local.checkin], "and"), first: refer(t_root.local.guest, {}), later: refer(t_root.local.guest, t_root.local.context), reset: refer(t_root.local.guest, {}), context: t_root.local.context, details: unmentioned([{id: "arrival", text: "The arrival is recorded."}, {id: "key", text: "Your key is at reception."}], t_root.local.context), amount: format_number("1234567.125", {locale: "en-IN", fraction_digits: 2}), date: format_date("2026-11-10", {locale: "en-GB"}), time: format_time("17:30", {locale: "en-US"}), composed: compose([render("Hello {name}.", {name: t_root.local.guest.label}), realize(t_root.local.checkin)])}, local: {guest: {id: "guest_1", label: "Maya", pronouns: {subject: "she", object: "her", possessive_determiner: "her", possessive: "hers"}}, arrival: {clause: {subject: {text: "the guest"}, predicate: {verb: "arrive"}, tense: "future"}}, checkin: {clause: {subject: {text: "the guest"}, predicate: {verb: "check", complement: "in"}, modal: "can"}}, context: remember({}, [t_root.local.guest], ["arrival"])}, input: t.input});
+    fn english_walks_and_formats_materialize_in_a_trace() {
+        let source = r#"(arrival:sentence)
+    -|:control|->(:part{subject: "the guest", verb: "arrive", tense: "future"});
+(checkin:sentence)
+    -|:control|->(:part{subject: "the guest", verb: "check", complement: "in", modal: "can"});
+(both:compound)
+    -|:control|->(:statement{subject: "the guest", verb: "arrive", tense: "future"})
+    -|:control|->(:statement{subject: "the guest", verb: "check", complement: "in", modal: "can"});
+(t_root:task{name: "t"} {output: {sentence: arrival.text, combined: both.text, amount: format_number("1234567.125", {locale: "en-IN", fraction_digits: 2}), date: format_date("2026-11-10", {locale: "en-GB"}), time: format_time("17:30", {locale: "en-US"}), composed: compose([render("Hello {name}.", {name: "Maya"}), checkin.text])}, input: t.input});
 (t:agent {input: null, output: t_root.output});
 (t)-|:control|->(t_root);"#;
         let generated = plan(compile_with_world(source).unwrap(), 2, 42).unwrap();
@@ -1533,13 +1540,6 @@ mod tests {
             assert_eq!(
                 output["combined"],
                 JsonValue::from("The guest will arrive, and the guest can check in.")
-            );
-            assert_eq!(output["first"], JsonValue::from("Maya"));
-            assert_eq!(output["later"], JsonValue::from("she"));
-            assert_eq!(output["reset"], JsonValue::from("Maya"));
-            assert_eq!(
-                output["details"],
-                value!([{ "id": "key", "text": "Your key is at reception." }])
             );
             assert_eq!(output["amount"], JsonValue::from("12,34,567.13"));
             assert_eq!(output["date"], JsonValue::from("10 November 2026"));
@@ -1567,16 +1567,22 @@ mod tests {
         assert_eq!(&source[error.range.start..error.range.end], "(ask:sentence)");
         // a failure in what the author wrote stays where it is
         let source = r#"(a:agent {input: "hi", output: t.output});
-(a)-|:control|->(t:task{name: "t"} {input: a.input, output: realize({clause: {subject: {text: "I", person: "first"}, predicate: {verb: a.input}}})});
+(a)-|:control|->(t:task{name: "t"} {input: a.input, output: format_date(a.input)});
 "#;
         let error = plan(compile_with_world(source).unwrap(), 1, 1).unwrap_err();
-        assert!(source[error.range.start..error.range.end].starts_with("realize("), "{error}");
+        assert!(
+            source[error.range.start..error.range.end].starts_with("format_date("),
+            "{error}"
+        );
     }
 
     #[test]
-    fn english_variation_uses_scoped_randomness_and_binding_caching() {
-        let source = r#"(t_root:task{name: "t"} {input: t.input, output: t_root.local.reply, local: {reply: vary("The guest cannot check in.")}});
-(t:agent {input: t_root.local.reply, output: t_root.output});
+    fn a_persona_words_its_sentences_its_way_with_scoped_randomness() {
+        let source = r#"(guest:persona{style: "conversational"})
+    -|:control|->(refusal:sentence)
+        -|:control|->(:part{subject: "the guest", verb: "check", complement: "in", modal: "can", polarity: "negative"});
+(t_root:task{name: "t"} {input: t.input, output: refusal.text});
+(t:agent {input: refusal.text, output: t_root.output});
 (t)-|:control|->(t_root);"#;
         let first = plan(compile_with_world(source).unwrap(), 32, 7).unwrap();
         assert_eq!(first, plan(compile_with_world(source).unwrap(), 32, 7).unwrap());
@@ -1584,16 +1590,32 @@ mod tests {
             .events
             .iter()
             .map(|event| {
+                // one trace reads one wording however often it reads the sentence
                 assert_eq!(event.fields.input, event.fields.output);
                 event.fields.output.as_ref().unwrap().as_str().unwrap()
             })
             .collect::<Vec<_>>();
-        assert!(outputs.contains(&"The guest cannot check in."));
-        assert!(outputs.contains(&"The guest can't check in."));
-        let with_unrelated = source.replace(
-            "output = turn.reply",
-            "output = turn.reply metadata = { other = choice(1, 2) }",
+        // a conversational speaker contracts, and the same sentence beside no speaker stays plain
+        assert!(
+            outputs.iter().all(|output| *output == "The guest can't check in."),
+            "{outputs:?}"
         );
+        let alone = source.replace(
+            "(guest:persona{style: \"conversational\"})\n    -|:control|->(refusal:sentence)",
+            "(refusal:sentence)",
+        );
+        assert_ne!(alone, source);
+        let plain = plan(compile_with_world(&alone).unwrap(), 1, 7).unwrap();
+        assert_eq!(
+            plain.events[0].fields.output,
+            Some(JsonValue::from("The guest cannot check in."))
+        );
+        // a draw elsewhere leaves the wording alone
+        let with_unrelated = source.replace(
+            "output: refusal.text}",
+            "output: refusal.text, metadata: {other: choice(1, 2)}}",
+        );
+        assert_ne!(with_unrelated, source);
         let changed = plan(compile_with_world(&with_unrelated).unwrap(), 32, 7).unwrap();
         for (before, after) in first.events.iter().zip(changed.events.iter()) {
             assert_eq!(before.fields.output, after.fields.output);
@@ -1601,15 +1623,11 @@ mod tests {
     }
 
     #[test]
-    fn english_argument_errors_keep_the_function_range_and_detail() {
+    fn format_argument_errors_keep_the_function_range_and_detail() {
         for (expression, detail) in [
-            (r#"realize({})"#, "clause"),
-            (r#"vary("The guest cannot leave.", { negation: "yes" })"#, "boolean"),
-            (r#"vary("The guest cannot leave.", { unknown: true })"#, "unknown field"),
             (r#"format_date("2026-02-30")"#, "date"),
             (r#"format_time("25:30")"#, "time"),
             (r#"format_number("12", { locale: "fr-FR" })"#, "en-US"),
-            (r#"combine([], "and")"#, "propositions"),
         ] {
             let source = format!(
                 "(t_root:task{{name: \"t\"}} {{output: {expression}, input: t.input}});\n(t:agent {{input: null, output: t_root.output}});\n(t)-|:control|->(t_root);"

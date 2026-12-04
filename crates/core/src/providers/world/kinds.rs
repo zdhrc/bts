@@ -78,26 +78,6 @@ pub(super) const SPEAKER: bts_lang::semantics::Source = bts_lang::semantics::Sou
     -|:provides{speaker: {type: "object", value: {wording: {style: self.props.style}}}}|->(context);"#,
 };
 
-static INTENT: LazyLock<VertexKind> = LazyLock::new(|| {
-    ext::vertex("intent")
-        .extends(kinds::Vars)
-        .closed()
-        .property("name", T::String)
-        .required()
-        .field("constructions", T::Array)
-        .required()
-        .field("families", T::Array)
-        .required()
-        .field("text", T::String)
-        .value(
-            "express(
-        {intent: self.props.name, constructions: self.constructions, families: self.families},
-        {speaker: context.speaker})",
-        )
-        .requires("speaker", T::Object)
-        .build()
-});
-
 static WALK: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("walk")
         .extends(kinds::Node)
@@ -358,7 +338,6 @@ static LIST: LazyLock<VertexKind> = LazyLock::new(|| {
 pub(super) const KINDS: &[fn() -> KindDef] = &[
     || STATEMENT.clone().into(),
     || POLICY.clone().into(),
-    || INTENT.clone().into(),
     || WALK.clone().into(),
     || GIVEN.clone().into(),
     || EITHER.clone().into(),

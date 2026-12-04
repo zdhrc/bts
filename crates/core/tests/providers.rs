@@ -305,9 +305,16 @@ fn world_conforms_to_the_provider_contract() {
         schema.context,
         ["steps", "trace_index", "place", "identity", "draws", "related", "members"]
     );
-    // the twelve English functions, merge, conversation and paragraph are declared, and what a split and a series lower to is internal
-    assert_eq!(schema.functions.len(), 15);
-    assert_eq!(world::Bundle.functions().len(), 19);
+    // the three functions its kinds word a sentence with, the three that format, merge, conversation and paragraph
+    // are declared, and what a split and a series lower to is internal
+    assert_eq!(schema.functions.len(), 9);
+    assert_eq!(world::Bundle.functions().len(), 13);
+    // a shape calls none of the three its kinds compute with
+    let private: Vec<_> = (schema.functions.iter())
+        .filter(|function| function.doc.tags.contains(&"private"))
+        .map(|function| function.doc.name)
+        .collect();
+    assert_eq!(private, ["realize", "vary", "combine"]);
     let internal = ["world.pick", "world.turn", "world.id", "world.draws"];
     assert_eq!(world::Bundle.internal(), internal);
     for function in world::Bundle.functions() {

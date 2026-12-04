@@ -55,14 +55,16 @@ pub fn assemble<P: Contributor>(
                     for definition in schema.definitions {
                         output.push_str(&fenced_code("bts", definition.text.trim()));
                     }
-                    if !schema.functions.is_empty() {
+                    // a function the provider's own kinds compute with is not one an author calls
+                    let callable = |function: &&bts_lang::FunctionDesc| !function.doc.tags.contains(&"private");
+                    if schema.functions.iter().any(|function| callable(&function)) {
                         writeln!(output, "\n## {} functions\n", schema.name).unwrap();
                         writeln!(
                             output,
                             "The provider contributes these functions. Call them like the functions of the language.\n"
                         )
                         .unwrap();
-                        for function in schema.functions {
+                        for function in schema.functions.iter().filter(callable) {
                             render_function(&mut output, &function.doc);
                         }
                     }
