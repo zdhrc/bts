@@ -230,6 +230,24 @@ fn an_author_declares_a_walk_and_its_steps() {
 }
 
 #[test]
+fn a_statement_is_said_the_speakers_way_and_plainly_where_nobody_speaks() {
+    let world = r#"(maya:persona{style: "conversational"})
+    -|:control|->(promise:statement{subject: "I", person: "first", tense: "future", verb: "check", complement: "the file"});
+(lines:list)
+    -|:control|->(alone:statement{subject: "I", person: "first", tense: "future", verb: "check", complement: "the file"});"#;
+    let read = "{styled: promise.text, plain: promise.plain, said: maya.said, alone: alone.text}";
+    assert_eq!(
+        outputs(&shape(world, read), 0..1),
+        [json!({
+            "styled": "I'll check the file.",
+            "plain": "I will check the file.",
+            "said": ["I'll check the file."],
+            "alone": "I will check the file.",
+        })]
+    );
+}
+
+#[test]
 fn an_author_changes_what_a_shipped_kind_computes_by_extending_it() {
     // the provider decides what its kinds compute, and an extension states a field again
     let world = r#"+(shout:vertex {text: {value: upper(realize(self.clause))}})

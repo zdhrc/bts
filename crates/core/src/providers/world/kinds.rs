@@ -68,10 +68,22 @@ static STATEMENT: LazyLock<VertexKind> = LazyLock::new(|| {
         asks: self.props.asks,
     }}",
         )
-        .field("text", T::String)
+        .field("plain", T::String)
         .value("realize(self.clause)")
+        .field("text", T::String)
+        .value("context.speaker == null ? self.plain : vary(self.clause, context.speaker.wording)")
         .field("gives", T::String)
         .value("self.text")
+        // a statement is said on an agent's path too, where nobody speaks and it stays plain
+        .requires_schema(bts_lang::FieldSchema {
+            name: "speaker".to_owned(),
+            ty: T::Any,
+            required: false,
+            default: Some(Value::Null),
+            role: None,
+            value: None,
+            range: bts_lang::SrcRange::new(0, 0),
+        })
         .build()
 });
 
