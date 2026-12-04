@@ -3647,6 +3647,13 @@ impl<'a> Runner<'a> {
     // latest at or before the reader for one inside the composition, and the last
     // for one outside. Nothing means the ordinary rule of the plan applies.
     fn composed(&mut self, reader: usize, node: NodeId) -> Computed<Option<Option<usize>>> {
+        Ok(self.reached(reader, node)?.map(|times| times.last().copied()))
+    }
+
+    // Every time a vertex inside a composition was reached, as an occurrence sees it, oldest
+    // first: up to the reader for one inside the composition, and all of them for one outside.
+    // Nothing means the ordinary rule of the plan applies.
+    fn reached(&mut self, reader: usize, node: NodeId) -> Computed<Option<Vec<usize>>> {
         // a vertex a member holds or the members share is no step, and is read as written
         if !self.stepped.contains(&ElementId::Node(node)) {
             return Ok(None);
@@ -3705,18 +3712,17 @@ impl<'a> Runner<'a> {
             }
             None => match self.occurrence_of(reader, composition.into())? {
                 Some(holder) => (holder, usize::MAX),
-                None => return Ok(Some(None)),
+                None => return Ok(Some(Vec::new())),
             },
         };
         let last = bound.min(self.occurrences.len() - 1);
-        for index in (holder + 1..=last).rev() {
-            if matches!(self.occurrences[index].what, Occurred::Step { element, .. } if element == ElementId::Node(node))
-                && self.inside(index, holder)
-            {
-                return Ok(Some(Some(index)));
-            }
-        }
-        Ok(Some(None))
+        let times = (holder + 1..=last)
+            .filter(|index| {
+                matches!(self.occurrences[*index].what, Occurred::Step { element, .. } if element == ElementId::Node(node))
+                    && self.inside(*index, holder)
+            })
+            .collect();
+        Ok(Some(times))
     }
 
     // the actions the composition around an occurrence has seen, up to the move the occurrence is in
@@ -4903,10 +4909,19 @@ impl<'a> Runner<'a> {
         let Some(element) = self.model.lookup(name, Some(owner)) else {
             return Err(self.failure(FailureKind::Unsupplied, at));
         };
-        let Some(reach) = self.plan.history(&self.occurrences[site].address, element) else {
-            return Err(self.failure(FailureKind::Unsupplied, at));
+        let earlier = match self.plan.history(&self.occurrences[site].address, element) {
+            Some(reach) => {
+                earlier(&self.occurrences, site, &reach).map_err(|Ambiguous| self.failure(FailureKind::Ambiguous, at))?
+            }
+            // a state of a member of a composition has a record for each earlier time it was reached
+            None => match element.node().map(|node| self.reached(site, node)).transpose()?.flatten() {
+                Some(times) => (times.into_iter())
+                    .filter(|time| *time != site && !self.inside(site, *time))
+                    .map(Some)
+                    .collect(),
+                None => return Err(self.failure(FailureKind::Unsupplied, at)),
+            },
         };
-        let earlier = earlier(&self.occurrences, site, &reach).map_err(|Ambiguous| self.failure(FailureKind::Ambiguous, at))?;
         let mut records = Vec::new();
         for step in earlier {
             let Some(step) = step else {

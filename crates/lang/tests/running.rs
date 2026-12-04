@@ -1458,6 +1458,26 @@ mod composition {
     }
 
     #[test]
+    fn a_state_reads_each_earlier_time_a_state_was_reached() {
+        // `found` has not been reached when `looking` runs, and has been reached once when `closing` does
+        let source = ORDER
+            .replace(
+                r#"(looking:vertex {order: "A-1041"})"#,
+                r#"(looking:vertex {order: "A-1041", earlier: len(context.history.found)})"#,
+            )
+            .replace(
+                "(closing:vertex)",
+                "(closing:vertex {earlier: len(context.history.found), own: len(context.history.closing)})",
+            );
+        let (model, outcome) = ran(&source, "conversation");
+        assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+        assert_eq!(yielded(&model, &outcome, "looking", "earlier"), [Datum::Int(0)]);
+        assert_eq!(yielded(&model, &outcome, "closing", "earlier"), [Datum::Int(1)]);
+        // a state is not among its own earlier times
+        assert_eq!(yielded(&model, &outcome, "closing", "own"), [Datum::Int(0)]);
+    }
+
+    #[test]
     fn an_illegal_state_names_the_states_and_the_action() {
         let source = ORDER.replace("-|:thank|->(closing:vertex)", "-|:ask|->(closing:vertex)");
         assert_eq!(

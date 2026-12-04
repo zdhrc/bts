@@ -83,7 +83,9 @@ pub struct ContextRead {
 }
 
 impl Model {
-    pub(crate) fn lookup(&self, name: &str, owner: Option<ElementId>) -> Option<ElementId> {
+    /// The element a name stands for where `owner` is written: the nearest graph around it that
+    /// declares the name, or the document root.
+    pub fn lookup(&self, name: &str, owner: Option<ElementId>) -> Option<ElementId> {
         let mut scope = owner.and_then(|owner| {
             owner
                 .node()
