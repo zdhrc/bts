@@ -1992,6 +1992,14 @@ fn reserves_contextual_names_without_reserving_field_keys() {
             assert!(errors.iter().any(|error| error.what.contains("reserved graph name")));
         }
     }
+    // a value whose type is not known until it is computed may be interpolated, and one known to be no scalar may not
+    let table = r#"(table:vars {rows: {a: "one", b: "two"}, key: choice("a", "b")});"#;
+    assert!(compile(&format!("{table}\n(v:vars {{said: \"it is ${{table.rows[table.key]}}\"}});")).is_ok());
+    let errors = compile(&format!("{table}\n(v:vars {{said: \"it is ${{table.rows}}\"}});")).unwrap_err();
+    assert!(
+        errors.iter().any(|error| error.what.contains("cannot interpolate")),
+        "{errors:?}"
+    );
     for name in ["self", "source", "target", "context"] {
         assert!(compile(&format!("(a:vars {{values: [for {name} in [1]: {name}]}});")).is_err());
     }

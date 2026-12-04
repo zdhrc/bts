@@ -1166,7 +1166,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: ids::SCALAR_INTERPOLATION,
-        summary: "An interpolated variable must be a string, number, or boolean; a dynamic variable must have one of those types known before evaluation.",
+        summary: "An interpolated value must be a string, number, or boolean. A value whose type is known before evaluation is checked then. A value whose type is not known until it is computed, such as an object indexed by a computed key, is checked when it is computed, and another type fails that run.",
     },
 ];
 // the table of built-in kinds, read from the kinds themselves so a kind is described in one place

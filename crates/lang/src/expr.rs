@@ -287,7 +287,8 @@ impl<'a> ExpressionModeler<'a> {
                         FoldedKind::Value(Value::BindingRef(name, reference_range)) => {
                             let var_type = self.value_type(&Value::BindingRef(name, reference_range));
                             match var_type {
-                                Some(StaticType::String | StaticType::Number | StaticType::Boolean) => {
+                                // a type that is not known yet is checked when the value is computed
+                                Some(StaticType::String | StaticType::Number | StaticType::Boolean) | None => {
                                     modeled.push(Part::BindingRef(name));
                                 }
                                 _ => {
@@ -309,7 +310,8 @@ impl<'a> ExpressionModeler<'a> {
                                 self.static_type(&folded),
                                 Some(StaticType::String | StaticType::Number | StaticType::Boolean)
                             );
-                            if scalar || self.defers_to_evaluation(&folded) {
+                            // a type that is not known yet is checked when the value is computed
+                            if scalar || self.static_type(&folded).is_none() {
                                 modeled.push(Part::Dynamic(folded.into_value()));
                             } else {
                                 self.errors.push(Error::new(
