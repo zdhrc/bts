@@ -342,6 +342,27 @@ impl<'src> Lexer<'src> {
                         _ => pieces.push(s_idx, '$'),
                     }
                 }
+                Some((s_idx, '\\')) => {
+                    end = s_idx + '\\'.len_utf8();
+                    // a backslash escapes a quote, itself, a newline, a tab or a carriage return
+                    let Some((e_idx, escaped)) = self.peek() else { continue };
+                    let stands_for = match escaped {
+                        '"' | '\\' => escaped,
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        _ => {
+                            errors.push(Error::new(
+                                ErrorKind::UnknownEscape(escaped),
+                                SrcRange::new(s_idx, e_idx + escaped.len_utf8()),
+                            ));
+                            continue;
+                        }
+                    };
+                    self.next();
+                    end = e_idx + escaped.len_utf8();
+                    pieces.push_str(s_idx, stands_for.encode_utf8(&mut [0; 4]), end);
+                }
                 Some((s_idx, c)) => {
                     pieces.push(s_idx, c);
                     end = s_idx + c.len_utf8();
@@ -815,6 +836,7 @@ pub(super) enum ErrorKind {
     UnknownToken,
     InvalidIdentToken,
     UnterminatedString,
+    UnknownEscape(char),
     ContentAfterMultilineOpener,
     ContentBeforeMultilineCloser,
     UnderindentedMultilineLine,
@@ -830,6 +852,10 @@ impl fmt::Display for ErrorKind {
             Self::UnknownToken => formatter.write_str("unknown token"),
             Self::InvalidIdentToken => formatter.write_str("invalid ident token"),
             Self::UnterminatedString => formatter.write_str("unterminated string"),
+            Self::UnknownEscape(escaped) => write!(
+                formatter,
+                "unknown escape `\\{escaped}`; a quoted string escapes `\\\"`, `\\\\`, `\\n`, `\\t` and `\\r`"
+            ),
             Self::ContentAfterMultilineOpener => {
                 formatter.write_str("multi-line string content must start on the line after the opening \"\"\"")
             }
@@ -1283,6 +1309,41 @@ mod tests {
         let tokens = Lexer::new(r#""a$b $$c $${d}""#).lex().unwrap();
 
         assert_eq!(tokens[0].kind, TokenKind::String("a$b $$c ${d}".to_owned()));
+    }
+
+    #[test]
+    fn escapes_in_a_quoted_string() {
+        let tokens = Lexer::new(r#""say \"hi\" at C:\\tmp\\ then\n\ta tab\r""#).lex().unwrap();
+        assert_eq!(
+            tokens[0].kind,
+            TokenKind::String("say \"hi\" at C:\\tmp\\ then\n\ta tab\r".to_owned())
+        );
+        assert_eq!(tokens[1].kind, TokenKind::Eof);
+
+        // a quote escaped beside a hole stays text of the template
+        let tokens = Lexer::new(r#""\"${index}\"""#).lex().unwrap();
+        let kinds = tokens.into_iter().map(|token| token.kind).collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                TokenKind::TemplateOpen,
+                TokenKind::TemplateChunk("\"".to_owned()),
+                TokenKind::InterpOpen,
+                TokenKind::Ident("index".to_owned()),
+                TokenKind::InterpClose,
+                TokenKind::TemplateChunk("\"".to_owned()),
+                TokenKind::TemplateClose,
+                TokenKind::Eof,
+            ]
+        );
+
+        // an escaped quote does not close the string, and no other character is escaped
+        assert_error_kinds(r#""a\""#, &[ErrorKind::UnterminatedString]);
+        assert_error_kinds(r#""a\d""#, &[ErrorKind::UnknownEscape('d')]);
+
+        // a multi-line string takes a backslash as written
+        let tokens = Lexer::new("\"\"\"\n\\d \\n\n\"\"\"").lex().unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::String("\\d \\n".to_owned()));
     }
 
     #[test]

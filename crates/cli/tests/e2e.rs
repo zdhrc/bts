@@ -2326,7 +2326,7 @@ assert.equal(run(false), false);
 assert.equal(run(0), 0);
 assert.equal(run(''), '');
 assert.equal(literals().label, 'ordinary key');
-assert.deepEqual(literals().values, [true, false, null, 42, 1.5, String.raw`hello\nworld`]);
+assert.deepEqual(literals().values, [true, false, null, 42, 1.5, 'hello\nworld']);
 const previous = literals();
 previous.values.push('changed');
 assert.equal(literals().values.length, 6);

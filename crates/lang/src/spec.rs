@@ -2087,7 +2087,8 @@ scalar = "true" | "false" | "null" | unsigned_integer, [".", unsigned_integer] |
 plain_string = string_literal  (* no interpolation holes *)
 template = string_literal  (* at least one interpolation hole *)
 string_literal = quoted_string | multiline_string | heredoc
-quoted_string = '"', {quoted_character | interpolation}, '"'
+quoted_string = '"', {quoted_character | quoted_escape | interpolation}, '"'
+quoted_escape = "\", ('"' | "\" | "n" | "t" | "r")
 multiline_string = triple_quote, opener_line_end, text_lines, indentation, triple_quote
 triple_quote = '"""'
 heredoc = ("<<" | "<<-"), identifier, opener_line_end, text_lines, matching_delimiter_line
@@ -2096,12 +2097,15 @@ indentation = {horizontal_space}
 text_lines = {text_character | interpolation}
 matching_delimiter_line = indentation, opening_identifier
 opening_identifier = ? exact identifier from the heredoc opener, followed only by whitespace or a trailing comma on its line ?
-quoted_character = ? character before the closing quote, excluding an interpolation opener ?
+quoted_character = ? character before the closing quote, excluding an interpolation opener and a quoted escape ?
 text_character = ? character before the matching multiline closer, excluding an interpolation opener ?
 horizontal_space = ? non-newline whitespace ?
 newline = ? line feed ?
 interpolation = "${", expression, "}"
-(* String text admits interpolation. $${ emits a literal ${. Delimiters of multiline
+(* String text admits interpolation. $${ emits a literal ${. In a quoted string \" emits
+   a quote, \\ a backslash, \n a line feed, \t a tab and \r a carriage return. A backslash
+   before any other character is rejected. Multiline strings and heredocs take quotes and
+   backslashes as written. Delimiters of multiline
    strings occupy their own lines. A heredoc closes on its opening identifier.
    << preserves content indentation and <<- strips shared indentation.
    Outside strings, # and // start comments through the end of the line. *)
