@@ -105,6 +105,29 @@ pub enum Form {
     #[default]
     Statement,
     Question,
+    /// An instruction to the listener, such as `Check the invoice.`
+    Command,
+}
+
+/// The word a question opens with when it asks for more than yes or no.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Asks {
+    How,
+    When,
+    Where,
+    Why,
+}
+
+impl Asks {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::How => "how",
+            Self::When => "when",
+            Self::Where => "where",
+            Self::Why => "why",
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +168,9 @@ pub struct Clause {
     pub predicate: Predicate,
     #[serde(default)]
     pub form: Form,
+    /// The question word, on a question alone.
+    #[serde(default)]
+    pub asks: Option<Asks>,
 }
 
 /// An English condition introduced by `if`.

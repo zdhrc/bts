@@ -1,5 +1,5 @@
 use super::model::{
-    Aspect, Clause, Condition, ConditionPosition, Error, Form, Modal, NegationStyle, Number, Person, Polarity, Predicate,
+    Asks, Aspect, Clause, Condition, ConditionPosition, Error, Form, Modal, NegationStyle, Number, Person, Polarity, Predicate,
     RealizeOptions, Sentence, Subject, Tense,
 };
 
@@ -12,7 +12,7 @@ use super::model::{
 pub fn realize(sentence: &Sentence, options: &RealizeOptions) -> Result<String, Error> {
     let mut text = sentence_start(&realize_body(sentence, options)?);
     text.push(match sentence.clause.form {
-        Form::Statement => '.',
+        Form::Statement | Form::Command => '.',
         Form::Question => '?',
     });
     Ok(text)
@@ -40,6 +40,7 @@ struct ClauseView<'a> {
     aspect: Aspect,
     polarity: Polarity,
     form: Form,
+    asks: Option<Asks>,
 }
 
 impl<'a> From<&'a Clause> for ClauseView<'a> {
@@ -52,6 +53,7 @@ impl<'a> From<&'a Clause> for ClauseView<'a> {
             aspect: clause.aspect,
             polarity: clause.polarity,
             form: clause.form,
+            asks: clause.asks,
         }
     }
 }
@@ -66,6 +68,7 @@ impl<'a> From<&'a Condition> for ClauseView<'a> {
             aspect: condition.aspect,
             polarity: condition.polarity,
             form: Form::Statement,
+            asks: None,
         }
     }
 }
@@ -84,10 +87,17 @@ fn render_clause(clause: ClauseView<'_>, style: NegationStyle) -> Result<String,
             "modal clauses use present tense and express temporal relationships through the modal and aspect",
         ));
     }
+    if clause.asks.is_some() && clause.form != Form::Question {
+        return Err(Error::UnsupportedConstruction("only a question asks how, when, where or why"));
+    }
+    if clause.form == Form::Command {
+        return command(&clause, style);
+    }
     let verb = verb_phrase(&clause);
     let subject = clause.subject.text.as_str();
     let first = verb.first.as_str();
     let start = match (clause.form, clause.polarity, style) {
+        (Form::Command, _, _) => unreachable!("a command is rendered on its own"),
         (Form::Statement, Polarity::Positive, _) => format!("{subject} {first}"),
         (Form::Question, Polarity::Positive, _) => format!("{first} {subject}"),
         (Form::Statement, Polarity::Negative, NegationStyle::Expanded) if first == "can" => {
@@ -102,8 +112,8 @@ fn render_clause(clause: ClauseView<'_>, style: NegationStyle) -> Result<String,
                     .ok_or(Error::UnsupportedConstruction("no supported contraction for am not"))?,
             };
             match form {
-                Form::Statement => format!("{subject} {contracted}"),
                 Form::Question => format!("{contracted} {subject}"),
+                _ => format!("{subject} {contracted}"),
             }
         }
     };
@@ -111,6 +121,32 @@ fn render_clause(clause: ClauseView<'_>, style: NegationStyle) -> Result<String,
     if !verb.rest.is_empty() {
         parts.push(&verb.rest);
     }
+    if let Some(complement) = &clause.predicate.complement {
+        parts.push(complement);
+    }
+    let body = parts.join(" ");
+    Ok(match clause.asks {
+        Some(word) => format!("{} {body}", word.as_str()),
+        None => body,
+    })
+}
+
+// a command is the base form said to the listener, so it has no tense, aspect or modal of its own
+fn command(clause: &ClauseView<'_>, style: NegationStyle) -> Result<String, Error> {
+    if clause.subject.person != Person::Second {
+        return Err(Error::UnsupportedConstruction("a command is said to the second person"));
+    }
+    if clause.modal.is_some() || clause.tense != Tense::Present || clause.aspect != Aspect::Simple {
+        return Err(Error::UnsupportedConstruction(
+            "a command takes no modal and is in the simple present",
+        ));
+    }
+    let mut parts = match (clause.polarity, style) {
+        (Polarity::Positive, _) => vec![],
+        (Polarity::Negative, NegationStyle::Expanded) => vec!["do not"],
+        (Polarity::Negative, NegationStyle::Contracted) => vec!["don't"],
+    };
+    parts.push(&clause.predicate.verb.base);
     if let Some(complement) = &clause.predicate.complement {
         parts.push(complement);
     }
@@ -327,6 +363,7 @@ mod tests {
                     complement: Some("in".into()),
                 },
                 form: Form::Statement,
+                asks: None,
             },
             condition: None,
         }

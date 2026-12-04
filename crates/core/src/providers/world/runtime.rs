@@ -63,7 +63,7 @@ def _english_verb(value):
     return value
 
 def _english_clause(value, condition=False):
-    fields = ["subject", "predicate", "polarity", "tense", "aspect"] + ([] if condition else ["modal", "form"])
+    fields = ["subject", "predicate", "polarity", "tense", "aspect"] + ([] if condition else ["modal", "form", "asks"])
     clause = _english_object(value, fields, {"polarity": "positive", "tense": "present", "aspect": "simple"})
     clause["subject"] = _english_subject(clause.get("subject"))
     predicate = _english_object(clause.get("predicate"), ["verb", "complement"])
@@ -74,7 +74,10 @@ def _english_clause(value, condition=False):
     _english_enum(clause["polarity"], ["positive", "negative"])
     _english_enum(clause["tense"], ["present", "past", "future"])
     _english_enum(clause["aspect"], ["simple", "progressive", "perfect", "perfect_progressive"])
-    clause["form"] = "statement" if condition else _english_enum(clause.get("form", "statement"), ["statement", "question"])
+    clause["form"] = "statement" if condition else _english_enum(clause.get("form", "statement"), ["statement", "question", "command"])
+    clause["asks"] = None if condition else clause.get("asks")
+    if clause["asks"] is not None:
+        _english_enum(clause["asks"], ["how", "when", "where", "why"])
     clause["modal"] = None if condition else clause.get("modal")
     if clause["modal"] is not None:
         _english_enum(clause["modal"], ["can", "could", "may", "might", "must", "should", "will", "would"])
@@ -117,6 +120,15 @@ def _english_render_clause(clause, style):
     modal = clause["modal"] or ("will" if clause["tense"] == "future" else None)
     aspect = clause["aspect"]
     negative, question = clause["polarity"] == "negative", clause["form"] == "question"
+    if clause["asks"] is not None and not question:
+        raise _EnglishUnsupported("only a question asks how, when, where or why")
+    if clause["form"] == "command":
+        if subject["person"] != "second":
+            raise _EnglishUnsupported("a command is said to the second person")
+        if clause["modal"] is not None or clause["tense"] != "present" or aspect != "simple":
+            raise _EnglishUnsupported("a command takes no modal and is in the simple present")
+        start = ("don't" if style == "contracted" else "do not") if negative else None
+        return " ".join(part for part in [start, verb["base"], predicate.get("complement")] if part)
     if modal is not None:
         first = modal
         rest = {"simple": verb["base"], "progressive": "be " + verb["present_participle"], "perfect": "have " + verb["past_participle"], "perfect_progressive": "have been " + verb["present_participle"]}[aspect]
@@ -134,7 +146,7 @@ def _english_render_clause(clause, style):
     elif negative:
         start = first + " " + subject["text"] + " not" if question else subject["text"] + (" cannot" if first == "can" else " " + first + " not")
     else: start = first + " " + subject["text"] if question else subject["text"] + " " + first
-    return " ".join(part for part in [start, rest, predicate.get("complement")] if part)
+    return " ".join(part for part in [clause["asks"], start, rest, predicate.get("complement")] if part)
 
 def _english_render(sentence, options, fragment=False):
     main = _english_render_clause(sentence["clause"], options["negation"])
@@ -1020,7 +1032,7 @@ function _englishVerb(value: any): any {
     return value;
 }
 function _englishClause(value: any, condition = false): any {
-    const fields = ["subject", "predicate", "polarity", "tense", "aspect", ...(condition ? [] : ["modal", "form"])];
+    const fields = ["subject", "predicate", "polarity", "tense", "aspect", ...(condition ? [] : ["modal", "form", "asks"])];
     const clause = _englishObject(value, fields, {polarity: "positive", tense: "present", aspect: "simple"});
     clause.subject = _englishSubject(clause.subject);
     const predicate = _englishObject(clause.predicate, ["verb", "complement"]);
@@ -1030,7 +1042,9 @@ function _englishClause(value: any, condition = false): any {
     _englishEnum(clause.polarity, ["positive", "negative"]);
     _englishEnum(clause.tense, ["present", "past", "future"]);
     _englishEnum(clause.aspect, ["simple", "progressive", "perfect", "perfect_progressive"]);
-    clause.form = condition ? "statement" : _englishEnum(clause.form === undefined ? "statement" : clause.form, ["statement", "question"]);
+    clause.form = condition ? "statement" : _englishEnum(clause.form === undefined ? "statement" : clause.form, ["statement", "question", "command"]);
+    clause.asks = condition ? null : clause.asks ?? null;
+    if (clause.asks !== null) _englishEnum(clause.asks, ["how", "when", "where", "why"]);
     clause.modal = condition ? null : clause.modal ?? null;
     if (clause.modal !== null) {
         _englishEnum(clause.modal, ["can", "could", "may", "might", "must", "should", "will", "would"]);
@@ -1064,6 +1078,12 @@ function _englishRenderClause(clause: any, style: string): string {
     const have = past ? "had" : third ? "has" : "have", doWord = past ? "did" : third ? "does" : "do";
     const modal = clause.modal ?? (clause.tense === "future" ? "will" : null), aspect = clause.aspect;
     const negative = clause.polarity === "negative", question = clause.form === "question";
+    if (clause.asks !== null && !question) throw new _EnglishUnsupported("only a question asks how, when, where or why");
+    if (clause.form === "command") {
+        if (subject.person !== "second") throw new _EnglishUnsupported("a command is said to the second person");
+        if (clause.modal !== null || clause.tense !== "present" || aspect !== "simple") throw new _EnglishUnsupported("a command takes no modal and is in the simple present");
+        return [negative ? (style === "contracted" ? "don't" : "do not") : null, verb.base, predicate.complement].filter(Boolean).join(" ");
+    }
     let first: string, rest: string;
     if (modal !== null) {
         first = modal;
@@ -1082,7 +1102,7 @@ function _englishRenderClause(clause: any, style: string): string {
         start = question ? contracted + " " + subject.text : subject.text + " " + contracted;
     } else if (negative) start = question ? first + " " + subject.text + " not" : subject.text + (first === "can" ? " cannot" : " " + first + " not");
     else start = question ? first + " " + subject.text : subject.text + " " + first;
-    return [start, rest, predicate.complement].filter(Boolean).join(" ");
+    return [clause.asks, start, rest, predicate.complement].filter(Boolean).join(" ");
 }
 function _englishRender(sentence: any, options: any, fragment = false): string {
     const main = _englishRenderClause(sentence.clause, options.negation);
@@ -2055,6 +2075,29 @@ mod tests {
                     value["clause"]["polarity"] = json!("negative");
                     cases.push(("realize", vec![value, json!({"negation":"contracted"})]));
                 }
+            }
+        }
+        // a command and a question word, with what each refuses
+        for (form, asks, person, polarity, modal) in [
+            ("command", Value::Null, "second", "positive", Value::Null),
+            ("command", Value::Null, "second", "negative", Value::Null),
+            ("command", Value::Null, "third", "positive", Value::Null),
+            ("command", Value::Null, "second", "positive", json!("can")),
+            ("question", json!("how"), "first", "positive", Value::Null),
+            ("question", json!("why"), "first", "negative", json!("can")),
+            ("statement", json!("how"), "first", "positive", Value::Null),
+            ("question", json!("which"), "first", "positive", Value::Null),
+        ] {
+            for negation in ["expanded", "contracted"] {
+                let mut value = sentence.clone();
+                value["clause"]["subject"] = json!({"text": if person == "second" { "you" } else if person == "first" { "I" } else { "the guest" }, "person": person});
+                value["clause"]["tense"] = json!("present");
+                value["clause"]["aspect"] = json!("simple");
+                value["clause"]["form"] = json!(form);
+                value["clause"]["asks"] = asks.clone();
+                value["clause"]["polarity"] = json!(polarity);
+                value["clause"]["modal"] = modal.clone();
+                cases.push(("realize", vec![value, json!({"negation":negation})]));
             }
         }
         let texts = [

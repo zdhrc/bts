@@ -41,6 +41,14 @@ static STATEMENT: LazyLock<VertexKind> = LazyLock::new(|| {
         .default(Value::Null)
         .property("tense", T::String)
         .default("present")
+        .property("aspect", T::String)
+        .default("simple")
+        .property("polarity", T::String)
+        .default("positive")
+        .property("form", T::String)
+        .default("statement")
+        .property("asks", T::Any)
+        .default(Value::Null)
         .field("clause", T::Object)
         .value(
             "{clause: {
@@ -48,6 +56,10 @@ static STATEMENT: LazyLock<VertexKind> = LazyLock::new(|| {
         predicate: {verb: self.props.verb, complement: self.props.complement},
         modal: self.props.modal,
         tense: self.props.tense,
+        aspect: self.props.aspect,
+        polarity: self.props.polarity,
+        form: self.props.form,
+        asks: self.props.asks,
     }}",
         )
         .field("text", T::String)
@@ -219,9 +231,18 @@ static PART: LazyLock<VertexKind> = LazyLock::new(|| {
         .default(Value::Null)
         .property("form", T::Any)
         .default(Value::Null)
+        .property("aspect", T::Any)
+        .default(Value::Null)
+        .property("polarity", T::Any)
+        .default(Value::Null)
+        .property("asks", T::Any)
+        .default(Value::Null)
         .field("gives", T::Object)
         .value(
             "{
+        aspect: self.props.aspect,
+        polarity: self.props.polarity,
+        asks: self.props.asks,
         subject: self.props.subject,
         person: self.props.person,
         number: self.props.number,
@@ -245,6 +266,7 @@ static SENTENCE: LazyLock<VertexKind> = LazyLock::new(|| {
             r#"{
         subject: null, person: "third", number: "singular", verb: null,
         complement: null, modal: null, tense: "present", form: "statement",
+        aspect: "simple", polarity: "positive", asks: null, condition: null,
     }"#,
         )
         .field("grammar", T::Object)
@@ -257,7 +279,10 @@ static SENTENCE: LazyLock<VertexKind> = LazyLock::new(|| {
         modal: self.grammar.modal,
         tense: self.grammar.tense,
         form: self.grammar.form,
-    }}",
+        aspect: self.grammar.aspect,
+        polarity: self.grammar.polarity,
+        asks: self.grammar.asks,
+    }, condition: self.grammar.condition}",
         )
         .field("plain", T::String)
         .value("realize(self.clause)")
@@ -266,6 +291,54 @@ static SENTENCE: LazyLock<VertexKind> = LazyLock::new(|| {
         .field("gives", T::String)
         .value("self.text")
         .requires("speaker", T::Any)
+        .build()
+});
+
+static CONDITION: LazyLock<VertexKind> = LazyLock::new(|| {
+    ext::vertex("condition")
+        .extends(kinds::Node)
+        .describes(Verb::Property)
+        .closed()
+        .property("subject", T::String)
+        .required()
+        .property("person", T::String)
+        .default("third")
+        .property("number", T::String)
+        .default("singular")
+        .property("verb", T::Any)
+        .required()
+        .property("complement", T::Any)
+        .default(Value::Null)
+        .property("tense", T::String)
+        .default("present")
+        .property("aspect", T::String)
+        .default("simple")
+        .property("polarity", T::String)
+        .default("positive")
+        .field("gives", T::Object)
+        .value(
+            "{condition: {
+        subject: {text: self.props.subject, person: self.props.person, number: self.props.number},
+        predicate: {verb: self.props.verb, complement: self.props.complement},
+        tense: self.props.tense,
+        aspect: self.props.aspect,
+        polarity: self.props.polarity,
+    }}",
+        )
+        .build()
+});
+
+static COMPOUND: LazyLock<VertexKind> = LazyLock::new(|| {
+    ext::vertex("compound")
+        .extends(WALK.clone())
+        .describes(Takes::Clauses)
+        .closed()
+        .property("relation", T::String)
+        .default("and")
+        .field("text", T::String)
+        .value("combine(context.steps, self.props.relation)")
+        .field("gives", T::String)
+        .value("self.text")
         .build()
 });
 
@@ -297,4 +370,6 @@ pub(super) const KINDS: &[fn() -> KindDef] = &[
     || PART.clone().into(),
     || SENTENCE.clone().into(),
     || LIST.clone().into(),
+    || CONDITION.clone().into(),
+    || COMPOUND.clone().into(),
 ];
