@@ -311,6 +311,76 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
         returns: FieldType::String,
         shape: None,
     },
+    FunctionDesc {
+        doc: FuncDesc {
+            tags: &[],
+            id: Id::new("func.mentioned"),
+            name: "mentioned",
+            syntax: "mentioned(said, thing)",
+            summary: "Whether anything said so far is about a thing. `said` is a list of things said, such as `context.actions` in a composition, and each says what it is about in `about`. A thing is a name, or an object that holds its name as `id`, and two things are the same when their names are. Something said with no `about` is about nothing. Performs no random draws.",
+            examples: &[r#"mentioned(context.actions, "pickup_hours")"#],
+            rules: CALL_RULES,
+        },
+        params: &[
+            ParamDesc {
+                name: "said",
+                accepts: &[FieldType::Array],
+                nullable: false,
+                optional: false,
+                constant: false,
+                bounds: None,
+            },
+            ParamDesc {
+                name: "thing",
+                accepts: &[FieldType::String, FieldType::Object],
+                nullable: false,
+                optional: false,
+                constant: false,
+                bounds: None,
+            },
+        ],
+        returns: FieldType::Boolean,
+        shape: None,
+    },
+    FunctionDesc {
+        doc: FuncDesc {
+            tags: &[],
+            id: Id::new("func.reference"),
+            name: "reference",
+            syntax: "reference(said, entity, form?)",
+            summary: "The words that refer to an entity after what has been said so far. An entity holds `id` and `label`, and may hold `pronouns` with `subject`, `object`, `possessive_determiner` and `possessive`. The result is the label until something said is about the entity, and its pronoun after, unless another entity said so far has the same pronoun or none, where the label is kept so the reference stays clear. `form` is `subject` by default, or `object`, `possessive_determiner` or `possessive`, and a possessive label takes an apostrophe. Performs no random draws.",
+            examples: &[r#"reference(context.actions, guest.value, "subject")"#],
+            rules: CALL_RULES,
+        },
+        params: &[
+            ParamDesc {
+                name: "said",
+                accepts: &[FieldType::Array],
+                nullable: false,
+                optional: false,
+                constant: false,
+                bounds: None,
+            },
+            ParamDesc {
+                name: "entity",
+                accepts: &[FieldType::Object],
+                nullable: false,
+                optional: false,
+                constant: false,
+                bounds: None,
+            },
+            ParamDesc {
+                name: "form",
+                accepts: &[FieldType::String],
+                nullable: false,
+                optional: true,
+                constant: false,
+                bounds: None,
+            },
+        ],
+        returns: FieldType::String,
+        shape: None,
+    },
 ];
 
 // every function runs in data generation, in agents and in scorers, through one entry point
@@ -376,6 +446,20 @@ pub static FUNCTIONS: &[Function] = &[
         data: Some(paragraph),
         python: Some(walked("_world_paragraph", "join_sentences", PY_PARAGRAPH).known(joins, joined)),
         typescript: Some(walked("_world_paragraph", "joinSentences", TS_PARAGRAPH).known(joins, joined)),
+    },
+    Function {
+        name: "mentioned",
+        check: None,
+        data: Some(mentioned),
+        python: Some(walked("_world_mentioned", "was_mentioned", PY_MENTIONED)),
+        typescript: Some(walked("_world_mentioned", "wasMentioned", TS_MENTIONED)),
+    },
+    Function {
+        name: "reference",
+        check: None,
+        data: Some(reference),
+        python: Some(walked("_world_reference", "refer_to", PY_REFERENCE)),
+        typescript: Some(walked("_world_reference", "referTo", TS_REFERENCE)),
     },
     // what a weighted split in a walk lowers to, which no author calls
     Function {
@@ -706,6 +790,216 @@ fn paragraph(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, EvaluateEr
     }
     Ok(Value::String(joined))
 }
+
+const ABOUT_SHAPE: &str =
+    "takes a list of things said, each an object whose `about` is a list of names and of objects that hold `id`";
+const FORMS: [&str; 4] = ["subject", "object", "possessive_determiner", "possessive"];
+
+// the name of a thing: itself, or what it holds as `id`
+fn named(thing: &Value) -> Option<&str> {
+    match thing {
+        Value::String(name) => Some(name),
+        Value::Object(held) => match held.get("id") {
+            Some(Value::String(name)) => Some(name),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// everything said so far is about, in the order it was said
+fn about<'a>(said: &'a Value, function: &str) -> Result<Vec<&'a Value>, EvaluateError> {
+    let unfit = || EvaluateError::Invalid(format!("{function}: {ABOUT_SHAPE}").into());
+    let Value::Array(said) = said else { return Err(unfit()) };
+    let mut things = Vec::new();
+    for item in said {
+        let Value::Object(item) = item else { return Err(unfit()) };
+        match item.get("about") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(listed)) => {
+                if listed.iter().any(|thing| named(thing).is_none()) {
+                    return Err(unfit());
+                }
+                things.extend(listed);
+            }
+            Some(_) => return Err(unfit()),
+        }
+    }
+    Ok(things)
+}
+
+/// Evaluates `mentioned`: whether anything said so far is about a thing.
+fn mentioned(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
+    let [said, thing] = args else {
+        return Err(EvaluateError::Invalid("mentioned: takes what was said and a thing".into()));
+    };
+    let name = named(thing)
+        .ok_or_else(|| EvaluateError::Invalid("mentioned: a thing is a name or an object that holds `id`".into()))?;
+    Ok(Value::Bool(
+        about(said, "mentioned")?.iter().any(|thing| named(thing) == Some(name)),
+    ))
+}
+
+/// Evaluates `reference`: the label of an entity, or its pronoun once it has been mentioned and the pronoun is clear.
+fn reference(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
+    let unfit = |what: &'static str| EvaluateError::Invalid(format!("reference: {what}").into());
+    let (said, entity, form) = match args {
+        [said, entity] => (said, entity, "subject"),
+        [said, entity, Value::String(form)] if FORMS.contains(&form.as_str()) => (said, entity, form.as_str()),
+        _ => return Err(unfit("form is subject, object, possessive_determiner or possessive")),
+    };
+    let held = match entity {
+        Value::Object(held) => held,
+        _ => return Err(unfit("an entity is an object that holds `id` and `label`")),
+    };
+    let (Some(Value::String(id)), Some(Value::String(label))) = (held.get("id"), held.get("label")) else {
+        return Err(unfit("an entity is an object that holds `id` and `label`"));
+    };
+    // the pronoun of an entity in this form, when it states one
+    let pronoun = |entity: &Value| match entity {
+        Value::Object(held) => match held.get("pronouns") {
+            Some(Value::Object(forms)) => match forms.get(form) {
+                Some(Value::String(word)) => Some(word.to_lowercase()),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    let things = about(said, "reference")?;
+    let own = pronoun(entity);
+    let introduced = things.iter().any(|thing| named(thing) == Some(id));
+    let clear = (things.iter())
+        .filter(|thing| matches!(thing, Value::Object(_)) && named(thing) != Some(id))
+        .all(|other| pronoun(other).is_some_and(|word| Some(word) != own));
+    if let (true, true, Some(Value::Object(forms))) = (introduced, clear && own.is_some(), held.get("pronouns"))
+        && let Some(Value::String(word)) = forms.get(form)
+    {
+        return Ok(Value::String(word.clone()));
+    }
+    Ok(Value::String(if form.starts_with("possessive") {
+        format!("{label}{}", if label.ends_with(['s', 'S']) { "'" } else { "'s" })
+    } else {
+        label.clone()
+    }))
+}
+
+// the Python text of `mentioned`.
+const PY_MENTIONED: &str = r#"
+def _world_mentioned(said, thing):
+    said, thing = _value(said), _value(thing)
+    shape = "mentioned: takes a list of things said, each an object whose `about` is a list of names and of objects that hold `id`"
+    def named(thing):
+        if isinstance(thing, str): return thing
+        if isinstance(thing, dict) and isinstance(thing.get("id"), str): return thing["id"]
+        return None
+    name = named(thing)
+    if name is None: raise TypeError("mentioned: a thing is a name or an object that holds `id`")
+    if not isinstance(said, list) or not all(isinstance(item, dict) for item in said): raise TypeError(shape)
+    for item in said:
+        listed = item.get("about")
+        if listed is None: continue
+        if not isinstance(listed, list) or any(named(other) is None for other in listed): raise TypeError(shape)
+        if any(named(other) == name for other in listed): return True
+    return False
+"#;
+
+// the Python text of `reference`.
+const PY_REFERENCE: &str = r#"
+def _world_reference(said, entity, form="subject"):
+    said, entity, form = _value(said), _value(entity), _value(form)
+    shape = "reference: takes a list of things said, each an object whose `about` is a list of names and of objects that hold `id`"
+    if form not in ("subject", "object", "possessive_determiner", "possessive"):
+        raise TypeError("reference: form is subject, object, possessive_determiner or possessive")
+    if not isinstance(entity, dict) or not isinstance(entity.get("id"), str) or not isinstance(entity.get("label"), str):
+        raise TypeError("reference: an entity is an object that holds `id` and `label`")
+    def named(thing):
+        if isinstance(thing, str): return thing
+        if isinstance(thing, dict) and isinstance(thing.get("id"), str): return thing["id"]
+        return None
+    def pronoun(thing):
+        forms = thing.get("pronouns") if isinstance(thing, dict) else None
+        word = forms.get(form) if isinstance(forms, dict) else None
+        return word if isinstance(word, str) else None
+    if not isinstance(said, list) or not all(isinstance(item, dict) for item in said): raise TypeError(shape)
+    things = []
+    for item in said:
+        listed = item.get("about")
+        if listed is None: continue
+        if not isinstance(listed, list) or any(named(other) is None for other in listed): raise TypeError(shape)
+        things.extend(listed)
+    own = pronoun(entity)
+    introduced = any(named(thing) == entity["id"] for thing in things)
+    others = [pronoun(thing) for thing in things if isinstance(thing, dict) and named(thing) != entity["id"]]
+    if introduced and own is not None and all(word is not None and word.lower() != own.lower() for word in others):
+        return own
+    label = entity["label"]
+    if form.startswith("possessive"): return label + ("'" if label.endswith(("s", "S")) else "'s")
+    return label
+"#;
+
+// the TypeScript text of `mentioned`.
+const TS_MENTIONED: &str = r#"
+function _world_mentioned(said: unknown, thing: unknown): boolean {
+    const shape = "mentioned: takes a list of things said, each an object whose `about` is a list of names and of objects that hold `id`";
+    const named = (thing: unknown): string | null => {
+        if (typeof thing === "string") return thing;
+        if (thing !== null && typeof thing === "object" && typeof (thing as Record<string, unknown>).id === "string") return (thing as Record<string, string>).id;
+        return null;
+    };
+    const name = named(_value(thing));
+    if (name === null) throw new TypeError("mentioned: a thing is a name or an object that holds `id`");
+    const given = _value(said);
+    if (!Array.isArray(given) || given.some((item) => item === null || typeof item !== "object" || Array.isArray(item))) throw new TypeError(shape);
+    for (const item of given) {
+        const listed = (item as Record<string, unknown>).about ?? null;
+        if (listed === null) continue;
+        if (!Array.isArray(listed) || listed.some((other) => named(other) === null)) throw new TypeError(shape);
+        if (listed.some((other) => named(other) === name)) return true;
+    }
+    return false;
+}
+"#;
+
+// the TypeScript text of `reference`.
+const TS_REFERENCE: &str = r#"
+function _world_reference(said: unknown, entity: unknown, form: unknown = "subject"): string {
+    const shape = "reference: takes a list of things said, each an object whose `about` is a list of names and of objects that hold `id`";
+    const given = _value(entity) as Record<string, unknown> | null, asked = _value(form);
+    if (typeof asked !== "string" || !["subject", "object", "possessive_determiner", "possessive"].includes(asked)) {
+        throw new TypeError("reference: form is subject, object, possessive_determiner or possessive");
+    }
+    if (given === null || typeof given !== "object" || typeof given.id !== "string" || typeof given.label !== "string") {
+        throw new TypeError("reference: an entity is an object that holds `id` and `label`");
+    }
+    const named = (thing: unknown): string | null => {
+        if (typeof thing === "string") return thing;
+        if (thing !== null && typeof thing === "object" && typeof (thing as Record<string, unknown>).id === "string") return (thing as Record<string, string>).id;
+        return null;
+    };
+    const pronoun = (thing: unknown): string | null => {
+        const forms = thing !== null && typeof thing === "object" ? (thing as Record<string, unknown>).pronouns : null;
+        const word = forms !== null && typeof forms === "object" ? (forms as Record<string, unknown>)[asked] : null;
+        return typeof word === "string" ? word : null;
+    };
+    const heard = _value(said);
+    if (!Array.isArray(heard) || heard.some((item) => item === null || typeof item !== "object" || Array.isArray(item))) throw new TypeError(shape);
+    const things: unknown[] = [];
+    for (const item of heard) {
+        const listed = (item as Record<string, unknown>).about ?? null;
+        if (listed === null) continue;
+        if (!Array.isArray(listed) || listed.some((other) => named(other) === null)) throw new TypeError(shape);
+        things.push(...listed);
+    }
+    const own = pronoun(given);
+    const introduced = things.some((thing) => named(thing) === given.id);
+    const others = things.filter((thing) => thing !== null && typeof thing === "object" && named(thing) !== given.id).map(pronoun);
+    if (introduced && own !== null && others.every((word) => word !== null && word.toLowerCase() !== own.toLowerCase())) return own;
+    const label = given.label;
+    if (asked.startsWith("possessive")) return label + (/[sS]$/.test(label) ? "'" : "'s");
+    return label;
+}
+"#;
 
 // the Python text of `paragraph`.
 const PY_PARAGRAPH: &str = r#"

@@ -106,7 +106,7 @@ pub(super) const SPEAKER: bts_lang::semantics::Source = bts_lang::semantics::Sou
 /// so a piece with no place is an illegal state where the shape compiles.
 pub(super) const SAYING: bts_lang::semantics::Source = bts_lang::semantics::Source {
     name: "saying.bt",
-    text: r#"+(say:edge {text: {type: "string"}})-|:extends|->(action);
+    text: r#"+(say:edge {text: {type: "string"}, about: {type: "array", default: []}})-|:extends|->(action);
 +(request:edge)-|:extends|->(say);
 +(reason:edge)-|:extends|->(say);
 +(outcome:edge)-|:extends|->(say);

@@ -160,7 +160,10 @@ pub fn agree(name: &str, model: &Model) -> usize {
                     continue;
                 }
                 // a state of a composition occurs under the move that reached it, which an address does not show
-                if composed.iter().any(|address| read.reader != **address && read.reader.within(address)) {
+                if composed
+                    .iter()
+                    .any(|address| read.reader != **address && read.reader.within(address))
+                {
                     continue;
                 }
                 let owner = match model.bindings[read.binding.0].owner {

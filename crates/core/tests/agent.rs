@@ -4458,6 +4458,11 @@ const SPOKEN: &str = r#"
         -|:control{weight: 1}|->(:given{value: {leads: "request", symptom: "The rear tire is flat again."}}),
         -|:control{weight: 1}|->(:given{value: {leads: "reason", symptom: "The chain skips uphill."}}),
     ];
+(bike:fact)
+    -|:control|->(:given{value: {
+        id: "bike", label: "my bike",
+        pronouns: {subject: "it", object: "it", possessive_determiner: "its", possessive: "its"},
+    }});
 (wish:sentence {defaults: {subject: "I", person: "first"}})
     -|:control|->(:part{complement: "to book a repair"})
     =|:exclusive|=>[
@@ -4468,20 +4473,27 @@ const SPOKEN: &str = r#"
     -|:entry|->(silent:vertex)
         =|:exclusive|=>[
             -|:request{when: visit.value.leads == "request"} {text: wish.text}|->(asked:vertex),
-            -|:reason{when: visit.value.leads == "reason"} {text: visit.value.symptom}|->(explained:vertex),
+            -|:reason{when: visit.value.leads == "reason"} {text: visit.value.symptom, about: [bike.value]}|->(explained:vertex),
         ],
-    (asked)-|:reason {text: visit.value.symptom}|->(told:vertex)
-        -|:exit|->,
-    (explained)-|:request {text: wish.text}|->(told),
+    (asked)-|:reason {text: visit.value.symptom, about: [bike.value]}|->(told:vertex)
+        -|:detail {
+            text: format("I left {} outside, is {} safe there?", reference(context.actions, bike.value, "object"), reference(context.actions, bike.value)),
+            about: ["drop"],
+        }|->(added:vertex)
+            -|:exit|->,
+    (explained)-|:request {text: format("{} is why {}", reference(context.actions, bike.value), lower(wish.text))}|->(told),
 )
     -|:emits|->(say);
 +(customer:graph
     -|:entry|->(opening:vertex)
-        -|:calls|->(words:composition {text: paragraph(context.actions)}
+        -|:calls|->(words:composition {
+            text: paragraph(context.actions),
+            told: format("{} {} {}", mentioned(context.actions, "bike"), mentioned(context.actions, {id: "drop"}), mentioned(context.actions, "price")),
+        }
             (facts:rider),
             (form:message),
         ),
-    (opening)-|:ask {content: words.text}|->(waiting:vertex)
+    (opening)-|:ask {content: format("{} {}", words.text, words.told)}|->(waiting:vertex)
         -|:offer|->(done:vertex)
             -|:exit|->,
 )
@@ -4533,13 +4545,24 @@ fn a_message_said_piece_by_piece_agrees_in_data_and_code() {
     // the request leads or the reason does, and both orders are met
     let texts: Vec<&str> = opened.iter().map(|message| message.as_str().unwrap()).collect();
     assert!(
-        texts.iter().any(|text| text.starts_with("I ") && text.ends_with("The rear tire is flat again.")),
+        texts
+            .iter()
+            .any(|text| text.starts_with("I ") && text.contains("The rear tire is flat again. ")),
         "{texts:?}"
     );
+    // nothing is about the bike before the request that leads, so it is named there and is `it` after the reason
     assert!(
-        texts.iter().any(|text| text.starts_with("The chain skips uphill. I ")),
+        texts
+            .iter()
+            .any(|text| text.starts_with("The chain skips uphill. it is why i ")),
         "{texts:?}"
     );
+    for text in &texts {
+        assert!(
+            text.ends_with("I left it outside, is it safe there? true true false"),
+            "{text}"
+        );
+    }
     let python = execute_generated(
         &model,
         ScorerLang::Python,
@@ -4581,7 +4604,12 @@ fn a_message_said_piece_by_piece_agrees_in_data_and_code() {
 #[test]
 fn a_piece_the_message_form_has_no_place_for_is_refused() {
     // a speaker that gives a reason and never asks leaves the message unfinished
-    let source = SPOKEN.replace("    (explained)-|:request {text: wish.text}|->(told),\n", "    (explained)-|:exit|->,\n");
+    let asks = SPOKEN
+        .lines()
+        .find(|line| line.starts_with("    (explained)-|:request"))
+        .unwrap();
+    let source = SPOKEN.replace(asks, "    (explained)-|:exit|->,");
+    assert_ne!(source, SPOKEN);
     let errors = compile_module_with_provider(
         Source {
             name: "agent.bt",
@@ -4594,6 +4622,8 @@ fn a_piece_the_message_form_has_no_place_for_is_refused() {
     let what: Vec<&str> = errors.iter().map(|diag| diag.what.as_str()).collect();
     assert_eq!(
         what,
-        ["the composition can stop with `facts` at `explained` and `form` at `grounded`, where no member can move and `form` is not at an exit"]
+        [
+            "the composition can stop with `facts` at `explained` and `form` at `grounded`, where no member can move and `form` is not at an exit"
+        ]
     );
 }

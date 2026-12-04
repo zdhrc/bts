@@ -305,10 +305,10 @@ fn world_conforms_to_the_provider_contract() {
         schema.context,
         ["steps", "trace_index", "place", "identity", "draws", "related", "members"]
     );
-    // the three functions its kinds word a sentence with, the three that format, merge, conversation and paragraph
+    // the three functions its kinds word a sentence with, the three that format, merge, conversation, paragraph, mentioned and reference
     // are declared, and what a split and a series lower to is internal
-    assert_eq!(schema.functions.len(), 9);
-    assert_eq!(world::Bundle.functions().len(), 13);
+    assert_eq!(schema.functions.len(), 11);
+    assert_eq!(world::Bundle.functions().len(), 15);
     // a shape calls none of the three its kinds compute with
     let private: Vec<_> = (schema.functions.iter())
         .filter(|function| function.doc.tags.contains(&"private"))
@@ -322,7 +322,7 @@ fn world_conforms_to_the_provider_contract() {
         assert!(function.runs(Consumer::Agent(ScorerLang::Python)), "{}", function.name);
         assert!(function.runs(Consumer::Agent(ScorerLang::Typescript)), "{}", function.name);
         // the English functions run in scorers too, and what serves a walk does not
-        let walks = ["merge", "conversation", "paragraph"].contains(&function.name) || internal.contains(&function.name);
+        let walks = ["merge", "conversation", "paragraph", "mentioned", "reference"].contains(&function.name) || internal.contains(&function.name);
         assert_eq!(function.runs(Consumer::Scorer), !walks, "{}", function.name);
     }
 }
@@ -336,8 +336,8 @@ fn a_provider_joined_by_a_contributor_has_the_kinds_and_functions_of_both() {
     assert_eq!((schema.id, schema.name), ("braintrust", "Braintrust mocking"));
     let sources: Vec<_> = schema.definitions.iter().map(|source| source.name).collect();
     assert_eq!(sources, ["world.bt", "saying.bt"]);
-    assert_eq!(schema.functions.len(), 14);
-    assert_eq!(joined.functions().len(), 18);
+    assert_eq!(schema.functions.len(), 16);
+    assert_eq!(joined.functions().len(), 20);
     assert_eq!(joined.internal().len(), 4);
     let parts: Vec<_> = joined.parts().iter().map(|part| part.schema.id).collect();
     assert_eq!(parts, ["braintrust", "world"]);
