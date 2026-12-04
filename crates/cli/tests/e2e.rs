@@ -55,7 +55,7 @@ fn experiment_selection_errors_precede_credentials_and_seed_output() {
     baseline: (baseline)
 });"#;
     let cases = [
-        (SIMPLE_SHAPE, None, "module declares no experiment blocks", false),
+        (SIMPLE_SHAPE, None, "the shape declares no experiment", false),
         (
             experiments,
             Some("dataset.cases"),
@@ -3611,7 +3611,7 @@ fn every_example_agent_type_checks() {
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&built.stderr);
-        if stderr.contains("the shape declares no agent blocks") {
+        if stderr.contains("the shape declares no agent") {
             without_agents.push(name);
             continue;
         }

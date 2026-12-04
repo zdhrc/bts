@@ -94,7 +94,7 @@ pub fn sync(request: Request<'_>, client: &Client, report: &mut dyn FnMut(Progre
     })?;
     let removals = state.removals(model, &ResourceKind::Dataset, &selected, selectors.is_empty());
     if datasets.is_empty() && removals.is_empty() {
-        return Err(invalid("module declares no dataset blocks"));
+        return Err(invalid("the shape declares no dataset"));
     }
     // prepare every local case before accessing remote state
     let mut prepared = datasets

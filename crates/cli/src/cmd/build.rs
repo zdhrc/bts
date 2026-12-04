@@ -235,7 +235,7 @@ impl<A: fmt::Display, E: fmt::Display, T: fmt::Display> fmt::Display for BuildEr
             Self::InvalidShape { details } => write!(formatter, "cannot build this shape:\n{details}"),
             Self::Agent(reason) => write!(formatter, "failed to build agents: {reason}"),
             Self::Format(reason) => write!(formatter, "failed to format generated code: {reason}"),
-            Self::NoScorers => formatter.write_str("the shape declares no scorer blocks"),
+            Self::NoScorers => formatter.write_str("the shape declares no scorer"),
             Self::AgentOptions => formatter.write_str("--select and --seed require the agent build target"),
             Self::Selection(source) => write!(formatter, "--select: {source}"),
             Self::Plan(source) => {

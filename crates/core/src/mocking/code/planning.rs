@@ -61,7 +61,7 @@ pub(crate) struct Agent<'m> {
 
 pub(crate) fn agents(model: &Model, lang: ScorerLang) -> Result<Vec<Agent<'_>>, String> {
     if model.agents.is_empty() {
-        return Err("the shape declares no agent blocks".into());
+        return Err("the shape declares no agent".into());
     }
     let mut names = HashSet::new();
     model

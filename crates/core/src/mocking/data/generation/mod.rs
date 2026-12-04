@@ -146,7 +146,7 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyShape => formatter.write_str("shape must contain at least one trace"),
-            Self::NoMatchingTraces => formatter.write_str("write filter excludes every trace block"),
+            Self::NoMatchingTraces => formatter.write_str("the write filter excludes every trace"),
             Self::Plan(source) => write!(formatter, "failed to evaluate an expression: {source}"),
             Self::Materialize(source) => write!(formatter, "failed to materialize traces: {source}"),
         }

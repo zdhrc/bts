@@ -225,7 +225,7 @@ pub fn run(
 
 fn select<'a>(model: &'a Model, selectors: &[ResourceSelector]) -> Result<Vec<&'a Experiment>, Error> {
     if model.experiments.is_empty() {
-        return Err(invalid("module declares no experiment blocks"));
+        return Err(invalid("the shape declares no experiment"));
     }
     let mut names = Vec::new();
     if selectors.is_empty() {
