@@ -6862,8 +6862,14 @@ impl Composer<'_> {
         let mut holders = holders.to_vec();
         holders.push(composition);
         let inside = |element: &ElementId| model.containers.get(element) == Some(&composition);
+        // a vertex that is no graph has no actions: it is what the members share, and takes no step
+        let member = |element: ElementId| {
+            element
+                .node()
+                .is_none_or(|node| model.composes(node) || model.nodes[node.0].def.derives(kinds::Graph))
+        };
         for (index, edge) in model.edges.iter().enumerate() {
-            if inside(&ElementId::Edge(EdgeId(index))) {
+            if inside(&ElementId::Edge(EdgeId(index))) && (member(edge.source) || member(edge.target)) {
                 self.errors.extend(error(
                     edge.range,
                     "the members of a composition are not joined by edges, they meet through the actions they emit and accept",
@@ -6893,21 +6899,15 @@ impl Composer<'_> {
                     None => continue,
                 }
             } else {
-                self.errors.extend(error(
-                    model.nodes[index].range,
-                    format!(
-                        "a member of a composition is a graph, and `{}` is a `{}`",
-                        model.label(node),
-                        model.nodes[index].kind
-                    ),
-                ));
                 continue;
             };
             parts.push((node, level, first..self.members.len()));
         }
         if parts.is_empty() && self.errors.is_empty() {
-            self.errors
-                .extend(error(model.nodes[composition.0].range, "a composition needs a member"));
+            self.errors.extend(error(
+                model.nodes[composition.0].range,
+                "a composition needs a member, and a member is a graph",
+            ));
         }
         // composability: no action is emitted by two members or accepted by two, and what one exchanges inside is its own
         for (position, (node, level, _)) in parts.iter().enumerate() {
@@ -7011,19 +7011,43 @@ impl Composer<'_> {
             ElementId::Node(node) => called.contains(&node),
             _ => false,
         };
-        let states: Vec<NodeId> = (0..model.nodes.len())
-            .map(NodeId)
-            .filter(|node| inside(ElementId::Node(*node)) && !called.contains(node))
+        // the states are the vertices the entry leads to. Any other vertex written in the
+        // member is something the member holds and reads by name, and takes no step
+        let steps = |edge: &Edge| edge.def.control().is_some() && edge.def.call().is_none();
+        let mut led: BTreeSet<NodeId> = BTreeSet::new();
+        let mut pending: Vec<NodeId> = (model.edges.iter().enumerate())
+            .filter(|(index, edge)| {
+                inside(ElementId::Edge(EdgeId(*index)))
+                    && edge.source == ElementId::Node(graph)
+                    && edge.def.derives(kinds::Entry)
+            })
+            .filter_map(|(_, edge)| edge.target.node())
             .collect();
+        while let Some(node) = pending.pop() {
+            if !inside(ElementId::Node(node)) || called.contains(&node) || !led.insert(node) {
+                continue;
+            }
+            pending.extend(
+                (model.edges.iter())
+                    .filter(|edge| edge.source == ElementId::Node(node) && steps(edge))
+                    .filter_map(|edge| edge.target.node()),
+            );
+        }
+        let states: Vec<NodeId> = (0..model.nodes.len()).map(NodeId).filter(|node| led.contains(node)).collect();
+        let held = |element: ElementId| match element {
+            ElementId::Node(node) => node != graph && !led.contains(&node),
+            _ => false,
+        };
         let sequential = "a member of a composition is sequential: its states are vertices, joined one edge at a time";
         for (index, join) in model.joins.iter().enumerate() {
-            if inside(ElementId::Join(JoinId(index))) && !private(join.target) {
+            let fed = (join.inputs.iter()).any(|input| !held(model.edges[input.0].source));
+            if inside(ElementId::Join(JoinId(index))) && !private(join.target) && (fed || !held(join.target)) {
                 self.errors.extend(error(join.range, format!("{sequential}, with no join")));
             }
         }
         let mut choices: BTreeMap<NodeId, BTreeSet<Option<SplitId>>> = BTreeMap::new();
         for (index, split) in model.splits.iter().enumerate() {
-            if !inside(ElementId::Split(SplitId(index))) || private(split.source) {
+            if !inside(ElementId::Split(SplitId(index))) || private(split.source) || held(split.source) {
                 continue;
             }
             if !split.def.derives(kinds::Exclusive) || split.branches.iter().any(|branch| branch.len() != 1) {
@@ -7036,8 +7060,7 @@ impl Composer<'_> {
         let mut moves: BTreeMap<NodeId, Vec<Move>> = BTreeMap::new();
         for (index, edge) in model.edges.iter().enumerate() {
             let id = EdgeId(index);
-            if !inside(ElementId::Edge(id)) || edge.def.control().is_none() || edge.def.call().is_some() || private(edge.source)
-            {
+            if !inside(ElementId::Edge(id)) || !steps(edge) || private(edge.source) || held(edge.source) {
                 continue;
             }
             if edge.source == ElementId::Node(graph) && edge.def.derives(kinds::Entry) {

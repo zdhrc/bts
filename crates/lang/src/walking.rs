@@ -3035,6 +3035,7 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
         environment,
         run: index,
         reaches: HashMap::new(),
+        stepped: plan.steps().into_iter().map(|step| step.element).collect(),
         occurrences: Vec::new(),
         held: Vec::new(),
         failures: Vec::new(),
@@ -3134,6 +3135,8 @@ struct Runner<'a> {
     run: usize,
     // where each read resolves, by the element read and the part that reads
     reaches: HashMap<ElementId, HashMap<Address, Reach>>,
+    // the elements the plan steps through
+    stepped: BTreeSet<ElementId>,
     occurrences: Vec<Occurrence>,
     // for each occurrence, the part of the plan it is
     held: Vec<Held<'a>>,
@@ -3644,6 +3647,10 @@ impl<'a> Runner<'a> {
     // latest at or before the reader for one inside the composition, and the last
     // for one outside. Nothing means the ordinary rule of the plan applies.
     fn composed(&mut self, reader: usize, node: NodeId) -> Computed<Option<Option<usize>>> {
+        // a vertex a member holds or the members share is no step, and is read as written
+        if !self.stepped.contains(&ElementId::Node(node)) {
+            return Ok(None);
+        }
         let mut composition = self.model.containers.get(&ElementId::Node(node)).copied();
         while let Some(holder) = composition.filter(|holder| !self.model.composes(*holder)) {
             composition = self.model.containers.get(&ElementId::Node(holder)).copied();

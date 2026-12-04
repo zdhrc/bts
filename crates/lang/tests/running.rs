@@ -1544,10 +1544,7 @@ mod composition {
             ["`a` has more than one step of its own to take, choose among them with an exclusive split"]
         );
         let vertex = "(pair:composition\n    (one:vertex),\n);\n";
-        assert_eq!(
-            errors(vertex),
-            ["a member of a composition is a graph, and `one` is a `vertex`"]
-        );
+        assert_eq!(errors(vertex), ["a composition needs a member, and a member is a graph"]);
         let unknown =
             "+(mover:graph -|:entry|->(a:vertex)-|:exit|->,)-|:emits|->(control);\n(pair:composition\n    (one:mover),\n);\n";
         assert_eq!(
@@ -1802,5 +1799,57 @@ mod composition {
         assert_eq!(yielded(&model, &outcome, "words", "said"), [Datum::Int(2)]);
         assert_eq!(yielded(&model, &outcome, "done", "heard"), [Datum::Int(2)]);
         assert_eq!(yielded(&model, &outcome, "talk", "told"), [text("Can I book a repair?")]);
+    }
+
+    // what a member holds is its own, and what the composition holds is shared by its members
+    const PLACED: &str = r#"
++(user_act:edge {message: {type: "string"}})-|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(customer:graph
+    (belief:vertex {day: "Tuesday"})
+        -|:link|->(origin:vertex {from: "an email"}),
+    -|:entry|->(opening:vertex)
+        -|:ask {message: "It was due ${belief.day}, not ${record.day}."}|->(done:vertex)
+            -|:exit|->,
+)
+    -|:emits|->(user_act);
++(assistant:graph
+    -|:entry|->(listening:vertex)
+        -|:ask|->(heard:vertex {truth: READ})
+            -|:exit|->,
+)
+    -|:accepts|->(user_act);
+(conversation:composition {believed: (user).(belief).day}
+    (record:vertex {day: "Thursday"})
+        -|:link|->(shipment:vertex {day: "Tuesday"}),
+    (user:customer),
+    (agent:assistant),
+);
+"#;
+
+    #[test]
+    fn a_member_holds_what_is_its_own_and_a_composition_holds_what_its_members_share() {
+        let (model, outcome) = ran(&PLACED.replace("READ", "record.day"), "conversation");
+        assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+        assert_eq!(exchange(&outcome), ["user ask: It was due Tuesday, not Thursday."]);
+        // what is held takes no step: the states are the vertices each entry leads to
+        assert_eq!(
+            states(&model, &outcome),
+            ["user.opening", "agent.listening", "user.done", "agent.heard"]
+        );
+        assert_eq!(yielded(&model, &outcome, "heard", "truth"), [text("Thursday")]);
+        // from outside, what a member holds is read through the member
+        assert_eq!(yielded(&model, &outcome, "conversation", "believed"), [text("Tuesday")]);
+        // another member cannot read it
+        assert_eq!(
+            errors(&PLACED.replace("READ", "belief.day")),
+            ["unresolved graph name `belief`"]
+        );
+        // what is shared is joined to no member
+        let joined = PLACED.replace("(shipment:vertex {day: \"Tuesday\"})", "(user)");
+        assert_eq!(
+            errors(&joined.replace("READ", "record.day")),
+            ["the members of a composition are not joined by edges, they meet through the actions they emit and accept"]
+        );
     }
 }
