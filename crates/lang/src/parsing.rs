@@ -956,9 +956,16 @@ impl<'src> Parser<'src> {
         let indices = self.parse_indices()?;
         self.expect(token!(Colon), ErrorKind::ExpectedGraphKind)?;
         let exact = allow_exact && self.consume(token!(Equals)).is_some();
-        let kind_range = self.peek().range;
-        let kind = self.expect(token!(Ident(value)), ErrorKind::ExpectedGraphKind)?;
+        let mut kind_range = self.peek().range;
+        let mut kind = self.expect(token!(Ident(value)), ErrorKind::ExpectedGraphKind)?;
+        // a provider's name and a dot before the kind say whose kind it is
+        if self.check(token!(Dot)) && self.tokens[self.index - 1].range.end == self.peek().range.start {
+            self.consume(token!(Dot));
+            let name = self.expect(token!(Ident(value)), ErrorKind::ExpectedGraphKind)?;
+            kind = format!("{kind}.{name}");
+        }
         let end = self.tokens[self.index - 1].range.end;
+        kind_range.end = end;
         Some((
             GraphHeader {
                 indices,

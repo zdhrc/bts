@@ -20,6 +20,7 @@ fn compile_braintrust(source: &str) -> Result<bts_lang::Model, bts_lang::Diags> 
     let provider = ProviderSchema {
         definitions: &[],
         kinds: braintrust_kinds::KINDS,
+        joined: &[],
         ..PROVIDER
     };
     let source = Source {
@@ -166,7 +167,9 @@ fn braintrust_provider_schemas_reject_invalid_known_fields_and_properties() {
         "+(custom_tool:vertex {custom: {type: \"string\", required: true}})-|:extends|->(tool); (a:custom_tool {custom: \"value\"});",
     )
     .unwrap();
-    assert!(compile_braintrust("+(tool:vertex); (a:tool);").is_err());
+    // an author's kind takes the name, and the provider's kind is reached with its provider
+    compile_braintrust("+(tool:vertex); (a:tool);").unwrap();
+    assert!(compile_braintrust("+(tool:vertex); +(tool:vertex); (a:tool);").is_err());
 }
 
 // illustrative provider definitions, not the final Braintrust schema
@@ -326,6 +329,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     context: &[],
     functions: PROVIDER_FUNCTIONS,
     kinds: &[],
+    joined: &[],
 };
 
 fn compile_provided(source: &str) -> Result<bts_lang::Model, bts_lang::Diags> {
@@ -496,6 +500,7 @@ fn unknown_and_ambiguous_function_names_are_located_at_the_call() {
     let provider = ProviderSchema {
         functions: &clashing,
         kinds: &[],
+        joined: &[],
         ..PROVIDER
     };
     for call in ["tokens(\"a\")", "upper(\"a\")"] {
@@ -508,6 +513,84 @@ fn unknown_and_ambiguous_function_names_are_located_at_the_call() {
         assert!(errors[0].what.contains("is defined more than once"), "{call}");
         assert_eq!(&source.text[errors[0].r#where.start..errors[0].r#where.end], call);
     }
+}
+
+#[test]
+fn a_kind_is_named_with_its_provider_where_a_bare_name_means_another() {
+    let desk = Source {
+        name: "desk.bt",
+        text: r#"+(ticket:vertex{queue: {type: "string", default: "desk"}})
+    -|:extends|->(vars);
++(urgent:vertex{queue: {default: "urgent"}})
+    -|:extends|->(ticket);
++(note:vertex{by: {type: "string", default: "desk"}})
+    -|:extends|->(vars);"#,
+    };
+    let post = Source {
+        name: "post.bt",
+        text: r#"+(note:vertex{by: {type: "string", default: "post"}})
+    -|:extends|->(vars);
++(parcel:vertex)
+    -|:extends|->(vars);"#,
+    };
+    let provider = ProviderSchema {
+        definitions: &[desk, post],
+        functions: &[],
+        joined: &[("desk", 1, 0), ("post", 1, 0)],
+        ..PROVIDER
+    };
+    let compile = |text: &str| {
+        let source = Source { name: "user.bt", text };
+        compile_module_with_provider(source, &provider, false)
+    };
+    let kind = |model: &bts_lang::Model, name: &str| {
+        let bts_lang::ElementId::Node(id) = model.names[name] else {
+            panic!("{name} is not a vertex")
+        };
+        (model.nodes[id.0].kind.clone(),)
+    };
+
+    // a provider's kind answers to its bare name and to its qualified name
+    let model = compile("(a:ticket);\n(b:desk.ticket);\n(c:parcel);\n(d:post.parcel);").unwrap();
+    assert_eq!(kind(&model, "a").0, "ticket");
+    assert_eq!(kind(&model, "b").0, "ticket");
+    assert_eq!(kind(&model, "d").0, "parcel");
+
+    // the author's kind takes the bare name, and the provider's keeps its own and what extends it
+    let model = compile(
+        r#"+(ticket:vertex{seat: {type: "string", default: "12A"}})
+    -|:extends|->(vars);
+(mine:ticket);
+(theirs:desk.ticket);
+(pressing:urgent);"#,
+    )
+    .unwrap();
+    assert_eq!(kind(&model, "mine").0, "ticket");
+    assert_eq!(kind(&model, "theirs").0, "desk.ticket");
+    let pressing = &model.kinds[model.kind_names["urgent"].0];
+    assert_eq!(pressing.base, "desk.ticket");
+    assert!(pressing.props.iter().any(|prop| prop.name == "queue"), "{pressing:?}");
+    assert!(pressing.props.iter().all(|prop| prop.name != "seat"), "{pressing:?}");
+
+    // a name two providers define needs its provider, and the message says how to write it
+    let errors = compile("(n:note);").unwrap_err();
+    assert_eq!(
+        errors[0].what,
+        "`note` is a kind of more than one provider, write `desk.note` or `post.note`"
+    );
+    let model = compile("(first:desk.note);\n(second:post.note);").unwrap();
+    assert_eq!(kind(&model, "first").0, "desk.note");
+    assert_eq!(kind(&model, "second").0, "post.note");
+    // unless the author defines it too
+    let model = compile("+(note:vertex)\n    -|:extends|->(vars);\n(n:note);\n(theirs:post.note);").unwrap();
+    assert_eq!(kind(&model, "n").0, "note");
+
+    // a provider that has no such kind leaves the name unknown
+    let errors = compile("(a:desk.parcel);").unwrap_err();
+    assert!(errors[0].what.contains("desk.parcel"), "{errors:?}");
+    // the author still defines a name once
+    let errors = compile("+(twice:vertex);\n+(twice:vertex);").unwrap_err();
+    assert!(errors[0].what.contains("duplicate kind or schema name"), "{errors:?}");
 }
 
 #[test]
@@ -4176,6 +4259,7 @@ fn files_share_names_and_keep_file_local_ranges() {
     let provider = ProviderSchema {
         definitions: &[],
         kinds: braintrust_kinds::KINDS,
+        joined: &[],
         ..PROVIDER
     };
     let agent = Source {

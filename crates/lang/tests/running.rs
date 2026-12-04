@@ -49,6 +49,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     context: &[],
     functions: FUNCTIONS,
     kinds: &[],
+    joined: &[],
 };
 
 // the element a supplied expression reads its context on, which no key here depends on

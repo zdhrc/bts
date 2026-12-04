@@ -52,6 +52,7 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     ],
     functions: functions::DESCRIPTORS,
     kinds: kinds::KINDS,
+    joined: &[],
 };
 
 impl super::Contributor for Bundle {

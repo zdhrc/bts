@@ -286,6 +286,7 @@ impl Modeler {
         &mut self,
         definitions: &[ast::Definition],
         built: &[fn() -> KindDef],
+        renamed: &[HashMap<String, String>],
         user_count: usize,
         source_count: usize,
     ) {
@@ -293,6 +294,12 @@ impl Modeler {
             built: built.iter().map(|kind| kind()).collect(),
             ..Default::default()
         };
+        resolver.built_names = (resolver.built.iter().enumerate())
+            .map(|(index, def)| {
+                let changed = renamed.get(index).and_then(|changed| changed.get(def.name()));
+                changed.map_or(def.name(), String::as_str).to_owned()
+            })
+            .collect();
         let sources = crate::model::expression_sources(built);
         let mut expressions = HashMap::new();
         for (index, source) in sources.iter().enumerate() {
@@ -317,9 +324,15 @@ impl Modeler {
                 }
             }
         }
-        for def in &resolver.built {
+        for (index, def) in resolver.built.iter().enumerate() {
             let schema = def.description();
-            let name = def.name();
+            // a built kind whose name the author or another provider also defines goes by its qualified name
+            let known = |name: &str| {
+                let changed = renamed.get(index).and_then(|changed| changed.get(name));
+                changed.map_or(name, String::as_str).to_owned()
+            };
+            let name = &known(def.name());
+            let name = name.as_str();
             // Source-backed providers can still attach behavior to a kind declared in their source.
             if definitions.iter().any(|declaration| {
                 declaration.range.source >= user_count && declaration.head.header.name.as_deref() == Some(name)
@@ -348,7 +361,7 @@ impl Modeler {
             self.defined.insert(name.to_owned());
             self.model.kinds.push(Kind {
                 name: name.to_owned(),
-                base: base.name().to_owned(),
+                base: known(base.name()),
                 base_kind: None,
                 construct: schema.construct,
 
@@ -4243,6 +4256,8 @@ struct DefinitionEntry<'a> {
 // kinds and traits resolve together because they share one namespace
 #[derive(Default)]
 struct Definitions<'a> {
+    // the name each built kind goes by, which is its qualified name when another definition has its own
+    built_names: Vec<String>,
     entries: Vec<DefinitionEntry<'a>>,
     names: HashMap<&'a str, usize>,
     // position within the model's kind or trait table
@@ -4751,7 +4766,9 @@ impl<'a> Definitions<'a> {
             }
         }
         // a kind built in Rust under this name answers the traits, and stands between the kind and its base
-        let built = (self.built.iter()).find(|built| built.name() == name && built.description().construct == construct);
+        let built = (self.built.iter().zip(&self.built_names))
+            .find(|(built, known)| *known == name && built.description().construct == construct)
+            .map(|(built, _)| built);
         let base = match built {
             // it extends what the definition extends, or what that was itself built on
             Some(built)
@@ -6296,13 +6313,14 @@ pub(super) fn model(
     ast: ast::GraphDocument,
     functions: &[FunctionDesc],
     built: &[fn() -> KindDef],
+    renamed: &[HashMap<String, String>],
     user_count: usize,
     definition_count: usize,
 ) -> Result<Model> {
     let mut modeler = Modeler::new(functions);
     // no phase stops the next one: a failed element is marked, and later checks that
     // depend on it are skipped, so each independent mistake is reported once
-    modeler.definitions(&ast.definitions, built, user_count, user_count + definition_count);
+    modeler.definitions(&ast.definitions, built, renamed, user_count, user_count + definition_count);
     let paths: Vec<_> = ast.paths.iter().flat_map(|path| modeler.paths(path, None)).collect();
     if ast.rules.is_empty() && ast.paths.is_empty() && ast.definitions.is_empty() && built.is_empty() {
         return Err(error(SrcRange::new(0, 0), "expected at least one graph statement"));

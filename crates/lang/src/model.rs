@@ -1916,6 +1916,12 @@ pub struct ProviderSchema<'a> {
     /// kind is, or extends, the kind the definition extends. Each function returns
     /// the same kind every time it is called.
     pub kinds: &'a [fn() -> KindDef],
+    /// The providers joined into this one, each with its identifier and how many of
+    /// `definitions` and of `kinds` are its own, in the order they are listed.
+    ///
+    /// Empty when everything belongs to the provider `id` names. The identifier
+    /// qualifies a kind, as in `world.sentence`.
+    pub joined: &'a [(&'a str, usize, usize)],
 }
 
 /// A function a provider contributes, as the language sees it.

@@ -4285,7 +4285,7 @@ const CONVERSED: &str = r#"
 +(escalate:edge)-|:extends|->(user_act);
 +(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})-|:extends|->(action);
 +(question:edge)-|:extends|->(agent_act);
-+(inform:edge)-|:extends|->(agent_act);
++(answer:edge)-|:extends|->(agent_act);
 +(wrap_up:edge)-|:extends|->(agent_act);
 +(handoff:edge)-|:extends|->(agent_act);
 (user:entity)
@@ -4299,7 +4299,7 @@ const CONVERSED: &str = r#"
         -|:ask {content: user.attributes.gave_order ? "Where is order 4417?" : "Where is my order?"}|->(awaiting:vertex)
             -|:question|->(asked:vertex)
                 -|:clarify {content: "It's order 4417."}|->(awaiting),
-    (awaiting)-|:inform|->(deciding:vertex)
+    (awaiting)-|:answer|->(deciding:vertex)
         =|:exclusive|=>[
             -|:accept{when: user.attributes.patience >= 5} {content: "Thursday works."}|->(thanked:vertex),
             -|:escalate{when: user.attributes.patience < 5} {content: "Get me a person."}|->(wants_human:vertex),
@@ -4330,7 +4330,7 @@ const CONVERSED: &str = r#"
     (lookup)-|:control|->(answering:reply {
         output: {role: "assistant", content: "It is ${lookup.output.status} and should arrive ${lookup.output.eta}."},
     })
-        -|:inform {content: answering.output.content}|->(answered:vertex)
+        -|:answer {content: answering.output.content}|->(answered:vertex)
             -|:accept|->(closing:reply {
                 output: {role: "assistant", content: "You're welcome."},
             })

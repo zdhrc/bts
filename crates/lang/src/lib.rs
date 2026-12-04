@@ -111,7 +111,20 @@ pub mod semantics {
         provider: &crate::ProviderSchema<'_>,
         allow_empty: bool,
     ) -> Result<Model, Diags> {
-        compile_sources(files, provider.definitions, provider.functions, provider.kinds, allow_empty)
+        let whole = [(provider.id, provider.definitions.len(), provider.kinds.len())];
+        let owners = if provider.joined.is_empty() {
+            &whole[..]
+        } else {
+            provider.joined
+        };
+        compile_sources(
+            files,
+            provider.definitions,
+            provider.functions,
+            provider.kinds,
+            owners,
+            allow_empty,
+        )
     }
 
     /// Compiles with supplied definitions and an explicit empty user module policy.
@@ -123,7 +136,7 @@ pub mod semantics {
         definitions: &[Source<'_>],
         allow_empty: bool,
     ) -> Result<Model, Diags> {
-        compile_sources(&[source], definitions, &[], &[], allow_empty)
+        compile_sources(&[source], definitions, &[], &[], &[], allow_empty)
     }
 
     fn compile_sources(
@@ -131,6 +144,7 @@ pub mod semantics {
         definitions: &[Source<'_>],
         functions: &[crate::FunctionDesc],
         kinds: &[fn() -> crate::KindDef],
+        owners: &[(&str, usize, usize)],
         allow_empty: bool,
     ) -> Result<Model, Diags> {
         fn document(source: Source<'_>, index: usize) -> Result<crate::ast::GraphDocument, Diags> {
@@ -195,10 +209,11 @@ pub mod semantics {
         }
         supplied_definitions.append(&mut ast.definitions);
         ast.definitions = supplied_definitions;
+        let built = qualify(&mut ast, files.len(), kinds, owners)?;
         let mut compiled = if ast.rules.is_empty() && ast.paths.is_empty() && ast.definitions.is_empty() && kinds.is_empty() {
             Model::default()
         } else {
-            tracing::info_span!("model").in_scope(|| model(ast, functions, kinds, files.len(), definitions.len()))?
+            tracing::info_span!("model").in_scope(|| model(ast, functions, kinds, &built, files.len(), definitions.len()))?
         };
         compiled.user_sources = files.len();
         compiled.sources = files
@@ -209,6 +224,257 @@ pub mod semantics {
             .map(|source| source.name.to_owned())
             .collect();
         Ok(compiled)
+    }
+
+    /// Settles whose kind each kind name means, before anything is resolved.
+    ///
+    /// A bare name is the author's kind when the author defines one, and a provider's
+    /// otherwise. A provider's own definitions mean the provider's kinds. `world.sentence`
+    /// is the kind `sentence` of the provider `world` wherever it is written. A provider's
+    /// kind keeps its bare name unless the author or another provider defines the same
+    /// name, and then it is known by its qualified name alone. Returns the name each
+    /// built kind and each built kind it names goes by, for those that changed.
+    fn qualify(
+        ast: &mut crate::ast::GraphDocument,
+        user_count: usize,
+        kinds: &[fn() -> crate::KindDef],
+        owners: &[(&str, usize, usize)],
+    ) -> Result<Vec<std::collections::HashMap<String, String>>, Diags> {
+        use crate::ast::*;
+        use std::collections::{HashMap, HashSet};
+
+        // the sources and built kinds of each provider, and the names it defines
+        let mut names: Vec<HashSet<String>> = vec![HashSet::new(); owners.len()];
+        let mut owner_of_source = HashMap::new();
+        let mut owner_of_kind = Vec::new();
+        let (mut source, mut kind) = (user_count, 0);
+        for (index, (_, sources, built)) in owners.iter().enumerate() {
+            for _ in 0..*sources {
+                owner_of_source.insert(source, index);
+                source += 1;
+            }
+            for _ in 0..*built {
+                if let Some(built) = kinds.get(kind) {
+                    names[index].insert(built().name().to_owned());
+                }
+                owner_of_kind.push(index);
+                kind += 1;
+            }
+        }
+        let mut user = HashSet::new();
+        for definition in &ast.definitions {
+            let Some(name) = definition.head.header.name.clone() else {
+                continue;
+            };
+            match owner_of_source.get(&definition.range.source) {
+                Some(owner) => drop(names[*owner].insert(name)),
+                None => drop(user.insert(name)),
+            }
+        }
+        let holders = |name: &str| (0..owners.len()).filter(|owner| names[*owner].contains(name)).count();
+        let shadowed = |owner: usize, name: &str| names[owner].contains(name) && (user.contains(name) || holders(name) > 1);
+        let known = |owner: usize, name: &str| {
+            if shadowed(owner, name) {
+                format!("{}.{name}", owners[owner].0)
+            } else {
+                name.to_owned()
+            }
+        };
+        // the name a kind goes by, read from where it is written
+        let settle = |scope: Option<usize>, written: &str, range: SrcRange| -> Result<String, Diag> {
+            if let Some((provider, name)) = written.split_once('.') {
+                return Ok(match owners.iter().position(|owner| owner.0 == provider) {
+                    Some(owner) if names[owner].contains(name) => known(owner, name),
+                    _ => written.to_owned(),
+                });
+            }
+            if let Some(owner) = scope.filter(|owner| names[*owner].contains(written)) {
+                return Ok(known(owner, written));
+            }
+            if user.contains(written) || holders(written) < 2 {
+                return Ok(written.to_owned());
+            }
+            if scope.is_some() {
+                return Ok(written.to_owned());
+            }
+            let among: Vec<_> = (0..owners.len())
+                .filter(|owner| names[*owner].contains(written))
+                .map(|owner| format!("`{}.{written}`", owners[owner].0))
+                .collect();
+            Err(Diag {
+                when: DiagPhase::Validation,
+                what: format!(
+                    "`{written}` is a kind of more than one provider, write {}",
+                    among.join(" or ")
+                ),
+                r#where: range,
+            })
+        };
+
+        // where a name is written and the name it goes by, or why it has none
+        type Settle<'a> = &'a dyn Fn(Option<usize>, &str, SrcRange) -> Result<String, Diag>;
+        struct Pass<'a> {
+            settle: Settle<'a>,
+            scope: Option<usize>,
+            errors: Diags,
+        }
+        impl Pass<'_> {
+            fn name(&mut self, kind: &mut String, range: SrcRange) {
+                match (self.settle)(self.scope, kind, range) {
+                    Ok(settled) => *kind = settled,
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            fn header(&mut self, header: &mut GraphHeader) {
+                self.name(&mut header.kind, header.kind_range);
+            }
+            // a reference in a definition names a kind
+            fn reference(&mut self, expr: &mut Expr) {
+                let range = expr.range;
+                let named = match &mut expr.kind {
+                    ExprKind::GraphRef { target, .. } => &mut target.kind,
+                    other => other,
+                };
+                if let ExprKind::Ref { path } = named
+                    && path.len() <= 2
+                {
+                    let mut written = path.join(".");
+                    self.name(&mut written, range);
+                    if written != path.join(".") {
+                        *path = vec![written];
+                    }
+                }
+            }
+            fn node(&mut self, node: &mut GraphNode, definition: bool) {
+                match node {
+                    GraphNode::Declaration(declaration) => self.declaration(declaration),
+                    GraphNode::Reference(expr) if definition => self.reference(expr),
+                    GraphNode::Reference(_) | GraphNode::Iteration(..) | GraphNode::Boundary => {}
+                }
+            }
+            fn declaration(&mut self, declaration: &mut GraphNodeDecl) {
+                self.header(&mut declaration.header);
+                self.inside(declaration);
+            }
+            fn inside(&mut self, declaration: &mut GraphNodeDecl) {
+                declaration.vertices.iter_mut().for_each(|vertex| self.node(vertex, false));
+                declaration.paths.iter_mut().for_each(|path| self.path(path));
+            }
+            fn path(&mut self, path: &mut GraphPath) {
+                match &mut path.start {
+                    GraphOrigin::Node(node) => self.node(node, false),
+                    GraphOrigin::Selector(_) => {}
+                    GraphOrigin::Join(join) => self.join(join),
+                }
+                self.steps(&mut path.steps, false);
+            }
+            fn steps(&mut self, steps: &mut [GraphStep], definition: bool) {
+                for step in steps {
+                    match step {
+                        GraphStep::Edge(edge) => self.edge(edge, definition),
+                        GraphStep::Split(split) => self.split(split),
+                        GraphStep::Arms(arms) => arms.iter_mut().for_each(|arm| self.steps(arm, definition)),
+                    }
+                }
+            }
+            fn edge(&mut self, edge: &mut GraphEdgeStep, definition: bool) {
+                // the edge of a definition is a relationship, which is a word of the language
+                if !definition {
+                    edge.edges.iter_mut().for_each(|header| self.header(header));
+                    (edge.series.iter_mut())
+                        .flat_map(|(headers, _)| headers)
+                        .for_each(|header| self.header(header));
+                }
+                self.node(&mut edge.target, definition);
+            }
+            fn split(&mut self, split: &mut GraphSplit) {
+                self.header(&mut split.header);
+                split.entries.iter_mut().for_each(|entry| self.edge(entry, false));
+                split.continuations.iter_mut().for_each(|path| self.path(path));
+            }
+            fn join(&mut self, join: &mut GraphJoin) {
+                self.name(&mut join.kind, join.kind_range);
+                for input in &mut join.inputs {
+                    if let GraphJoinInput::Arc { source, edges } = input {
+                        self.node(source, false);
+                        edges.iter_mut().for_each(|header| self.header(header));
+                    }
+                }
+                match &mut join.target {
+                    GraphJoinTarget::Endpoint(node) => self.node(node, false),
+                    GraphJoinTarget::Branches(split) => self.split(split),
+                }
+                if let Some((headers, _)) = &mut join.delivery {
+                    headers.iter_mut().for_each(|header| self.header(header));
+                }
+            }
+            fn pattern(&mut self, pattern: &mut GraphPattern) {
+                fn node(pass: &mut Pass<'_>, matched: &mut GraphPatternNode) {
+                    match matched {
+                        GraphPatternNode::Set(members, _) => members.iter_mut().for_each(|member| node(pass, member)),
+                        GraphPatternNode::Constraint(constraint) => pass.name(&mut constraint.kind, constraint.kind_range),
+                        GraphPatternNode::Reference(_) => {}
+                    }
+                }
+                for path in &mut pattern.paths {
+                    if let Some(start) = &mut path.start {
+                        node(self, start);
+                    }
+                    for part in &mut path.parts {
+                        match part {
+                            PatternPart::Group(group) => self.pattern(group),
+                            PatternPart::Step(step) => {
+                                for edge in &mut step.edges {
+                                    self.name(&mut edge.kind, edge.kind_range);
+                                }
+                                node(self, &mut step.target);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pass = Pass {
+            settle: &settle,
+            scope: None,
+            errors: Diags::new(),
+        };
+        for definition in &mut ast.definitions {
+            pass.scope = owner_of_source.get(&definition.range.source).copied();
+            // the head of a definition names what it defines, and its kind is a construct
+            if let (Some(owner), Some(name)) = (pass.scope, definition.head.header.name.as_mut()) {
+                *name = known(owner, name);
+            }
+            pass.inside(&mut definition.head);
+            pass.steps(&mut definition.steps, true);
+        }
+        pass.scope = None;
+        ast.paths.iter_mut().for_each(|path| pass.path(path));
+        for rule in &mut ast.rules {
+            pass.pattern(&mut rule.pattern);
+            if let RuleAction::Add(path) = &mut rule.action {
+                pass.path(path);
+            }
+        }
+        if !pass.errors.is_empty() {
+            return Err(pass.errors);
+        }
+        // a built kind names itself and its base, and each of those may go by another name now
+        Ok((kinds.iter().zip(&owner_of_kind))
+            .map(|(built, owner)| {
+                let built = built();
+                let mut changed = HashMap::new();
+                for name in std::iter::once(built.name()).chain(built.base().as_ref().map(|base| base.name())) {
+                    if let Ok(settled) = settle(Some(*owner), name, SrcRange::new(0, 0))
+                        && settled != name
+                    {
+                        changed.insert(name.to_owned(), settled);
+                    }
+                }
+                changed
+            })
+            .collect())
     }
 }
 

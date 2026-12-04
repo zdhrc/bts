@@ -49,6 +49,7 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     ],
     functions: super::functions::DESCRIPTORS,
     kinds: super::kinds::KINDS,
+    joined: &[],
 };
 
 /// The elements the mocking consumers walk.

@@ -277,6 +277,14 @@ impl<P: Provider + 'static, C: Contributor + 'static> With<P, C> {
         fn both<T: Clone>(first: &[T], second: &[T]) -> &'static [T] {
             Box::leak([first, second].concat().into_boxed_slice())
         }
+        // each provider keeps its own name for its kinds, however many are joined
+        fn parts(schema: &ProviderSchema<'static>) -> Vec<(&'static str, usize, usize)> {
+            if schema.joined.is_empty() {
+                vec![(schema.id, schema.definitions.len(), schema.kinds.len())]
+            } else {
+                schema.joined.to_vec()
+            }
+        }
         let (base, added) = (self.0.schema(), self.1.schema());
         let built: &'static Joined = Box::leak(Box::new(Joined {
             schema: ProviderSchema {
@@ -288,6 +296,7 @@ impl<P: Provider + 'static, C: Contributor + 'static> With<P, C> {
                 context: both(base.context, added.context),
                 functions: both(base.functions, added.functions),
                 kinds: both(base.kinds, added.kinds),
+                joined: both(&parts(&base), &parts(&added)),
                 ..base
             },
             functions: both(self.0.functions(), self.1.functions()),
