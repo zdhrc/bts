@@ -2514,6 +2514,14 @@ impl<'a> AgentCheck<'a> {
                     self.name(node)?;
                     self.fields(node)?;
                 }
+                // what an action carries is written by the state that emits it
+                let carried: Vec<graph::BindingId> = (self.graph.edges.iter())
+                    .filter(|edge| edge.source == graph::ElementId::Node(node))
+                    .flat_map(|edge| edge.fields.iter().copied())
+                    .collect();
+                for id in carried {
+                    self.binding_value(id)?;
+                }
                 self.check_split_values(node)?;
                 self.check_children(node)?;
             }
