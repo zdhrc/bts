@@ -413,6 +413,8 @@ impl std::fmt::Display for Address {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     returns: BTreeSet<EdgeId>,
+    // the compositions the plan holds, whose states follow in no order
+    compositions: BTreeSet<ElementId>,
     /// What the root holds.
     pub root: Scope,
 }
@@ -652,6 +654,11 @@ impl Plan {
                 }
             })
         })
+    }
+
+    /// Whether a step of the plan is a composition, whose inside starts with a step for each state of its members.
+    pub fn composes(&self, element: ElementId) -> bool {
+        self.compositions.contains(&element)
     }
 
     /// Every step of the plan, in order.
@@ -991,6 +998,7 @@ pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) ->
     }
     let mut unfolder = Unfolder {
         states: BTreeSet::new(),
+        composed: BTreeSet::new(),
         deferred,
         returns: &returns,
         model,
@@ -1015,8 +1023,10 @@ pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) ->
             parts,
         })];
     }
+    let compositions = (unfolder.composed.iter().map(|node| ElementId::Node(*node))).collect();
     let mut plan = Plan {
         returns,
+        compositions,
         root: Scope {
             address: Address::root(),
             holder: root,
@@ -1156,6 +1166,8 @@ enum Departure {
 struct Unfolder<'a> {
     // the states of the members of the compositions laid out so far
     states: BTreeSet<NodeId>,
+    // those compositions
+    composed: BTreeSet<NodeId>,
     deferred: HashMap<NodeId, NodeId>,
     returns: &'a BTreeSet<EdgeId>,
     boundary: &'a dyn Fn(NodeId) -> bool,
@@ -1211,6 +1223,7 @@ impl Unfolder<'_> {
     // it. The run moves among them as the members do, so they follow in no order.
     fn members(&mut self, composition: NodeId) -> Result<Vec<Part>, Diags> {
         let layout = self.model.composition(composition)?;
+        self.composed.insert(composition);
         let states: Vec<NodeId> = layout.members.iter().flat_map(|member| member.states.clone()).collect();
         self.states.extend(states.iter().copied());
         let mut parts = Vec::new();
@@ -1874,6 +1887,9 @@ pub enum Resolved {
     Ambiguous,
     /// An element the plan does not reach, read as written once for the run.
     Written,
+    /// A state of a member of a composition, the latest time it was reached: at or before
+    /// the reader for a reader inside the composition, and the last time for one outside.
+    Latest,
 }
 
 /// Where a read resolves: how, and the places in the plan it goes between.
@@ -2036,6 +2052,20 @@ impl Plan {
         };
         let one = apart.is_some_and(|split| matches!(split.routing, Routing::OneOf(_) | Routing::Where { disjoint: true, .. }));
         let (how, optional) = self.below(depth, &target);
+        // the two part ways inside a composition, where what was reached when is only known in a run
+        let between = self.trail(&target);
+        let composed = (depth == 0 && self.compositions.contains(&self.root.holder))
+            || (between.iter().take(between.len().saturating_sub(1)))
+                .skip(depth.saturating_sub(1))
+                .any(|stop| matches!(stop, Stop::Step(step) if self.compositions.contains(&step.element)));
+        if composed {
+            return Reach {
+                how: Resolved::Latest,
+                target: Some(target),
+                from,
+                optional: true,
+            };
+        }
         Reach {
             how: if one { Resolved::Nothing } else { how },
             target: Some(target),
@@ -2403,6 +2433,38 @@ fn find(occurrences: &[Occurrence], reader: usize, reach: &Reach) -> Result<Opti
                 at = occurrence.parent;
             }
             Ok(None)
+        }
+        Resolved::Latest => {
+            let Some(target) = target else { return Ok(None) };
+            let within = |index: usize, holder: usize| {
+                std::iter::successors(Some(index), |at| occurrences[*at].parent).any(|at| at == holder)
+            };
+            // the composition around the reader, when the reader is in one of its moves
+            let mut moved = false;
+            let holder = std::iter::successors(Some(reader), |at| occurrences[*at].parent).find(|at| {
+                let occurrence = &occurrences[*at];
+                moved |= matches!(occurrence.what, Occurred::Move { .. });
+                moved
+                    && !matches!(occurrence.what, Occurred::Move { .. })
+                    && target.within(&occurrence.address)
+                    && occurrence.address != *target
+                    && occurrences[*at]
+                        .children
+                        .iter()
+                        .any(|child| matches!(occurrences[*child].what, Occurred::Step { .. }))
+                    && occurrences[*at]
+                        .parent
+                        .is_none_or(|parent| occurrences[parent].address != occurrence.address)
+            });
+            let (first, last) = match holder {
+                Some(holder) => (holder, reader),
+                None => (around(occurrences, reader, &reach.from).unwrap_or(0), occurrences.len() - 1),
+            };
+            Ok((first..=last).rev().find(|index| {
+                occurrences[*index].address == *target
+                    && matches!(occurrences[*index].what, Occurred::Step { .. })
+                    && within(*index, first)
+            }))
         }
         Resolved::Round | Resolved::Last => match (around(occurrences, reader, &reach.from), target) {
             (Some(from), Some(target)) => down(occurrences, from, target),

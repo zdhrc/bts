@@ -2206,6 +2206,48 @@ impl Layout {
         }
         at
     }
+
+    /// Whether the members take turns: no reachable state leaves two members a step
+    /// of their own to take. Conditions are taken to hold.
+    pub fn takes_turns(&self, model: &Model) -> bool {
+        let start: Vec<NodeId> = self.members.iter().map(|member| member.start).collect();
+        let mut seen = BTreeSet::from([start.clone()]);
+        let mut pending = vec![start];
+        while let Some(state) = pending.pop() {
+            let mut movers = 0;
+            for (index, member) in self.members.iter().enumerate() {
+                let steps = member.moves.get(&state[index]).into_iter().flatten();
+                let mut moves = false;
+                for step in steps.filter(|step| step.role != Role::Accept) {
+                    moves = true;
+                    let mut after = state.clone();
+                    after[index] = step.to;
+                    let action = &model.edges[step.edge.0].kind;
+                    let partner = (step.role == Role::Emit).then(|| self.partner(index, action)).flatten();
+                    let next = match partner {
+                        None => vec![after],
+                        Some(partner) => (self.accepting(model, partner, state[partner], action).into_iter())
+                            .map(|accept| {
+                                let mut both = after.clone();
+                                both[partner] = accept.to;
+                                both
+                            })
+                            .collect(),
+                    };
+                    for after in next {
+                        if seen.insert(after.clone()) {
+                            pending.push(after);
+                        }
+                    }
+                }
+                movers += usize::from(moves);
+            }
+            if movers > 1 {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl Model {

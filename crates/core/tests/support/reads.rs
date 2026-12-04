@@ -151,7 +151,7 @@ pub fn agree(name: &str, model: &Model) -> usize {
                 }
             }
             for read in &reads {
-                if matches!(read.reach.how, Resolved::Previous | Resolved::History) {
+                if matches!(read.reach.how, Resolved::Previous | Resolved::History | Resolved::Latest) {
                     continue;
                 }
                 let owner = match model.bindings[read.binding.0].owner {
