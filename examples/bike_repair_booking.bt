@@ -32,21 +32,43 @@
 (shop:entity)-|:control|->(:given{value:{
     assessment_fee:visit.value.service == "flat repair" ? 15 : visit.value.service == "shifting assessment" ? 25 : 40,
 }});
-(voice:fact)-|:control|->(:given{value: choice(
-  {organization: {request_first: 3, circumstance_first: 1}},
-  {organization: {request_first: 1, circumstance_first: 4}}
-)});
-(opening:fact)-|:control|->(:given{value: expression({
-  intent: "book_repair", topic: "shop_visit",
-  constructions: [{id: "book", predicate: {verb: "book", complement: visit.value.action}}],
-  components: [{id: "symptom", role: "reason", forms: [
-    {id: "full", text: visit.value.circumstance, shape: "complete", reference: "explicit"}, {id: "short", text: visit.value.short, shape: "complete", reference: "explicit"}
-  ]}],
-  families: [
-    {id: "first", kind: "possibility", message: {layout: "request_reason", bindings: {reason: "symptom"}}},
-    {id: "last", kind: "desire", message: {layout: "reason_request", bindings: {reason: "symptom"}}}
-  ]
-}, {speaker: voice.value})});
+# A rider leads with the request or with what happened.
+(voice:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: {request_first: 3, reason_first: 1}}),
+        -|:control{weight: 1}|->(:given{value: {request_first: 1, reason_first: 4}}),
+    ];
+(symptom:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: visit.value.circumstance}),
+        -|:control{weight: 1}|->(:given{value: visit.value.short}),
+    ];
+# Two ways to ask for the booking. Each is a sentence, and its split chooses the wording.
+(can:sentence {defaults: {form: "question"}})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{subject: "I", person: "first", modal: "can", verb: "book", complement: visit.value.action}),
+        -|:control{weight: 1}|->(:part{subject: "it", verb: "be", complement: format("possible to book {}", visit.value.action)}),
+        -|:control{weight: 1}|->(:part{
+            subject: "I",
+            person: "first",
+            modal: "would",
+            verb: "be",
+            complement: format("able to book {}", visit.value.action),
+        }),
+    ];
+(want:sentence {defaults: {subject: "I", person: "first"}})
+    -|:control|->(:part{complement: format("to book {}", visit.value.action)})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{modal: "would", verb: "like"}),
+        -|:control{weight: 1}|->(:part{verb: "want"}),
+        -|:control{weight: 1}|->(:part{verb: "look", aspect: "progressive"}),
+    ];
+# The request comes first or the reason does, by the rider's habit.
+(opening:fact)
+    =|:exclusive|=>[
+        -|:control{weight: voice.value.request_first}|->(:given{value: paragraph([can.text, symptom.value])}),
+        -|:control{weight: voice.value.reason_first}|->(:given{value: paragraph([symptom.value, want.text])}),
+    ];
 # Each question can lead to a decision or to the other unresolved question.
 (draw:entity)-|:control|->(:given{value:{first:range(0.0,1.0), again:range(0,99), accept:range(0,99)}});
 (total:fact)-|:control|->(:given{value:rider.attributes.decide + rider.attributes.timing + rider.attributes.fee});
@@ -57,15 +79,14 @@
     first_move.value == "fee" && shop.attributes.assessment_fee > rider.attributes.budget ? "decide" :
     first_move.value == "timing" ? "fee" : "timing"});
 (release:fact)-|:control|->(:given{value:choice("2.2", "2.3")});
-(inquiry:fact)-|:control|->(:given{value:expression({
-    intent:"check_ready_time", topic:"shop_visit",
-    families:[
-        {id:"completion", kind:"follow_up", context_requires:["slot_offered"],
-            text:format("Is {} when I could pick the bike up?", visit.value.slot)},
-        {id:"intake", kind:"follow_up", context_requires:["slot_offered"],
-            text:"Is that when I drop it off, or when it'll be ready?"},
-    ],
-}, {speaker:voice.value, context:{topic:"shop_visit", established:["slot_offered"], recent:opening.value.context.recent}})});
+(inquiry:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: {
+            family: "completion",
+            text: format("Is {} when I could pick the bike up?", visit.value.slot),
+        }}),
+        -|:control{weight: 1}|->(:given{value: {family: "intake", text: "Is that when I drop it off, or when it'll be ready?"}}),
+    ];
 
 (fee_question:fact)-|:control|->(:given{value:choice(
     "Do I pay anything when I bring it in?", "What does the assessment cost before any work starts?"
@@ -76,19 +97,15 @@
 }});
 (too_much:fact)-|:control|->(:given{value:dialogue.attributes.knows_fee && shop.attributes.assessment_fee > rider.attributes.budget});
 (consent:fact)-|:control|->(:given{value:visit.value.offered && !too_much.value && draw.attributes.accept < rider.attributes.takes_slot});
-(decision:fact)-|:control|->(:given{value:expression({
-    intent:"answer_offer", topic:"shop_visit",
-    families:[
-        {id:"brief", kind:"follow_up", context_requires:["offer_made"],
-            text:consent.value ? "Yep, book it." : "I'll pass, thanks."},
-        {id:"detail", kind:"authored", text:consent.value ? visit.value.answer :
+(decision:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: consent.value ? "Yep, book it." : "I'll pass, thanks."}),
+        -|:control{weight: 1}|->(:given{value: consent.value ? visit.value.answer :
             too_much.value ? "That’s more than I can spend right now. I’ll hold off." :
-            visit.value.offered ? "Let me check my schedule. Please leave the slot open." : visit.value.answer},
-    ],
-}, {speaker:voice.value, context:{topic:"shop_visit", established:["offer_made"],
-    recent:dialogue.attributes.timing ? inquiry.value.context.recent : opening.value.context.recent}})});
+            visit.value.offered ? "Let me check my schedule. Please leave the slot open." : visit.value.answer}),
+    ];
 # The new release sometimes mistakes a pickup-time question for authorization.
-(early:fact)-|:control|->(:given{value:dialogue.attributes.timing && release.value == "2.3" && inquiry.value.selection.family == "completion"});
+(early:fact)-|:control|->(:given{value:dialogue.attributes.timing && release.value == "2.3" && inquiry.value.family == "completion"});
 (questions:entity)-|:control|->(:given{value:{
     timing:{act:"timing", user:inquiry.value.text, reply:early.value
         ? format("That's the intake time. I've put you down for {}.", visit.value.slot)
@@ -97,11 +114,11 @@
 }});
 (lines:entity)-|:control|->(:given{value:{
     turns:[
-        {act:"offer",user:opening.value.text, reply:visit.value.offered ? format("I have a drop-off opening {}. Would you like it?", visit.value.slot)
+        {act:"offer",user:opening.value, reply:visit.value.offered ? format("I have a drop-off opening {}. Would you like it?", visit.value.slot)
             : "We're full Saturday morning. Would you like me to look at next week?"},
         ...${first_move.value == "decide" ? [] : [questions.attributes[first_move.value]]},
         ...${next_move.value == "decide" ? [] : [questions.attributes[next_move.value]]},
-        {act:"decision",user:decision.value.text, reply:consent.value
+        {act:"decision",user:decision.value, reply:consent.value
             ? format("You're booked for {}. The mechanic will confirm the work with you before starting.",visit.value.slot)
             : early.value ? "I've taken you off the calendar. Thanks for letting me know." : "Understood. I'll leave it open."},
     ],
@@ -114,7 +131,7 @@
         ...${len(lines.attributes.turns)>2 ? [lines.attributes.turns[2].reply] : []},
         ...${len(lines.attributes.turns)>3 ? [lines.attributes.turns[3].reply] : []}],
 }});
-(booking:agent {input:opening.value.text, output:session.output});
+(booking:agent {input:opening.value, output:session.output});
 (booking)-|:control|->(session:task{name:"booking_conversation"} {
     input:booking.input, output:lines.attributes.turns[len(lines.attributes.turns)-1].reply, metadata:{assistant_version:release.value,service:visit.value.service},
 })

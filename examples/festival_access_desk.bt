@@ -25,12 +25,6 @@
         -|:control{weight: 3}|->(:given{value: {now: 4, tomorrow: 12}}),
         -|:control{weight: 1}|->(:given{value: {now: 0, tomorrow: 0}}),
     ];
-(profile:fact)
-    =|:exclusive|=>[
-        -|:control{weight: 6}|->(:given{value: {style: "conversational"}}),
-        -|:control{weight: 3}|->(:given{value: {style: "terse"}}),
-        -|:control{weight: 2}|->(:given{value: {style: "professional"}}),
-    ];
 (release:fact)
     =|:exclusive|=>[
         -|:control{weight: 3}|->(:given{value: "still full"}),
@@ -54,7 +48,7 @@
 })
     -|:calls|->(state:vars {
         index: len(context.history.turn),
-        previous: self.index == 0 ? {next: "inspect", offered: "", refreshed: false, language: {}} : context.history.turn[self.index-1].output.session,
+        previous: self.index == 0 ? {next: "inspect", offered: "", refreshed: false} : context.history.turn[self.index-1].output.session,
         phase: self.previous.next,
         history: self.index == 0 ? [{role: "system", content: "Staff Breakwater Film Weekend's access desk. Check ticket and inventory records before offering admission. Only the venue lead can override a redeemed ticket."}] : [...context.history.reply[self.index-1].input, context.history.reply[self.index-1].output],
     });
@@ -110,7 +104,10 @@
             state.phase == "leave" ? ["I'll leave it then. I'm going to head out.", "Thanks for checking. I'll skip this one."] :
             state.phase == "staff_again" ? ["I heard that. I'm asking a second time, please get me someone at the door.", "Can you actually put me through to a person? That's what I asked for."] :
             ["Could someone here look at this with me?", "I'd like to talk to the person running the door, please."],
-        wording: expression({intent: state.phase, families: [{id: "circumstance", kind: "authored", text: self.request[0]}, {id: "question", kind: "authored", text: self.request[1]}, {id: "clarify", kind: "authored", weight: state.phase == "inspect" ? 1 : 0, text: self.request[len(self.request)-1]}]}, {speaker: {wording: profile.value}, context: state.previous.language}),
+        # one of the wordings, and the third is said only at the door
+        wording: state.phase == "inspect"
+            ? choice(self.request[0], self.request[1], self.request[2])
+            : choice(self.request[0], self.request[1]),
         answer: state.phase == "inspect" ? ${wallet.value == "confirmed tonight" ? format("Your wallet has a confirmed seat for {} tonight. Open the Friday ticket in My Festival and show its code at the door.", screen.value.film) :
             wallet.value == "already scanned" ? "I found tonight's ticket. The door log marks it as already used here. The venue lead can check the entry record with you." :
             wallet.value == "confirmed Saturday" ? "Your wallet has a ticket for the Saturday matinee. The reader here is admitting Friday evening tickets." :
@@ -133,8 +130,8 @@
             "The usher at the entrance can explain how scanning works. Try asking there.",
     });
 (speech)-|:control|->(turn:task{name: "turn"} {
-        input: speech.wording.text,
-        output: {message: speech.answer, session: {next: plan.next, offered: plan.offer, refreshed: state.previous.refreshed || state.phase == "recheck", language: speech.wording.context}},
+        input: speech.wording,
+        output: {message: speech.answer, session: {next: plan.next, offered: plan.offer, refreshed: state.previous.refreshed || state.phase == "recheck"}},
         wait: state.index == 0 ? 0 : range(7, 52),
     });
 

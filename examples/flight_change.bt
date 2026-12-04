@@ -35,6 +35,12 @@
             -|:control{weight: 1}|->(:part{verb: "switch", complement: "to a later flight"}),
         ];
 
+# what the agent found and what it costs, joined into one sentence
+# a compound takes the grammar of each sentence under it, so the fee it quotes is the fee the policies state
+(offer:compound{relation: "and"})
+    -|:control|->(:statement{subject: "I", person: "first", verb: "find", complement: "a later flight", tense: "past"})
+    -|:control|->(fee);
+
 # the agent reads the world by name
 (flight_change:agent {input: {booking: "AB42"}, output: reply.output.content});
 (flight_change)-|:control|->(request:task{name: "flight-change"} {
@@ -47,16 +53,14 @@
         # the tool returns the flight the world holds, so the reply quotes the same one
         output: later.attributes,
     })
-    # what the agent says is a statement on its own path
-    -|:control|->(found:statement{subject: "I", person: "first", verb: "find", complement: "a later flight", tense: "past"})
-    # the reply relates two statements and formats what the search returned
+    # the reply quotes the compound and formats what the search returned
     -|:control|->(reply:llm{name: "Chat Completion"} {
         input: [
             {role: "system", content: compose(["Follow the change policies.", policies.text])},
             {role: "user", content: ask.text},
         ],
         output: {role: "assistant", content: format("{} It leaves on {} at {}. {}",
-            combine([found.clause, fee.clause], "and"),
+            offer.text,
             format_date(search.output.date, {style: "long"}),
             format_time(search.output.departs),
             payment.text)},

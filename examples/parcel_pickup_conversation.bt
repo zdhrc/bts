@@ -14,14 +14,35 @@
 ];
 (visit:entity)-|:control|->(:given{value:{
     proxy:chance(0.32), missing_slip:chance(0.45), away_tomorrow:chance(0.38), release:choice("3.1","3.2"),
-    opening:expression({intent:"collect_parcel",
-        constructions:[{id:"collect",predicate:{verb:"collect",complement:"my parcel"}},
-                       {id:"pick",predicate:{verb:"pick",complement:"up my delivery"}}],
-        families:[{id:"how",kind:"procedure"},{id:"want",kind:"desire"},
-            {id:"notice",kind:"authored",text:"I got a text saying it's at a shop. Which shop?"},
-            {id:"box",kind:"authored",text:"Sorry, is this where I ask about the box they couldn't deliver?"}]})
 }});
-(assistant:agent {input:visit.attributes.opening.text,output:finish.output});
+# How the customer opens. Each way to ask is a sentence, and each split chooses one part of it.
+(how:sentence {defaults: {subject: "I", person: "first", form: "question", asks: "how"}})
+    =|:exclusive|=>[
+        -|:control{weight: 2}|->(:either),
+        -|:control{weight: 1}|->(:part{modal: "can"}),
+    ]
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{verb: "collect", complement: "my parcel"}),
+        -|:control{weight: 1}|->(:part{verb: "pick", complement: "up my delivery"}),
+    ];
+(want:sentence {defaults: {subject: "I", person: "first"}})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{modal: "would", verb: "like"}),
+        -|:control{weight: 1}|->(:part{verb: "want"}),
+        -|:control{weight: 1}|->(:part{verb: "look", aspect: "progressive"}),
+    ]
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{complement: "to collect my parcel"}),
+        -|:control{weight: 1}|->(:part{complement: "to pick up my delivery"}),
+    ];
+(opening:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: how.text}),
+        -|:control{weight: 1}|->(:given{value: want.text}),
+        -|:control{weight: 1}|->(:given{value: "I got a text saying it's at a shop. Which shop?"}),
+        -|:control{weight: 1}|->(:given{value: "Sorry, is this where I ask about the box they couldn't deliver?"}),
+    ];
+(assistant:agent {input:opening.value,output:finish.output});
 (assistant)-|:control|->(chat:task{name:"pickup_conversation"} {
     input:assistant.input,output:finish.output,metadata:{assistant_version:visit.attributes.release},
 });

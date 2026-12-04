@@ -10,13 +10,23 @@ In a graph, different wordings can express the same decision, and the same words
 
 A departure can be cancelled while a passenger is talking to the agent. Keep its opening status in a `fact`. When dispatch issues an update, have a step such as `notice` return the departure ID and its new status. Each time the lookup runs, use the latest completed update for that departure in `context.history.notice`, falling back to the opening status until one arrives. The first lookup can then say the train is scheduled and the second can report the cancellation. Once the agent tells the passenger, they can ask for the next train.
 
-In the world provider, an `intent` gives a speaker several ways to express one meaning. A `speaker` profile can favor particular constructions across a conversation. The `expression` function returns the chosen wording and discourse context, so a later turn can refer to what was established or answer a question that is still open. The World definitions and World functions sections describe these alongside `sentence` and `realize` for wording built from grammar. The visible result is variety in how people ask, clarify and respond while the facts, permissions and tool evidence still agree.
+In the world provider, English is graph. A `sentence` is built from parts, and a split wherever there is more than one way to say something gives a speaker several wordings of one meaning. A `fact` that a split's weights read lets one person favor a way of talking across a conversation. A message with several pieces, such as a request and the reason for it, is said piece by piece by a speaker graph, and the order the pieces come in is that speaker's own choice. The World definitions section describes these. The visible result is variety in how people ask, clarify and respond while the facts, permissions and tool evidence still agree.
 
 "#;
 
 pub const DEFINITIONS: &str = r#"## World definitions
 
-The world provider represents English as graph. A `statement` is one sentence written as its grammar, and its `text` field is the sentence. An `intent` is something a speaker wants, and its `text` is worded differently on each evaluation. A kind with the `speaker` trait gives the intents beneath it a way of talking. These vertices emit no spans. Place them on the agent's path before the steps that read them. The world functions do the same work inside an expression.
+The world provider represents English as graph. A `statement` is one sentence written as its grammar, and its `text` field is the sentence. It emits no span. Place it on the agent's path before the steps that read it, or make it a step of a walk. Nothing in a shape calls a function to word a sentence: a shape writes the grammar as a graph and reads the `text` the kinds give.
+
+The grammar of a `statement`, and of each `part` of a `sentence`, is these properties.
+
+- `subject`, with `person` (`first`, `second` or `third`) and `number` (`singular` or `plural`).
+- `verb` and `complement`, which is everything after the verb.
+- `tense` (`present`, `past` or `future`) and `aspect` (`simple`, `progressive`, `perfect` or `perfect_progressive`). `{verb: "look", aspect: "progressive"}` reads `I am looking`.
+- `modal`, one of `can`, `could`, `may`, `might`, `must`, `should`, `will` and `would`. A modal takes the present tense.
+- `polarity`, `positive` or `negative`. `{modal: "can", polarity: "negative"}` reads `cannot`, and a persona that contracts says `can't`.
+- `form`: a `statement`, a `question` or a `command`. A command is said to `you`, so its subject is `you` in the second person, and it takes no modal, tense or aspect: `{subject: "you", person: "second", form: "command", verb: "check", complement: "the invoice first"}` reads `Check the invoice first.`
+- `asks`, on a question: `how`, `when`, `where` or `why`. `{subject: "I", person: "first", form: "question", asks: "how", verb: "collect", complement: "my parcel"}` reads `How do I collect my parcel?`
 
 Write a subject in lowercase unless it is a name. A sentence starts with a capital when its first word is an ordinary lowercase word, so `subject: "refunds"` reads `Refunds return to the card.` as a statement and `Do refunds return to the card?` as a question. A first word with a capital, a digit or other marks is a name or an identifier and stays as written. A `verb` is a word the provider has forms for, or its five forms written out as `{base: "reconcile", third_person_singular: "reconciles", past: "reconciled", past_participle: "reconciled", present_participle: "reconciling"}`. The provider has forms for a few hundred common verbs, and this skill does not list them. To find out whether it has one, write the verb as a word and run `bts check syntax`. It reports a word without forms where it is written and prints the object to fill in. A verb that is computed, such as one read from a `fact`, is looked up when a trace reads the sentence, so a word without forms fails the run there and the error points at the sentence.
 
@@ -33,12 +43,14 @@ A `walk` is something the provider builds by walking a graph. Write it as its ow
 
 The walks the provider ships:
 
-- A `sentence` is a walk whose steps are parts. A `part` is some of the grammar of a sentence, written with the same properties as a `statement` plus `form` (`statement` or `question`), all optional. A part sets only what it is written with, and a later part's keys win. `text` is the sentence, `clause` is its grammar for functions such as `combine`, and `grammar` is the parts merged over `defaults`. Put a split wherever there is more than one way to say it. To start a sentence from something other than third person, singular, present tense and a statement, write the keys that change in its `defaults` field. It is a field, so it goes in the body after the vertex and not among the properties: `(ask:sentence {defaults: {tense: "past"}})`.
+- A `sentence` is a walk whose steps are parts. A `part` is some of the grammar of a sentence, written with the same properties as a `statement` plus `form` (`statement` or `question`), all optional. A part sets only what it is written with, and a later part's keys win. `text` is the sentence, `clause` is its grammar, and `grammar` is the parts merged over `defaults`. Put a split wherever there is more than one way to say it: a split over `{modal: "would", verb: "like"}`, `{verb: "want"}` and `{verb: "look", aspect: "progressive"}` with one `{complement: "to change my flight"}` part gives three ways to want the same thing. A branch that changes nothing is an `either`. To start a sentence from something other than third person, singular, present tense and a statement, write the keys that change in its `defaults` field. It is a field, so it goes in the body after the vertex and not among the properties: `(ask:sentence {defaults: {tense: "past"}})`.
+- A `condition` is a step of a sentence that gives it an `if` clause. It is written like a statement, without a modal or a form: `-|:control|->(:condition{subject: "the desk", verb: "be", complement: "open"})` under `the guest can check in` reads `If the desk is open, the guest can check in.`
+- A `compound` is a walk that joins the sentences that are its steps into one. `relation` is `and`, `but`, `or` or `because`, and `and` when left out. Each step is a `sentence` or a `statement` that states something, with no condition. With `because` there are two, the effect and then the cause. Its `text` is the joined sentence. A sentence that is already a step of another walk is joined by naming it: `(offer:compound{relation: "and"})` with the steps `(:statement{subject: "I", person: "first", verb: "find", complement: "a later flight", tense: "past"})` and `(fee)` reads `I found a later flight, and a same-day change costs 75 USD.`
 - A `list` is a walk with one item for each step. `items` is what the steps gave and `text` is the items joined into one message by `paragraph`, which keeps a sentence written without its full stop from running into the next. A `statement` gives its text, so a list of statements is a list of sentences.
 - A `policy` is a statement that states a rule. Define the rules an agent works under once, as the steps of a `list`, and read them wherever they are needed.
 - A `fact` is one value in the world, the first its walk gives. A `given` is a step that gives the value written in `value`. `(fare:fact)` with a weighted split of `given` steps is a fare that differs from trace to trace, read as `fare.value`.
 - An `entity` is something in the world with attributes: a customer, a booking, a flight. Its steps give objects and `attributes` is those objects added up, so one `given` holds what never changes and a split of `given` steps holds what does. Hand it to the step that returns it, as `output: flight.attributes`, so a tool result and the reply that quotes it agree.
-- A `persona` is someone in the world. The sentences that are its steps are said its way, set by `style` as for `speaker`, and `said` is what they come to. Without `style` a persona talks as `conversational`, which contracts `I will` to `I'll`. A sentence no persona leads to is said plainly, and `plain` is always the sentence as its grammar reads. What a way of talking samples, such as typos, is drawn by the seed like a split, so it is the same in data and in a generated agent. Nothing about this is built into the provider: a sentence reads `context.speaker`, which is null when nothing leads to it with one, and hands `vary` its `context.draws`.
+- A `persona` is someone in the world. The sentences that are its steps are said its way, set by `style` as for `speaker`, and `said` is what they come to. Without `style` a persona talks as `conversational`, which contracts `I will` to `I'll`. A sentence no persona leads to is said plainly, and `plain` is always the sentence as its grammar reads. What a way of talking samples, such as typos, is drawn by the seed like a split, so it is the same in data and in a generated agent. A sentence reads `context.speaker`, which is null when nothing leads to it with one.
 
 ### Entities that belong together
 
@@ -71,11 +83,64 @@ With `up_to`, a trace finds its place by counting series from the start of its b
 
 To end series somewhere else, declare a kind that extends `series` and states `number`, `turn` and `length` again from `context.trace_index`. A generated agent is one trace. Given `seed` and `trace` it is that trace of the run, so it can be any turn of any series, and without `trace` it is the first. A draw depends only on the seed, the trace and the split, so the same seed gives the same world in generated data and in a generated agent. Data generation takes `--seed`. A generated agent that reads a walk takes an optional `seed` and `trace` in `run`, `run_details` and `run_traced`. With the seed of a data run it builds the world of that run's first trace, and with `trace` as well the world of that trace, counted from zero. In Python they are keywords, as `run_details(seed=7, trace=3)`. In TypeScript they follow the input and the random source in order, as `runDetails(undefined, Math.random, 7, 3)`, where `undefined` takes the authored input, and a seed too large for a number is given as a bigint. An agent that reads no walk takes neither. Python raises a `TypeError` on the keyword and `tsc` rejects the extra arguments, while Node.js runs the file without checking its types and ignores them.
 
-Only splits and `context.draws` are drawn this way. A function that samples, such as `hex`, `choice` or `express`, is drawn again for every trace, and a generated agent draws its own. In a walk drawn for each trace that is a new value on each trace, which is what such a walk asks for. In a walk that states `per` it would break what `per` promises, so `bts check syntax` rejects it there. For a value that stays the same across a series, write a split of `given` steps or compute it from `context.draws` in a kind of your own.
+Only splits and `context.draws` are drawn this way. A function that samples, such as `hex` or `choice`, is drawn again for every trace, and a generated agent draws its own. In a walk drawn for each trace that is a new value on each trace, which is what such a walk asks for. In a walk that states `per` it would break what `per` promises, so `bts check syntax` rejects it there. For a value that stays the same across a series, write a split of `given` steps or compute it from `context.draws` in a kind of your own.
 
-Use a world graph for what is true of the setting whatever the agent does: rules, facts, and what the people the agent talks to say. Keep what the agent itself does and says on its path. The provider decides what its kinds compute, and an extension changes it. Declare a kind that extends `sentence`, `list`, `part` or `policy` and state the field or the default again, such as `+(shout:vertex {text: {value: upper(realize(self.clause))}})` with `-|:extends|->(sentence)` on the next line. A kind or an instance that states an object field again, such as `defaults`, writes only the keys it changes.
+Use a world graph for what is true of the setting whatever the agent does: rules, facts, and what the people the agent talks to say. Keep what the agent itself does and says on its path. The provider decides what its kinds compute, and an extension changes it. Declare a kind that extends `sentence`, `list`, `part` or `policy` and state the field or the default again, such as `+(shout:vertex {text: {value: upper(self.plain)}})` with `-|:extends|->(sentence)` on the next line. A kind or an instance that states an object field again, such as `defaults`, writes only the keys it changes.
 
-To build something of your own, declare a kind that extends `walk` and computes its fields from `context.steps`. A step is a vertex of any kind that computes `gives`, and a step whose `gives` is null adds nothing. `merge` adds up steps that give objects. Every walk reads `context.draws`, a list of 32 numbers from zero up to one that are the same in data and in an agent given the seed. Hand them to `vary`, or index into them, when a kind of your own samples. A key a walk's kind requires that nothing leads to it with is null, so a kind asks whether it is there with `context.key == null`. Comparing with null works for a value whose type is known only on evaluation, such as an input, a context key or what a walk gives. A literal, or any value whose type is known before then, is rejected when compared with null.
+To build something of your own, declare a kind that extends `walk` and computes its fields from `context.steps`. A step is a vertex of any kind that computes `gives`, and a step whose `gives` is null adds nothing. `merge` adds up steps that give objects. Every walk reads `context.draws`, a list of 32 numbers from zero up to one that are the same in data and in an agent given the seed. Index into them when a kind of your own samples. A key a walk's kind requires that nothing leads to it with is null, so a kind asks whether it is there with `context.key == null`. Comparing with null works for a value whose type is known only on evaluation, such as an input, a context key or what a walk gives. A literal, or any value whose type is known before then, is rejected when compared with null.
+
+### Saying a message piece by piece
+
+A message with more than one piece is a composition of two graphs. The speaker emits each piece as an action, and the message form accepts them. The provider ships the actions and the form.
+
+- `say` is the action every piece extends, and its `text` field is the words of the piece. The pieces are `request`, `reason`, `outcome`, `current`, `constraint`, `answer`, `correction`, `acknowledgment`, `clarification` and `detail`.
+- `message` is the graph that accepts them, and it accepts only the orders that make a message: a request alone or followed by its reason, a reason, an outcome or a constraint followed by the request, the current state followed by the outcome wanted, and an answer, a correction, an acknowledgment or a clarification alone. A detail may follow any of them.
+- A speaker is a graph of your own that `emits` `say`. Its states are what has been said so far, and each emit edge says one piece and gives its words in the body. Where the order is the speaker's choice, write an `exclusive` split with a `when` guard on a `fact`, so the order is drawn with the world and is the same in data and in a generated agent.
+- Compose the two where the message is needed, as what a state `calls`. `paragraph(context.actions)` in the body of the composition is the message said so far, so the state's own edge reads it as `words.text`.
+- A speaker that says a piece the form has no place for, or that stops where the message is unfinished, is an error where the shape compiles, and the error names the two states.
+
+```bts
+(visit:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: {leads: "request", symptom: "The rear tire is flat again."}}),
+        -|:control{weight: 1}|->(:given{value: {leads: "reason", symptom: "The chain skips uphill."}}),
+    ];
+(wish:sentence {defaults: {subject: "I", person: "first"}})
+    -|:control|->(:part{complement: "to book a repair"})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{modal: "would", verb: "like"}),
+        -|:control{weight: 1}|->(:part{verb: "want"}),
+    ];
+
+# the rider says the request and the reason, in the order the visit draws
++(rider:graph
+    -|:entry|->(silent:vertex)
+        =|:exclusive|=>[
+            -|:request{when: visit.value.leads == "request"} {text: wish.text}|->(asked:vertex),
+            -|:reason{when: visit.value.leads == "reason"} {text: visit.value.symptom}|->(explained:vertex),
+        ],
+    (asked)-|:reason {text: visit.value.symptom}|->(told:vertex)
+        -|:exit|->,
+    (explained)-|:request {text: wish.text}|->(told),
+)
+    -|:emits|->(say);
+
+# the customer opens with that message, as one action of the conversation
++(customer:graph
+    -|:entry|->(opening:vertex)
+        -|:calls|->(words:composition {text: paragraph(context.actions)}
+            (facts:rider),
+            (form:message),
+        ),
+    (opening)-|:ask {content: words.text}|->(waiting:vertex)
+        -|:offer|->(done:vertex)
+            -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+```
+
+Here `ask` and `offer` are actions of the conversation the customer takes part in, declared by the shape, and `user_act` and `agent_act` are the kinds they extend. The pieces inside one message are hidden from that conversation, which sees the finished message as the `content` of `ask`. What the speaker has said is its state, so a piece said once is not said again.
 
 ### A complete world
 
