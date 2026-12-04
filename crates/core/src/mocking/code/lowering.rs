@@ -868,6 +868,8 @@ mod native {
         nested: HashMap<String, Vec<String>>,
         // what each step that ran here hands back
         steps: HashMap<String, Type>,
+        // the steps declared here or around here that take their span, which the blocks inside call too
+        lifted: HashMap<String, Lifted>,
         input: Option<Type>,
         types: std::rc::Rc<std::cell::RefCell<HashMap<String, Type>>>,
         // what the provider helpers return
@@ -1023,6 +1025,7 @@ mod native {
             )
         }
     }
+    #[derive(Clone)]
     struct Lifted {
         frame: String,
         constructor: Expr,
@@ -1463,6 +1466,7 @@ mod native {
         idioms(functions, lang);
         request_parameters(functions, lang);
         aliases(functions);
+        handed_on(functions);
         arithmetic_steps(functions, lang);
         silent_steps(functions, lang);
         // A step reached along more than one path is one function, however many places call it.
@@ -2172,6 +2176,86 @@ mod native {
                 }
             });
             simplify(&mut function.body, &HashMap::new(), &immutable, &uses);
+        }
+    }
+
+    // A result that is only handed on to another name is given to that name where the step runs.
+    fn handed_on(functions: &mut [code::Function]) {
+        // the result and the name it is handed to, when two statements are that
+        fn pair<'s>(first: &'s Statement, second: &'s Statement) -> Option<(&'s str, &'s Expr)> {
+            let Statement::Variable(Variable::Assign {
+                name: Expr::Name(result),
+                value: Expr::Call { .. },
+            }) = first
+            else {
+                return None;
+            };
+            match second {
+                Statement::Variable(Variable::Assign {
+                    name: kept @ Expr::Name(_),
+                    value: Expr::Name(read),
+                }) if read == result => Some((result, kept)),
+                _ => None,
+            }
+        }
+        fn each(body: &mut Vec<Statement>, visit: &mut impl FnMut(&mut Vec<Statement>)) {
+            visit(body);
+            for statement in body {
+                match statement {
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        each(then_body, visit);
+                        each(else_body, visit);
+                    }
+                    Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                        each(body, visit)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for function in functions {
+            let mut uses = HashMap::<String, usize>::new();
+            code::rewrite(&mut function.body, &mut |value| {
+                if let Expr::Name(name) = value {
+                    *uses.entry(name.clone()).or_default() += 1;
+                }
+            });
+            let mut handed = HashMap::<String, usize>::new();
+            each(&mut function.body, &mut |body| {
+                for both in body.windows(2) {
+                    if let Some((result, _)) = pair(&both[0], &both[1]) {
+                        *handed.entry(result.to_owned()).or_default() += 1;
+                    }
+                }
+            });
+            // a result read anywhere else keeps its name
+            handed.retain(|result, pairs| uses.get(result) == Some(&(*pairs * 2)));
+            if handed.is_empty() {
+                continue;
+            }
+            each(&mut function.body, &mut |body| {
+                let mut output = Vec::new();
+                let mut pending = std::mem::take(body).into_iter().peekable();
+                while let Some(statement) = pending.next() {
+                    if matches!(&statement, Statement::Variable(Variable::Declare { name, .. }) if handed.contains_key(name)) {
+                        continue;
+                    }
+                    let kept = (pending.peek())
+                        .and_then(|next| pair(&statement, next))
+                        .filter(|(result, _)| handed.contains_key(*result))
+                        .map(|(_, kept)| kept.clone());
+                    match (kept, statement) {
+                        (Some(kept), Statement::Variable(Variable::Assign { value, .. })) => {
+                            pending.next();
+                            output.push(Statement::Variable(Variable::Assign { name: kept, value }));
+                        }
+                        (_, statement) => output.push(statement),
+                    }
+                }
+                *body = output;
+            });
         }
     }
 
@@ -3835,28 +3919,43 @@ mod native {
     // A business function owns its span. The parent retains the span only for
     // detailed trace inspection; the caller receives the ordinary return value.
     fn own_traces(functions: &mut [code::Function]) {
-        fn convert(body: &mut Vec<Statement>) {
-            let mut spans = HashMap::<String, Expr>::new();
-            let mut constructors = HashMap::<String, Expr>::new();
-            for statement in body.iter() {
-                if let Statement::Variable(Variable::Declare {
-                    name,
-                    value: Expr::New { class, args },
-                    ..
-                }) = statement
-                    && class == "Span"
-                    && args.len() == 4
-                {
-                    constructors.insert(
-                        name.clone(),
-                        Expr::New {
-                            class: class.clone(),
-                            args: args.clone(),
-                        },
-                    );
+        // the spans a body makes, in the blocks it holds too: a step a composition arrives at in
+        // several places is one function, declared beside the loop that calls it
+        fn made(body: &[Statement], constructors: &mut HashMap<String, Expr>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare {
+                        name,
+                        value: Expr::New { class, args },
+                        ..
+                    }) if class == "Span" && args.len() == 4 => {
+                        constructors.insert(
+                            name.clone(),
+                            Expr::New {
+                                class: class.clone(),
+                                args: args.clone(),
+                            },
+                        );
+                    }
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        made(body, constructors)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        made(then_body, constructors);
+                        made(else_body, constructors);
+                    }
+                    _ => {}
                 }
             }
-            let mut owned = HashMap::<String, String>::new();
+        }
+        // `spans` and `owned` are those of the bodies around this one
+        fn convert(body: &mut Vec<Statement>, spans: &HashMap<String, Expr>, owned: &HashMap<String, String>) {
+            let mut spans = spans.clone();
+            let mut constructors = HashMap::<String, Expr>::new();
+            made(body, &mut constructors);
+            let mut owned = owned.clone();
             for statement in body.iter_mut() {
                 if let Statement::Function(function) = statement
                     && let Some(parameter) = function.parameters.first()
@@ -3906,15 +4005,15 @@ mod native {
                     args.remove(0);
                 }
                 match statement {
-                    Statement::Function(function) => convert(&mut function.body),
+                    Statement::Function(function) => convert(&mut function.body, &HashMap::new(), &HashMap::new()),
                     Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
-                        convert(body)
+                        convert(body, &spans, &owned)
                     }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
-                        convert(then_body);
-                        convert(else_body);
+                        convert(then_body, &spans, &owned);
+                        convert(else_body, &spans, &owned);
                     }
                     _ => {}
                 }
@@ -3946,7 +4045,7 @@ mod native {
             }
         }
         for function in functions {
-            convert(&mut function.body);
+            convert(&mut function.body, &HashMap::new(), &HashMap::new());
         }
     }
 
@@ -4140,7 +4239,6 @@ mod native {
         return_frame: Option<&str>,
     ) -> Vec<Statement> {
         let mut output = Vec::new();
-        let mut lifted = HashMap::<String, Lifted>::new();
         let mut pending = statements.into_iter().collect::<std::collections::VecDeque<_>>();
         while let Some(statement) = pending.pop_front() {
             match statement {
@@ -4191,7 +4289,7 @@ mod native {
                             .map(|(_, t)| t.clone())
                             .unwrap_or(Type::Null);
                         let (fields, children) = handed_back(&child_env, &frame, lang);
-                        lifted.insert(
+                        env.lifted.insert(
                             function.name.clone(),
                             Lifted {
                                 result: label(env, &frame, "output", lang),
@@ -4252,7 +4350,7 @@ mod native {
                         keywords,
                     } = &value
                         && let Expr::Name(callee) = &**function
-                        && let Some(lift) = lifted.get(callee)
+                        && let Some(lift) = env.lifted.get(callee).cloned()
                     {
                         let constructor = expression(lift.constructor.clone(), env, lang).0;
                         output.push(Statement::Variable(Variable::constant(&lift.frame, constructor)));

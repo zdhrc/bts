@@ -148,6 +148,22 @@ impl ReturnEdge {
     }
 }
 
+// A composition: its members walk together, each in one state at a time.
+struct Composed {
+    // the step of the composition
+    address: Address,
+    layout: graph::Layout,
+    // the name each member's state is held under
+    members: Vec<String>,
+    // the names of the actions taken so far, of whether a member can still move, and of a weighted choice
+    actions: String,
+    moving: String,
+    choice: String,
+    // What the span of a state carries is kept under a name when the state runs, since a state is
+    // read in a later round of the loop than the one it ran in: the state, the field and the name.
+    kept: Vec<(Address, String, String)>,
+}
+
 struct Emitter<'a> {
     model: &'a Model,
     graph: &'a graph::Model,
@@ -175,6 +191,8 @@ struct Emitter<'a> {
     forward: Vec<graph::walking::Read>,
     // the values carried round a loop
     carried: Vec<Carried>,
+    // the compositions of the plan
+    composed: Vec<Composed>,
     unsupported: &'a Unsupported,
     // how the agent reads which trace of a run it is, when it can be told
     trace_index: Option<Expr>,
@@ -315,6 +333,59 @@ pub(super) fn body(
             });
         }
     }
+    // the members of a composition are each held under their name, in the state they are in
+    let mut composed = Vec::new();
+    for step in plan.steps() {
+        let Some(node) = step.element.node().filter(|_| plan.composes(step.element)) else {
+            continue;
+        };
+        let layout = graph.composition(node).map_err(|_| "a composition has no layout")?;
+        if layout.members.iter().any(|member| member.holders.len() > 1) {
+            return Err("a composition that is a member of a composition is not generated yet".into());
+        }
+        if !layout.takes_turns(graph) {
+            return Err("a composition whose members can move at the same time is not generated yet".into());
+        }
+        let members = (layout.members.iter())
+            .map(|member| allocate(graph.label(member.graph), "", lang, &mut used))
+            .collect();
+        let mut kept = Vec::new();
+        for state in step.inside.iter().flat_map(|inside| &inside.parts) {
+            let Part::Step(state) = state else { continue };
+            let Some(frame) = frames.iter().find(|frame| frame.address == state.address && !frame.scorer) else {
+                continue;
+            };
+            for key in PAYLOAD {
+                let carries = (graph.nodes[frame.node.0].fields.iter()).any(|id| graph.bindings[id.0].path == [key]);
+                if carries {
+                    // the name of the function with the field after it, as each language joins words
+                    let own = match lang {
+                        ScorerLang::Python => format!("{}_{key}", frame.function),
+                        ScorerLang::Typescript => format!("{}{}{}", frame.function, key[..1].to_uppercase(), &key[1..]),
+                    };
+                    let mut name = own.clone();
+                    let mut suffix = 2;
+                    while !used.insert(name.clone()) {
+                        name = match lang {
+                            ScorerLang::Python => format!("{own}_{suffix}"),
+                            ScorerLang::Typescript => format!("{own}{suffix}"),
+                        };
+                        suffix += 1;
+                    }
+                    kept.push((state.address.clone(), key.to_owned(), name));
+                }
+            }
+        }
+        composed.push(Composed {
+            address: step.address.clone(),
+            layout,
+            members,
+            actions: allocate("actions", "", lang, &mut used),
+            moving: allocate("moving", "", lang, &mut used),
+            choice: allocate("choice", "", lang, &mut used),
+            kept,
+        });
+    }
     // a step whose earlier rounds are read keeps a record of each round under its name
     let mut histories: Vec<History> = Vec::new();
     for binding in &graph.bindings {
@@ -381,6 +452,7 @@ pub(super) fn body(
         cycles,
         forward,
         carried,
+        composed,
         unsupported,
         trace_index: told.then(|| {
             let name = if lang == ScorerLang::Python { "trace_of" } else { "traceOf" };
@@ -490,6 +562,9 @@ pub(super) fn body(
     let statements = match direct {
         Ok(mut work) => {
             work.push(returned(&at(true))?);
+            for composed in &emitter.composed {
+                unread(&mut work, composed.kept.iter().map(|(_, _, name)| name.as_str()));
+            }
             vec![Statement::TraceScope {
                 scope: "root".into(),
                 body: work,
@@ -512,6 +587,51 @@ pub(super) fn body(
         statements,
         numbered,
     })
+}
+
+// drops the names among some that are given a value and never read
+fn unread<'n>(body: &mut Vec<Statement>, names: impl Iterator<Item = &'n str>) {
+    fn each(body: &mut Vec<Statement>, visit: &mut impl FnMut(&mut Vec<Statement>)) {
+        visit(body);
+        for statement in body {
+            match statement {
+                Statement::Function(function) => each(&mut function.body, visit),
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    each(then_body, visit);
+                    each(else_body, visit);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    each(body, visit)
+                }
+                _ => {}
+            }
+        }
+    }
+    let given = |statement: &Statement, name: &str| match statement {
+        Statement::Variable(Variable::Declare { name: declared, .. }) => declared == name,
+        Statement::Variable(Variable::Assign {
+            name: Expr::Name(assigned),
+            ..
+        }) => assigned == name,
+        _ => false,
+    };
+    for name in names {
+        let mut named = 0;
+        code::rewrite(body, &mut |value| {
+            named += usize::from(matches!(value, Expr::Name(found) if found == name));
+        });
+        let mut assigned = 0;
+        each(body, &mut |body| {
+            assigned += (body.iter())
+                .filter(|statement| given(statement, name) && matches!(statement, Statement::Variable(Variable::Assign { .. })))
+                .count();
+        });
+        if named == assigned {
+            each(body, &mut |body| body.retain(|statement| !given(statement, name)));
+        }
+    }
 }
 
 // the reads of the earlier rounds of a step that a value makes: the node that reads, and the step's name
@@ -1510,13 +1630,29 @@ impl Emitter<'_> {
             let reach = self.plan.reach(&at.reader, ElementId::Node(node));
             match (reach.how, reach.target) {
                 // after a loop a step is read as its last round left it
-                (Resolved::Same | Resolved::Round | Resolved::Last, Some(target)) => target,
+                // inside a composition a state is read as it last ran, which its span is kept as
+                (Resolved::Same | Resolved::Round | Resolved::Last | Resolved::Latest, Some(target)) => target,
                 // a step on another branch of a split that takes one did not run
                 (Resolved::Nothing, _) => return Ok(Expr::Null),
                 (Resolved::Written, _) => return Err("reference leaves the selected agent trace".into()),
                 _ => return Err("this read is not printed from the plan yet".into()),
             }
         };
+        // a state of a composition that is not running here is read as it was kept when it ran
+        let kept = (self.composed.iter()).find_map(|composed| {
+            (composed.kept.iter())
+                .find(|(state, key, _)| *state == target && *key == binding.path[0])
+                .map(|(_, _, name)| (composed, name))
+        });
+        if let Some((composed, name)) = kept
+            && !at.running.iter().any(|frame| self.frames[*frame].address == target)
+        {
+            let mut result = Expr::Name(name.clone()).read(Dependency::Variable(format!("step {}", composed.address)));
+            for key in binding.path.iter().skip(1) {
+                result = Expr::call("_index", vec![result, Expr::string(key)]);
+            }
+            return Ok(result);
+        }
         // the frames from the entry down to the step
         let chain: Vec<usize> = (1..=target.indexes().len())
             .filter_map(|length| (self.frames.iter()).position(|frame| frame.address.indexes() == &target.indexes()[..length]))
@@ -1901,6 +2037,17 @@ impl Emitter<'_> {
                 // the list goes on growing, so the reader takes what it holds now
                 let so_far = Expr::Array(vec![Expr::Spread(Box::new(Expr::Name(history.name.clone())))]);
                 index(so_far, &path[2..])
+            }
+            Value::Context { owner, path } if path.first().is_some_and(|key| key == "actions") => {
+                let site = self.site_of(*owner);
+                let composed = (self.composed.iter())
+                    .filter(|composed| site.within(&composed.address))
+                    .max_by_key(|composed| composed.address.indexes().len())
+                    .ok_or("`context.actions` is read inside a composition")?;
+                // each action makes a new list, so the one read here stays as it is
+                let actions =
+                    Expr::Name(composed.actions.clone()).read(Dependency::Variable(format!("step {}", composed.address)));
+                index(actions, &path[1..])
             }
             Value::Context { path, .. } if path == &["trace_index"] => {
                 // an agent that cannot be told is the first trace
@@ -2444,6 +2591,9 @@ impl Emitter<'_> {
     // one part of what a frame holds
     fn part(&self, part: &Part, frame: usize, at: &At, moved: &[(usize, Held)]) -> Result<Operation, String> {
         match part {
+            Part::Step(step) if self.composed.iter().any(|composed| composed.address == step.address) => {
+                self.composition(step, frame, at, moved)
+            }
             Part::Step(step) => {
                 // a step with no frame only holds values, and what it holds runs here
                 let Some(child) = self.frames.iter().position(|frame| frame.address == step.address) else {
@@ -2486,6 +2636,228 @@ impl Emitter<'_> {
             Part::Join(join) => self.join(join, frame, at, moved),
             _ => Err("this part of a plan is not printed yet".into()),
         }
+    }
+
+    // A composition: each member is held in the state it is in, and a loop takes the one step a
+    // member has of its own until none has one. An action is added to the list, and the member it
+    // is for goes on with it. A state that emits a span runs as its function when a member arrives.
+    fn composition(&self, step: &Step, frame: usize, at: &At, moved: &[(usize, Held)]) -> Result<Operation, String> {
+        if !at.direct {
+            return Err(ROUNDS_UNORDERED.into());
+        }
+        let graph = self.graph;
+        let composed = (self.composed.iter())
+            .find(|composed| composed.address == step.address)
+            .ok_or("a composition of the plan has no name")?;
+        let layout = &composed.layout;
+        let key = Dependency::Variable(format!("step {}", step.address));
+        let mut reads = HashSet::new();
+        let mut provides = Vec::new();
+        let mut code = Vec::new();
+        // what arriving at each state runs: a function is declared once, and called at each arrival
+        let mut arrivals: HashMap<graph::NodeId, Vec<Statement>> = HashMap::new();
+        for part in step.inside.iter().flat_map(|inside| &inside.parts) {
+            let Part::Step(state) = part else {
+                return Err("a composition holds the states of its members".into());
+            };
+            let node = state.element.node().ok_or("a state is a vertex")?;
+            let operation = self.part(part, frame, at, moved)?;
+            reads.extend(operation.reads);
+            provides.push(operation.key);
+            provides.extend(operation.provides);
+            let (declared, mut run): (Vec<_>, Vec<_>) =
+                (operation.code.into_iter()).partition(|statement| matches!(statement, Statement::Function(_)));
+            code.extend(declared);
+            // what the span carries is kept for the rounds after
+            if let Some(ran) = self.frames.iter().find(|frame| frame.address == state.address) {
+                for (_, field, name) in composed.kept.iter().filter(|(kept, _, _)| *kept == state.address) {
+                    run.push(Statement::Variable(Variable::Assign {
+                        name: Expr::Name(name.clone()),
+                        value: read_field(Expr::Name(ran.state.clone()), field, true),
+                    }));
+                }
+            }
+            arrivals.insert(node, run);
+        }
+        let mutable = |name: &str, value| {
+            Statement::Variable(Variable::Declare {
+                name: name.to_owned(),
+                value,
+                mutable: true,
+                annotation: None,
+            })
+        };
+        let assign = |name: &str, value| {
+            Statement::Variable(Variable::Assign {
+                name: Expr::Name(name.to_owned()),
+                value,
+            })
+        };
+        let failure = |message: String| {
+            Statement::Raise(Expr::New {
+                class: if self.lang == ScorerLang::Python {
+                    "ValueError"
+                } else {
+                    "Error"
+                }
+                .into(),
+                args: vec![Expr::string(&message)],
+            })
+        };
+        let label = |node: graph::NodeId| graph.label(node);
+        let is_in = |member: usize, state: graph::NodeId| {
+            Expr::Name(composed.members[member].clone()).binary(BinOp::Eq, Expr::string(label(state)))
+        };
+        // a member arrives at a state: it is held there, and the state runs
+        let arrive = |member: usize, state: graph::NodeId| {
+            let mut arrived = vec![assign(&composed.members[member], Expr::string(label(state)))];
+            arrived.extend(arrivals.get(&state).cloned().unwrap_or_default());
+            arrived
+        };
+        // the first of some alternatives whose condition holds, and the last when it has none
+        let first_of = |alternatives: Vec<(Option<Expr>, Vec<Statement>)>, otherwise: Vec<Statement>| {
+            let mut chain = otherwise;
+            for (condition, body) in alternatives.into_iter().rev() {
+                chain = match condition {
+                    Some(condition) => vec![Statement::If {
+                        condition,
+                        then_body: body,
+                        else_body: chain,
+                    }],
+                    None => body,
+                };
+            }
+            chain
+        };
+        let property = |edge: graph::EdgeId, name: &str| graph::walking::Site::new(graph, ElementId::Edge(edge)).property(name);
+        for (_, _, name) in &composed.kept {
+            code.push(mutable(name, Expr::Null));
+        }
+        code.push(mutable(&composed.actions, Expr::Array(Vec::new())));
+        for (index, member) in layout.members.iter().enumerate() {
+            code.push(mutable(&composed.members[index], Expr::string(label(member.start))));
+            code.extend(arrivals.get(&member.start).cloned().unwrap_or_default());
+        }
+        code.push(mutable(&composed.moving, Expr::Bool(true)));
+        // the states a member has a step of its own from, each with what taking it does
+        let mut states = Vec::new();
+        for (index, member) in layout.members.iter().enumerate() {
+            for state in &member.states {
+                let own: Vec<&graph::Move> = (member.moves.get(state).into_iter().flatten())
+                    .filter(|step| step.role != graph::Role::Accept)
+                    .collect();
+                if own.is_empty() {
+                    continue;
+                }
+                let mut here = at.clone();
+                here.reader = self.site_of(ElementId::Node(*state));
+                let mut steps = Vec::new();
+                for step in &own {
+                    let edge = &graph.edges[step.edge.0];
+                    let mut taken = Vec::new();
+                    if step.role == graph::Role::Emit {
+                        // the action is computed where the member is, and then both members go on
+                        let mut entry = vec![
+                            ("kind".to_owned(), Expr::string(&edge.kind)),
+                            ("member".to_owned(), Expr::string(label(member.graph))),
+                        ];
+                        for field in &edge.fields {
+                            let [name] = graph.bindings[field.0].path.as_slice() else {
+                                continue;
+                            };
+                            entry.push((name.clone(), self.binding(*field, &here, &mut Vec::new())?));
+                        }
+                        let so_far = Expr::Spread(Box::new(Expr::Name(composed.actions.clone())));
+                        taken.push(assign(&composed.actions, Expr::Array(vec![so_far, Expr::Object(entry)])));
+                        taken.extend(arrive(index, step.to));
+                        if let Some(partner) = layout.partner(index, &edge.kind) {
+                            let mut accepted = Vec::new();
+                            for from in &layout.members[partner].states {
+                                let accepting = layout.accepting(graph, partner, *from, &edge.kind);
+                                let [accept] = accepting.as_slice() else {
+                                    if accepting.is_empty() {
+                                        continue;
+                                    }
+                                    return Err("a state that accepts one action by several edges is not generated yet".into());
+                                };
+                                if property(accept.edge, "when").is_some() {
+                                    return Err("a condition on an accepted action is not generated yet".into());
+                                }
+                                accepted.push((Some(is_in(partner, *from)), arrive(partner, accept.to)));
+                            }
+                            let refused = failure(format!(
+                                "`{}` at `{}` emits `{}`, which `{}` cannot accept where it is",
+                                label(member.graph),
+                                label(*state),
+                                edge.kind,
+                                label(layout.members[partner].graph)
+                            ));
+                            taken.extend(first_of(accepted, vec![refused]));
+                        }
+                    } else {
+                        taken.extend(arrive(index, step.to));
+                    }
+                    steps.push((*step, taken));
+                }
+                let weighted = own.iter().any(|step| property(step.edge, "weight").is_some());
+                let stuck = failure(format!(
+                    "`{}` at `{}` has no step it can take",
+                    label(member.graph),
+                    label(*state)
+                ));
+                let mut condition = |edge: graph::EdgeId| -> Result<Option<Expr>, String> {
+                    let Some(when) = property(edge, "when") else { return Ok(None) };
+                    let holds = Expr::call("_boolean", vec![self.binding(when, &here, &mut Vec::new())?]);
+                    reads.extend(holds.references());
+                    Ok(Some(holds))
+                };
+                let body = if weighted {
+                    // a step is drawn by its weight among those whose conditions hold
+                    let mut weights = Vec::new();
+                    let mut drawn = Vec::new();
+                    for (position, (step, taken)) in steps.into_iter().enumerate() {
+                        let weight = match property(step.edge, "weight") {
+                            Some(weight) => self.binding(weight, &here, &mut Vec::new())?,
+                            None => Expr::number(0),
+                        };
+                        weights.push(Expr::Array(vec![match condition(step.edge)? {
+                            Some(holds) => Expr::Conditional {
+                                condition: Box::new(holds),
+                                yes: Box::new(weight),
+                                no: Box::new(Expr::number(0)),
+                            },
+                            None => weight,
+                        }]));
+                        let picked = Expr::Name(composed.choice.clone()).binary(BinOp::Eq, Expr::number(position));
+                        drawn.push((Some(picked), taken));
+                    }
+                    let pick = Expr::call("_split_pick", vec![Expr::Array(weights), Expr::from(random_name(self.lang))]);
+                    let mut body = vec![Statement::Variable(Variable::constant(&composed.choice, pick))];
+                    body.extend(first_of(drawn, vec![stuck]));
+                    body
+                } else {
+                    let mut alternatives = Vec::new();
+                    for (step, taken) in steps {
+                        alternatives.push((condition(step.edge)?, taken));
+                    }
+                    first_of(alternatives, vec![stuck])
+                };
+                states.push((Some(is_in(index, *state)), body));
+            }
+        }
+        let body = first_of(states, vec![assign(&composed.moving, Expr::Bool(false))]);
+        reads.extend(code::references(&body));
+        code.push(Statement::Repeat {
+            condition: Expr::Name(composed.moving.clone()),
+            body,
+        });
+        reads.retain(|read| !provides.contains(read) && *read != key);
+        Ok(Operation {
+            key,
+            provides,
+            reads,
+            code,
+        })
     }
 
     // whether a split takes one of its branches, which is nothing to test when the branch is always taken

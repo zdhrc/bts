@@ -4200,3 +4200,248 @@ fn edge_order_interleaves_a_split_and_its_sibling() {
         }
     }
 }
+
+// a caller and a desk written separately, composed under one task
+const COMPOSED: &str = r#"
++(caller_says:edge {role: {type: "string", default: "user"}, content: {type: "string"}})-|:extends|->(action);
++(desk_says:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})-|:extends|->(action);
++(caller:graph
+    -|:entry|->(opening:vertex)
+        -|:caller_says {content: "Is the shop open?"}|->(waiting:vertex)
+            -|:desk_says|->(heard:vertex {answer: context.actions[1].content})
+                -|:caller_says {content: "Thanks."}|->(leaving:vertex)
+                    -|:desk_says|->(gone:vertex)
+                        -|:exit|->,
+)
+    -|:emits|->(caller_says)
+    -|:accepts|->(desk_says);
++(desk:graph
+    -|:entry|->(idle:vertex)
+        -|:caller_says|->(hours:tool{name: "opening_hours"} {input: {day: "today"}, output: {open: true, until: "six"}})
+            -|:control|->(first:llm{name: "reply"} {
+                input: context.actions,
+                output: {role: "assistant", content: "Yes, until ${hours.output.until}."},
+            })
+                -|:desk_says {content: first.output.content}|->(listening:vertex)
+                    -|:caller_says|->(second:llm{name: "reply"} {
+                        input: context.actions,
+                        output: {role: "assistant", content: "Goodbye."},
+                    })
+                        -|:desk_says {content: second.output.content}|->(closed:vertex)
+                            -|:exit|->,
+)
+    -|:emits|->(desk_says)
+    -|:accepts|->(caller_says);
+(shop:agent {input: "a call to the shop", output: call.output});
+(shop)-|:control|->(call:task{name: "call"} {
+    input: shop.input,
+    output: {turns: talk.turns, last: talk.last, heard: (talk).(visitor).(heard).answer},
+})
+    -|:calls|->(talk:composition {turns: len(context.actions), last: context.actions[len(context.actions) - 1].content}
+        (visitor:caller),
+        (front:desk),
+    );
+"#;
+
+#[test]
+fn a_composition_gives_a_span_for_each_state_of_a_member_that_emits_one() {
+    let batch = one_trace(COMPOSED);
+    let spans: Vec<_> = (batch.events.iter())
+        .map(|event| (event.name.as_str(), event.span_parents.len()))
+        .collect();
+    // the caller's states are plain vertices and leave no span
+    assert_eq!(spans, [("call", 0), ("opening_hours", 1), ("reply", 1), ("reply", 1)]);
+    let json = |value: &Option<data::Value>| value.as_ref().unwrap().project(&()).unwrap();
+    assert_eq!(
+        json(&batch.events[0].output),
+        json!({"turns": 4, "last": "Goodbye.", "heard": "Yes, until six."})
+    );
+    // each reply sees the actions as they stood when its state was reached
+    let said = |kind: &str, member: &str, role: &str, content: &str| json!({"kind": kind, "member": member, "role": role, "content": content});
+    assert_eq!(
+        json(&batch.events[2].input),
+        json!([said("caller_says", "visitor", "user", "Is the shop open?")])
+    );
+    assert_eq!(
+        json(&batch.events[3].input),
+        json!([
+            said("caller_says", "visitor", "user", "Is the shop open?"),
+            said("desk_says", "front", "assistant", "Yes, until six."),
+            said("caller_says", "visitor", "user", "Thanks."),
+        ])
+    );
+    // the spans follow one another in the order the states were reached
+    for pair in batch.events[1..].windows(2) {
+        assert!(pair[0].end <= pair[1].start);
+    }
+}
+
+// a customer and an assistant whose turns depend on who the customer is
+const CONVERSED: &str = r#"
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})-|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(clarify:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(escalate:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})-|:extends|->(action);
++(question:edge)-|:extends|->(agent_act);
++(answer:edge)-|:extends|->(agent_act);
++(wrap_up:edge)-|:extends|->(agent_act);
++(handoff:edge)-|:extends|->(agent_act);
+(user:entity)
+    =|:exclusive|=>[
+        -|:control{weight: 4}|->(:given{value: {name: "Priya", patience: 8, gave_order: true}}),
+        -|:control{weight: 3}|->(:given{value: {name: "Tom", patience: 2, gave_order: true}}),
+        -|:control{weight: 3}|->(:given{value: {name: "Ines", patience: 6, gave_order: false}}),
+    ];
++(customer:graph
+    -|:entry|->(opening:vertex)
+        -|:ask {content: user.attributes.gave_order ? "Where is order 4417?" : "Where is my order?"}|->(awaiting:vertex)
+            -|:question|->(asked:vertex)
+                -|:clarify {content: "It's order 4417."}|->(awaiting),
+    (awaiting)-|:answer|->(deciding:vertex)
+        =|:exclusive|=>[
+            -|:accept{when: user.attributes.patience >= 5} {content: "Thursday works."}|->(thanked:vertex),
+            -|:escalate{when: user.attributes.patience < 5} {content: "Get me a person."}|->(wants_human:vertex),
+        ],
+    (thanked)-|:wrap_up|->(done:vertex)
+        -|:exit|->,
+    (wants_human)-|:handoff|->(transferred:vertex)
+        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
++(reply:vertex{name: {default: "compose_reply"}} {input: {value: context.actions}})-|:extends|->(llm);
++(assistant:graph
+    -|:entry|->(idle:vertex)
+        -|:ask|->(triage:vertex)
+            =|:exclusive|=>[
+                -|:control{when: !user.attributes.gave_order}|->(asking:reply {
+                    output: {role: "assistant", content: "What's the order number?"},
+                }),
+                -|:control{when: user.attributes.gave_order}|->(lookup:tool{name: "lookup_order"} {
+                    input: {order: "4417"},
+                    output: {status: "delayed", eta: "Thursday"},
+                }),
+            ],
+    (asking)-|:question {content: asking.output.content}|->(needs_info:vertex)
+        -|:clarify|->(informed:vertex)
+            -|:control|->(lookup),
+    (lookup)-|:control|->(answering:reply {
+        output: {role: "assistant", content: "It is ${lookup.output.status} and should arrive ${lookup.output.eta}."},
+    })
+        -|:answer {content: answering.output.content}|->(answered:vertex)
+            -|:accept|->(closing:reply {
+                output: {role: "assistant", content: "You're welcome."},
+            })
+                -|:wrap_up {content: closing.output.content}|->(closed:vertex)
+                    -|:exit|->,
+    (answered)-|:escalate|->(handing:reply {
+        output: {role: "assistant", content: "A colleague will call you."},
+    })
+        -|:handoff {content: handing.output.content}|->(handed_off:vertex)
+            -|:exit|->,
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+(support:agent {input: talk.opened, output: conversation.output});
+(support)-|:control|->(conversation:task{name: "conversation"} {
+    input: support.input,
+    output: {message: talk.closed, turns: talk.turns},
+    metadata: {user: user.attributes.name},
+})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        (shopper:customer),
+        (desk:assistant),
+    );
+"#;
+
+#[test]
+fn a_composition_agrees_in_data_and_code() {
+    let model = lower(CONVERSED).unwrap();
+    let seed = 7u64;
+    let batch = data::generate(
+        model.clone(),
+        8,
+        Duration::from_secs(3600),
+        data::Distribution::Linear,
+        UNIX_EPOCH + Duration::from_secs(7200),
+        seed,
+        &(),
+    )
+    .unwrap();
+    let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
+    // each trace as the name, input and output of its spans in order
+    let mut traces: Vec<Vec<Value>> = Vec::new();
+    for event in &batch.events {
+        if event.span_parents.is_empty() {
+            traces.push(Vec::new());
+        }
+        let span = json!([event.name, json(&event.input), json(&event.output)]);
+        traces.last_mut().unwrap().push(span);
+    }
+    assert_eq!(traces.len(), 8);
+    let python = execute_generated(
+        &model,
+        ScorerLang::Python,
+        "python3",
+        "check.py",
+        &format!(
+            "from support_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
+        ),
+    );
+    let typescript = execute_generated(
+        &model,
+        ScorerLang::Typescript,
+        "node",
+        "check.mts",
+        &format!(
+            "import {{runDetails}} from './support_agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+        ),
+    );
+    for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
+        for (index, trace) in traces.iter().enumerate() {
+            let spans: Vec<Value> = (runs[index]["spans"].as_array().unwrap().iter())
+                .map(|span| json!([span["name"], span["input"], span["output"]]))
+                .collect();
+            assert_eq!(&spans, trace, "{lang}, trace {index}");
+            assert_eq!(runs[index]["output"], trace[0][2], "{lang}, trace {index}");
+        }
+    }
+    // the three customers lead to three conversations, and the eight traces meet each
+    let shapes: std::collections::BTreeSet<usize> = traces.iter().map(Vec::len).collect();
+    let turns: std::collections::BTreeSet<String> = traces.iter().map(|trace| trace[0][2]["message"].to_string()).collect();
+    assert!(shapes.len() >= 2 && turns.len() == 2, "{shapes:?} {turns:?}");
+    // the members read as states in the generated agent, and a reply is handed what was looked up
+    let module = |lang: ScorerLang| {
+        let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
+        (assembly.files.iter())
+            .find(|file| file.name.contains("support_agent.") && !file.name.contains("runtime"))
+            .map(|file| file.contents.clone())
+            .unwrap()
+    };
+    let (python, typescript) = (module(ScorerLang::Python), module(ScorerLang::Typescript));
+    for line in [
+        "shopper = \"opening\"",
+        "desk = \"idle\"",
+        "elif desk == \"triage\":",
+        "lookup_order_output = lookup_order(context)",
+        "answering_output = answering(actions, context, lookup_order_output)",
+    ] {
+        assert!(python.contains(line), "{line}\n{python}");
+    }
+    for line in ["let shopper = \"opening\";", "} else if (desk === \"triage\") {"] {
+        assert!(typescript.contains(line), "{line}\n{typescript}");
+    }
+    for agent in [&python, &typescript] {
+        // a state is read from the name that keeps it, not from the span or from a result of the round
+        assert!(
+            !agent.contains("_child(") && !agent.contains("lookup_order_result"),
+            "{agent}"
+        );
+    }
+}
