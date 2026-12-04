@@ -162,6 +162,9 @@ struct Composed {
     // What the span of a state carries is kept under a name when the state runs, since a state is
     // read in a later round of the loop than the one it ran in: the state, the field and the name.
     kept: Vec<(Address, String, String)>,
+    // The steps whose earlier times are read with `context.history`, each with the list its records
+    // are kept in. A record is added each time the step has run.
+    histories: Vec<(Address, String)>,
 }
 
 struct Emitter<'a> {
@@ -213,9 +216,19 @@ pub(super) fn body(
     let walked = &*model.walked;
     let graph = &walked.graph;
     let plan = &agent.plan;
-    let [Part::Step(entry)] = plan.root.parts.as_slice() else {
+    let [Part::Step(first)] = plan.root.parts.as_slice() else {
         return Err("an agent enters one step".into());
     };
+    let mut entry = first;
+    // a graph the agent enters emits nothing, so the run is the step its entry leads to
+    while let Some(node) = entry.element.node()
+        && graph.nodes[node.0].def.container().is_some_and(|container| !container.composes())
+        && let Some([Part::Step(first), exits @ ..]) = entry.inside.as_ref().map(|inside| inside.parts.as_slice())
+        // what follows the first step is only the way out of the graph
+        && (exits.iter()).all(|part| matches!(part, Part::Split(split) if split.branches.iter().all(|branch| branch.parts.is_empty())))
+    {
+        entry = first;
+    }
     let ElementId::Node(root) = entry.element else {
         return Err("an agent enters a vertex".into());
     };
@@ -384,6 +397,7 @@ pub(super) fn body(
             moving: allocate("moving", "", lang, &mut used),
             choice: allocate("choice", "", lang, &mut used),
             kept,
+            histories: Vec::new(),
         });
     }
     // a step whose earlier rounds are read keeps a record of each round under its name
@@ -396,6 +410,21 @@ pub(super) fn body(
                 .find(|step| step.element == ElementId::Node(reader))
                 .zip(graph.names.get(name).copied())
                 .and_then(|(step, element)| plan.history(&step.address, element));
+            // a state of a member of a composition is read by the name it has where the reader stands
+            if found.is_none()
+                && let Some(element) = graph.lookup(name, Some(ElementId::Node(reader)))
+                && let Some(step) = plan.steps().into_iter().find(|step| step.element == element)
+                && let Some(composed) = (composed.iter_mut())
+                    .filter(|composed| step.address != composed.address && step.address.within(&composed.address))
+                    .max_by_key(|composed| composed.address.indexes().len())
+                && !composed.histories.iter().any(|(known, _)| *known == step.address)
+            {
+                let stem = (frames.iter().skip(1))
+                    .find(|frame| frame.address == step.address)
+                    .map_or_else(|| name.to_owned(), |frame| frame.function.clone());
+                let list = allocate(&stem, "history", lang, &mut used);
+                composed.histories.push((step.address.clone(), list));
+            }
             let Some(reach) = found else { continue };
             let (Resolved::History, Some(step)) = (reach.how, reach.target) else {
                 continue;
@@ -1010,6 +1039,14 @@ impl Emitter<'_> {
         for node in steps.iter().copied().chain([self.agent]) {
             for id in &graph.nodes[node.0].fields {
                 if !self.own(*id) || node == self.agent {
+                    self.beside(&graph.bindings[id.0].value, &mut vec![*id], &mut read);
+                }
+            }
+        }
+        // a split of a step reads from beside the agent too: what an each split runs over or how many times
+        for split in &graph.splits {
+            if split.source.node().is_some_and(|source| steps.contains(&source)) {
+                for id in &split.props {
                     self.beside(&graph.bindings[id.0].value, &mut vec![*id], &mut read);
                 }
             }
@@ -2096,11 +2133,20 @@ impl Emitter<'_> {
                 index(value, &path[1..])
             }
             Value::Context {
-                owner: ElementId::Node(_),
+                owner: owner @ ElementId::Node(_),
                 path,
             } if path.first().is_some_and(|key| key == "history") => {
                 // the rounds before the reader's, kept in a list as each round ends
                 let name = path.get(1).ok_or("history needs a vertex name")?;
+                // the earlier times a state of a composition ran, kept in a list as each time ends
+                let state = (self.graph.lookup(name, Some(*owner))).map(|element| self.site_of(element));
+                let times = (self.composed.iter())
+                    .flat_map(|composed| &composed.histories)
+                    .find(|(step, _)| Some(step) == state.as_ref());
+                if let Some((_, list)) = times {
+                    let so_far = Expr::Array(vec![Expr::Spread(Box::new(Expr::Name(list.clone())))]);
+                    return Ok(index(so_far, &path[2..]));
+                }
                 let element = (self.graph.names.get(name)).ok_or("history vertex does not exist")?;
                 let reach = (self.plan.history(&at.reader, *element)).ok_or("history requires a repetition group")?;
                 let history = (self.histories.iter())
@@ -2789,26 +2835,49 @@ impl Emitter<'_> {
             // what the span carries is kept for the rounds after
             // the frame the state's steps are found from: the state's own, or the one around the composition
             let base = (self.frames.iter().position(|found| found.address == state.address)).unwrap_or(frame);
-            for (kept, field, name) in composed.kept.iter().filter(|(kept, _, _)| kept.within(&state.address)) {
-                // the steps to go down through, from the base to the step that was kept
+            // the steps to go down through, from the base to a step that ran in the state
+            let down = |kept: &Address| {
                 let mut below = Vec::new();
                 let mut at = base;
                 while self.frames[at].address != *kept {
                     let next =
                         (self.frames[at].children.iter().copied()).find(|child| kept.within(&self.frames[*child].address));
-                    let Some(next) = next else { break };
-                    below.push(next);
-                    at = next;
+                    below.push(next?);
+                    at = next?;
                 }
-                if self.frames[at].address != *kept {
-                    continue;
-                }
+                Some((below, at))
+            };
+            for (kept, field, name) in composed.kept.iter().filter(|(kept, _, _)| kept.within(&state.address)) {
+                let Some((below, _)) = down(kept) else { continue };
                 run.push(Statement::Variable(Variable::Assign {
                     name: Expr::Name(name.clone()),
                     value: self.descend(Expr::Name(self.frames[base].state.clone()), &below, &|found| {
                         read_field(found, field, true)
                     }),
                 }));
+            }
+            // a step whose earlier times are read adds its record, the fields its kind gives a role
+            for (step, list) in composed.histories.iter().filter(|(step, _)| step.within(&state.address)) {
+                let Some((below, ran)) = down(step) else { continue };
+                let node = self.frames[ran].node;
+                let record = self.descend(Expr::Name(self.frames[base].state.clone()), &below, &|found| {
+                    Expr::Object(
+                        (["input", "output", "expected", "metadata"].into_iter())
+                            .map(|key| {
+                                let value = match self.field(node, key) {
+                                    Some(_) => read_field(found.clone(), key, true),
+                                    None => Expr::Null,
+                                };
+                                (key.to_owned(), value)
+                            })
+                            .collect(),
+                    )
+                });
+                let add = if self.lang == ScorerLang::Python { "append" } else { "push" };
+                run.push(Statement::Evaluate(Expr::call(
+                    Expr::Name(list.clone()).member(add),
+                    vec![record],
+                )));
             }
             arrivals.insert(node, run);
         }
@@ -2865,6 +2934,9 @@ impl Emitter<'_> {
         let property = |edge: graph::EdgeId, name: &str| graph::walking::Site::new(graph, ElementId::Edge(edge)).property(name);
         for (_, _, name) in &composed.kept {
             code.push(mutable(name, Expr::Null));
+        }
+        for (_, list) in &composed.histories {
+            code.push(mutable(list, Expr::Array(Vec::new())));
         }
         for name in &belonging {
             code.push(mutable(name, Expr::Null));

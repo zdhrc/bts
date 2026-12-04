@@ -605,17 +605,16 @@ fn a_member_holds_a_walk_of_its_own_and_a_composition_holds_one_its_members_shar
         .replace("(heard:vertex)", "(heard:vertex {theirs: side.value})")
         .replace("ear: (two).(side).value,", "ear: \"none\",");
     assert_eq!(rejected(&pried), "unresolved graph name `side`");
-    // a statement a member holds on its own is on no path, and the action that reads it says so
+    // a statement a member holds on its own takes no step, and the action that reads it says it
     let bare = source
         .replace(
             "    -|:entry|->(silent:vertex)",
             "    (line:statement{subject: \"it\", verb: \"be\", complement: \"done\"}),\n    -|:entry|->(silent:vertex)",
         )
         .replace("format(\"{} on the {}\", side.value, coin.value)", "line.text");
-    assert_eq!(
-        rejected(&bare),
-        "`line` is read here and is on no agent's path, put it on the path before the step that reads it or under a walk beside the agent"
-    );
+    for trace in outputs(&bare, 0..4) {
+        assert_eq!(trace["said"], json!("It is done."), "{trace}");
+    }
 }
 
 #[test]

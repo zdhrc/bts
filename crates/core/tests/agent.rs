@@ -1786,7 +1786,7 @@ fn next_from_a_nested_task_returns_to_its_level() {
             ("summary", "request"),
         ])
     );
-    // the steps inside a task are declared before the step that follows it
+    // what runs inside a task comes before what follows it, wherever each is declared
     let reordered = source.replace(
         "(chat)-|:control|->(request:task {input: chat.input, output: summary.output});",
         "(chat)-|:control|->(request:task {input: chat.input, output: summary.output});\n(research)-|:control|->(summary);",
@@ -1795,11 +1795,7 @@ fn next_from_a_nested_task_returns_to_its_level() {
         "(research)-|:control|->(summary:llm {input: read.output, output: \"summary\"});",
         "(summary:llm {input: read.output, output: \"summary\"});",
     );
-    assert!(
-        lower(&reordered)
-            .unwrap_err()
-            .contains("progression reenters a completed parent span")
-    );
+    assert_eq!(parent_names(&one_trace(&reordered)), parent_names(&one_trace(source)));
 }
 
 #[test]
@@ -4974,3 +4970,263 @@ fn a_state_reads_what_its_member_holds_and_what_ran_inside_an_earlier_state() {
         }
     }
 }
+
+// the spans of each trace as data generation makes them, checked against what the generated agents emit
+fn agrees(source: &str, agent: &str, traces: usize, seed: Option<u64>) -> (Vec<Vec<Value>>, String) {
+    let model = lower(source).unwrap();
+    let batch = data::generate(
+        model.clone(),
+        traces,
+        Duration::from_secs(3600),
+        data::Distribution::Linear,
+        UNIX_EPOCH + Duration::from_secs(7200),
+        seed.unwrap_or(1),
+        &(),
+    )
+    .unwrap();
+    let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
+    let mut made: Vec<Vec<Value>> = Vec::new();
+    for event in &batch.events {
+        if event.span_parents.is_empty() {
+            made.push(Vec::new());
+        }
+        let span = json!([event.name, json(&event.input), json(&event.output)]);
+        made.last_mut().unwrap().push(span);
+    }
+    // an agent with nothing drawn beside it takes no seed
+    let (python, typescript) = match seed {
+        Some(seed) => (
+            format!("run_details(seed={seed}, trace=trace)"),
+            format!("runDetails(undefined, Math.random, {seed}, trace)"),
+        ),
+        None => ("run_details()".to_owned(), "runDetails()".to_owned()),
+    };
+    let python = execute_generated(
+        &model,
+        ScorerLang::Python,
+        "python3",
+        "check.py",
+        &format!(
+            "from {agent}_agent import run_details\nimport json\nprint(json.dumps([{python} for trace in range({traces})]))"
+        ),
+    );
+    let typescript = execute_generated(
+        &model,
+        ScorerLang::Typescript,
+        "node",
+        "check.mts",
+        &format!(
+            "import {{runDetails}} from './{agent}_agent.mts'; console.log(JSON.stringify([...Array({traces}).keys()].map(trace => {typescript})));"
+        ),
+    );
+    for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
+        for (index, trace) in made.iter().enumerate() {
+            let spans: Vec<Value> = (runs[index]["spans"].as_array().unwrap().iter())
+                .map(|span| json!([span["name"], span["input"], span["output"]]))
+                .collect();
+            assert_eq!(&spans, trace, "{lang}, trace {index}");
+        }
+    }
+    let assembly = code::assemble_agents(&model, ScorerLang::Python, &CodeTarget::new("local-test")).unwrap();
+    let written = (assembly.files.iter())
+        .find(|file| file.name.ends_with(&format!("{agent}_agent.py")))
+        .map(|file| file.contents.clone())
+        .unwrap();
+    (made, written)
+}
+
+fn named_spans(trace: &[Value]) -> Vec<&str> {
+    trace.iter().map(|span| span[0].as_str().unwrap()).collect()
+}
+
+#[test]
+fn an_agent_enters_a_graph_at_its_first_step() {
+    let source = r#"
++(reviewer:graph
+    -|:entry|->(work:task{name: "review"} {input: bot.input, output: draft.output.content})
+        -|:calls|->(draft:llm{name: "draft"} {
+            input: [{role: "user", content: "hi"}],
+            output: {role: "assistant", content: "fine"},
+        }),
+    (work)-|:exit|->,
+);
+
+(bot:agent {input: "x", output: (pass).(work).output});
+(bot)-|:control|->(pass:reviewer);
+(drafts:dataset {description: "drafts", cases: [(captured)]});
+(captured:case {source: (pass).(draft), tags: ["captured"]});
+"#;
+    // the graph emits nothing, so its task is the root span, and a case may take a step inside it
+    let (traces, written) = agrees(source, "bot", 2, None);
+    for trace in &traces {
+        assert_eq!(named_spans(trace), ["review", "draft"]);
+        assert_eq!(trace[0][2], "fine");
+    }
+    assert!(written.contains(r#"root = context.trace("review", "task")"#), "{written}");
+    // the first step of such a graph is the whole run
+    let after = source.replace(
+        "(bot)-|:control|->(pass:reviewer);",
+        r#"(bot)-|:control|->(pass:reviewer)
+    -|:control|->(late:tool{name: "late"} {input: 1, output: 2});"#,
+    );
+    let error = lower(&after).unwrap_err();
+    assert!(error.contains("nothing follows `pass`"), "{error}");
+}
+
+#[test]
+fn a_graph_holds_values_its_steps_read() {
+    let source = r#"
+(notes:list)
+    -|:control|->(:statement{subject: "the retry", verb: "run", complement: "outside the transaction"});
++(critique:graph
+    (brief:vars {lens: "security", note: notes.text, about: draft.output.content}),
+    -|:entry|->(draft:llm{name: "draft"} {
+        input: [{role: "user", content: brief.note}],
+        output: {role: "assistant", content: brief.lens},
+    })
+        -|:control|->(verify:tool{name: "verify"} {input: {lens: brief.lens, about: brief.about}, output: true})
+            -|:exit|->,
+);
+(bot:agent {input: "x", output: work.output});
+(bot)-|:control|->(work:task{name: "work"} {input: bot.input, output: (pass).(brief).lens})
+    -|:calls|->(pass:critique);
+"#;
+    // the brief takes no step: its fields are read by the steps of the graph, and from outside through the instance
+    let (traces, _) = agrees(source, "bot", 2, None);
+    for trace in &traces {
+        assert_eq!(named_spans(trace), ["work", "draft", "verify"]);
+        assert_eq!(trace[0][2], "security");
+        assert_eq!(trace[1][1][0]["content"], "The retry runs outside the transaction.");
+        assert_eq!(trace[2][1], json!({"lens": "security", "about": "security"}));
+    }
+}
+
+#[test]
+fn an_each_split_runs_over_a_list_beside_the_agent() {
+    let source = r#"
+(knowledge:list)
+    -|:control|->(:statement{subject: "an area outage", verb: "clear", complement: "without a visit"})
+    -|:control|->(:statement{subject: "a router", modal: "should", verb: "be", complement: "restarted"});
+
+(bot:agent {input: "x", output: work.output});
+(bot)-|:control|->(work:task{name: "work"} {input: bot.input, output: summary.output})
+    =|:each{items: knowledge.items}|=>[
+        -|read:calls|->(look:tool{name: "look"} {input: context.item, output: len(context.item)}),
+    ]
+        [|read|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(summary:task{name: "sum"} {
+            input: context.accumulator,
+            output: len(context.accumulator),
+        });
+"#;
+    let (traces, _) = agrees(source, "bot", 2, None);
+    for trace in &traces {
+        assert_eq!(named_spans(trace), ["work", "look", "look", "sum"]);
+        assert_eq!(trace[1][1], "An area outage clears without a visit.");
+        assert_eq!(trace[0][2], 2);
+    }
+}
+
+#[test]
+fn steps_follow_a_task_that_holds_rounds_and_a_fold() {
+    // what runs inside a task comes before what follows it, wherever the shape writes each
+    let source = r#"
+(bot:agent {input: "x", output: root.output});
+(bot)-|:control|->(root:task{name: "root"} {input: bot.input, output: after.output})
+    -|:calls|->(work:task{name: "work"} {input: bot.input, output: summary.output})
+        =|:each{items: 0..2}|=>[
+            -|read:calls|->(look:tool{name: "look"} {input: context.item, output: context.item}),
+        ]
+            [|read|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(summary:task{name: "sum"} {
+                input: context.accumulator,
+                output: len(context.accumulator),
+            });
+(work)-|:control|->(after:tool{name: "post"} {input: work.output, output: "done"});
+"#;
+    let (traces, _) = agrees(source, "bot", 1, None);
+    assert_eq!(
+        named_spans(&traces[0]),
+        ["root", "work", "look", "look", "look", "sum", "post"]
+    );
+    // a second split leaves the step a fold leads to
+    let source = r#"
+(bot:agent {input: "x", output: root.output});
+(bot)-|:control|->(root:task{name: "root"} {input: bot.input, output: summary.output})
+    =|:each{items: 0..2}|=>[
+        -|read:calls|->(look:tool{name: "look"} {input: context.item, output: context.item}),
+    ]
+        [|read|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(summary:task{name: "sum"} {
+            input: context.accumulator,
+            output: len(context.accumulator),
+        });
+(summary)
+    =|:exclusive|=>[
+        -|:control{when: summary.output > 2}|->(many:tool{name: "many"} {input: summary.output, output: "many"}),
+        -|:control{when: summary.output <= 2}|->(few:tool{name: "few"} {input: summary.output, output: "few"}),
+    ];
+"#;
+    let (traces, _) = agrees(source, "bot", 1, None);
+    assert_eq!(named_spans(&traces[0]), ["root", "look", "look", "look", "sum", "many"]);
+}
+
+#[test]
+fn a_state_reads_the_earlier_times_another_state_ran() {
+    let source = r#"
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(answer:edge)-|:extends|->(agent_act);
+
++(customer:graph
+    -|:entry|->(opening:vertex)
+        -|:ask {content: "is the 9:14 running"}|->(waiting:vertex)
+            -|:answer|->(again:vertex)
+                -|:ask {content: "still running?"}|->(waiting2:vertex)
+                    -|:answer|->(done:vertex)
+                        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
++(lookup:vertex{name: {default: "lookup_departure"}} {
+    input: {value: {train: "9:14"}},
+    output: {value: {status: len(context.history.notice) == 0 ? "scheduled" : context.history.notice[len(context.history.notice) - 1].output.status}},
+})
+    -|:extends|->(tool);
+
++(assistant:graph
+    -|:entry|->(idle:vertex)
+        -|:ask|->(first:lookup)
+            -|:answer {content: format("It is {}.", first.output.status)}|->(answered:vertex)
+                -|:ask|->(notice:tool{name: "dispatch_update"} {input: {train: "9:14"}, output: {status: "cancelled"}})
+                    -|:control|->(second:lookup)
+                        -|:answer {content: format("It is now {}.", second.output.status)}|->(closed:vertex)
+                            -|:exit|->,
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+(bot:agent {input: talk.opened, output: conversation.output});
+(bot)-|:control|->(conversation:task{name: "conv"} {input: bot.input, output: talk.closed})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+    }
+        (caller:customer),
+        (desk:assistant),
+    );
+"#;
+    // the first lookup runs before any update and the second after one, and each reads the updates so far
+    let (traces, _) = agrees(source, "bot", 2, None);
+    for trace in &traces {
+        assert_eq!(
+            named_spans(trace),
+            ["conv", "lookup_departure", "dispatch_update", "lookup_departure"]
+        );
+        assert_eq!(trace[1][2], json!({"status": "scheduled"}));
+        assert_eq!(trace[3][2], json!({"status": "cancelled"}));
+        assert_eq!(trace[0][2], "It is now cancelled.");
+    }
+}
+

@@ -4774,12 +4774,15 @@ mod native {
                 }
                 _ => {}
             }
-            output.push(Statement::Variable(Variable::Declare {
-                name: result.clone(),
-                value: Expr::Null,
-                mutable: true,
-                annotation: None,
-            }));
+            // a step that runs in more than one branch is declared once before them
+            if !output.iter().any(declared) {
+                output.push(Statement::Variable(Variable::Declare {
+                    name: result.clone(),
+                    value: Expr::Null,
+                    mutable: true,
+                    annotation: None,
+                }));
+            }
             // what is read through the result is null where the result is
             let nullable = |value: &Expr| match value {
                 Expr::Name(name) if *name == result => value.clone(),

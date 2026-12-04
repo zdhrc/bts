@@ -188,6 +188,31 @@ impl<T, E: Into<Error>> At<T> for Result<T, E> {
     }
 }
 
+// What a graph holds besides its steps: a vertex of values written in a graph that no agent arrives at.
+// It takes no step and emits nothing, and is read as written wherever it is read, as a walk beside the agent is.
+fn held(model: &graph::Model, supplied: &Supplied) -> Supplied {
+    let mut reached = HashSet::new();
+    for (index, node) in model.nodes.iter().enumerate() {
+        if node.def.detail::<Resource>() == Some(&Resource::Agent)
+            && let Ok(Structure { members, .. }) = structure(model, graph::NodeId(index))
+        {
+            reached.extend(members);
+        }
+    }
+    let mut all = supplied.clone();
+    for (index, node) in model.nodes.iter().enumerate() {
+        let id = graph::NodeId(index);
+        if node.def.derives(graph::kinds::Vars)
+            && model.containers.contains_key(&graph::ElementId::Node(id))
+            && !reached.contains(&id)
+            && !all.walks(id)
+        {
+            all.elements.push(graph::ElementId::Node(id));
+        }
+    }
+    all
+}
+
 fn lower_model(
     model: &graph::Model,
     functions: &'static [crate::mocking::Function],
@@ -195,6 +220,7 @@ fn lower_model(
 ) -> Result<execution::Model, Error> {
     let scored = scored(model, functions, supplied)?;
     let model = &scored;
+    let supplied = &held(model, supplied);
     let mut result = execution::Model {
         ordered: true,
         functions,
@@ -481,7 +507,7 @@ fn task(graph: &graph::Model, node: graph::NodeId, agents: &[execution::WalkedAg
 ///
 /// It is empty for the entry. There is none when the agent does not arrive at the
 /// step once in every trace: a condition, a pick, a round or a join decides it, or
-/// a step that emits no span holds it.
+/// a composition holds it. A graph that is a step adds nothing to the path.
 pub(crate) fn fixed(graph: &graph::Model, plan: &graph::walking::Plan, node: graph::NodeId) -> Option<Vec<graph::NodeId>> {
     use graph::walking::{Enabling, Part, Routing};
     // a step that emits a span of its own, which a scorer and a holder of values do not
@@ -501,6 +527,12 @@ pub(crate) fn fixed(graph: &graph::Model, plan: &graph::walking::Plan, node: gra
                         continue;
                     };
                     if !emits(at) {
+                        // a graph that is a step emits nothing, and what it holds runs where it stands
+                        if scoped(graph, at)
+                            && (step.inside.as_ref()).is_some_and(|inside| find(graph, plan, &inside.parts, node, path, emits))
+                        {
+                            return true;
+                        }
                         continue;
                     }
                     path.push(at);
@@ -1044,12 +1076,43 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     for edge in graph.edges.iter().filter(|edge| edge.source == graph::ElementId::Node(agent)) {
         check_delivery(edge)?;
     }
-    let entries: Vec<_> = graph
-        .edges
-        .iter()
+    // an agent that enters a graph starts at the step the graph's entry leads to
+    let mut entries = Vec::new();
+    // the graphs the agent enters on the way, which emit no span and so have no parent
+    let mut entered = HashSet::new();
+    let mut reached: Vec<_> = (graph.edges.iter())
         .filter(|edge| edge.source == graph::ElementId::Node(agent) && edge.def.control().is_some())
         .filter_map(|edge| edge.target.node())
+        .rev()
         .collect();
+    while let Some(node) = reached.pop() {
+        if !scoped(graph, node) {
+            entries.push(node);
+        } else if entered.insert(node) {
+            reached.extend(
+                (graph.edges.iter())
+                    .filter(|edge| edge.source == graph::ElementId::Node(node) && edge.def.derives(graph::kinds::Entry))
+                    .filter_map(|edge| edge.target.node())
+                    .rev(),
+            );
+        }
+    }
+    for node in &entered {
+        let after = |edge: &&graph::Edge| {
+            edge.source == graph::ElementId::Node(*node)
+                && edge.def.control().is_some()
+                && !edge.def.derives(graph::kinds::Entry)
+        };
+        if let Some(edge) = graph.edges.iter().find(after) {
+            return Err(located(
+                edge.range,
+                format!(
+                    "nothing follows {}, the first step of a graph the agent enters is the whole run, so write this under that step",
+                    named(*node)
+                ),
+            ));
+        }
+    }
     // members are the nodes the entry leads to along control edges and through joins
     let mut members = HashSet::new();
     let mut pending = entries.clone();
@@ -1075,8 +1138,11 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
             .filter(|edge| edge.source == graph::ElementId::Node(node) && edge.def.control().is_some())
         {
             check_delivery(edge)?;
-            // an exit of a member of a composition leads back to the member, which is no step
-            pending.extend(edge.target.node().filter(|target| graph.composition_of(*target).is_none()));
+            // an exit of a member of a composition leads back to the member, which is no step,
+            // and so does the exit of a graph the agent entered, whose first step is the root span
+            pending.extend(
+                (edge.target.node()).filter(|target| graph.composition_of(*target).is_none() && !entered.contains(target)),
+            );
         }
         for join in graph.joins.iter().filter(|join| {
             join.inputs
@@ -1149,7 +1215,7 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     }
     // without a calls edge out of the entry, its first step would be a second root
     if let [entry] = entries.as_slice() {
-        let missing = |node: &graph::NodeId| node != entry && !parents.contains_key(node);
+        let missing = |node: &graph::NodeId| node != entry && !parents.contains_key(node) && !entered.contains(node);
         if let Some(edge) = (graph.edges.iter()).find(|edge| {
             edge.source == graph::ElementId::Node(*entry)
                 && edge.def.control().is_some()
@@ -1456,7 +1522,14 @@ impl<'a> AgentCheck<'a> {
             {
                 continue;
             }
-            if !edge.target.node().is_some_and(|target| members.contains(&target)) {
+            // a graph the agent enters emits no span and is no member: its entry starts the run and its exit ends it
+            let entered = (edge.target.node()).is_some_and(|target| scoped(graph, target) && !members.contains(&target));
+            if entered && edge.def.derives(graph::kinds::Exit) {
+                continue;
+            }
+            if !(entered && edge.source == graph::ElementId::Node(agent))
+                && !edge.target.node().is_some_and(|target| members.contains(&target))
+            {
                 return Err(located(edge.range, "agent edges must target a member of the same agent"));
             }
             if edge.def.derives(graph::kinds::Entry) && edge.source.node().is_some_and(|source| scoped(graph, source)) {
@@ -1614,6 +1687,10 @@ impl<'a> AgentCheck<'a> {
             return Err("mocking needs one unconditional entry span".into());
         }
         let root = entries[0].0;
+        // what runs inside a step comes before what follows it, wherever the shape wrote each
+        for (source, targets) in next.iter_mut() {
+            targets.sort_by_key(|(target, _)| parents.get(target) != Some(source));
+        }
         let mut order = vec![];
         let mut guards = HashMap::new();
         let mut ranges = HashMap::new();
@@ -2841,6 +2918,25 @@ impl<'a> AgentCheck<'a> {
                 path,
             } if path.first().is_some_and(|key| key == "history") => {
                 let name = path.get(1).ok_or("history needs a vertex name")?;
+                // a state of a member of a composition has a record for each earlier time it was reached
+                let composed = |mut at: graph::NodeId| loop {
+                    at = *self.graph.containers.get(&graph::ElementId::Node(at))?;
+                    if self.graph.composes(at) {
+                        return Some(at);
+                    }
+                };
+                if let Some(state) =
+                    (self.graph.lookup(name, Some(graph::ElementId::Node(*node)))).and_then(|found| found.node())
+                    && let Some(composition) = composed(state)
+                {
+                    if composed(*node) != Some(composition) {
+                        return Err("the history of a state is read inside its composition".into());
+                    }
+                    if !(self.graph.nodes[state.0].fields.iter()).any(|id| Self::payload(&self.graph.bindings[id.0].path[0])) {
+                        return Err("history target needs a payload field".into());
+                    }
+                    return Ok(Written::Computed);
+                }
                 let target = self
                     .graph
                     .nodes
