@@ -82,6 +82,19 @@ fn roots(model: &Model) -> impl Iterator<Item = NodeId> + '_ {
         .map(|(index, _)| NodeId(index))
 }
 
+// The name a walk draws under. A walk written inside a graph is named with the graphs
+// around it, outermost first, so the walk each of two members holds draws for itself.
+fn qualified(model: &Model, walk: NodeId, name: String) -> String {
+    let mut names = vec![name];
+    let mut around = model.containers.get(&ElementId::Node(walk)).copied();
+    while let Some(holder) = around {
+        names.push(model.label(holder).to_owned());
+        around = model.containers.get(&ElementId::Node(holder)).copied();
+    }
+    names.reverse();
+    names.join(".")
+}
+
 // the `per` a walk states, when it states one
 fn stated(model: &Model, walk: NodeId) -> Option<Graph> {
     (model.nodes[walk.0].props.iter())
@@ -918,7 +931,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
     let mut drawn = drawn_per(model)?;
     for root in roots(model) {
         let node = &model.nodes[root.0];
-        let name = node.name.clone().unwrap_or_else(|| format!("walk{}", root.0));
+        let name = qualified(model, root, node.name.clone().unwrap_or_else(|| format!("walk{}", root.0)));
         let per = drawn.remove(&root).flatten();
         let mut walker = Walker {
             model,

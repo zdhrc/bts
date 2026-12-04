@@ -527,6 +527,75 @@ fn a_fact_has_a_value_and_an_entity_has_attributes() {
 }
 
 #[test]
+fn a_member_holds_a_walk_of_its_own_and_a_composition_holds_one_its_members_share() {
+    let source = r#"+(tell:edge {content: {type: "string"}})-|:extends|->(action);
++(talker:graph
+    (side:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 1}|->(:given{value: "heads"}),
+            -|:control{weight: 1}|->(:given{value: "tails"}),
+        ],
+    -|:entry|->(silent:vertex)
+        -|:tell {content: format("{} on the {}", side.value, coin.value)}|->(told:vertex)
+            -|:exit|->,
+)
+    -|:emits|->(tell);
++(hearer:graph
+    (side:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 1}|->(:given{value: "heads"}),
+            -|:control{weight: 1}|->(:given{value: "tails"}),
+        ],
+    -|:entry|->(idle:vertex)
+        -|:tell|->(heard:vertex)
+            -|:exit|->,
+)
+    -|:accepts|->(tell);
+(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "t"} {
+    input: a.input,
+    output: {said: pair.said, mouth: pair.mouth, ear: pair.ear, coin: pair.coin},
+})
+    -|:calls|->(pair:composition {
+        said: context.actions[0].content,
+        mouth: (one).(side).value,
+        ear: (two).(side).value,
+        coin: coin.value,
+    }
+        (coin:fact)
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:given{value: "penny"}),
+                -|:control{weight: 1}|->(:given{value: "dime"}),
+            ],
+        (one:talker),
+        (two:hearer),
+    );
+"#;
+    let said = outputs(source, 0..24);
+    for trace in &said {
+        // the talker says its own side and the coin both members share
+        let both = format!(
+            "{} on the {}",
+            trace["mouth"].as_str().unwrap(),
+            trace["coin"].as_str().unwrap()
+        );
+        assert_eq!(trace["said"], json!(both), "{trace}");
+    }
+    // each member draws the side it holds for itself, though the two walks have one name
+    assert!(said.iter().any(|trace| trace["mouth"] != trace["ear"]), "{said:?}");
+    assert!(said.iter().any(|trace| trace["mouth"] == trace["ear"]), "{said:?}");
+    let distinct = |key: &str| said.iter().map(|trace| trace[key].to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(distinct("coin").len(), 2);
+    // what a member holds is its own: the other member cannot read it
+    let pried = source
+        .replace("(side:fact)\n        =|:exclusive|=>[\n            -|:control{weight: 1}|->(:given{value: \"heads\"}),\n            -|:control{weight: 1}|->(:given{value: \"tails\"}),\n        ],\n    -|:entry|->(idle:vertex)", "-|:entry|->(idle:vertex)")
+        .replace("(heard:vertex)", "(heard:vertex {theirs: side.value})")
+        .replace("ear: (two).(side).value,", "ear: \"none\",");
+    assert_eq!(rejected(&pried), "unresolved graph name `side`");
+
+}
+
+#[test]
 fn relations_have_a_direction_and_a_setting_gathers_walks() {
     let world = r#"(traveler:entity)-|:control|->(:given{value: {name: "Maya"}});
 (booking:entity)-|:control|->(:given{value: {code: "AB42"}});
