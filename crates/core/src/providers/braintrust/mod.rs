@@ -58,6 +58,10 @@ impl super::Provider for Bundle {
         mocking::lower(model, functions, &super::Supplied::default())
     }
 
+    fn lowers(&self, model: &bts_lang::Model) -> bool {
+        model.nodes.iter().any(|node| node.def.detail::<kinds::Resource>().is_some())
+    }
+
     /// Lowers an agent graph whose steps read what a contributor built beside it.
     fn lower_with(
         &self,

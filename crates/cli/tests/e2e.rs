@@ -4062,6 +4062,32 @@ console.log(JSON.stringify(cases));
 }
 
 #[test]
+fn check_syntax_reports_what_generation_would_refuse() {
+    // a verb with no forms and a step with no parent span both compile, and neither can be generated from
+    let verb = write_shape(
+        r#"(notes:list)
+    -|:control|->(:statement{subject: "the retry", verb: "zorble", complement: "twice"});
+(bot:agent {input: "x", output: work.output});
+(bot)-|:control|->(work:task{name: "work"} {input: bot.input, output: notes.text});
+"#,
+    );
+    let checked = bts().args(["check", "syntax"]).arg(&verb).output().unwrap();
+    assert!(!checked.status.success());
+    let stderr = String::from_utf8_lossy(&checked.stderr);
+    assert!(stderr.contains(r#"unknown English verb "zorble""#), "{stderr}");
+    let orphan = write_shape(
+        r#"(bot:agent {input: "x", output: work.output});
+(bot)-|:control|->(work:task{name: "work"} {input: bot.input, output: 1})
+    -|:control|->(late:tool{name: "late"} {input: 1, output: 2});
+"#,
+    );
+    let checked = bts().args(["check", "syntax"]).arg(&orphan).output().unwrap();
+    assert!(!checked.status.success());
+    let stderr = String::from_utf8_lossy(&checked.stderr);
+    assert!(stderr.contains("`late` has no parent span"), "{stderr}");
+}
+
+#[test]
 fn graph_fixture_runs_cycles_weighted_splits_and_juncts_through_the_cli() {
     let source = include_str!("../../wasm/tests/fixtures/valid.bt");
     let shape = write_shape(source);

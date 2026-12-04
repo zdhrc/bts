@@ -246,6 +246,22 @@ pub trait Provider: Contributor {
         }
         self.lower(model, self.functions()).map_err(|diag| vec![diag])
     }
+
+    /// Whether the model declares anything this provider lowers.
+    ///
+    /// A module of graphs alone is valid source with nothing for a consumer to run.
+    fn lowers(&self, _model: &Model) -> bool {
+        true
+    }
+
+    /// Checks the files of one module: that they are valid, and that what they declare lowers.
+    fn check_files(&self, files: &[Source<'_>]) -> Result<(), Diags> {
+        let model = self.validate_files(files, false)?;
+        if self.lowers(&model) {
+            self.prepare(&model)?;
+        }
+        Ok(())
+    }
 }
 
 /// A provider joined by a contributor.
@@ -388,6 +404,10 @@ impl<P: Provider + 'static, C: Contributor + 'static> Provider for With<P, C> {
         let mut supplied = supplied.clone();
         supplied.extend(self.1.supply(model)?);
         self.0.lower_with(model, functions, &supplied)
+    }
+
+    fn lowers(&self, model: &Model) -> bool {
+        self.0.lowers(model)
     }
 }
 

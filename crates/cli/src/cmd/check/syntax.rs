@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, clap::Args)]
-#[command(about = "check bts source for valid syntax and semantic definitions")]
+#[command(about = "check that bts source is valid and that traces can be generated from it")]
 pub struct Args {
     /// The source file or module directory to check. Use `-` to read standard input.
     #[arg(value_name = "PATH")]
@@ -25,8 +25,8 @@ impl Args {
             (self.path.display().to_string(), src)
         };
 
-        match crate::providers::SELECTED.validate_files(&src.files(), false) {
-            Ok(_) => {
+        match crate::providers::SELECTED.check_files(&src.files()) {
+            Ok(()) => {
                 println!("{source_name}: valid");
                 Ok(())
             }
