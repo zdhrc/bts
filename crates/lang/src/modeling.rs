@@ -3858,6 +3858,69 @@ impl Modeler {
                     .collect()
             })
             .collect();
+        // a required key that states a default reads as the default where nothing supplies the key
+        let mut settled = Vec::new();
+        for (index, node) in self.model.nodes.iter().enumerate() {
+            let Some(kind) = self.model.kind_names.get(&node.kind) else {
+                continue;
+            };
+            for required in &self.model.kinds[kind.0].requires {
+                let supplied = self.model.context[index].iter().any(|supply| supply.key == required.name);
+                if let (false, Some(default)) = (supplied, &required.default) {
+                    settled.push((NodeId(index), required.name.clone(), default.clone()));
+                }
+            }
+        }
+        for (node, key, default) in settled {
+            let owner = ElementId::Node(node);
+            let bindings: Vec<_> = (self.model.nodes[node.0].props.iter())
+                .chain(&self.model.nodes[node.0].fields)
+                .copied()
+                .collect();
+            for binding in bindings {
+                absent(&mut self.model.bindings[binding.0].value, owner, &key, &default);
+            }
+            (self.model.context_reads).retain(|read| read.owner != owner || read.path.first() != Some(&key));
+        }
+    }
+}
+
+// reads a context key nothing supplies as its default, and takes the arm a test of it for null selects
+fn absent(value: &mut Value, owner: ElementId, key: &str, default: &Value) {
+    let reads = |value: &Value| matches!(value, Value::Context { owner: of, path } if *of == owner && path.len() == 1 && path[0] == key);
+    match value {
+        Value::Cond { cond, then, otherwise } => {
+            let tested = match &**cond {
+                Value::Binary { op, lhs, rhs, .. } if matches!(op, crate::model::BinOp::Eq | crate::model::BinOp::Ne) => {
+                    let null = |value: &Value| matches!(value, Value::Null);
+                    ((reads(lhs) && null(rhs)) || (null(lhs) && reads(rhs))).then_some(*op)
+                }
+                _ => None,
+            };
+            match tested {
+                Some(op) if matches!(default, Value::Null) => {
+                    let mut taken = if op == crate::model::BinOp::Eq {
+                        (**then).clone()
+                    } else {
+                        (**otherwise).clone()
+                    };
+                    absent(&mut taken, owner, key, default);
+                    *value = taken;
+                }
+                _ => {
+                    for part in [cond, then, otherwise] {
+                        absent(part, owner, key, default);
+                    }
+                }
+            }
+        }
+        Value::Binary { lhs, rhs, .. } => {
+            absent(lhs, owner, key, default);
+            absent(rhs, owner, key, default);
+        }
+        Value::Unary { operand, .. } => absent(operand, owner, key, default),
+        _ if reads(value) => *value = default.clone(),
+        _ => {}
     }
 }
 
@@ -3932,16 +3995,28 @@ fn context_keys(relationship: &Relationship, inherited: &mut Vec<FieldSchema>) -
     if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
-// a required key takes a type, a provided key takes a type and may take the value it supplies
+// a required key takes a type and may take a default, a provided key takes a type and may take the value it supplies
 fn context_key(attr: &ast::Attr, inherited: &mut Vec<FieldSchema>, provides: bool) -> Result<()> {
     let position = inherited.iter().position(|entry| entry.name == attr.key);
     let previous = position.map(|position| inherited[position].ty);
     let mut ty = previous.unwrap_or(FieldType::Any);
     let mut value = position.and_then(|position| inherited[position].value);
+    let mut default = position.and_then(|position| inherited[position].default.clone());
     for descriptor in schema_entries(&attr.value)? {
         match descriptor.key.as_str() {
             "type" => ty = schema_type(&descriptor)?,
             "value" if provides => value = Some(descriptor.range),
+            // what the key reads as where nothing supplies it
+            "default" if !provides => {
+                let range = descriptor.range;
+                let stated = expr::lower(descriptor.value, &[], &mut |expr| {
+                    Err(error(expr.range, "schema defaults cannot reference instances"))
+                })?;
+                if !expr::constant(&stated) {
+                    return Err(error(range, "schema defaults must be constant"));
+                }
+                default = Some(stated);
+            }
             "value" => {
                 return Err(error(
                     descriptor.range,
@@ -3957,7 +4032,7 @@ fn context_key(attr: &ast::Attr, inherited: &mut Vec<FieldSchema>, provides: boo
                         if provides {
                             "provided context key takes type and value"
                         } else {
-                            "required context key takes type only"
+                            "required context key takes type and default"
                         }
                     ),
                 ));
@@ -3971,7 +4046,7 @@ fn context_key(attr: &ast::Attr, inherited: &mut Vec<FieldSchema>, provides: boo
         name: attr.key.clone(),
         ty,
         required: false,
-        default: None,
+        default,
         role: None,
         value,
         range: attr.range,

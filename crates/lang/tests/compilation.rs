@@ -594,6 +594,70 @@ fn a_kind_is_named_with_its_provider_where_a_bare_name_means_another() {
 }
 
 #[test]
+fn a_required_key_with_a_default_is_read_as_it_where_nothing_supplies_the_key() {
+    fn greeting() -> bts_lang::KindDef {
+        bts_lang::ext::vertex("greeting")
+            .extends(bts_lang::kinds::Vars)
+            .field("text", FieldType::String)
+            .value(r#"context.tone == null ? "hello" : context.tone"#)
+            .requires_schema(bts_lang::FieldSchema {
+                name: "tone".to_owned(),
+                ty: FieldType::Any,
+                required: false,
+                default: Some(Value::Null),
+                role: None,
+                value: None,
+                range: bts_lang::SrcRange::new(0, 0),
+            })
+            .build()
+            .into()
+    }
+    let provider = ProviderSchema {
+        definitions: &[],
+        functions: &[],
+        kinds: &[greeting],
+        ..PROVIDER
+    };
+    let source = Source {
+        name: "user.bt",
+        text: r#"+(mood:vertex)
+    -|:extends|->(vars)
+    -|:provides{tone: {type: "string", value: "hey"}}|->(context);
+(alone:greeting);
+(m:mood)
+    -|:control|->(led:greeting);"#,
+    };
+    let model = compile_module_with_provider(source, &provider, false).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let reads = |name: &str| {
+        let owner = model.names[name];
+        model.context_reads.iter().filter(|read| read.owner == owner).count()
+    };
+    // an author writes the same default on a kind of their own
+    let authored = compiled(
+        r#"+(greeting:vertex {text: {value: context.tone == null ? "hello" : context.tone}})
+    -|:extends|->(vars)
+    -|:requires{tone: {type: "any", default: null}}|->(context);
+(alone:greeting);"#,
+    );
+    assert!(authored.context_reads.is_empty(), "{:?}", authored.context_reads);
+    // nothing leads to the first with a tone, so it reads none and says the default arm
+    assert_eq!(reads("alone"), 0);
+    assert!(reads("led") > 0);
+    let text = |name: &str| {
+        let bts_lang::ElementId::Node(id) = model.names[name] else {
+            panic!("{name} is not a vertex")
+        };
+        let field = (model.nodes[id.0].fields.iter())
+            .map(|binding| &model.bindings[binding.0])
+            .find(|binding| binding.path == ["text"])
+            .unwrap();
+        format!("{:?}", field.value)
+    };
+    assert_eq!(text("alone"), r#"Str("hello")"#);
+    assert!(text("led").contains("Context"), "{}", text("led"));
+}
+
+#[test]
 fn a_model_lists_its_provider_calls_with_their_owners() {
     let model = compile_provided(
         r#"(a:vars {size: tokens("a"), nested: {inner: [noise(tokens("b"))]}});
@@ -3614,7 +3678,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
         ),
         (
             "+(a:vertex)-|:requires{tenant: {type: \"string\", required: true}}|->(context);",
-            "unknown context descriptor `required`, a required context key takes type only",
+            "unknown context descriptor `required`, a required context key takes type and default",
             "required: true",
         ),
         (
@@ -5562,7 +5626,10 @@ fn supplied_parts_assign_kinds_and_only_coloring_requires_independence() {
         assert!(compile(&invalid).unwrap_err().iter().any(|d| d.what.contains("exactly one")));
     }
     for (property, message) in [
-        (r#"class:[{kind:"multipartite", k:3}], partition:["place","activity"]"#, "agree"),
+        (
+            r#"class:[{kind:"multipartite", k:3}], partition:["place","activity"]"#,
+            "agree",
+        ),
         (r#"class:["multipartite"]"#, "requires k"),
         (r#"class:["bipartite"], partition:["place"]"#, "two supplied parts"),
     ] {
