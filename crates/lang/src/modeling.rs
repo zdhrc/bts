@@ -399,7 +399,7 @@ impl Modeler {
                 None => {
                     self.errors.extend(error(
                         header.range,
-                        "a definition head names its construct: vertex, edge, split, join, graph, subgraph or schema",
+                        "a definition header names its construct: vertex, edge, split, join, transition, graph, subgraph or schema",
                     ));
                     continue;
                 }
@@ -788,6 +788,11 @@ impl Modeler {
     // establishes that an instance names a built-in or declared kind of its own construct
     fn kind(&mut self, owner: ElementId, at: SrcRange) {
         let (name, construct) = self.element_kind(owner);
+        let name = name.to_owned();
+        self.kind_named(owner, &name, construct, at);
+    }
+
+    fn kind_named(&mut self, owner: ElementId, name: &str, construct: Construct, at: SrcRange) {
         let declared = self.model.kind_names.get(name).map(|id| self.model.kinds[id.0].construct);
         let message = if self.model.schema_names.contains_key(name) {
             format!("`{name}` is a schema, not a kind")
@@ -1134,19 +1139,34 @@ impl Modeler {
         let mut kind = join.kind.clone();
         let mut props = join.props.clone().unwrap_or_default();
         let mut outputs = None;
+        // the kind as a transition kind, when it is one
+        let fires = match self.model.kind_names.get(&kind).map(|id| &self.model.kinds[id.0]) {
+            Some(declared) if declared.construct == Construct::Transition => Some(declared.def.clone()),
+            _ => kinds::named(Construct::Transition, &kind),
+        };
         let target = match &join.target {
             ast::GraphJoinTarget::Endpoint(vertex) => {
-                if kind == "transition" {
+                if fires.is_some() {
                     self.errors
                         .extend(error(join.kind_range, "a transition requires bracketed inputs and outputs"));
                 }
                 self.vertex(vertex, split.map(ElementId::Split))
             }
             ast::GraphJoinTarget::Branches(branches) => {
-                if kind != "transition" {
+                if fires.is_none() && !self.defined.contains(&kind) {
                     self.errors
-                        .extend(error(join.kind_range, "brackets on both sides require transition"));
+                        .extend(error(join.kind_range, "brackets on both sides require a transition kind"));
                 }
+                // each side takes the kind its property names, and the transition kind states the default
+                let def = fires.clone().unwrap_or_else(|| kinds::root(Construct::Transition));
+                let stated = |key: &str| {
+                    let description = def.description();
+                    let property = description.properties.iter().find(|property| property.name == key)?;
+                    match &property.default {
+                        Some(Value::Str(name)) => Some(name.clone()),
+                        _ => None,
+                    }
+                };
                 let mut output = (**branches).clone();
                 kind = "synchronize".into();
                 output.header.kind = "parallel".into();
@@ -1171,10 +1191,13 @@ impl Modeler {
                     false
                 });
                 let incoming = self.model.definition(Construct::Join, &kind);
-                if kind == "transition" {
+                let declared = self.model.kind_names.get(&kind).map(|id| self.model.kinds[id.0].construct);
+                if declared.map_or(kinds::named(Construct::Join, &kind).is_none(), |construct| {
+                    construct != Construct::Join
+                }) {
                     self.errors.extend(error(
                         join.kind_range,
-                        "a transition input policy must name a join with one output",
+                        format!("the `join` property of a transition names a join kind, and `{kind}` is not one"),
                     ));
                 }
                 let outgoing = self.model.definition(Construct::Split, &output.header.kind);
@@ -1186,6 +1209,20 @@ impl Modeler {
             }
         };
         let id = JoinId(self.model.joins.len());
+        // the output side is made last, so its identity is filled in then
+        let transition = outputs.is_some().then(|| {
+            let transition = TransitionId(self.model.transitions.len());
+            self.model.transitions.push(Transition {
+                name: join.name.clone(),
+                id: transition,
+                def: fires.clone().unwrap_or_else(|| kinds::root(Construct::Transition)),
+                kind: join.kind.clone(),
+                join: id,
+                split: SplitId(usize::MAX),
+                range: join.range,
+            });
+            transition
+        });
         self.raw_joins.push(RawJoin {
             inputs: Vec::new(),
             target: target.clone(),
@@ -1200,10 +1237,15 @@ impl Modeler {
             props: Vec::new(),
             target: VertexId(usize::MAX).into(),
             split,
+            transition,
             range: join.range,
         });
         self.name(&join.name, ElementId::Join(id), join.name_range.unwrap_or(join.range));
-        self.kind(ElementId::Join(id), join.kind_range);
+        if transition.is_some() {
+            self.kind_named(ElementId::Join(id), &join.kind, Construct::Transition, join.kind_range);
+        } else {
+            self.kind(ElementId::Join(id), join.kind_range);
+        }
         self.fields(ElementId::Join(id), true, &props);
         self.fields(ElementId::Join(id), false, join.body.as_deref().unwrap_or(&[]));
         if outputs.is_some() {
@@ -1233,8 +1275,10 @@ impl Modeler {
                 }
             }
         }
-        let target = if let Some(output) = outputs {
-            Anchor::Resolved(ElementId::Split(self.split(&output, Anchor::Join(id))))
+        let target = if let (Some(output), Some(transition)) = (outputs, transition) {
+            let output = self.split(&output, Anchor::Join(id));
+            self.model.transitions[transition.0].split = output;
+            Anchor::Resolved(ElementId::Split(output))
         } else {
             target
         };
@@ -2895,7 +2939,7 @@ impl Modeler {
             Construct::Vertex => (self.model.vertices.len(), |i| ElementId::Vertex(VertexId(i))),
             Construct::Edge => (self.model.edges.len(), |i| ElementId::Edge(EdgeId(i))),
             Construct::Split => (self.model.splits.len(), |i| ElementId::Split(SplitId(i))),
-            Construct::Join => (self.model.joins.len(), |i| ElementId::Join(JoinId(i))),
+            Construct::Join | Construct::Transition => (self.model.joins.len(), |i| ElementId::Join(JoinId(i))),
         };
         Ok((0..count)
             .map(element)
@@ -4293,9 +4337,15 @@ fn renamed_property(construct: Construct, name: &str) -> Option<&'static str> {
 }
 
 fn construct_named(name: &str) -> Option<Construct> {
-    [Construct::Vertex, Construct::Edge, Construct::Split, Construct::Join]
-        .into_iter()
-        .find(|construct| construct.name() == name)
+    [
+        Construct::Vertex,
+        Construct::Edge,
+        Construct::Split,
+        Construct::Join,
+        Construct::Transition,
+    ]
+    .into_iter()
+    .find(|construct| construct.name() == name)
 }
 
 // what a definition head declares
@@ -4916,7 +4966,7 @@ impl<'a> Definitions<'a> {
 
 // makes an authored kind with the builders a provider uses: its base, and the schema it resolved to
 fn define(kind: &Kind, base: KindDef, emits: &[String], accepts: &[String]) -> KindDef {
-    use crate::ext::{edge, join, split, vertex};
+    use crate::ext::{edge, join, split, transition, vertex};
     // every building block takes the same schema entries
     macro_rules! schema {
         ($builder:expr) => {{
@@ -4966,6 +5016,9 @@ fn define(kind: &Kind, base: KindDef, emits: &[String], accepts: &[String]) -> K
             .build()
             .into(),
         Construct::Join => schema!(join(&kind.name).extends(JoinKind::try_from(base).expect(crossed)))
+            .build()
+            .into(),
+        Construct::Transition => schema!(transition(&kind.name).extends(TransitionKind::try_from(base).expect(crossed)))
             .build()
             .into(),
     }
@@ -7317,7 +7370,7 @@ pub mod kinds {
     use crate::ext::{JoinBuilder, edge, join, split, vertex};
     use crate::model::{
         Acyclic, Connectivity, Construct, Direction, EdgeId, EdgeKind, ElementId, FieldType, Flow, JoinKind, KindDef,
-        KindParts, Members, Number, SplitKind, ValidationStage, Value, VertexId, VertexKind, traits,
+        KindParts, Members, Number, SplitKind, TransitionKind, ValidationStage, Value, VertexId, VertexKind, traits,
     };
     use crate::walking::{self, Enabled, Enabling, Instancing, Routing, Site, Weight};
     use crate::{Check, Diags, GraphClass};
@@ -7560,13 +7613,20 @@ pub mod kinds {
     );
 
     built_in!(
-        /// A junction with independently selected input and output policies.
-        Transition: Element, Endpoint, Connector, Join => JoinKind,
-        join("transition").extends(Join)
-            .property("join", FieldType::String)
-            .property("split", FieldType::String)
-            .summary("Bracketed inputs enable a firing and bracketed outputs route each firing. The default policies are synchronize and parallel.")
-            .build()
+        /// The root transition kind: inputs that fire together into a set of outputs.
+        Transition: Element, Endpoint, Connector => TransitionKind,
+        {
+            let mut parts = KindParts::root(Construct::Transition);
+            parts.rejects(Flow::Data);
+            parts.property("join", FieldType::String);
+            parts.last().default = Some(Value::Str("synchronize".into()));
+            parts.property("split", FieldType::String);
+            parts.last().default = Some(Value::Str("parallel".into()));
+            parts.summary("Bracketed inputs enable a firing and bracketed outputs route each firing. The join property names the join kind of the input side and defaults to synchronize. The split property names the split kind of the output side and defaults to parallel.");
+            parts.endpoint = Some(Arc::new(Transition));
+            parts.connector = Some(Arc::new(Transition));
+            TransitionKind::new(parts)
+        }
     );
 
     built_in!(
@@ -8688,6 +8748,7 @@ pub mod kinds {
             Edge.into(),
             Split.into(),
             Join.into(),
+            Transition.into(),
             Graph.into(),
             Composition.into(),
             Set.into(),
@@ -8749,6 +8810,7 @@ pub mod kinds {
             Construct::Edge => Edge.into(),
             Construct::Split => Split.into(),
             Construct::Join => Join.into(),
+            Construct::Transition => Transition.into(),
         }
     }
 }

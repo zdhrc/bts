@@ -760,7 +760,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("kind.declarations"),
-        summary: "The + marker introduces a root definition, written as a graph statement. Its head is a vertex declaration whose name is the defined name and whose head kind is vertex, edge, split, join, graph, subgraph or schema. A schema applies to vertex with -|:on|->(vertex). Edges from the head relate it to other definitions: extends names its base, has attaches a schema, on lists the constructs a schema applies to, and provides and requires declare context keys. Graph and subgraph heads derive from the corresponding built-in vertex kind. Other kinds without extends derive from their construct root. Bases resolve forward to declared kinds or built-in roots and primitives. Definition names, kind names and definition relationship targets are unquoted identifiers. Instance names also accept plain strings. Kinds and schemas are unique in one namespace separate from instance names, cannot shadow built-ins or reserved names, and cannot form inheritance cycles. A kind extends at most one base, and bases and instances must use the same construct category. A definition-only module is valid. Derived kinds retain their base primitive validation and operation identity.",
+        summary: "The + marker introduces a root definition, written as a graph statement. Its head is a vertex declaration whose name is the defined name and whose head kind is vertex, edge, split, join, transition, graph, subgraph or schema. A schema applies to vertex with -|:on|->(vertex). Edges from the head relate it to other definitions: extends names its base, has attaches a schema, on lists the constructs a schema applies to, and provides and requires declare context keys. Graph and subgraph heads derive from the corresponding built-in vertex kind. Other kinds without extends derive from their construct root. Bases resolve forward to declared kinds or construct roots and built-in kinds. Definition names, kind names and definition relationship targets are unquoted identifiers. Instance names also accept plain strings. Kinds and schemas are unique in one namespace separate from instance names, cannot shadow built-ins or reserved names, and cannot form inheritance cycles. A kind extends at most one base, and bases and instances must use the same construct category. A definition-only module is valid. Derived kinds retain the validation of their built-in base and operation identity.",
     },
     RuleDesc {
         tags: &[],
@@ -1006,7 +1006,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.transition"),
-        summary: "A transition has bracketed inputs and outputs. Its join property names a join kind and defaults to synchronize. Its split property names a split kind and defaults to parallel. Their configuration properties share the connector header. Each join firing activates the outgoing split.",
+        summary: "A transition is a construct of its own, the transition of a workflow net: bracketed inputs that fire together into bracketed outputs. Its kind is transition or a kind that extends it. Its input side is a join and its output side is a split. The join property names the join kind and defaults to synchronize. The split property names the split kind and defaults to parallel. A kind that extends transition can state other defaults for both. The configuration properties of the two sides share the transition header. Each firing of the input side activates the output side. A transition with one output is a join and a transition with one input is a split, so those keep their own forms.",
     },
     RuleDesc {
         tags: &[],
@@ -1180,21 +1180,14 @@ fn primitives() -> &'static [PrimitiveDesc] {
             .collect::<Vec<_>>()
             .leak()
     }
-    // The paired junction has its own bracket form and composes two ordinary kinds.
-    let transition = crate::KindDef::from(crate::kinds::Transition);
-    // a construct root has no contract of its own to describe
+    // a construct root with no summary has no contract of its own to describe
     (crate::kinds::all().iter())
-        .filter(|kind| kind.base().is_some())
-        .chain(std::iter::once(&transition))
+        .filter(|kind| kind.base().is_some() || !kind.description().summary.is_empty())
         .map(|kind| {
             let description = kind.description();
             PrimitiveDesc {
                 name: description.name.clone().leak(),
-                construct: if kind == &transition {
-                    "transition"
-                } else {
-                    description.construct.name()
-                },
+                construct: description.construct.name(),
                 summary: description.summary.clone().leak(),
                 provides: keys(&description.provides),
                 requires: keys(&description.requires),
@@ -1478,7 +1471,14 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.transition"),
         summary: "Publish after both reviews",
         note: "Each firing starts both outgoing branches.",
-        source: "[(legal:vertex)-|:control|->,(finance:vertex)-|:control|->]=|:transition|=>[-|:control|->(publish:vertex),-|:control|->(archive:vertex)];",
+        source: "[
+    (legal:vertex)-|:control|->,
+    (finance:vertex)-|:control|->,
+]
+    =|:transition|=>[
+        -|:control|->(publish:vertex),
+        -|:control|->(archive:vertex),
+    ];",
         valid: true,
     },
     Example {
@@ -1997,7 +1997,7 @@ pub static SPEC: std::sync::LazyLock<Spec> = std::sync::LazyLock::new(|| Spec {
         grammar: r#"document = { (root_path | definition | rewrite_rule), ";" }
 rewrite_rule = pattern_group, "=>", ("!", ("(", name, ")" | "|", name, "|" | "/", name, "/") | root_path | "(", name, [properties], [body], ")")
 definition = "+(", identifier, ":", construct, [properties], [body], [graph_path, {",", graph_path}, [","]], ")", {relationship}
-construct = "vertex" | "edge" | "split" | "join" | "graph" | "subgraph" | "schema"
+construct = "vertex" | "edge" | "split" | "join" | "transition" | "graph" | "subgraph" | "schema"
 relationship = "-|:", ("extends" | "has" | "on" | "emits" | "accepts"), "|->(", identifier, ")"
     | "-|:", ("provides" | "requires"), fields, "|->(context)"
 root_path = (endpoint | join | transition), steps
@@ -2028,8 +2028,8 @@ split = "=|", plain_header, [body], "|=>", outputs
 outputs = "[", branch, {",", branch}, [","], "]", {attached_path}
 branch = "-|", headers, ("|->" | "|-"), {inline_connection}, endpoint
 selector = "->", vertex_reference
-join = "[", join_input, {",", join_input}, [","], "]=|", plain_header, [body], "|=>", [inline_connection], endpoint
-transition = "[", join_input, {",", join_input}, [","], "]=|", plain_header, [body], "|=>", outputs  (* the kind must implement transition *)
+join = "[", join_input, {",", join_input}, [","], "]=|", plain_header, [body], "|=>", [inline_edge], endpoint
+transition = "[", join_input, {",", join_input}, [","], "]=|", plain_header, [body], "|=>", outputs  (* the kind is transition or extends it *)
 join_input = edge_reference | pattern | vertex_operand, "-|", headers, "|->"
 fields = "{", [field, {",", field}, [","]], "}"
 field = identifier, ":", (expression | port)

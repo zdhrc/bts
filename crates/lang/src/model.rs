@@ -29,6 +29,8 @@ pub struct Model {
     pub splits: Vec<Split>,
     /// Explicit convergence definitions.
     pub joins: Vec<Join>,
+    /// Transitions, each owning a join and a split.
+    pub transitions: Vec<Transition>,
     /// Resolved subgraph memberships and structural validation policies.
     pub subgraphs: Vec<Subgraph>,
     /// Local names and statements of each graph vertex.
@@ -135,6 +137,7 @@ identity!(VertexId, "A vertex index within its owning model.");
 identity!(EdgeId, "An edge index within its owning model.");
 identity!(SplitId, "A split index within its owning model.");
 identity!(JoinId, "A join index within its owning model.");
+identity!(TransitionId, "A transition index within its owning model.");
 identity!(BindingId, "A binding index within its owning model.");
 identity!(RefId, "A reference index within its owning model.");
 
@@ -178,6 +181,8 @@ pub enum Construct {
     Split,
     /// A join.
     Join,
+    /// A transition: a set of inputs that fires into a set of outputs.
+    Transition,
 }
 impl Construct {
     /// The name of the graph construct.
@@ -187,6 +192,7 @@ impl Construct {
             Self::Edge => "edge",
             Self::Split => "split",
             Self::Join => "join",
+            Self::Transition => "transition",
         }
     }
 }
@@ -1079,6 +1085,7 @@ built!(VertexKind, Vertex, "A built vertex kind.");
 built!(EdgeKind, Edge, "A built edge kind.");
 built!(SplitKind, Split, "A built split kind.");
 built!(JoinKind, Join, "A built join kind.");
+built!(TransitionKind, Transition, "A built transition kind.");
 
 /// The identity and category of a graph element.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -1227,6 +1234,30 @@ pub struct Join {
     pub target: ElementId,
     /// Owning split for an attached join.
     pub split: Option<SplitId>,
+    /// The transition this join is the input side of.
+    pub transition: Option<TransitionId>,
+    /// Source location.
+    pub range: SrcRange,
+}
+
+/// A transition: inputs that fire together into a set of outputs.
+///
+/// Its input side is a join and its output side is a split, each of the kind
+/// the transition's `join` and `split` properties name.
+#[derive(Debug, Clone)]
+pub struct Transition {
+    /// The authored name.
+    pub name: Option<String>,
+    /// Identity in the compiled model.
+    pub id: TransitionId,
+    /// The element's resolved definition.
+    pub def: KindDef,
+    /// Authored kind.
+    pub kind: String,
+    /// The input side, which decides when the transition fires.
+    pub join: JoinId,
+    /// The output side, which routes each firing.
+    pub split: SplitId,
     /// Source location.
     pub range: SrcRange,
 }
@@ -1999,6 +2030,8 @@ pub struct ProviderSchema<'a> {
     pub splits: &'a [&'a str],
     /// Supported join kinds.
     pub joins: &'a [&'a str],
+    /// Supported transition kinds.
+    pub transitions: &'a [&'a str],
     /// Context keys the provider supplies.
     pub context: &'a [&'a str],
     /// Functions the provider contributes to expressions.
@@ -2172,6 +2205,16 @@ impl Model {
                     when: DiagPhase::Validation,
                     what: format!("{construct} kind `{kind}` is not supported by {}", provider.name),
                     r#where: range,
+                });
+            }
+            if let ElementId::Join(id) = *element
+                && let Some(transition) = model.joins[id.0].transition.map(|id| &model.transitions[id.0])
+                && !transition.def.supported_by(provider.transitions)
+            {
+                diags.push(Diag {
+                    when: DiagPhase::Validation,
+                    what: format!("transition kind `{}` is not supported by {}", transition.kind, provider.name),
+                    r#where: transition.range,
                 });
             }
         }

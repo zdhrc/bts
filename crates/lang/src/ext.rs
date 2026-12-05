@@ -39,7 +39,9 @@
 //! vertex("escalates").build();
 //! ```
 use crate::model::traits::{Call, Connector, Control, Data, Element, Endpoint, Join, Selection, Split};
-use crate::model::{Directions, EdgeKind, FieldSchema, FieldType, Flow, JoinKind, KindParts, SplitKind, Value, VertexKind};
+use crate::model::{
+    Directions, EdgeKind, FieldSchema, FieldType, Flow, JoinKind, KindParts, SplitKind, TransitionKind, Value, VertexKind,
+};
 use crate::walking::{Arrival, Carry, Enabled, Instancing, Nesting, Routing, Site, Traversal};
 use crate::{Check, Diags};
 use std::sync::Arc;
@@ -230,6 +232,7 @@ builder!(vertex, NamedVertex, VertexBuilder, VertexKind, "vertex");
 builder!(edge, NamedEdge, EdgeBuilder, EdgeKind, "edge");
 builder!(split, NamedSplit, SplitBuilder, SplitKind, "split");
 builder!(join, NamedJoin, JoinBuilder, JoinKind, "join");
+builder!(transition, NamedTransition, TransitionBuilder, TransitionKind, "transition");
 
 impl VertexBuilder {
     /// Declares a content field. One the base declared is replaced.

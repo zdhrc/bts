@@ -46,6 +46,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     edges: &[],
     splits: &[],
     joins: &[],
+    transitions: &[],
     context: &[],
     functions: FUNCTIONS,
     kinds: &[],
@@ -1192,7 +1193,7 @@ fn transition_composes_a_join_and_split_for_each_firing() {
     let chosen = source
         .replace(
             "gate:transition",
-            r#"gate:transition{join:"quorum",count:2,split:"exclusive"}"#,
+            r#"gate:transition{join:"partial",count:2,split:"exclusive"}"#,
         )
         .replace(":control|->(publish", ":control{weight:0}|->(publish")
         .replace(":control|->(archive", ":control{weight:1}|->(archive");

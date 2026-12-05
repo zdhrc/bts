@@ -74,6 +74,7 @@ pub fn check<P: Contributor>(provider: &P) -> Vec<String> {
         (Construct::Edge, schema.edges),
         (Construct::Split, schema.splits),
         (Construct::Join, schema.joins),
+        (Construct::Transition, schema.transitions),
     ];
     for (construct, kinds) in listed {
         for kind in kinds {

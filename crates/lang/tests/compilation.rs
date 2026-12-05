@@ -334,6 +334,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     edges: &[],
     splits: &[],
     joins: &[],
+    transitions: &[],
     context: &[],
     functions: PROVIDER_FUNCTIONS,
     kinds: &[],
@@ -4251,8 +4252,8 @@ fn provided_context_keys_carry_values_lowered_for_each_element() {
 #[test]
 fn primitives_match_the_language_reference() {
     let descriptions: Vec<_> = kinds::all().into_iter().filter(|kind| kind.base().is_some()).collect();
-    assert_eq!(descriptions.len() + 1, bts_lang::spec::SPEC.primitives.len());
-    assert!(bts_lang::spec::SPEC.primitive("transition", "transition").is_some());
+    assert_eq!(descriptions.len() + 1, bts_lang::spec::SPEC.kinds.len());
+    assert!(bts_lang::spec::SPEC.kind("transition", "transition").is_some());
     for kind in descriptions {
         let construct = kind.description().construct;
         assert!(bts_lang::spec::SPEC.primitive(construct.name(), kind.name()).is_some());
@@ -5053,12 +5054,26 @@ fn a_call_cannot_wait_for_its_parent_to_finish() {
 
 #[test]
 fn a_named_transition_exposes_its_policies_and_requires_both_sides() {
-    let source = r#"[(a:vertex)-|:control|->]=|gate:transition{join:"quorum",count:1,split:"parallel"}|=>[-|:control|->(done:vertex)];
+    let source = r#"[(a:vertex)-|:control|->]=|gate:transition{join:"partial",count:1,split:"parallel"}|=>[-|:control|->(done:vertex)];
         (settings:vars {policy: |gate|.props.join});"#;
-    let model = compiled(&format!("+(transition:vertex); {source}"));
-    assert!(matches!(binding(&model,"settings","policy").value,Value::Str(ref p) if p == "quorum"));
+    let model = compiled(source);
+    assert!(matches!(binding(&model,"settings","policy").value,Value::Str(ref p) if p == "partial"));
+    let gate = &model.transitions[0];
+    assert_eq!((gate.kind.as_str(), gate.name.as_deref()), ("transition", Some("gate")));
+    assert_eq!(model.joins[gate.join.0].kind, "partial");
+    assert_eq!(model.splits[gate.split.0].kind, "parallel");
+    // transition is a construct, so its name is reserved and a definition can extend it
+    assert!(compile("+(transition:vertex);").is_err());
+    let declared = compiled(
+        r#"+(vote:transition{join: {type: "string", default: "multimerge"}});
+        [(a:vertex)-|:control|->]=|:vote|=>[-|:control|->(done:vertex)];"#,
+    );
+    let vote = &declared.transitions[0];
+    assert!(vote.def.derives(kinds::Transition));
+    assert_eq!(declared.joins[vote.join.0].kind, "multimerge");
+    assert_eq!(declared.splits[vote.split.0].kind, "parallel");
     for bad in [
-        source.replace("gate:transition", "gate:quorum"),
+        source.replace("gate:transition", "gate:partial"),
         source.replace("[-|:control|->(done:vertex)]", "(done:vertex)"),
         source.replace("split:\"parallel\"", "split:\"partial\""),
         source.replace("join:\"partial\"", "join:\"exclusive\""),

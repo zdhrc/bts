@@ -309,6 +309,7 @@ impl<P: Provider + 'static, C: Contributor + 'static> With<P, C> {
                 edges: both(base.edges, added.edges),
                 splits: both(base.splits, added.splits),
                 joins: both(base.joins, added.joins),
+                transitions: both(base.transitions, added.transitions),
                 context: both(base.context, added.context),
                 functions: both(base.functions, added.functions),
                 kinds: both(base.kinds, added.kinds),

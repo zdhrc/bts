@@ -11,6 +11,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     edges: &[],
     splits: &[],
     joins: &[],
+    transitions: &[],
     context: &[],
     functions: &[],
     kinds: &[],

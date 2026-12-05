@@ -30,7 +30,8 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     // calls derives from next
     edges: &["control", "data"],
     splits: &["parallel", "inclusive", "exclusive", "each"],
-    joins: &["synchronize", "multimerge", "discriminator", "quorum", "reduce"],
+    joins: &["synchronize", "multimerge", "discriminator", "partial", "reduce"],
+    transitions: &["transition"],
     context: &[
         "trace_index",
         "history",

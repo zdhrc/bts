@@ -38,6 +38,7 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     // a walk takes one branch at a split, or every branch of a repeat split once for each round
     splits: &["exclusive", "each"],
     joins: &[],
+    transitions: &[],
     // a walk reads its steps, and may be drawn for something computed from the trace index
     // a series reads its place in the run and its identifier
     // a walk reads its draws and what it is related to
