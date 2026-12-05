@@ -149,7 +149,8 @@ fn expression_at(value: &Expr, lang: ScorerLang, context: u8) -> String {
                     }
                     let key = if !python && identifier(key) && key != "__proto__" {
                         key.clone()
-                    } else if !python {
+                    } else if !python && key == "__proto__" {
+                        // a plain "__proto__" key would set the prototype
                         format!("[{}]", serde_json::to_string(key).unwrap())
                     } else {
                         serde_json::to_string(key).unwrap()
@@ -941,7 +942,7 @@ def _emissions(kind, inputs, order, rounds, keys, count):
     def spread(value, shared):
         value = _value(value)
         if rounds is None or shared: return [value] * total
-        if not isinstance(value, list) or len(value) != total: raise ValueError("join arrivals do not match their rounds")
+        if not isinstance(value, list) or len(value) != total: raise ValueError("join arrivals do not match their iterations")
         return value
     rows = []
     for item in inputs:
@@ -971,7 +972,7 @@ def _emissions(kind, inputs, order, rounds, keys, count):
                 found["queues"][position].append(arrival)
                 if not all(found["queues"]): continue
                 emissions.append([queue.pop(0) for queue in found["queues"]])
-            elif kind == "quorum":
+            elif kind == "partial":
                 if found["emitted"]: continue
                 if all(seen != position for seen, _ in found["seen"]): found["seen"].append((position, arrival))
                 if len(found["seen"]) < count: continue
@@ -983,8 +984,8 @@ def _emissions(kind, inputs, order, rounds, keys, count):
     for found in groups:
         if kind == "synchronize" and (not found["emitted"] or any(found["queues"])):
             raise ValueError("synchronize group closed with a missing listed input")
-        if kind == "quorum" and not found["emitted"]:
-            raise ValueError("quorum group closed without enough distinct inputs")
+        if kind == "partial" and not found["emitted"]:
+            raise ValueError("partial join closed without enough distinct inputs")
         if kind == "reduce": emissions.append([item for _, item in found["seen"]])
     return emissions
 
@@ -1024,7 +1025,7 @@ def _firings(rule, arrivals, inputs, count, keyed, in_order):
         if rule == "every" and (not found["emitted"] or any(found["queues"])):
             raise ValueError("synchronize group closed with a missing listed input")
         if rule == "count" and not found["emitted"]:
-            raise ValueError("quorum group closed without enough distinct inputs")
+            raise ValueError("partial join closed without enough distinct inputs")
         if rule == "fold":
             seen = found["seen"] if in_order else sorted(found["seen"], key=lambda seen: seen[0])
             firings.append([item for _, item in seen])
@@ -1247,7 +1248,7 @@ function _emissions(kind: string, inputs: {edge: unknown, arrived: unknown, valu
     const spread = (source: unknown, shared: boolean): unknown[] => {
         const value = _value(source)
         if (rounds === null || shared) return Array.from({length: total}, () => value)
-        if (!Array.isArray(value) || value.length !== total) throw new Error("join arrivals do not match their rounds")
+        if (!Array.isArray(value) || value.length !== total) throw new Error("join arrivals do not match their iterations")
         return value
     }
     const rows = inputs.map(item => ({
@@ -1294,7 +1295,7 @@ function _emissions(kind: string, inputs: {edge: unknown, arrived: unknown, valu
                 found.queues[position].push(arrival)
                 if (found.queues.some(queue => queue.length === 0)) continue
                 emissions.push(found.queues.map(queue => queue.shift()!))
-            } else if (kind === "quorum") {
+            } else if (kind === "partial") {
                 if (found.emitted) continue
                 if (found.seen.every(([seen]) => seen !== position)) found.seen.push([position, arrival])
                 if (found.seen.length < needed) continue
@@ -1310,7 +1311,7 @@ function _emissions(kind: string, inputs: {edge: unknown, arrived: unknown, valu
         if (kind === "synchronize" && (!found.emitted || found.queues.some(queue => queue.length > 0))) {
             throw new Error("synchronize group closed with a missing listed input")
         }
-        if (kind === "quorum" && !found.emitted) throw new Error("quorum group closed without enough distinct inputs")
+        if (kind === "partial" && !found.emitted) throw new Error("partial join closed without enough distinct inputs")
         if (kind === "reduce") emissions.push(found.seen.map(([, item]) => item))
     }
     return emissions
@@ -1368,7 +1369,7 @@ function _firings(rule: string, arrivals: unknown, inputs: number, count: unknow
         if (rule === "every" && (!found.emitted || found.queues.some(queue => queue.length > 0))) {
             throw new Error("synchronize group closed with a missing listed input")
         }
-        if (rule === "count" && !found.emitted) throw new Error("quorum group closed without enough distinct inputs")
+        if (rule === "count" && !found.emitted) throw new Error("partial join closed without enough distinct inputs")
         if (rule === "fold") {
             const seen = inOrder ? found.seen : [...found.seen].sort((left, right) => left[0] - right[0])
             firings.push(seen.map(([, kept]) => kept))
