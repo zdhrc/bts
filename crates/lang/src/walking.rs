@@ -18,8 +18,8 @@
 //! A plan is finite. A loop is marked and never unrolled.
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
 use crate::model::{
-    Array, ArrayElem, BinOp, BindingId, EdgeId, ElementId, FieldType, Func, JoinId, KindDef, KindParts, Model, Move, NodeId,
-    Number, Part as Piece, Range, Role, SplitId, Template, UnaryOp, Value,
+    Array, ArrayElem, BinOp, BindingId, EdgeId, ElementId, FieldType, Func, JoinId, KindDef, KindParts, Model, Move, Number,
+    Part as Piece, Range, Role, SplitId, Template, UnaryOp, Value, VertexId,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -109,7 +109,7 @@ impl<'a> Site<'a> {
 
 fn properties(model: &Model, element: ElementId) -> &[BindingId] {
     match element {
-        ElementId::Node(id) => &model.nodes[id.0].props,
+        ElementId::Vertex(id) => &model.vertices[id.0].props,
         ElementId::Connection(_, _) => &[],
         ElementId::Edge(id) => &model.edges[id.0].props,
         ElementId::Split(id) => &model.splits[id.0].props,
@@ -119,7 +119,7 @@ fn properties(model: &Model, element: ElementId) -> &[BindingId] {
 
 fn range(model: &Model, element: ElementId) -> SrcRange {
     match element {
-        ElementId::Node(id) => model.nodes[id.0].range,
+        ElementId::Vertex(id) => model.vertices[id.0].range,
         ElementId::Connection(id, _) | ElementId::Edge(id) => model.edges[id.0].range,
         ElementId::Split(id) => model.splits[id.0].range,
         ElementId::Join(id) => model.joins[id.0].range,
@@ -296,7 +296,7 @@ impl crate::Join {
 // the language's answer for arriving at an endpoint
 pub(crate) fn arrive(site: &Site<'_>) -> Arrival {
     match site.element() {
-        ElementId::Node(_) => Arrival::Runs,
+        ElementId::Vertex(_) => Arrival::Runs,
         ElementId::Connection(_, _) | ElementId::Edge(_) => Arrival::Traversed,
         ElementId::Split(_) | ElementId::Join(_) => Arrival::Counted,
     }
@@ -690,7 +690,7 @@ impl Plan {
     pub fn outline(&self, model: &Model) -> String {
         fn named(model: &Model, element: ElementId) -> String {
             let (name, kind) = match element {
-                ElementId::Node(id) => (model.nodes[id.0].name.as_ref(), &model.nodes[id.0].kind),
+                ElementId::Vertex(id) => (model.vertices[id.0].name.as_ref(), &model.vertices[id.0].kind),
                 ElementId::Connection(a, b) => return edges(model, &(a.0..=b.0).map(EdgeId).collect::<Vec<_>>()),
                 ElementId::Edge(id) => (model.edges[id.0].name.as_ref(), &model.edges[id.0].kind),
                 ElementId::Split(id) => (model.splits[id.0].name.as_ref(), &model.splits[id.0].kind),
@@ -787,28 +787,32 @@ pub fn unfold(model: &Model, root: ElementId) -> Result<Plan, Diags> {
     unfold_until(model, root, |_| false)
 }
 
-type ControlArc = (NodeId, Option<EdgeId>);
+type ControlArc = (VertexId, Option<EdgeId>);
 
 fn reachable_control(
-    start: NodeId,
+    start: VertexId,
     edges: &[Vec<ControlArc>],
-    skip: impl Fn(NodeId, Option<EdgeId>) -> bool,
-) -> BTreeSet<NodeId> {
+    skip: impl Fn(VertexId, Option<EdgeId>) -> bool,
+) -> BTreeSet<VertexId> {
     let mut seen = BTreeSet::new();
     let mut pending = vec![start];
-    while let Some(node) = pending.pop() {
-        if !seen.insert(node) {
+    while let Some(vertex) = pending.pop() {
+        if !seen.insert(vertex) {
             continue;
         }
-        pending.extend(edges[node.0].iter().filter_map(|&(to, edge)| (!skip(to, edge)).then_some(to)));
+        pending.extend(
+            edges[vertex.0]
+                .iter()
+                .filter_map(|&(to, edge)| (!skip(to, edge)).then_some(to)),
+        );
     }
     seen
 }
 
-fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> bool) -> Result<BTreeSet<EdgeId>, Diags> {
-    let mut outgoing = vec![Vec::new(); model.nodes.len()];
+fn control_returns(model: &Model, root: VertexId, boundary: &dyn Fn(VertexId) -> bool) -> Result<BTreeSet<EdgeId>, Diags> {
+    let mut outgoing = vec![Vec::new(); model.vertices.len()];
     for (i, edge) in model.edges.iter().enumerate() {
-        let Some(from) = edge.source.node() else { continue };
+        let Some(from) = edge.source.vertex() else { continue };
         let Some(control) = edge.def.control() else { continue };
         let id = EdgeId(i);
         let site = Site::new(model, ElementId::Edge(id));
@@ -816,8 +820,8 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
             Traversal::Forward { to, .. } | Traversal::Back { to, .. } => to,
         };
         let target = match to {
-            ElementId::Join(join) => model.joins[join.0].target.node(),
-            _ => to.node(),
+            ElementId::Join(join) => model.joins[join.0].target.vertex(),
+            _ => to.vertex(),
         };
         let Some(target) = target else { continue };
         // An exit completes the container occurrence that is already open.
@@ -830,22 +834,22 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
         }
         outgoing[from.0].push((target, Some(id)));
     }
-    for (i, node) in model.nodes.iter().enumerate() {
-        let id = NodeId(i);
+    for (i, vertex) in model.vertices.iter().enumerate() {
+        let id = VertexId(i);
         if id != root && boundary(id) {
             outgoing[i].clear();
-        } else if node
+        } else if vertex
             .def
             .endpoint()
             .is_some_and(|e| e.arrive(&Site::new(model, id.into())) == Arrival::Members)
         {
-            outgoing[i].extend(node.members.nodes.iter().map(|&member| (member, None)));
+            outgoing[i].extend(vertex.members.vertices.iter().map(|&member| (member, None)));
         }
     }
 
     // a composition leads to every state of its members, and a state leads only to what runs inside it
-    for (i, _) in model.nodes.iter().enumerate() {
-        let id = NodeId(i);
+    for (i, _) in model.vertices.iter().enumerate() {
+        let id = VertexId(i);
         if !model.composes(id) || model.composition_of(id).is_some() {
             continue;
         }
@@ -865,10 +869,10 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
     let mut state = vec![0u8; outgoing.len()];
     let mut stack = vec![(root, 0)];
     state[root.0] = 1;
-    let mut candidates = std::collections::BTreeMap::<NodeId, Vec<(NodeId, EdgeId)>>::new();
-    while let Some((node, next)) = stack.last_mut() {
-        let Some(&(target, edge)) = outgoing[node.0].get(*next) else {
-            state[node.0] = 2;
+    let mut candidates = std::collections::BTreeMap::<VertexId, Vec<(VertexId, EdgeId)>>::new();
+    while let Some((vertex, next)) = stack.last_mut() {
+        let Some(&(target, edge)) = outgoing[vertex.0].get(*next) else {
+            state[vertex.0] = 2;
             stack.pop();
             continue;
         };
@@ -880,7 +884,7 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
             }
             1 => {
                 if let Some(id) = edge {
-                    candidates.entry(target).or_default().push((*node, id));
+                    candidates.entry(target).or_default().push((*vertex, id));
                 }
             }
             _ => {}
@@ -923,24 +927,24 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
     let mut incoming = vec![Vec::new(); outgoing.len()];
     for (from, edges) in outgoing.iter().enumerate().filter(|(i, _)| state[*i] != 0) {
         for &(to, edge) in edges {
-            incoming[to.0].push((NodeId(from), edge));
+            incoming[to.0].push((VertexId(from), edge));
         }
     }
-    let removed = |_: NodeId, id: Option<EdgeId>| id.is_some_and(|id| backs.contains(&id));
-    let label = |node: NodeId| {
-        model.nodes[node.0]
+    let removed = |_: VertexId, id: Option<EdgeId>| id.is_some_and(|id| backs.contains(&id));
+    let label = |vertex: VertexId| {
+        model.vertices[vertex.0]
             .name
             .clone()
-            .unwrap_or_else(|| format!("vertex {}", node.0))
+            .unwrap_or_else(|| format!("vertex {}", vertex.0))
     };
     let mut diagnostics = Vec::new();
     let mut reported = BTreeSet::new();
-    for node in irreducible {
-        if reported.contains(&node) {
+    for vertex in irreducible {
+        if reported.contains(&vertex) {
             continue;
         }
-        let after = reachable_control(node, &outgoing, removed);
-        let before = reachable_control(node, &incoming, removed);
+        let after = reachable_control(vertex, &outgoing, removed);
+        let before = reachable_control(vertex, &incoming, removed);
         let region: BTreeSet<_> = after.intersection(&before).copied().collect();
         reported.extend(region.iter().copied());
         let mut entries = Vec::new();
@@ -972,7 +976,7 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
         );
         for (_, _, edge) in entries {
             diagnostics.extend(fail(
-                edge.map_or(model.nodes[node.0].range, |id| model.edges[id.0].range),
+                edge.map_or(model.vertices[vertex.0].range, |id| model.edges[id.0].range),
                 &message,
             ));
         }
@@ -980,20 +984,20 @@ fn control_returns(model: &Model, root: NodeId, boundary: &dyn Fn(NodeId) -> boo
     Err(diagnostics)
 }
 
-/// Lays out a plan in which arriving at a boundary node finishes that path.
-pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) -> bool) -> Result<Plan, Diags> {
-    let Some(node) = root.node() else {
+/// Lays out a plan in which arriving at a boundary vertex finishes that path.
+pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(VertexId) -> bool) -> Result<Plan, Diags> {
+    let Some(vertex) = root.vertex() else {
         return Err(fail(range(model, root), "a plan starts from a vertex"));
     };
-    let returns = control_returns(model, node, &boundary)?;
+    let returns = control_returns(model, vertex, &boundary)?;
     let mut deferred = HashMap::new();
     for selection in model
         .subgraphs
         .iter()
         .filter(|s| s.validate != crate::ValidationStage::Definition)
     {
-        for &member in std::iter::once(&selection.node).chain(&selection.nodes) {
-            deferred.entry(member).or_insert(selection.node);
+        for &member in std::iter::once(&selection.vertex).chain(&selection.vertices) {
+            deferred.entry(member).or_insert(selection.vertex);
         }
     }
     let mut unfolder = Unfolder {
@@ -1006,11 +1010,14 @@ pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) ->
         open: Vec::new(),
     };
     unfolder.check_materialization(root)?;
-    unfolder.open.push(Open { node, backs: Vec::new() });
-    let left = unfolder.leave(node)?;
+    unfolder.open.push(Open {
+        vertex,
+        backs: Vec::new(),
+    });
+    let left = unfolder.leave(vertex)?;
     let backs = unfolder.open.pop().map(|open| open.backs).unwrap_or_default();
-    let mut parts = if model.composes(node) {
-        unfolder.members(node)?
+    let mut parts = if model.composes(vertex) {
+        unfolder.members(vertex)?
     } else {
         left.inside
     };
@@ -1023,7 +1030,7 @@ pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(NodeId) ->
             parts,
         })];
     }
-    let compositions = (unfolder.composed.iter().map(|node| ElementId::Node(*node))).collect();
+    let compositions = (unfolder.composed.iter().map(|vertex| ElementId::Vertex(*vertex))).collect();
     let mut plan = Plan {
         returns,
         compositions,
@@ -1120,7 +1127,7 @@ fn fail(range: SrcRange, what: impl Into<String>) -> Diags {
 
 // a step that control has arrived at and not yet left
 struct Open {
-    node: NodeId,
+    vertex: VertexId,
     // the edges found so far that loop back to it
     backs: Vec<Back>,
 }
@@ -1136,13 +1143,13 @@ struct Left {
 // the steps and joins a part of the plan covers
 #[derive(Default)]
 struct Reached {
-    nodes: BTreeSet<NodeId>,
+    vertices: BTreeSet<VertexId>,
     joins: BTreeSet<JoinId>,
 }
 
 impl Reached {
     fn extend(&mut self, other: Reached) {
-        self.nodes.extend(other.nodes);
+        self.vertices.extend(other.vertices);
         self.joins.extend(other.joins);
     }
 }
@@ -1165,25 +1172,25 @@ enum Departure {
 
 struct Unfolder<'a> {
     // the states of the members of the compositions laid out so far
-    states: BTreeSet<NodeId>,
+    states: BTreeSet<VertexId>,
     // those compositions
-    composed: BTreeSet<NodeId>,
-    deferred: HashMap<NodeId, NodeId>,
+    composed: BTreeSet<VertexId>,
+    deferred: HashMap<VertexId, VertexId>,
     returns: &'a BTreeSet<EdgeId>,
-    boundary: &'a dyn Fn(NodeId) -> bool,
+    boundary: &'a dyn Fn(VertexId) -> bool,
     model: &'a Model,
     open: Vec<Open>,
 }
 
 impl Unfolder<'_> {
     fn check_materialization(&self, element: ElementId) -> Result<(), Diags> {
-        if let Some(selection) = element.node().and_then(|id| self.deferred.get(&id)) {
-            let node = &self.model.nodes[selection.0];
+        if let Some(selection) = element.vertex().and_then(|id| self.deferred.get(&id)) {
+            let vertex = &self.model.vertices[selection.0];
             return Err(fail(
-                node.range,
+                vertex.range,
                 format!(
                     "a walk cannot enforce materialized graph constraints for `{}`",
-                    node.name.as_deref().unwrap_or(&node.kind)
+                    vertex.name.as_deref().unwrap_or(&vertex.kind)
                 ),
             ));
         }
@@ -1221,17 +1228,17 @@ impl Unfolder<'_> {
     // the parts for arriving at an endpoint, and what they cover
     // The states of the members of a composition, each a step with what runs inside
     // it. The run moves among them as the members do, so they follow in no order.
-    fn members(&mut self, composition: NodeId) -> Result<Vec<Part>, Diags> {
+    fn members(&mut self, composition: VertexId) -> Result<Vec<Part>, Diags> {
         let layout = self.model.composition(composition)?;
         self.composed.insert(composition);
-        let states: Vec<NodeId> = layout.members.iter().flat_map(|member| member.states.clone()).collect();
+        let states: Vec<VertexId> = layout.members.iter().flat_map(|member| member.states.clone()).collect();
         self.states.extend(states.iter().copied());
         let mut parts = Vec::new();
         for state in states {
-            let to = ElementId::Node(state);
+            let to = ElementId::Vertex(state);
             self.check_materialization(to)?;
             self.open.push(Open {
-                node: state,
+                vertex: state,
                 backs: Vec::new(),
             });
             let left = self.leave(state);
@@ -1260,7 +1267,7 @@ impl Unfolder<'_> {
     // the edges of the data flow graph that point at an element
     fn takes(&self, to: ElementId) -> Vec<EdgeId> {
         (self.model.edges.iter().enumerate())
-            .filter(|(_, edge)| edge.target == to && edge.source.node().is_some() && edge.def.data().is_some())
+            .filter(|(_, edge)| edge.target == to && edge.source.vertex().is_some() && edge.def.data().is_some())
             .map(|(index, _)| EdgeId(index))
             .collect()
     }
@@ -1318,16 +1325,16 @@ impl Unfolder<'_> {
             left.inside.extend(left.after);
             return Ok((left.inside, left.reached));
         }
-        let Some(node) = to.node() else {
+        let Some(vertex) = to.vertex() else {
             return Err(fail(at, "control arrives at a vertex"));
         };
-        if self.open.iter().any(|open| open.node == node) {
+        if self.open.iter().any(|open| open.vertex == vertex) {
             return Err(fail(
                 at,
                 "control returns to a step it came through without a recognized return to its loop header",
             ));
         }
-        let composes = self.model.composes(node);
+        let composes = self.model.composes(vertex);
         if !composes
             && self
                 .model
@@ -1337,16 +1344,19 @@ impl Unfolder<'_> {
         {
             return Err(fail(at, "a graph receiving control needs an entry"));
         }
-        self.open.push(Open { node, backs: Vec::new() });
-        let left = if (self.boundary)(node) {
+        self.open.push(Open {
+            vertex,
+            backs: Vec::new(),
+        });
+        let left = if (self.boundary)(vertex) {
             Ok(Left::default())
         } else {
-            self.leave(node)
+            self.leave(vertex)
         };
         let backs = self.open.pop().map(|open| open.backs).unwrap_or_default();
         let mut left = left?;
         if composes {
-            left.inside = self.members(node)?;
+            left.inside = self.members(vertex)?;
         }
         let takes = self.takes(to);
         if self
@@ -1357,8 +1367,11 @@ impl Unfolder<'_> {
         {
             let mut parts = Vec::new();
             let mut reached = left.reached;
-            self.open.push(Open { node, backs: Vec::new() });
-            for member in self.model.nodes[node.0].members.nodes.clone() {
+            self.open.push(Open {
+                vertex,
+                backs: Vec::new(),
+            });
+            for member in self.model.vertices[vertex.0].members.vertices.clone() {
                 let (arrived, seen) = self.arrive(member.into(), via)?;
                 parts.extend(arrived);
                 reached.extend(seen);
@@ -1390,13 +1403,15 @@ impl Unfolder<'_> {
             })];
         }
         let mut reached = left.reached;
-        reached.nodes.insert(node);
+        reached.vertices.insert(vertex);
         Ok((parts, reached))
     }
 
     // notes an edge that loops back to a step still open
     fn back(&mut self, edge: EdgeId, to: ElementId, bound: Option<BindingId>) -> Result<(), Diags> {
-        let head = to.node().and_then(|node| self.open.iter_mut().find(|open| open.node == node));
+        let head = to
+            .vertex()
+            .and_then(|vertex| self.open.iter_mut().find(|open| open.vertex == vertex));
         let Some(head) = head else {
             return Err(fail(
                 self.model.edges[edge.0].range,
@@ -1415,13 +1430,13 @@ impl Unfolder<'_> {
     }
 
     // everything that leaves a step, in the order written
-    fn leave(&mut self, node: NodeId) -> Result<Left, Diags> {
-        let from = ElementId::Node(node);
+    fn leave(&mut self, vertex: VertexId) -> Result<Left, Diags> {
+        let from = ElementId::Vertex(vertex);
         let kind = self.model.kind_of(from);
         let entries = kind.container().map(|container| container.entries(&self.site(from)));
         let mut ways: Vec<(usize, Way)> = Vec::new();
         // a state of a member is left as its member moves, so only what runs inside it follows here
-        let state = self.states.contains(&node);
+        let state = self.states.contains(&vertex);
         for (index, edge) in self.model.edges.iter().enumerate() {
             if edge.source == from
                 && edge.split.is_none()
@@ -1550,7 +1565,7 @@ impl Unfolder<'_> {
                 }));
             }
         }
-        left.reached.nodes.insert(node);
+        left.reached.vertices.insert(vertex);
         // a join goes after the innermost step that leads to all of its inputs
         loop {
             let ready = (self.model.joins.iter().enumerate()).find(|(index, join)| {
@@ -1559,8 +1574,8 @@ impl Unfolder<'_> {
                     && (join.inputs.iter()).all(|input| {
                         self.model.edges[input.0]
                             .source
-                            .node()
-                            .is_some_and(|source| left.reached.nodes.contains(&source))
+                            .vertex()
+                            .is_some_and(|source| left.reached.vertices.contains(&source))
                             || traversed(&left.inside, *input).is_some()
                             || traversed(&left.after, *input).is_some()
                     })
@@ -2304,10 +2319,10 @@ impl Resolver<'_> {
     }
 
     fn context(&mut self, at: &Address, owner: ElementId, path: &[String]) {
-        let ElementId::Node(node) = owner else { return };
+        let ElementId::Vertex(vertex) = owner else { return };
         let Some(key) = path.first() else { return };
         // a value a definition supplies for the key is read like any other
-        let supply = (self.model.context.get(node.0).into_iter().flatten()).find(|supply| supply.key == *key);
+        let supply = (self.model.context.get(vertex.0).into_iter().flatten()).find(|supply| supply.key == *key);
         if let Some(supply) = supply {
             let supplied: Vec<_> = (self.model.context_values.iter())
                 .filter(|value| value.key == *key && supply.suppliers.contains(&value.owner))
@@ -2320,9 +2335,9 @@ impl Resolver<'_> {
         if key == "history"
             && let Some(element) = path.get(1).and_then(|name| self.model.lookup(name, Some(owner)))
             && let Some(reach) = self.plan.history(at, element)
-            && let ElementId::Node(read) = element
+            && let ElementId::Vertex(read) = element
         {
-            for binding in self.model.nodes[read.0].fields.clone() {
+            for binding in self.model.vertices[read.0].fields.clone() {
                 self.reads.push(Read {
                     reader: at.clone(),
                     binding,
@@ -3073,7 +3088,7 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
         Held::Nothing,
     );
     runner.finish(root, plan.root.holder);
-    match plan.root.holder.node().filter(|node| model.composes(*node)) {
+    match plan.root.holder.vertex().filter(|vertex| model.composes(*vertex)) {
         Some(composition) => {
             let states = runner.compose(composition, &plan.root.parts, root);
             runner.parts(&plan.root.parts[states..], root);
@@ -3083,7 +3098,7 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
     runner.settle(root);
     let halted = runner.failures.len();
     runner.yields();
-    if model.nodes.iter().any(|n| n.def.container().is_some()) {
+    if model.vertices.iter().any(|n| n.def.container().is_some()) {
         runner.gather();
     }
     Outcome {
@@ -3327,7 +3342,7 @@ impl<'a> Runner<'a> {
             });
         }
         if let Some(inside) = &step.inside {
-            match step.element.node().filter(|node| self.model.composes(*node)) {
+            match step.element.vertex().filter(|vertex| self.model.composes(*vertex)) {
                 Some(composition) => {
                     self.compose(composition, &inside.parts, occurrence);
                 }
@@ -3344,7 +3359,7 @@ impl<'a> Runner<'a> {
 
     // Walks the members of a composition together until every member is at an exit.
     // The parts start with a step for each state of each member, and their number is returned.
-    fn compose(&mut self, composition: NodeId, parts: &'a [Part], occurrence: usize) -> usize {
+    fn compose(&mut self, composition: VertexId, parts: &'a [Part], occurrence: usize) -> usize {
         let at = range(self.model, composition.into());
         let address = self.occurrences[occurrence].address.clone();
         let stop = |this: &mut Self, kind: FailureKind, range: SrcRange, detail: Option<String>| {
@@ -3364,16 +3379,16 @@ impl<'a> Runner<'a> {
             }
         };
         let count: usize = layout.members.iter().map(|member| member.states.len()).sum();
-        let mut states: HashMap<NodeId, &'a Step> = HashMap::new();
+        let mut states: HashMap<VertexId, &'a Step> = HashMap::new();
         for part in parts.iter().take(count) {
             if let Part::Step(step) = part
-                && let ElementId::Node(node) = step.element
+                && let ElementId::Vertex(vertex) = step.element
             {
-                states.insert(node, step);
+                states.insert(vertex, step);
             }
         }
         // an occurrence for each member, and for each composition that is a member
-        let mut holders: HashMap<NodeId, usize> = HashMap::from([(composition, occurrence)]);
+        let mut holders: HashMap<VertexId, usize> = HashMap::from([(composition, occurrence)]);
         let mut homes = Vec::new();
         for member in &layout.members {
             let mut parent = occurrence;
@@ -3393,9 +3408,9 @@ impl<'a> Runner<'a> {
             }
             homes.push(parent);
         }
-        let name = |node: NodeId| self.model.label(node).to_owned();
+        let name = |vertex: VertexId| self.model.label(vertex).to_owned();
         // where each member is: its state, and the occurrence of its arrival there
-        let mut current: Vec<(NodeId, usize)> = Vec::new();
+        let mut current: Vec<(VertexId, usize)> = Vec::new();
         for (index, member) in layout.members.iter().enumerate() {
             let arrived = self.arrive(
                 homes[index],
@@ -3502,7 +3517,7 @@ impl<'a> Runner<'a> {
                     Err(failure) => self.record(failure),
                 }
             }
-            let entry = |emitter: NodeId| {
+            let entry = |emitter: VertexId| {
                 let mut entry = vec![
                     ("kind".to_owned(), Datum::Str(edge.kind.clone())),
                     ("member".to_owned(), Datum::Str(name(emitter))),
@@ -3646,21 +3661,21 @@ impl<'a> Runner<'a> {
     // The occurrence of a vertex inside a composition, as an occurrence sees it: the
     // latest at or before the reader for one inside the composition, and the last
     // for one outside. Nothing means the ordinary rule of the plan applies.
-    fn composed(&mut self, reader: usize, node: NodeId) -> Computed<Option<Option<usize>>> {
-        Ok(self.reached(reader, node)?.map(|times| times.last().copied()))
+    fn composed(&mut self, reader: usize, vertex: VertexId) -> Computed<Option<Option<usize>>> {
+        Ok(self.reached(reader, vertex)?.map(|times| times.last().copied()))
     }
 
     // Every time a vertex inside a composition was reached, as an occurrence sees it, oldest
     // first: up to the reader for one inside the composition, and all of them for one outside.
     // Nothing means the ordinary rule of the plan applies.
-    fn reached(&mut self, reader: usize, node: NodeId) -> Computed<Option<Vec<usize>>> {
+    fn reached(&mut self, reader: usize, vertex: VertexId) -> Computed<Option<Vec<usize>>> {
         // a vertex a member holds or the members share is no step, and is read as written
-        if !self.stepped.contains(&ElementId::Node(node)) {
+        if !self.stepped.contains(&ElementId::Vertex(vertex)) {
             return Ok(None);
         }
-        let mut composition = self.model.containers.get(&ElementId::Node(node)).copied();
+        let mut composition = self.model.containers.get(&ElementId::Vertex(vertex)).copied();
         while let Some(holder) = composition.filter(|holder| !self.model.composes(*holder)) {
-            composition = self.model.containers.get(&ElementId::Node(holder)).copied();
+            composition = self.model.containers.get(&ElementId::Vertex(holder)).copied();
         }
         let Some(composition) = composition else {
             return Ok(None);
@@ -3676,12 +3691,12 @@ impl<'a> Runner<'a> {
         while let Some(index) = at {
             match &self.occurrences[index].what {
                 Occurred::Step { element, .. } | Occurred::Scope { holder: element, .. }
-                    if *element == ElementId::Node(composition) =>
+                    if *element == ElementId::Vertex(composition) =>
                 {
                     found = Some(index);
                     break;
                 }
-                Occurred::Step { element, .. } => step = element.node(),
+                Occurred::Step { element, .. } => step = element.vertex(),
                 Occurred::Move { .. } => {
                     state = step;
                     entered = Some(below);
@@ -3694,12 +3709,12 @@ impl<'a> Runner<'a> {
         let (holder, bound) = match found {
             Some(holder) => {
                 // a vertex inside the state the reader is in is found as the plan says
-                let mut around = self.model.containers.get(&ElementId::Node(node)).copied();
+                let mut around = self.model.containers.get(&ElementId::Vertex(vertex)).copied();
                 while let Some(outer) = around.filter(|outer| *outer != composition) {
                     if state == Some(outer) {
                         return Ok(None);
                     }
-                    around = self.model.containers.get(&ElementId::Node(outer)).copied();
+                    around = self.model.containers.get(&ElementId::Vertex(outer)).copied();
                 }
                 // a state sees what it has run itself, such as what it calls, up to where it stands
                 let mut bound = reader;
@@ -3718,7 +3733,7 @@ impl<'a> Runner<'a> {
         let last = bound.min(self.occurrences.len() - 1);
         let times = (holder + 1..=last)
             .filter(|index| {
-                matches!(self.occurrences[*index].what, Occurred::Step { element, .. } if element == ElementId::Node(node))
+                matches!(self.occurrences[*index].what, Occurred::Step { element, .. } if element == ElementId::Vertex(vertex))
                     && self.inside(*index, holder)
             })
             .collect();
@@ -3733,13 +3748,13 @@ impl<'a> Runner<'a> {
             match &self.occurrences[index].what {
                 Occurred::Move { index: moved, .. } => bound = Some(*moved),
                 Occurred::Step {
-                    element: ElementId::Node(node),
+                    element: ElementId::Vertex(vertex),
                     ..
                 }
                 | Occurred::Scope {
-                    holder: ElementId::Node(node),
+                    holder: ElementId::Vertex(vertex),
                     ..
-                } if self.model.composes(*node) => {
+                } if self.model.composes(*vertex) => {
                     let seen = self.actions.get(&index).map(Vec::as_slice).unwrap_or_default();
                     return Some(Datum::Array(
                         (seen.iter())
@@ -3947,9 +3962,12 @@ impl<'a> Runner<'a> {
                 if element == target {
                     return true;
                 }
-                if let Some(region) = model.subgraphs.iter().find(|region| ElementId::Node(region.node) == target)
+                if let Some(region) = model
+                    .subgraphs
+                    .iter()
+                    .find(|region| ElementId::Vertex(region.vertex) == target)
                     && match element {
-                        ElementId::Node(node) => region.nodes.contains(&node),
+                        ElementId::Vertex(vertex) => region.vertices.contains(&vertex),
                         ElementId::Edge(edge) => region.edges.contains(&edge),
                         _ => false,
                     }
@@ -3959,7 +3977,7 @@ impl<'a> Runner<'a> {
                 let Some(parent) = model.containers.get(&element) else {
                     return false;
                 };
-                element = ElementId::Node(*parent);
+                element = ElementId::Vertex(*parent);
             }
         };
         let mut pending = std::mem::take(&mut self.pending);
@@ -4434,14 +4452,14 @@ impl<'a> Runner<'a> {
 
     // the fields of an element that its kind gives a role, with the binding of each when it is written
     fn role_fields(&self, element: ElementId, wanted: impl Fn(&str) -> bool) -> Vec<(String, Option<BindingId>)> {
-        let ElementId::Node(node) = element else {
+        let ElementId::Vertex(vertex) = element else {
             return Vec::new();
         };
         let kind = self.model.kind_of(element);
         (kind.description().fields.iter())
             .filter(|field| field.role.as_deref().is_some_and(&wanted))
             .map(|field| {
-                let binding = (self.model.nodes[node.0].fields.iter().copied())
+                let binding = (self.model.vertices[vertex.0].fields.iter().copied())
                     .find(|id| self.model.bindings[id.0].path == [field.name.as_str()]);
                 (field.name.clone(), binding)
             })
@@ -4507,20 +4525,20 @@ impl<'a> Runner<'a> {
             return;
         }
         for index in 0..self.occurrences.len() {
-            let node = match self.occurrences[index].what {
+            let vertex = match self.occurrences[index].what {
                 Occurred::Step {
-                    element: ElementId::Node(node),
+                    element: ElementId::Vertex(vertex),
                     ..
-                } => node,
+                } => vertex,
                 // the root of the plan is not a step, and its own fields are computed all the same
                 Occurred::Scope {
-                    holder: ElementId::Node(node),
+                    holder: ElementId::Vertex(vertex),
                     ..
-                } if index == 0 => node,
+                } if index == 0 => vertex,
                 _ => continue,
             };
             let mut yielded = Vec::new();
-            for binding in &self.model.nodes[node.0].fields {
+            for binding in &self.model.vertices[vertex.0].fields {
                 let [name] = self.model.bindings[binding.0].path.as_slice() else {
                     continue;
                 };
@@ -4604,7 +4622,7 @@ impl<'a> Runner<'a> {
     // where the values of an element are computed, as seen from an occurrence
     fn site(&mut self, reader: usize, owner: ElementId) -> Computed<Option<usize>> {
         match owner {
-            ElementId::Node(_) => self.occurrence_of(reader, owner),
+            ElementId::Vertex(_) => self.occurrence_of(reader, owner),
             // an edge and a split are read where their source is
             ElementId::Edge(edge) => self.site(reader, self.model.edges[edge.0].source),
             ElementId::Split(split) => self.site(reader, self.model.splits[split.0].source),
@@ -4615,8 +4633,8 @@ impl<'a> Runner<'a> {
 
     // the occurrence of an element that an occurrence can see, where the plan says the read resolves
     fn occurrence_of(&mut self, reader: usize, element: ElementId) -> Computed<Option<usize>> {
-        if let ElementId::Node(node) = element
-            && let Some(found) = self.composed(reader, node)?
+        if let ElementId::Vertex(vertex) = element
+            && let Some(found) = self.composed(reader, vertex)?
         {
             return Ok(found);
         }
@@ -4818,7 +4836,7 @@ impl<'a> Runner<'a> {
                         }
                     }
                 }
-                (ElementId::Node(_), "arrivals" | "accumulator") => {
+                (ElementId::Vertex(_), "arrivals" | "accumulator") => {
                     let Some(firing) = self.firing(site) else {
                         return Err(self.failure(FailureKind::Unsupplied, at));
                     };
@@ -4833,7 +4851,7 @@ impl<'a> Runner<'a> {
                         _ => return Err(self.failure(FailureKind::Unsupplied, at)),
                     }
                 }
-                (ElementId::Node(_), "history") => {
+                (ElementId::Vertex(_), "history") => {
                     let Some(name) = path.get(1) else {
                         return Err(self.failure(FailureKind::Unsupplied, at));
                     };
@@ -4858,10 +4876,10 @@ impl<'a> Runner<'a> {
 
     // the value a definition supplies for a context key that reaches a vertex
     fn supplied(&self, owner: ElementId, key: &str) -> Computed<Option<BindingId>> {
-        let ElementId::Node(node) = owner else {
+        let ElementId::Vertex(vertex) = owner else {
             return Ok(None);
         };
-        let Some(supply) = (self.model.context.get(node.0).into_iter().flatten()).find(|supply| supply.key == key) else {
+        let Some(supply) = (self.model.context.get(vertex.0).into_iter().flatten()).find(|supply| supply.key == key) else {
             return Ok(None);
         };
         let mut values = (self.model.context_values.iter())
@@ -4877,7 +4895,7 @@ impl<'a> Runner<'a> {
     // where an expression that is the whole history of a named step resolves, when the language supplies the key
     fn rounds_of_history(&self, value: &Value) -> Option<Reach> {
         let Value::Context {
-            owner: owner @ ElementId::Node(_),
+            owner: owner @ ElementId::Vertex(_),
             path,
         } = value
         else {
@@ -4914,7 +4932,12 @@ impl<'a> Runner<'a> {
                 earlier(&self.occurrences, site, &reach).map_err(|Ambiguous| self.failure(FailureKind::Ambiguous, at))?
             }
             // a state of a member of a composition has a record for each earlier time it was reached
-            None => match element.node().map(|node| self.reached(site, node)).transpose()?.flatten() {
+            None => match element
+                .vertex()
+                .map(|vertex| self.reached(site, vertex))
+                .transpose()?
+                .flatten()
+            {
                 Some(times) => (times.into_iter())
                     .filter(|time| *time != site && !self.inside(site, *time))
                     .map(Some)

@@ -1,6 +1,6 @@
 use super::codebase::{CodebaseContext, CodebasePlan};
 use crate::mocking::Function;
-use bts_lang::{Model as Graph, NodeId, Value};
+use bts_lang::{Model as Graph, Value, VertexId};
 
 /// The inputs for one scorer function.
 pub struct Item<'m> {
@@ -106,13 +106,13 @@ pub trait AgentTarget: Target {
 
 /// A reusable scorer definition for a code generation or deployment consumer.
 ///
-/// Its expressions are the language's own, as written on the scorer's node. A read
+/// Its expressions are the language's own, as written on the scorer's vertex. A read
 /// of one of the scorer's fields is followed in the model, and `context.input`,
 /// `output`, `expected` and `metadata` are what the caller passes in.
 #[derive(Debug, Clone)]
 pub struct Scorer {
-    /// The scorer's node in the language model, which its expressions are read against.
-    pub node: NodeId,
+    /// The scorer's vertex in the language model, which its expressions are read against.
+    pub vertex: VertexId,
     /// The name written in source.
     pub name: String,
     /// The requested output language, or `None` to let the consumer choose.

@@ -9,7 +9,7 @@ use crate::mocking::data::{Attachment, AttachmentFormat, Value as Json};
 use crate::mocking::{EvaluateError, Evaluation, Function};
 use crate::providers::Supplied;
 use bts_lang::walking::{Answer, Datum, Draw, Environment, Foreign, Part, Plan, Position};
-use bts_lang::{BindingId, ElementId, Model, NodeId, Range, Value};
+use bts_lang::{BindingId, ElementId, Model, Range, Value, VertexId};
 use rand::{Rng, SeedableRng};
 use rand_distr::{Beta, Exp, LogNormal, Normal, Pareto, Poisson};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -25,7 +25,7 @@ pub struct Mocking<'a> {
     format: &'a dyn AttachmentFormat,
     seed: u64,
     // for each step, the step it runs inside
-    holders: HashMap<NodeId, NodeId>,
+    holders: HashMap<VertexId, VertexId>,
     // the fields a dataset row supplies in place of what a task writes
     row: Vec<(BindingId, Answer)>,
 }
@@ -48,16 +48,16 @@ impl<'a> Mocking<'a> {
         format: &'a dyn AttachmentFormat,
         seed: u64,
     ) -> Self {
-        fn gather(parts: &[Part], holder: Option<NodeId>, holders: &mut HashMap<NodeId, NodeId>) {
+        fn gather(parts: &[Part], holder: Option<VertexId>, holders: &mut HashMap<VertexId, VertexId>) {
             for part in parts {
                 match part {
                     Part::Step(step) => {
-                        let ElementId::Node(node) = step.element else { continue };
+                        let ElementId::Vertex(vertex) = step.element else { continue };
                         if let Some(holder) = holder {
-                            holders.insert(node, holder);
+                            holders.insert(vertex, holder);
                         }
                         if let Some(inside) = &step.inside {
-                            gather(&inside.parts, Some(node), holders);
+                            gather(&inside.parts, Some(vertex), holders);
                         }
                     }
                     Part::Scope(scope) => gather(&scope.parts, holder, holders),
@@ -89,11 +89,11 @@ impl<'a> Mocking<'a> {
     /// Feeds a task the row of a dataset: its input and what is expected of it stand
     /// in place of what the task writes, and its metadata is laid over the task's
     /// own, for every step that reads them.
-    pub fn fed(mut self, task: NodeId, row: &serde_json::Value) -> Self {
+    pub fn fed(mut self, task: VertexId, row: &serde_json::Value) -> Self {
         // a key of a field that is read by itself is a value of its own
         for (id, binding) in self.model.bindings.iter().enumerate() {
             let id = BindingId(id);
-            if binding.owner != ElementId::Node(task) || binding.property {
+            if binding.owner != ElementId::Vertex(task) || binding.property {
                 continue;
             }
             let Some((field, rest)) = binding.path.split_first() else {
@@ -157,8 +157,8 @@ impl<'a> Mocking<'a> {
         Xoshiro256PlusPlus::seed_from_u64(mix(hash, at.draw as u64))
     }
 
-    fn field(&self, node: NodeId, name: &str) -> Option<BindingId> {
-        (self.model.nodes[node.0].fields.iter().copied()).find(|id| self.model.bindings[id.0].path == [name])
+    fn field(&self, vertex: VertexId, name: &str) -> Option<BindingId> {
+        (self.model.vertices[vertex.0].fields.iter().copied()).find(|id| self.model.bindings[id.0].path == [name])
     }
 }
 
@@ -335,16 +335,17 @@ impl Environment for Mocking<'_> {
         if key == "trace_index" {
             return Some(Answer::Is(Datum::Int(at.run as i64)));
         }
-        let ElementId::Node(node) = owner else { return None };
-        // a contributor that walks the node says what the key holds
-        if let Some(value) = self.supplied.value(node, key) {
+        let ElementId::Vertex(vertex) = owner else { return None };
+        // a contributor that walks the vertex says what the key holds
+        if let Some(value) = self.supplied.value(vertex, key) {
             return Some(Answer::Reads(value.clone()));
         }
         // a scorer reads the span it runs inside
         if matches!(key, "input" | "output" | "expected" | "metadata")
-            && self.model.nodes[node.0].def.detail::<super::super::kinds::Output>() == Some(&super::super::kinds::Output::Score)
+            && self.model.vertices[vertex.0].def.detail::<super::super::kinds::Output>()
+                == Some(&super::super::kinds::Output::Score)
         {
-            let parent = self.holders.get(&node)?;
+            let parent = self.holders.get(&vertex)?;
             return Some(match self.field(*parent, key) {
                 Some(binding) => Answer::Reads(Value::BindingRef(binding, self.model.bindings[binding.0].range)),
                 None => Answer::Is(Datum::Null),

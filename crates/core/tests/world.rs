@@ -82,7 +82,7 @@ fn the_world_provider_walks_its_own_elements_and_conforms() {
     // the walk, its six parts, its edges and its two splits belong to the world and to nothing else
     let walked = world::Bundle.elements(&model);
     let count = |pick: fn(&bts_lang::ElementId) -> bool| walked.iter().filter(|element| pick(element)).count();
-    assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Node(_))), 7);
+    assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Vertex(_))), 7);
     assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Edge(_))), 6);
     assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Split(_))), 2);
     let agent = braintrust::Bundle.elements(&model);
@@ -1180,6 +1180,9 @@ fn world_gathers_its_settings_alongside_ordinary_constrained_graphs() {
         let errors = SELECTED.prepare(&model).unwrap_err();
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].what, "world settings cannot enforce materialized graph constraints");
-        assert_eq!(errors[0].r#where, model.nodes[model.names["gather"].node().unwrap().0].range);
+        assert_eq!(
+            errors[0].r#where,
+            model.vertices[model.names["gather"].vertex().unwrap().0].range
+        );
     }
 }

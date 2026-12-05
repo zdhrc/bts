@@ -233,14 +233,14 @@ fn prepare_for_project(
                 data,
                 sources,
                 span_path,
-                default_expected: !(graph.nodes[case.node.0].fields.iter())
+                default_expected: !(graph.vertices[case.vertex.0].fields.iter())
                     .any(|field| graph.bindings[field.0].path == ["expected"]),
             })
         })
         .collect()
 }
 // the agent whose plan arrives at a step, and the spans the step runs inside below the entry
-fn located(model: &Model, step: bts_lang::NodeId) -> Option<(&dsl::WalkedAgent, Vec<bts_lang::NodeId>)> {
+fn located(model: &Model, step: bts_lang::VertexId) -> Option<(&dsl::WalkedAgent, Vec<bts_lang::VertexId>)> {
     let graph = &model.walked.graph;
     (model.walked.agents.iter()).find_map(|agent| {
         if agent.entry == step {
@@ -251,19 +251,19 @@ fn located(model: &Model, step: bts_lang::NodeId) -> Option<(&dsl::WalkedAgent, 
 }
 
 // the kind and name of each span from below the entry down to a source span
-fn span_path(model: &Model, step: bts_lang::NodeId) -> Result<Vec<(String, String)>, Error> {
+fn span_path(model: &Model, step: bts_lang::VertexId) -> Result<Vec<(String, String)>, Error> {
     let graph = &model.walked.graph;
     let (_, path) = located(model, step).ok_or_else(|| invalid("span source requires a static span path"))?;
     (path.into_iter())
-        .map(|node| {
-            let kind = match braintrust_mocking::span_kind(graph, node) {
+        .map(|vertex| {
+            let kind = match braintrust_mocking::span_kind(graph, vertex) {
                 dsl::SpanKind::Task => "task",
                 dsl::SpanKind::Llm => "llm",
                 dsl::SpanKind::Tool => "tool",
                 dsl::SpanKind::Function => "function",
             };
             let name =
-                braintrust_mocking::emitted(graph, node).ok_or_else(|| invalid("span source requires a static span path"))?;
+                braintrust_mocking::emitted(graph, vertex).ok_or_else(|| invalid("span source requires a static span path"))?;
             Ok((kind.to_owned(), name))
         })
         .collect()

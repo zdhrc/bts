@@ -62,7 +62,7 @@ impl Entry {
 }
 
 fn named(name: &str) -> ext::VertexBuilder {
-    ext::vertex(name).extends(kinds::Node).closed().property("name", T::String)
+    ext::vertex(name).extends(kinds::Vertex).closed().property("name", T::String)
 }
 
 static AGENT: LazyLock<VertexKind> = LazyLock::new(|| {

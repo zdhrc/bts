@@ -1,9 +1,9 @@
 use crate::ast::{Attr, BinOp, Expr, ExprKind, ObjectItem, TemplatePart, UnaryOp};
 use crate::ast::{
-    GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphJoinTarget, GraphNode, GraphNodeDecl, GraphOrigin, GraphPath,
-    GraphReferenceKind, GraphSplit, GraphStep,
+    GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphJoinTarget, GraphOrigin, GraphPath, GraphReferenceKind,
+    GraphSplit, GraphStep, GraphVertex, GraphVertexDecl,
 };
-use crate::ast::{GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep};
+use crate::ast::{GraphPattern, GraphPatternConstraint, GraphPatternStep, GraphPatternVertex};
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
 use crate::lexing::{Token, TokenKind, Tokens};
 use std::fmt;
@@ -146,7 +146,7 @@ impl<'src> Parser<'src> {
         }
         let head_range = self.peek().range;
         let path = self.parse_graph_path()?;
-        let GraphOrigin::Node(GraphNode::Declaration(head)) = path.start else {
+        let GraphOrigin::Vertex(GraphVertex::Declaration(head)) = path.start else {
             self.errors.push(Error::new(ErrorKind::ExpectedDefinitionHead, head_range));
             return None;
         };
@@ -177,11 +177,11 @@ impl<'src> Parser<'src> {
                 return None;
             }
             steps.push(GraphStep::Edge(edge));
-            GraphOrigin::Node(GraphNode::Boundary)
+            GraphOrigin::Vertex(GraphVertex::Boundary)
         } else if self.check(token!(LBrack)) {
             GraphOrigin::Join(self.parse_join()?)
         } else {
-            GraphOrigin::Node(self.parse_graph_endpoint()?)
+            GraphOrigin::Vertex(self.parse_graph_endpoint()?)
         };
         steps.extend(self.parse_graph_steps(indent)?);
         let end = self.peek().range.end;
@@ -212,7 +212,7 @@ impl<'src> Parser<'src> {
     // `level` is the indentation of the line these steps attach to
     fn parse_graph_steps(&mut self, level: usize) -> Option<Vec<GraphStep>> {
         let mut steps = Vec::new();
-        // steps on the current line chain from the preceding node
+        // steps on the current line chain from the preceding vertex
         while self.at_graph_step() && !self.starts_line() {
             if self.check(token!(Equals)) {
                 steps.push(GraphStep::Split(self.parse_split()?));
@@ -227,7 +227,7 @@ impl<'src> Parser<'src> {
         if indent <= level {
             return Some(steps);
         }
-        // aligned continuation lines are arms sharing the preceding node as their origin
+        // aligned continuation lines are arms sharing the preceding vertex as their origin
         let mut arms = Vec::new();
         loop {
             let arm = if self.check(token!(Equals)) {
@@ -355,8 +355,8 @@ impl<'src> Parser<'src> {
             let start_offset = self.peek().range.start;
             let origin = if self.consume(token!(Arrow)).is_some() {
                 let range = self.peek().range;
-                let node = self.parse_graph_node()?;
-                let GraphNode::Reference(reference) = node else {
+                let vertex = self.parse_graph_vertex()?;
+                let GraphVertex::Reference(reference) = vertex else {
                     self.errors.push(Error::new(ErrorKind::SelectorDeclaration, range));
                     return None;
                 };
@@ -393,9 +393,9 @@ impl<'src> Parser<'src> {
         let mut inputs = Vec::new();
         loop {
             let input = if self.check(token!(LParen)) {
-                let source = self.parse_graph_node()?;
+                let source = self.parse_graph_vertex()?;
                 if self.check(token!(Comma)) || self.check(token!(RBrack)) {
-                    let GraphNode::Reference(reference) = source else {
+                    let GraphVertex::Reference(reference) = source else {
                         self.errors.push(Error::new(ErrorKind::UnexpectedToken, self.peek().range));
                         return None;
                     };
@@ -457,7 +457,7 @@ impl<'src> Parser<'src> {
         }
         let start = self.peek().range.start;
         let kind = if self.consume(token!(LParen)).is_some() {
-            GraphReferenceKind::Node
+            GraphReferenceKind::Vertex
         } else {
             self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
             GraphReferenceKind::Edge
@@ -497,7 +497,7 @@ impl<'src> Parser<'src> {
                 target: Box::new(target),
                 name,
                 kind: if vertex {
-                    GraphReferenceKind::Node
+                    GraphReferenceKind::Vertex
                 } else {
                     GraphReferenceKind::Edge
                 },
@@ -602,7 +602,7 @@ impl<'src> Parser<'src> {
 
     fn parse_pattern_path(&mut self, relative: bool) -> Option<crate::ast::PatternPath> {
         let first = if matches!(self.peek().kind, TokenKind::LParen | TokenKind::Pipe) {
-            Some(self.parse_pattern_node()?)
+            Some(self.parse_pattern_vertex()?)
         } else {
             None
         };
@@ -627,7 +627,7 @@ impl<'src> Parser<'src> {
             } else {
                 self.parse_connection_direction()?
             };
-            let target = self.parse_pattern_node()?;
+            let target = self.parse_pattern_vertex()?;
             parts.push(crate::ast::PatternPart::Step(GraphPatternStep {
                 backward,
                 edges,
@@ -639,7 +639,8 @@ impl<'src> Parser<'src> {
         if first.is_none()
             && (parts.is_empty() || !relative && !matches!(parts.first(), Some(crate::ast::PatternPart::Group(_))))
         {
-            self.errors.push(Error::new(ErrorKind::ExpectedGraphNode, self.peek().range));
+            self.errors
+                .push(Error::new(ErrorKind::ExpectedGraphVertex, self.peek().range));
             return None;
         }
         Some(crate::ast::PatternPath { start: first, parts })
@@ -673,20 +674,20 @@ impl<'src> Parser<'src> {
         Some(Some(crate::ast::PatternCount { min, max, range }))
     }
 
-    fn parse_pattern_node(&mut self) -> Option<GraphPatternNode> {
+    fn parse_pattern_vertex(&mut self) -> Option<GraphPatternVertex> {
         let start = self.peek().range.start;
         let (wrapper, close) = if self.consume(token!(Pipe)).is_some() {
             (GraphReferenceKind::Edge, TokenKind::Pipe)
         } else {
-            self.expect(token!(LParen), ErrorKind::ExpectedGraphNode)?;
-            (GraphReferenceKind::Node, TokenKind::RParen)
+            self.expect(token!(LParen), ErrorKind::ExpectedGraphVertex)?;
+            (GraphReferenceKind::Vertex, TokenKind::RParen)
         };
         if self.check(token!(Colon))
             || (matches!(self.peek().kind, TokenKind::String(_) | TokenKind::Ident(_))
                 && self.peek_ahead().kind == TokenKind::Colon)
         {
             let constraint = self.parse_pattern_constraint(wrapper)?;
-            if wrapper == GraphReferenceKind::Node
+            if wrapper == GraphReferenceKind::Vertex
                 && !constraint.exact
                 && constraint.kind == "set"
                 && self.check(token!(LParen))
@@ -694,20 +695,20 @@ impl<'src> Parser<'src> {
                 && constraint.count.is_none()
                 && constraint.props.is_none()
             {
-                let mut members = vec![self.parse_pattern_node()?];
+                let mut members = vec![self.parse_pattern_vertex()?];
                 while self.consume(token!(Comma)).is_some() && !self.check(token!(RParen)) {
-                    members.push(self.parse_pattern_node()?);
+                    members.push(self.parse_pattern_vertex()?);
                 }
                 self.expect(token!(RParen), ErrorKind::UnexpectedToken)?;
-                return Some(GraphPatternNode::Set(
+                return Some(GraphPatternVertex::Set(
                     members,
                     self.range(start, self.tokens[self.index - 1].range.end),
                 ));
             }
             self.expect(|kind| (*kind == close).then_some(()), ErrorKind::UnexpectedToken)?;
-            Some(GraphPatternNode::Constraint(constraint))
+            Some(GraphPatternVertex::Constraint(constraint))
         } else {
-            self.parse_reference_path(start, wrapper).map(GraphPatternNode::Reference)
+            self.parse_reference_path(start, wrapper).map(GraphPatternVertex::Reference)
         }
     }
 
@@ -729,10 +730,10 @@ impl<'src> Parser<'src> {
         })
     }
 
-    fn parse_graph_node(&mut self) -> Option<GraphNode> {
+    fn parse_graph_vertex(&mut self) -> Option<GraphVertex> {
         self.graph_indent()?;
         let start = self.peek().range.start;
-        self.expect(token!(LParen), ErrorKind::ExpectedGraphNode)?;
+        self.expect(token!(LParen), ErrorKind::ExpectedGraphVertex)?;
         let declaration = self.typed_header(self.index);
         if declaration {
             let header = self.parse_graph_header()?;
@@ -744,7 +745,7 @@ impl<'src> Parser<'src> {
                 if matches!(header.kind.as_str(), "graph" | "composition") {
                     paths.push(self.parse_path(false)?);
                 } else if header.kind == "set" {
-                    vertices.push(self.parse_graph_node()?);
+                    vertices.push(self.parse_graph_vertex()?);
                 } else {
                     members.push(self.parse_expr()?);
                 }
@@ -760,7 +761,7 @@ impl<'src> Parser<'src> {
             let end = self.peek().range.end;
             self.expect(token!(RParen), ErrorKind::UnexpectedToken)?;
             self.body_inside()?;
-            Some(GraphNode::Declaration(GraphNodeDecl {
+            Some(GraphVertex::Declaration(GraphVertexDecl {
                 vertices,
                 paths,
                 members,
@@ -770,18 +771,18 @@ impl<'src> Parser<'src> {
             }))
         } else {
             if self.binding_at(self.index + 1) {
-                return self.parse_iteration(start, GraphReferenceKind::Node);
+                return self.parse_iteration(start, GraphReferenceKind::Vertex);
             }
-            let reference = self.parse_reference_path(start, GraphReferenceKind::Node)?;
+            let reference = self.parse_reference_path(start, GraphReferenceKind::Vertex)?;
             if self.check(token!(LBrace)) {
                 self.errors.push(Error::new(ErrorKind::ReferenceBody, self.peek().range));
                 return None;
             }
-            Some(GraphNode::Reference(reference))
+            Some(GraphVertex::Reference(reference))
         }
     }
 
-    fn parse_iteration(&mut self, start: usize, kind: GraphReferenceKind) -> Option<GraphNode> {
+    fn parse_iteration(&mut self, start: usize, kind: GraphReferenceKind) -> Option<GraphVertex> {
         let range = self.peek().range;
         let name = self.parse_graph_name()?;
         let bindings = self.parse_indices()?;
@@ -803,7 +804,7 @@ impl<'src> Parser<'src> {
         }
         let end = self.peek().range.end;
         match kind {
-            GraphReferenceKind::Node => self.expect(token!(RParen), ErrorKind::UnexpectedToken)?,
+            GraphReferenceKind::Vertex => self.expect(token!(RParen), ErrorKind::UnexpectedToken)?,
             GraphReferenceKind::Edge => self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?,
         }
         let mut reference = Expr::new(
@@ -816,7 +817,7 @@ impl<'src> Parser<'src> {
         while self.consume(token!(Dot)).is_some() {
             reference = self.parse_graph_member(reference)?;
         }
-        Some(GraphNode::Iteration(bindings, reference))
+        Some(GraphVertex::Iteration(bindings, reference))
     }
 
     fn binding_at(&self, at: usize) -> bool {
@@ -1021,16 +1022,16 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn parse_graph_endpoint(&mut self) -> Option<GraphNode> {
+    fn parse_graph_endpoint(&mut self) -> Option<GraphVertex> {
         if self.check(token!(Pipe)) {
             self.graph_indent()?;
             if self.binding_at(self.index + 2) {
                 let start = self.next().range.start;
                 return self.parse_iteration(start, GraphReferenceKind::Edge);
             }
-            self.parse_qualified_edge_reference().map(GraphNode::Reference)
+            self.parse_qualified_edge_reference().map(GraphVertex::Reference)
         } else {
-            self.parse_graph_node()
+            self.parse_graph_vertex()
         }
     }
 
@@ -1066,7 +1067,7 @@ impl<'src> Parser<'src> {
         let target = if matches!(self.peek().kind, TokenKind::Comma | TokenKind::RParen)
             && edges.iter().all(|header| header.kind == "exit")
         {
-            GraphNode::Boundary
+            GraphVertex::Boundary
         } else {
             self.parse_graph_endpoint()?
         };
@@ -1084,7 +1085,7 @@ impl<'src> Parser<'src> {
     // the opening boundary has already been consumed
     fn parse_graph_reference(&mut self, start: usize, kind: GraphReferenceKind) -> Option<Expr> {
         let closing = match kind {
-            GraphReferenceKind::Node => TokenKind::RParen,
+            GraphReferenceKind::Vertex => TokenKind::RParen,
             GraphReferenceKind::Edge => TokenKind::Pipe,
         };
         let quoted_name = matches!(self.peek().kind, TokenKind::String(_))
@@ -1098,7 +1099,7 @@ impl<'src> Parser<'src> {
         };
         let end = self.peek().range.end;
         match kind {
-            GraphReferenceKind::Node => self.expect(token!(RParen), ErrorKind::UnexpectedToken)?,
+            GraphReferenceKind::Vertex => self.expect(token!(RParen), ErrorKind::UnexpectedToken)?,
             GraphReferenceKind::Edge => self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?,
         }
         Some(Expr::new(
@@ -1220,7 +1221,7 @@ impl<'src> Parser<'src> {
     fn parse_port_source(&mut self) -> Option<crate::ast::PortSource> {
         let vertex = if self.check(token!(LParen)) {
             let start = self.next().range.start;
-            let vertex = self.parse_graph_reference(start, GraphReferenceKind::Node)?;
+            let vertex = self.parse_graph_reference(start, GraphReferenceKind::Vertex)?;
             self.expect(token!(Dot), ErrorKind::UnexpectedToken)?;
             Some(vertex)
         } else {
@@ -1488,14 +1489,14 @@ impl<'src> Parser<'src> {
             TokenKind::LParen => {
                 let start = self.peek().range.start;
                 self.next();
-                self.parse_graph_reference(start, GraphReferenceKind::Node)
+                self.parse_graph_reference(start, GraphReferenceKind::Vertex)
             }
             TokenKind::InterpOpen => {
                 let start = self.next().range.start;
                 let expr = self.parse_expr()?;
                 let end = self.peek().range.end;
                 self.expect(token!(InterpClose), ErrorKind::UnexpectedToken)?;
-                // no ast node for grouping, the widened range keeps diagnostics on the delimiters
+                // no ast vertex for grouping, the widened range keeps diagnostics on the delimiters
                 Some(Expr::new(expr.kind, self.range(start, end)))
             }
             TokenKind::Pipe => {
@@ -1781,7 +1782,7 @@ pub(super) enum ErrorKind {
     IndexBound,
     OldJoin,
     GraphBoundary,
-    ExpectedGraphNode,
+    ExpectedGraphVertex,
     ExpectedGraphName,
     ExpectedGraphKind,
     ExpectedDefinitionHead,
@@ -1822,7 +1823,7 @@ impl fmt::Display for ErrorKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::GraphBoundary => "an open graph path starts with an entry edge",
-            Self::ExpectedGraphNode => "expected a vertex declaration or reference",
+            Self::ExpectedGraphVertex => "expected a vertex declaration or reference",
             Self::ExpectedGraphName => "expected an identifier or plain quoted graph name",
             Self::ExpectedGraphKind => "expected a required graph kind after `:`",
             Self::ExpectedDefinitionHead => "expected a definition head such as `(name:vertex)` after `+`",

@@ -9,7 +9,7 @@ use crate::dsl::{DatasetCase, DatasetSource, Model, SrcRange, Walked, WalkedAgen
 use crate::providers::braintrust::mocking::walk::{Mocking, json};
 use crate::selection::filter::WriteFilter;
 use bts_lang::walking::{Datum, Failure, FailureKind, Occurred, Outcome, Part, Plan as Walk, run, unfold};
-use bts_lang::{ArrayElem, BindingId, ElementId, NodeId, Object, ObjectField, Value};
+use bts_lang::{ArrayElem, BindingId, ElementId, Object, ObjectField, Value, VertexId};
 use std::collections::BTreeMap as JsonMap;
 use std::fmt;
 use std::ops::Range;
@@ -56,13 +56,13 @@ fn walked(model: &Model) -> &Walked {
     &model.walked
 }
 
-fn field(graph: &bts_lang::Model, node: NodeId, name: &str) -> Option<BindingId> {
-    (graph.nodes[node.0].fields.iter().copied()).find(|id| graph.bindings[id.0].path == [name])
+fn field(graph: &bts_lang::Model, vertex: VertexId, name: &str) -> Option<BindingId> {
+    (graph.vertices[vertex.0].fields.iter().copied()).find(|id| graph.bindings[id.0].path == [name])
 }
 
 /// The name a step's span is written under: its `name` property, or the name it is declared by.
-fn span_name(graph: &bts_lang::Model, node: NodeId) -> String {
-    let declared = &graph.nodes[node.0];
+fn span_name(graph: &bts_lang::Model, vertex: VertexId) -> String {
+    let declared = &graph.vertices[vertex.0];
     let named = (declared.props.iter()).find_map(|id| match &graph.bindings[id.0] {
         binding if binding.path == ["name"] => match &binding.value {
             Value::Str(name) => Some(name.clone()),
@@ -72,7 +72,7 @@ fn span_name(graph: &bts_lang::Model, node: NodeId) -> String {
     });
     named
         .or_else(|| declared.name.clone())
-        .unwrap_or_else(|| format!("{}_{}", declared.kind, node.0))
+        .unwrap_or_else(|| format!("{}_{}", declared.kind, vertex.0))
 }
 
 // what a step is to a trace
@@ -83,9 +83,9 @@ enum Emits {
     Span(EventKind),
 }
 
-fn emits(graph: &bts_lang::Model, node: NodeId) -> Emits {
+fn emits(graph: &bts_lang::Model, vertex: VertexId) -> Emits {
     use crate::providers::braintrust::kinds::{Output, SpanKind};
-    match graph.nodes[node.0].def.detail::<Output>() {
+    match graph.vertices[vertex.0].def.detail::<Output>() {
         None => Emits::Nothing,
         Some(Output::Score) => Emits::Scorer,
         Some(Output::Span(kind)) => Emits::Span(match kind {
@@ -123,7 +123,7 @@ fn part<'p>(plan: &'p Walk, address: &[usize]) -> Option<&'p Part> {
 
 fn has_scorer(graph: &bts_lang::Model, plan: &Walk) -> bool {
     plan.steps().iter().any(|step| match step.element {
-        ElementId::Node(node) => matches!(emits(graph, node), Emits::Scorer),
+        ElementId::Vertex(vertex) => matches!(emits(graph, vertex), Emits::Scorer),
         _ => false,
     })
 }
@@ -135,7 +135,7 @@ struct Reader<'a> {
     outcome: &'a Outcome,
     filter: &'a WriteFilter,
     // the step a dataset row is fed to, with the row
-    row: Option<(NodeId, &'a serde_json::Value)>,
+    row: Option<(VertexId, &'a serde_json::Value)>,
     // the occurrence whose span is the root of the trace
     entry: usize,
     root: EventRef,
@@ -162,14 +162,14 @@ impl Reader<'_> {
         value
     }
 
-    fn range(&self, node: NodeId, name: &str) -> SrcRange {
-        field(self.graph, node, name).map_or(self.graph.nodes[node.0].range, |id| self.graph.bindings[id.0].range)
+    fn range(&self, vertex: VertexId, name: &str) -> SrcRange {
+        field(self.graph, vertex, name).map_or(self.graph.vertices[vertex.0].range, |id| self.graph.bindings[id.0].range)
     }
 
     fn seconds(
         &self,
         occurrence: usize,
-        node: NodeId,
+        vertex: VertexId,
         name: &str,
         zero: bool,
         kind: ErrorKind,
@@ -177,7 +177,7 @@ impl Reader<'_> {
         let Some(value) = self.outcome.yielded(occurrence, name) else {
             return Ok(None);
         };
-        let failed = || Error::new(kind, self.range(node, name));
+        let failed = || Error::new(kind, self.range(vertex, name));
         let seconds = match value {
             Datum::Int(value) => *value as f64,
             Datum::Float(value) => *value,
@@ -190,7 +190,7 @@ impl Reader<'_> {
         }
     }
 
-    fn fields(&mut self, occurrence: usize, node: NodeId) -> Result<EventFields, Error> {
+    fn fields(&mut self, occurrence: usize, vertex: VertexId) -> Result<EventFields, Error> {
         let outcome = self.outcome;
         let scalar = |this: &mut Self, name: &str| outcome.yielded(occurrence, name).map(|value| this.json(value));
         let input = scalar(self, "input");
@@ -203,7 +203,7 @@ impl Reader<'_> {
                 Some(Datum::Object(entries)) => Ok(Some(
                     (entries.iter()).map(|(key, value)| (key.clone(), this.json(value))).collect(),
                 )),
-                Some(_) => Err(Error::new(ErrorKind::RefShapeMismatch, this.range(node, name))),
+                Some(_) => Err(Error::new(ErrorKind::RefShapeMismatch, this.range(vertex, name))),
             }
         };
         let metadata = keyed(self, "metadata")?;
@@ -218,11 +218,11 @@ impl Reader<'_> {
                         Datum::Int(tag) => tag.to_string(),
                         Datum::Float(tag) => bts_lang::walking::float_text(*tag),
                         Datum::Bool(tag) => tag.to_string(),
-                        _ => return Err(Error::new(ErrorKind::RefShapeMismatch, self.range(node, "tags"))),
+                        _ => return Err(Error::new(ErrorKind::RefShapeMismatch, self.range(vertex, "tags"))),
                     });
                 }
             }
-            Some(_) => return Err(Error::new(ErrorKind::RefShapeMismatch, self.range(node, "tags"))),
+            Some(_) => return Err(Error::new(ErrorKind::RefShapeMismatch, self.range(vertex, "tags"))),
         }
         let mut fields = EventFields {
             input,
@@ -235,7 +235,7 @@ impl Reader<'_> {
         };
         // a dataset row stands for the input and the expected value of the task it is fed to, and adds to the rest
         if let Some((task, row)) = self.row
-            && task == node
+            && task == vertex
         {
             fields.input = Some(row.get("input").cloned().unwrap_or(serde_json::Value::Null).into());
             fields.expected = Some(row.get("expected").cloned().unwrap_or(serde_json::Value::Null).into());
@@ -253,14 +253,20 @@ impl Reader<'_> {
     }
 
     // a scorer step: its own span, and its score on the span it ran inside
-    fn scorer(&mut self, occurrence: usize, node: NodeId, name: &str, parent: Option<EventRef>) -> Result<EventFields, Error> {
+    fn scorer(
+        &mut self,
+        occurrence: usize,
+        vertex: VertexId,
+        name: &str,
+        parent: Option<EventRef>,
+    ) -> Result<EventFields, Error> {
         let score = match self.outcome.yielded(occurrence, "score") {
             Some(Datum::Int(value)) => *value as f64,
             Some(Datum::Float(value)) => *value,
-            _ => return Err(Error::new(ErrorKind::ScoreOutOfRange, self.range(node, "score"))),
+            _ => return Err(Error::new(ErrorKind::ScoreOutOfRange, self.range(vertex, "score"))),
         };
         if !(0.0..=1.0).contains(&score) {
-            return Err(Error::new(ErrorKind::ScoreOutOfRange, self.range(node, "score")));
+            return Err(Error::new(ErrorKind::ScoreOutOfRange, self.range(vertex, "score")));
         }
         let score = JsonValue::from(score);
         let target = parent.expect("a scorer step runs inside a span").0;
@@ -293,7 +299,7 @@ impl Reader<'_> {
                     .get_or_insert_with(JsonMap::new)
                     .insert("reason".to_owned(), reason);
             }
-            Some(_) => return Err(Error::new(ErrorKind::ScorerReasonNotString, self.range(node, "reason"))),
+            Some(_) => return Err(Error::new(ErrorKind::ScorerReasonNotString, self.range(vertex, "reason"))),
         }
         Ok(fields)
     }
@@ -316,20 +322,20 @@ impl Reader<'_> {
     fn emit_one(&mut self, occurrence: usize, parent: Option<EventRef>) -> Result<Option<Option<EventRef>>, Error> {
         let outcome = self.outcome;
         let happened = &outcome.occurrences[occurrence];
-        let named = |node: NodeId, role: &str| {
-            let step = &self.graph.nodes[node.0];
+        let named = |vertex: VertexId, role: &str| {
+            let step = &self.graph.vertices[vertex.0];
             format!("{}_{role}", step.name.clone().unwrap_or_else(|| step.kind.clone()))
         };
         let parent = match &happened.what {
             Occurred::Step {
-                element: ElementId::Node(node),
+                element: ElementId::Vertex(vertex),
                 ..
             } => {
-                let node = *node;
-                let name = span_name(self.graph, node);
-                match emits(self.graph, node) {
+                let vertex = *vertex;
+                let name = span_name(self.graph, vertex);
+                match emits(self.graph, vertex) {
                     Emits::Nothing => {
-                        if !self.filter.matches("step", self.graph.nodes[node.0].name.as_deref()) {
+                        if !self.filter.matches("step", self.graph.vertices[vertex.0].name.as_deref()) {
                             return Ok(None);
                         }
                         parent
@@ -356,17 +362,17 @@ impl Reader<'_> {
                         }
                         let event = EventRef(self.events.len());
                         let (fields, scores) = if kind == EventKind::Scorer {
-                            let fields = self.scorer(occurrence, node, &name, parent)?;
+                            let fields = self.scorer(occurrence, vertex, &name, parent)?;
                             let score = fields.output.as_ref().and_then(|output| match output {
                                 JsonValue::Object(output) => output.get("score").cloned(),
                                 _ => None,
                             });
                             (fields, score.map(|score| JsonMap::from_iter([(name.clone(), score)])))
                         } else {
-                            (self.fields(occurrence, node)?, None)
+                            (self.fields(occurrence, vertex)?, None)
                         };
-                        let duration = self.seconds(occurrence, node, "duration", false, ErrorKind::DurationOutOfRange)?;
-                        let wait = self.seconds(occurrence, node, "wait", true, ErrorKind::WaitOutOfRange)?;
+                        let duration = self.seconds(occurrence, vertex, "duration", false, ErrorKind::DurationOutOfRange)?;
+                        let wait = self.seconds(occurrence, vertex, "wait", true, ErrorKind::WaitOutOfRange)?;
                         self.events.push(EventPlan {
                             root: self.root,
                             parent,
@@ -383,7 +389,7 @@ impl Reader<'_> {
             }
             Occurred::Loop | Occurred::Instances | Occurred::Join | Occurred::Split => {
                 let (kind, name) = match part(self.plan, happened.address.indexes()) {
-                    Some(Part::Loop(part)) => ("loop", part.header.node().map(|node| named(node, "round"))),
+                    Some(Part::Loop(part)) => ("loop", part.header.vertex().map(|vertex| named(vertex, "round"))),
                     Some(Part::Instances(part)) => (
                         "instances",
                         match part.by {
@@ -397,7 +403,7 @@ impl Reader<'_> {
                             "join",
                             join.name
                                 .clone()
-                                .or_else(|| join.target.node().map(|node| named(node, "arrival"))),
+                                .or_else(|| join.target.vertex().map(|vertex| named(vertex, "arrival"))),
                         )
                     }
                     Some(Part::Split(part)) => (
@@ -463,7 +469,7 @@ fn failed(graph: &bts_lang::Model, plan: &Walk, failure: &Failure) -> Error {
             .map(|step| step.element);
         let written = (failure.owner.into_iter().chain(step).chain([plan.root.holder]))
             .map(|element| match element {
-                ElementId::Node(node) => graph.nodes[node.0].range,
+                ElementId::Vertex(vertex) => graph.vertices[vertex.0].range,
                 ElementId::Connection(edge, _) | ElementId::Edge(edge) => graph.edges[edge.0].range,
                 ElementId::Split(split) => graph.splits[split.0].range,
                 ElementId::Join(join) => graph.joins[join.0].range,
@@ -496,7 +502,7 @@ fn ran(model: &Model, plan: &Walk, environment: &Mocking<'_>, index: usize) -> R
 // the occurrence of an agent's entry step, whose span is the root of a trace
 fn entry(outcome: &Outcome, agent: &WalkedAgent) -> Option<usize> {
     (outcome.steps())
-        .find(|(_, step)| matches!(step.what, Occurred::Step { element, .. } if element == ElementId::Node(agent.entry)))
+        .find(|(_, step)| matches!(step.what, Occurred::Step { element, .. } if element == ElementId::Vertex(agent.entry)))
         .map(|(index, _)| index)
 }
 
@@ -555,7 +561,7 @@ pub(super) fn plan(model: Model, count: usize, seed: u64) -> Result<Plan, Error>
 
 pub(super) fn plan_experiment(
     model: &Model,
-    task: NodeId,
+    task: VertexId,
     row: &serde_json::Value,
     index: usize,
     seed: u64,
@@ -564,7 +570,7 @@ pub(super) fn plan_experiment(
     let walked = walked(model);
     let graph = &walked.graph;
     let agent = (walked.agents.iter())
-        .find(|agent| agent.plan.steps().iter().any(|step| step.element == ElementId::Node(task)))
+        .find(|agent| agent.plan.steps().iter().any(|step| step.element == ElementId::Vertex(task)))
         .expect("a validated experiment task belongs to an agent");
     let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, format, seed).fed(task, row);
     let outcome = run(graph, &agent.plan, &environment, index);
@@ -572,7 +578,7 @@ pub(super) fn plan_experiment(
     let mut events = Vec::new();
     let mut attachments = Vec::new();
     let from = (outcome.steps())
-        .find(|(_, step)| matches!(step.what, Occurred::Step { element, .. } if element == ElementId::Node(task)))
+        .find(|(_, step)| matches!(step.what, Occurred::Step { element, .. } if element == ElementId::Vertex(task)))
         .map(|(index, _)| index);
     // only what the task and the steps inside it need has to hold, the rest of the agent is not the experiment's
     let stopped = &outcome.failures[..outcome.halted];
@@ -609,8 +615,8 @@ pub(super) fn plan_experiment(
 }
 
 // an expression that reads a field of a step, or null when the step does not set it
-fn reads(graph: &bts_lang::Model, node: NodeId, name: &str) -> Option<Value> {
-    field(graph, node, name).map(|id| Value::BindingRef(id, graph.bindings[id.0].range))
+fn reads(graph: &bts_lang::Model, vertex: VertexId, name: &str) -> Option<Value> {
+    field(graph, vertex, name).map(|id| Value::BindingRef(id, graph.bindings[id.0].range))
 }
 
 /// The fields of a dataset case as one object: its input, and what is expected, its metadata and its tags when it has them.
@@ -628,21 +634,21 @@ pub(super) fn case_fields(
 ) -> Result<(JsonMap<String, JsonValue>, Vec<Attachment>), Error> {
     let walked = walked(model);
     let graph = &walked.graph;
-    let plan = unfold(graph, ElementId::Node(case.node)).map_err(|diags| Error {
+    let plan = unfold(graph, ElementId::Vertex(case.vertex)).map_err(|diags| Error {
         kind: ErrorKind::Unsupported,
-        range: diags.first().map_or(graph.nodes[case.node.0].range, |diag| diag.r#where),
+        range: diags.first().map_or(graph.vertices[case.vertex.0].range, |diag| diag.r#where),
         detail: diags.first().map(|diag| diag.what.clone()),
     })?;
     let mut environment = Mocking::new(graph, &plan, model.functions, &walked.supplied, format, seed);
     // the step a source names, as an expression over its fields
-    let expected = field(graph, case.node, "expected").is_some();
-    let step = |node: &NodeId| {
-        let node = *node;
+    let expected = field(graph, case.vertex, "expected").is_some();
+    let step = |vertex: &VertexId| {
+        let vertex = *vertex;
         let mut fields = vec![ObjectField {
             key: "input".to_owned(),
-            value: reads(graph, node, "input").unwrap_or(Value::Null),
+            value: reads(graph, vertex, "input").unwrap_or(Value::Null),
         }];
-        if !expected && let Some(output) = reads(graph, node, "output") {
+        if !expected && let Some(output) = reads(graph, vertex, "output") {
             fields.push(ObjectField {
                 key: "output".to_owned(),
                 value: output,
@@ -662,7 +668,7 @@ pub(super) fn case_fields(
     };
     if sources
         && let Some((name, value)) = &source
-        && let Some(binding) = field(graph, case.node, name)
+        && let Some(binding) = field(graph, case.vertex, name)
     {
         environment = environment.supplying(binding, value.clone());
     }

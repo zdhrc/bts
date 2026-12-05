@@ -59,7 +59,10 @@ impl super::Provider for Bundle {
     }
 
     fn lowers(&self, model: &bts_lang::Model) -> bool {
-        model.nodes.iter().any(|node| node.def.detail::<kinds::Resource>().is_some())
+        model
+            .vertices
+            .iter()
+            .any(|vertex| vertex.def.detail::<kinds::Resource>().is_some())
     }
 
     /// Lowers an agent graph whose steps read what a contributor built beside it.
@@ -176,7 +179,7 @@ pub struct Experiment {
     /// The name of the referenced dataset.
     pub dataset: String,
     /// The step that is the experiment's task: an agent's entry, or a span the agent always arrives at.
-    pub task: bts_lang::NodeId,
+    pub task: bts_lang::VertexId,
     /// Names of the scorers to invoke for each result.
     pub scorers: Vec<String>,
     /// The name of a baseline experiment, if provided.
@@ -185,11 +188,11 @@ pub struct Experiment {
 
 /// One named input case, optionally derived from modeled traces or spans.
 ///
-/// Its input, and what is expected, its metadata and its tags, are the fields of its node.
+/// Its input, and what is expected, its metadata and its tags, are the fields of its vertex.
 #[derive(Debug, Clone)]
 pub struct DatasetCase {
-    /// The case node in the compiled model.
-    pub node: bts_lang::NodeId,
+    /// The case vertex in the compiled model.
+    pub vertex: bts_lang::VertexId,
     /// The name written in source.
     pub name: String,
     /// The source used to create the case.
@@ -199,12 +202,12 @@ pub struct DatasetCase {
 /// The authored source from which a consumer creates a dataset case.
 #[derive(Debug, Clone)]
 pub enum DatasetSource {
-    /// Input supplied directly by the case, in the `input` field of its node.
+    /// Input supplied directly by the case, in the `input` field of its vertex.
     Inline,
     /// An entire trace, named by the step its agent enters.
-    Trace(bts_lang::NodeId),
+    Trace(bts_lang::VertexId),
     /// One span an agent always arrives at, with what it holds.
-    Span(bts_lang::NodeId),
+    Span(bts_lang::VertexId),
     /// An ordered group of traces and spans, each named by its step.
-    Group(Vec<bts_lang::NodeId>),
+    Group(Vec<bts_lang::VertexId>),
 }

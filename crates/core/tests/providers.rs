@@ -295,9 +295,9 @@ fn braintrust_conforms_to_the_provider_contract() {
 fn world_conforms_to_the_provider_contract() {
     assert_eq!(conformance::check(&world::Bundle), Vec::<String>::new());
     // it walks its own graphs, so it lists the walk, what a walk follows and the keys a walk reads
-    // a step is any node that gives something, so no step kind is listed
+    // a step is any vertex that gives something, so no step kind is listed
     let schema = world::Bundle.schema();
-    assert_eq!(schema.nodes, ["walk", "series", "hyperedge", "subgraph"]);
+    assert_eq!(schema.vertices, ["walk", "series", "hyperedge", "subgraph"]);
     assert_eq!(schema.edges, ["control", "incidence"]);
     assert_eq!(schema.splits, ["exclusive", "each"]);
     assert!(schema.joins.is_empty());
@@ -385,7 +385,7 @@ fn a_function_two_providers_declare_fails_the_conformance_check() {
                 id: "clashing",
                 name: "Clashing",
                 definitions: &[],
-                nodes: &[],
+                vertices: &[],
                 edges: &[],
                 splits: &[],
                 joins: &[],
@@ -524,7 +524,7 @@ impl Contributor for Inconsistent {
                 name: "inconsistent.bt",
                 text: "+(widget:vertex);",
             }],
-            nodes: &["widget", "gadget", "control"],
+            vertices: &["widget", "gadget", "control"],
             edges: &["control"],
             splits: &[],
             joins: &[],
@@ -592,7 +592,7 @@ fn the_conformance_check_locates_definitions_that_do_not_compile() {
                     name: "broken.bt",
                     text: "+(widget:missing);",
                 }],
-                nodes: &[],
+                vertices: &[],
                 edges: &[],
                 splits: &[],
                 joins: &[],

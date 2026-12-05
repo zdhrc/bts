@@ -47,7 +47,7 @@ use crate::dsl::{Automation, Dataset, Experiment, Facet, Scorer};
 pub struct Model {
     /// Whether consumers must preserve the lowered progression order.
     pub ordered: bool,
-    /// Selected agents and the nodes they enter.
+    /// Selected agents and the vertices they enter.
     pub agents: Vec<Agent>,
     /// Reusable scorer definitions in declaration order.
     pub scorers: Vec<Scorer>,
@@ -79,13 +79,13 @@ pub struct Walked {
 /// One agent, laid out as a plan.
 #[derive(Debug, Clone)]
 pub struct WalkedAgent {
-    /// The agent node, the root of the plan.
-    pub node: bts_lang::NodeId,
+    /// The agent vertex, the root of the plan.
+    pub vertex: bts_lang::VertexId,
     /// The name the agent is called by.
     pub name: String,
     /// The step the agent enters, whose span is the root of each trace.
-    pub entry: bts_lang::NodeId,
-    /// The agent unfolded from its node.
+    pub entry: bts_lang::VertexId,
+    /// The agent unfolded from its vertex.
     pub plan: bts_lang::walking::Plan,
 }
 
@@ -96,6 +96,6 @@ pub use crate::providers::braintrust::kinds::SpanKind;
 pub struct Agent {
     /// The name written in source.
     pub name: String,
-    /// The language node the agent enters.
-    pub entry: bts_lang::NodeId,
+    /// The language vertex the agent enters.
+    pub entry: bts_lang::VertexId,
 }

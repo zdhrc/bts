@@ -49,7 +49,7 @@ pub enum Removal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Definition {
     /// The defined name, its construct, property descriptors and field descriptors.
-    pub head: GraphNodeDecl,
+    pub head: GraphVertexDecl,
     /// Relationship edges, before checking that each one starts at the head.
     pub steps: Vec<GraphStep>,
     /// Complete statement location.
@@ -59,7 +59,7 @@ pub struct Definition {
 /// A path with its structural attachment preserved.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphPath {
-    /// The node, selector or join introducing this path.
+    /// The vertex, selector or join introducing this path.
     pub start: GraphOrigin,
     /// Connections in source order.
     pub steps: Vec<GraphStep>,
@@ -70,22 +70,22 @@ pub struct GraphPath {
 /// The authoring position at the start of a path.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphOrigin {
-    /// A root node declaration or an endpoint reference.
-    Node(GraphNode),
+    /// A root vertex declaration or an endpoint reference.
+    Vertex(GraphVertex),
     /// A reference selecting a target of the enclosing split.
     Selector(Expr),
     /// A join combining explicitly listed incoming edges.
     Join(GraphJoin),
 }
 
-/// A connection or split from the current node.
+/// A connection or split from the current vertex.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphStep {
     /// An control, data or other connection.
     Edge(GraphEdgeStep),
     /// A typed split with structurally attached continuations.
     Split(GraphSplit),
-    /// Aligned continuation lines, each a chain starting from the current node.
+    /// Aligned continuation lines, each a chain starting from the current vertex.
     Arms(Vec<Vec<GraphStep>>),
 }
 
@@ -115,7 +115,7 @@ pub struct GraphJoin {
     pub kind_range: SrcRange,
     /// The incoming edges in authored order.
     pub inputs: Vec<GraphJoinInput>,
-    /// Configuration properties separate from the destination node.
+    /// Configuration properties separate from the destination vertex.
     pub props: Option<Vec<Attr>>,
     /// The body written after the join header.
     pub body: Option<Vec<Attr>>,
@@ -131,20 +131,20 @@ pub struct GraphJoin {
 #[derive(Debug, Clone, PartialEq)]
 pub enum GraphJoinTarget {
     /// A single destination.
-    Endpoint(Box<GraphNode>),
+    Endpoint(Box<GraphVertex>),
     /// The output side of a transition.
     Branches(Box<GraphSplit>),
 }
 
-/// A node declaration or a reference to an existing graph element.
+/// A vertex declaration or a reference to an existing graph element.
 #[derive(Debug, Clone, PartialEq)]
-pub enum GraphNode {
+pub enum GraphVertex {
     /// A reference repeated for each bound index.
     Iteration(Vec<IndexBinding>, Expr),
     /// The open end of a graph entry or exit.
     Boundary,
-    /// A new node with separate properties and content fields.
-    Declaration(GraphNodeDecl),
+    /// A new vertex with separate properties and content fields.
+    Declaration(GraphVertexDecl),
     /// A graph reference expression, before its target is resolved.
     Reference(Expr),
 }
@@ -157,17 +157,17 @@ pub enum GraphJoinInput {
     /// A source and the edges connecting it to the join.
     Arc {
         /// The vertex where the input originates.
-        source: GraphNode,
+        source: GraphVertex,
         /// The edge headers in source order.
         edges: Vec<GraphHeader>,
     },
 }
 
-/// A typed node and its optional content body.
+/// A typed vertex and its optional content body.
 #[derive(Debug, Clone, PartialEq)]
-pub struct GraphNodeDecl {
+pub struct GraphVertexDecl {
     /// Vertices selected or declared inside a set.
-    pub vertices: Vec<GraphNode>,
+    pub vertices: Vec<GraphVertex>,
     /// Paths declared inside a graph.
     pub paths: Vec<GraphPath>,
     /// References selected inside the vertex wrapper.
@@ -224,7 +224,7 @@ pub struct GraphEdgeStep {
     /// Whether the connection is directed or undirected.
     pub direction: crate::model::Direction,
     /// The destination declaration or reference.
-    pub target: GraphNode,
+    pub target: GraphVertex,
     /// The connector and destination range.
     pub range: SrcRange,
 }
@@ -233,7 +233,7 @@ pub struct GraphEdgeStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphReferenceKind {
     /// Parentheses select a vertex.
-    Node,
+    Vertex,
     /// Pipes select an edge, split or join.
     Edge,
 }
@@ -283,7 +283,7 @@ pub struct GraphPattern {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatternPath {
     /// The explicit starting vertex.
-    pub start: Option<GraphPatternNode>,
+    pub start: Option<GraphPatternVertex>,
     /// Steps in traversal order.
     pub parts: Vec<PatternPart>,
 }
@@ -308,22 +308,22 @@ impl GraphPattern {
     }
 
     pub(crate) fn declares(&self, name: &str, vertex: bool) -> bool {
-        fn contains(n: &GraphPatternNode, name: &str, vertex: bool) -> bool {
+        fn contains(n: &GraphPatternVertex, name: &str, vertex: bool) -> bool {
             match n {
-                GraphPatternNode::Set(members, _) => members.iter().any(|m| contains(m, name, vertex)),
-                GraphPatternNode::Constraint(c) => {
-                    (c.wrapper == GraphReferenceKind::Node) == vertex && c.name.as_deref() == Some(name)
+                GraphPatternVertex::Set(members, _) => members.iter().any(|m| contains(m, name, vertex)),
+                GraphPatternVertex::Constraint(c) => {
+                    (c.wrapper == GraphReferenceKind::Vertex) == vertex && c.name.as_deref() == Some(name)
                 }
-                GraphPatternNode::Reference(_) => false,
+                GraphPatternVertex::Reference(_) => false,
             }
         }
-        let node = |n: &GraphPatternNode| contains(n, name, vertex);
+        let declared = |n: &GraphPatternVertex| contains(n, name, vertex);
         self.paths.iter().any(|p| {
-            p.start.as_ref().is_some_and(node)
+            p.start.as_ref().is_some_and(declared)
                 || p.parts.iter().any(|part| match part {
                     PatternPart::Group(group) => group.declares(name, vertex),
                     PatternPart::Step(step) => {
-                        node(&step.target) || !vertex && step.edges.iter().any(|e| e.name.as_deref() == Some(name))
+                        declared(&step.target) || !vertex && step.edges.iter().any(|e| e.name.as_deref() == Some(name))
                     }
                 })
         })
@@ -332,9 +332,9 @@ impl GraphPattern {
 
 /// An endpoint or unordered vertex set in a graph pattern.
 #[derive(Debug, Clone, PartialEq)]
-pub enum GraphPatternNode {
+pub enum GraphPatternVertex {
     /// An unordered set of distinct vertices.
-    Set(Vec<GraphPatternNode>, SrcRange),
+    Set(Vec<GraphPatternVertex>, SrcRange),
     /// A reference to an existing element.
     Reference(Expr),
     /// An endpoint matched by its boundary, kind and properties.
@@ -354,7 +354,7 @@ pub struct GraphPatternConstraint {
     pub count: Option<PatternCount>,
     /// The optional name bound to this matched element.
     pub name: Option<String>,
-    /// The required node or edge kind.
+    /// The required vertex or edge kind.
     pub kind: String,
     /// Authored property constraints, without evaluating them.
     pub props: Option<Vec<Attr>>,
@@ -372,7 +372,7 @@ pub struct GraphPatternStep {
     /// Whether the connection is directed or undirected.
     pub direction: crate::model::Direction,
     /// The destination reference or constraint.
-    pub target: GraphPatternNode,
+    pub target: GraphPatternVertex,
     /// The connection and destination range.
     pub range: SrcRange,
 }

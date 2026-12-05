@@ -145,7 +145,7 @@ pub(crate) mod code {
         }
         pub fn references(&self) -> HashSet<Dependency> {
             let mut references = HashSet::new();
-            self.visit(&mut |node| match node {
+            self.visit(&mut |vertex| match vertex {
                 Self::Name(name) => {
                     references.insert(Dependency::Variable(name.clone()));
                 }
@@ -220,19 +220,19 @@ pub(crate) mod code {
                             }
                         })
                         .collect();
-                    value.visit(&mut |node| {
-                        if !matches!(node, Self::Name(name) if locals.contains(&name.as_str()))
-                            && !matches!(node, Self::Read{dependency:Dependency::Field(name,_)|Dependency::Child(name,_)|Dependency::Variable(name),..} if locals.contains(&name.as_str())) {
-                            visitor(node);
+                    value.visit(&mut |vertex| {
+                        if !matches!(vertex, Self::Name(name) if locals.contains(&name.as_str()))
+                            && !matches!(vertex, Self::Read{dependency:Dependency::Field(name,_)|Dependency::Child(name,_)|Dependency::Variable(name),..} if locals.contains(&name.as_str())) {
+                            visitor(vertex);
                         }
                     });
                 }
                 Self::Map { item, iterable, value } => {
                     iterable.visit(visitor);
-                    value.visit(&mut |node| {
-                        if !matches!(node, Self::Name(name) if name == item)
-                            && !matches!(node, Self::Read{dependency:Dependency::Field(name,_)|Dependency::Child(name,_)|Dependency::Variable(name),..} if name == item) {
-                            visitor(node);
+                    value.visit(&mut |vertex| {
+                        if !matches!(vertex, Self::Name(name) if name == item)
+                            && !matches!(vertex, Self::Read{dependency:Dependency::Field(name,_)|Dependency::Child(name,_)|Dependency::Variable(name),..} if name == item) {
+                            visitor(vertex);
                         }
                     });
                 }

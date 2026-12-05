@@ -345,24 +345,24 @@ pub mod semantics {
                     }
                 }
             }
-            fn node(&mut self, node: &mut GraphNode, definition: bool) {
-                match node {
-                    GraphNode::Declaration(declaration) => self.declaration(declaration),
-                    GraphNode::Reference(expr) if definition => self.reference(expr),
-                    GraphNode::Reference(_) | GraphNode::Iteration(..) | GraphNode::Boundary => {}
+            fn vertex(&mut self, vertex: &mut GraphVertex, definition: bool) {
+                match vertex {
+                    GraphVertex::Declaration(declaration) => self.declaration(declaration),
+                    GraphVertex::Reference(expr) if definition => self.reference(expr),
+                    GraphVertex::Reference(_) | GraphVertex::Iteration(..) | GraphVertex::Boundary => {}
                 }
             }
-            fn declaration(&mut self, declaration: &mut GraphNodeDecl) {
+            fn declaration(&mut self, declaration: &mut GraphVertexDecl) {
                 self.header(&mut declaration.header);
                 self.inside(declaration);
             }
-            fn inside(&mut self, declaration: &mut GraphNodeDecl) {
-                declaration.vertices.iter_mut().for_each(|vertex| self.node(vertex, false));
+            fn inside(&mut self, declaration: &mut GraphVertexDecl) {
+                declaration.vertices.iter_mut().for_each(|vertex| self.vertex(vertex, false));
                 declaration.paths.iter_mut().for_each(|path| self.path(path));
             }
             fn path(&mut self, path: &mut GraphPath) {
                 match &mut path.start {
-                    GraphOrigin::Node(node) => self.node(node, false),
+                    GraphOrigin::Vertex(vertex) => self.vertex(vertex, false),
                     GraphOrigin::Selector(_) => {}
                     GraphOrigin::Join(join) => self.join(join),
                 }
@@ -385,7 +385,7 @@ pub mod semantics {
                         .flat_map(|(headers, _)| headers)
                         .for_each(|header| self.header(header));
                 }
-                self.node(&mut edge.target, definition);
+                self.vertex(&mut edge.target, definition);
             }
             fn split(&mut self, split: &mut GraphSplit) {
                 self.header(&mut split.header);
@@ -396,12 +396,12 @@ pub mod semantics {
                 self.name(&mut join.kind, join.kind_range);
                 for input in &mut join.inputs {
                     if let GraphJoinInput::Arc { source, edges } = input {
-                        self.node(source, false);
+                        self.vertex(source, false);
                         edges.iter_mut().for_each(|header| self.header(header));
                     }
                 }
                 match &mut join.target {
-                    GraphJoinTarget::Endpoint(node) => self.node(node, false),
+                    GraphJoinTarget::Endpoint(vertex) => self.vertex(vertex, false),
                     GraphJoinTarget::Branches(split) => self.split(split),
                 }
                 if let Some((headers, _)) = &mut join.delivery {
@@ -409,16 +409,16 @@ pub mod semantics {
                 }
             }
             fn pattern(&mut self, pattern: &mut GraphPattern) {
-                fn node(pass: &mut Pass<'_>, matched: &mut GraphPatternNode) {
+                fn vertex(pass: &mut Pass<'_>, matched: &mut GraphPatternVertex) {
                     match matched {
-                        GraphPatternNode::Set(members, _) => members.iter_mut().for_each(|member| node(pass, member)),
-                        GraphPatternNode::Constraint(constraint) => pass.name(&mut constraint.kind, constraint.kind_range),
-                        GraphPatternNode::Reference(_) => {}
+                        GraphPatternVertex::Set(members, _) => members.iter_mut().for_each(|member| vertex(pass, member)),
+                        GraphPatternVertex::Constraint(constraint) => pass.name(&mut constraint.kind, constraint.kind_range),
+                        GraphPatternVertex::Reference(_) => {}
                     }
                 }
                 for path in &mut pattern.paths {
                     if let Some(start) = &mut path.start {
-                        node(self, start);
+                        vertex(self, start);
                     }
                     for part in &mut path.parts {
                         match part {
@@ -427,7 +427,7 @@ pub mod semantics {
                                 for edge in &mut step.edges {
                                     self.name(&mut edge.kind, edge.kind_range);
                                 }
-                                node(self, &mut step.target);
+                                vertex(self, &mut step.target);
                             }
                         }
                     }
@@ -488,18 +488,18 @@ pub mod syntax {
     pub use crate::ast::GraphDocument as Ast;
     pub use crate::ast::{Attr, BinOp, Expr, ExprKind, ObjectItem, Port, PortDirection, PortSource, TemplatePart, UnaryOp};
     pub use crate::ast::{
-        Definition, GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphJoinInput, GraphJoinTarget, GraphNode,
-        GraphNodeDecl, GraphOrigin, GraphPath, GraphReferenceKind, GraphSplit, GraphStep, IndexBinding, Removal, RewriteRule,
+        Definition, GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphJoinInput, GraphJoinTarget, GraphOrigin,
+        GraphPath, GraphReferenceKind, GraphSplit, GraphStep, GraphVertex, GraphVertexDecl, IndexBinding, Removal, RewriteRule,
         RuleAction,
     };
     pub use crate::ast::{
-        GraphPattern, GraphPatternConstraint, GraphPatternNode, GraphPatternStep, PatternCount, PatternKind, PatternPart,
+        GraphPattern, GraphPatternConstraint, GraphPatternStep, GraphPatternVertex, PatternCount, PatternKind, PatternPart,
         PatternPath,
     };
 
     /// Parses a source graph without checking its meaning.
     ///
-    /// Nodes, connections, splits and joins retain their authored structure.
+    /// Vertices, connections, splits and joins retain their authored structure.
     /// Indentation attaches selectors and joins to splits. Names, kinds and
     /// target membership and pattern matches are resolved later.
     pub fn parse(source: &str) -> Result<Ast, crate::Diags> {

@@ -122,7 +122,7 @@ pub fn generate_filtered(
 /// or resolving attachment paths.
 pub fn experiment_result(
     model: &Model,
-    task: bts_lang::NodeId,
+    task: bts_lang::VertexId,
     row: &serde_json::Value,
     index: usize,
     seed: u64,

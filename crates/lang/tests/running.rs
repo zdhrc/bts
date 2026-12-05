@@ -42,7 +42,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
 +(labelled:vertex{open: true})-|:provides{label: {type: "string", value: "from the definition"}}|->(context);
 "#,
     }],
-    nodes: &[],
+    vertices: &[],
     edges: &[],
     splits: &[],
     joins: &[],
@@ -54,7 +54,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
 
 // the element a supplied expression reads its context on, which no key here depends on
 fn model_root() -> ElementId {
-    ElementId::Node(bts_lang::NodeId(0))
+    ElementId::Vertex(bts_lang::VertexId(0))
 }
 
 // An environment whose draws are a plain function of what is asked and where.
@@ -128,13 +128,13 @@ fn yields(model: &Model, outcome: &Outcome, field: &str) -> Vec<(String, Datum)>
     (outcome.steps())
         .map(|(index, occurrence)| {
             let Occurred::Step {
-                element: ElementId::Node(node),
+                element: ElementId::Vertex(vertex),
                 ..
             } = occurrence.what
             else {
                 panic!()
             };
-            let name = model.nodes[node.0].name.clone().unwrap_or_default();
+            let name = model.vertices[vertex.0].name.clone().unwrap_or_default();
             (name, outcome.yielded(index, field).cloned().unwrap_or(Datum::Null))
         })
         .collect()
@@ -684,9 +684,11 @@ fn resolved(text: &str, read: &str, field: &str) -> Vec<(String, Resolved, bool)
         })
         .filter_map(|resolved| {
             let reader = steps.iter().find(|step| step.address == resolved.reader)?;
-            let ElementId::Node(node) = reader.element else { return None };
+            let ElementId::Vertex(vertex) = reader.element else {
+                return None;
+            };
             Some((
-                model.nodes[node.0].name.clone().unwrap_or_default(),
+                model.vertices[vertex.0].name.clone().unwrap_or_default(),
                 resolved.reach.how,
                 resolved.reach.optional,
             ))
@@ -852,8 +854,8 @@ fn the_environment_supplies_a_field_in_place_of_what_is_written_and_opens_its_ow
 "#,
     );
     let plan = unfold(&model, model.names["root"]).unwrap();
-    let ElementId::Node(a) = model.names["a"] else { panic!() };
-    let instead = (model.nodes[a.0].fields.iter().copied())
+    let ElementId::Vertex(a) = model.names["a"] else { panic!() };
+    let instead = (model.vertices[a.0].fields.iter().copied())
         .find(|id| model.bindings[id.0].path == ["input"])
         .unwrap();
     let outcome = run(
@@ -1046,8 +1048,8 @@ fn control_visits_each_graph_instances_own_steps() {
         ["legal", "draft", "approve", "finance", "draft", "approve", "done"]
     );
     assert_ne!(
-        model.graphs[&model.names["legal"].node_end()].names["draft"],
-        model.graphs[&model.names["finance"].node_end()].names["draft"]
+        model.graphs[&model.names["legal"].vertex_end()].names["draft"],
+        model.graphs[&model.names["finance"].vertex_end()].names["draft"]
     );
 }
 
@@ -1223,13 +1225,13 @@ fn a_timeout_cancels_only_the_selected_graph_instance() {
         .collect();
     for expected in [
         model.names["delivered"],
-        model.graphs[&model.names["east"].node_end()].names["end"],
+        model.graphs[&model.names["east"].vertex_end()].names["end"],
     ] {
         assert!(completed.contains(&expected))
     }
     for cancelled in [
         model.names["closed"],
-        model.graphs[&model.names["west"].node_end()].names["end"],
+        model.graphs[&model.names["west"].vertex_end()].names["end"],
     ] {
         assert!(!completed.contains(&cancelled))
     }
@@ -1359,7 +1361,7 @@ mod composition {
     // each state arrived at, in order, as `member.state`
     fn states(model: &Model, outcome: &Outcome) -> Vec<String> {
         let name = |element: ElementId| match element {
-            ElementId::Node(node) => model.nodes[node.0].name.clone().unwrap_or_default(),
+            ElementId::Vertex(vertex) => model.vertices[vertex.0].name.clone().unwrap_or_default(),
             _ => String::new(),
         };
         (outcome.occurrences.iter())
@@ -1437,9 +1439,9 @@ mod composition {
     fn yielded(model: &Model, outcome: &Outcome, name: &str, field: &str) -> Vec<Datum> {
         (outcome.occurrences.iter().enumerate())
             .filter(|(_, occurrence)| {
-                matches!(occurrence.what, Occurred::Step { element: ElementId::Node(node), .. }
-                    | Occurred::Scope { holder: ElementId::Node(node), .. }
-                    if model.nodes[node.0].name.as_deref() == Some(name))
+                matches!(occurrence.what, Occurred::Step { element: ElementId::Vertex(vertex), .. }
+                    | Occurred::Scope { holder: ElementId::Vertex(vertex), .. }
+                    if model.vertices[vertex.0].name.as_deref() == Some(name))
             })
             .filter_map(|(index, _)| outcome.yielded(index, field).cloned())
             .collect()

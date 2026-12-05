@@ -70,7 +70,7 @@ pub fn check<P: Contributor>(provider: &P) -> Vec<String> {
     }
 
     let listed = [
-        (Construct::Vertex, schema.nodes),
+        (Construct::Vertex, schema.vertices),
         (Construct::Edge, schema.edges),
         (Construct::Split, schema.splits),
         (Construct::Join, schema.joins),

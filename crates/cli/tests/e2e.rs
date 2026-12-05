@@ -3569,7 +3569,7 @@ assert.equal(scorers[0]({output, expected: row.expected}).score, Number(process.
 #[test]
 #[ignore = "installs TypeScript and the generated agents' dependencies and is run explicitly in CI"]
 fn every_example_agent_type_checks() {
-    // nothing else compiles the generated TypeScript, and Node runs it without checking a type
+    // nothing else compiles the generated TypeScript, and Vertex runs it without checking a type
     let root = write_project_context(Uuid::new_v4());
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut shapes: Vec<_> = fs::read_dir(&examples)
@@ -3632,7 +3632,7 @@ fn every_example_agent_type_checks() {
         "{checked:?}"
     );
 
-    // the check has teeth: an agent that reads no walk takes no seed, and tsc says so where Node would not
+    // the check has teeth: an agent that reads no walk takes no seed, and tsc says so where Vertex would not
     let agent = root.join("agent_tool_loop");
     fs::write(
         agent.join("src/agents/seeded.mts"),

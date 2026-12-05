@@ -2,7 +2,7 @@ use bts_lang::SrcRange;
 use bts_lang::semantics::{Source, compile_module_with_definitions, compile_module_with_provider, compile_with_definitions};
 use bts_lang::spec::{FuncDesc, Id};
 use bts_lang::syntax::{
-    BinOp, Expr, ExprKind, GraphNode, GraphNodeDecl, GraphOrigin, GraphReferenceKind, GraphStep, ObjectItem, TemplatePart,
+    BinOp, Expr, ExprKind, GraphOrigin, GraphReferenceKind, GraphStep, GraphVertex, GraphVertexDecl, ObjectItem, TemplatePart,
     parse,
 };
 use bts_lang::{DiagPhase, Value, kinds, semantics::compile, syntax::parse_traversal};
@@ -41,7 +41,7 @@ fn braintrust_provider_schemas_compile_inherited_spans_and_propagation() {
     for name in ["tool", "task", "llm", "function", "scorer"] {
         let kind = model.kinds.iter().find(|kind| kind.name == name).unwrap();
         assert_eq!(kind.base, "span");
-        assert!(kind.def.derives(kinds::Node));
+        assert!(kind.def.derives(kinds::Vertex));
         assert!(braintrust_kinds::KINDS.iter().any(|make| make() == kind.def));
         assert!(
             kind.fields
@@ -63,7 +63,12 @@ fn braintrust_provider_schemas_compile_inherited_spans_and_propagation() {
             .any(|field| field.name == "resource" && field.default.is_some())
     );
     assert!(model.edges.iter().any(|edge| edge.kind == "data"));
-    assert!(model.nodes.iter().any(|node| node.name.is_none() && node.kind == "task"));
+    assert!(
+        model
+            .vertices
+            .iter()
+            .any(|vertex| vertex.name.is_none() && vertex.kind == "task")
+    );
 }
 
 #[test]
@@ -73,29 +78,29 @@ fn braintrust_agent_keeps_entry_and_dataflow_separate() {
     let agent = model.kinds.iter().find(|kind| kind.name == "agent").unwrap();
     assert_eq!(agent.base, "vertex");
     assert!(!agent.fields.iter().any(|field| field.name == "duration"));
-    let node = |name: &str| {
+    let vertex = |name: &str| {
         model
-            .nodes
+            .vertices
             .iter()
-            .position(|node| node.name.as_deref() == Some(name))
+            .position(|vertex| vertex.name.as_deref() == Some(name))
             .unwrap()
     };
-    let intake = node("intake");
+    let intake = vertex("intake");
     // the entry edge is the agent's only edge, membership is not authored
     assert_eq!(
-        model.edges.iter().filter(|edge| edge.source.node_end().0 == intake).count(),
+        model.edges.iter().filter(|edge| edge.source.vertex_end().0 == intake).count(),
         1
     );
     let entries: Vec<_> = model
         .edges
         .iter()
-        .filter(|edge| edge.source.node_end().0 == intake && edge.kind == "control")
+        .filter(|edge| edge.source.vertex_end().0 == intake && edge.kind == "control")
         .collect();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].target.node_end().0, node("request"));
+    assert_eq!(entries[0].target.vertex_end().0, vertex("request"));
     for kind in ["calls", "data"] {
-        assert!(model.edges.iter().any(|edge| edge.source.node_end().0 == node("request")
-            && edge.target.node_end().0 == node("lookup")
+        assert!(model.edges.iter().any(|edge| edge.source.vertex_end().0 == vertex("request")
+            && edge.target.vertex_end().0 == vertex("lookup")
             && edge.kind == kind));
     }
     compile_braintrust("+(special_agent:vertex)-|:extends|->(agent); (a:special_agent {input: 1, output: self.input});")
@@ -108,7 +113,7 @@ fn braintrust_calls_supplies_parents_and_keeps_its_direction() {
     let model = compile_braintrust(BRAINTRUST_FIXTURE).unwrap();
     // each step's parent is the source of the calls edge that supplies its parent key
     let parent = |child: &str| -> Vec<&str> {
-        let bts_lang::ElementId::Node(id) = model.names[child] else {
+        let bts_lang::ElementId::Vertex(id) = model.names[child] else {
             panic!("{child}")
         };
         (model.context[id.0].iter())
@@ -117,7 +122,10 @@ fn braintrust_calls_supplies_parents_and_keeps_its_direction() {
             .map(|supplier| match supplier {
                 bts_lang::ElementId::Edge(edge) => {
                     assert_eq!(model.edges[edge.0].kind, "calls");
-                    model.nodes[model.edges[edge.0].source.node_end().0].name.as_deref().unwrap()
+                    model.vertices[model.edges[edge.0].source.vertex_end().0]
+                        .name
+                        .as_deref()
+                        .unwrap()
                 }
                 other => panic!("{other:?}"),
             })
@@ -322,7 +330,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
         name: "braintrust.bt",
         text: PROVIDER_SOURCE,
     }],
-    nodes: &[],
+    vertices: &[],
     edges: &[],
     splits: &[],
     joins: &[],
@@ -544,10 +552,10 @@ fn a_kind_is_named_with_its_provider_where_a_bare_name_means_another() {
         compile_module_with_provider(source, &provider, false)
     };
     let kind = |model: &bts_lang::Model, name: &str| {
-        let bts_lang::ElementId::Node(id) = model.names[name] else {
+        let bts_lang::ElementId::Vertex(id) = model.names[name] else {
             panic!("{name} is not a vertex")
         };
-        (model.nodes[id.0].kind.clone(),)
+        (model.vertices[id.0].kind.clone(),)
     };
 
     // a provider's kind answers to its bare name and to its qualified name
@@ -644,10 +652,10 @@ fn a_required_key_with_a_default_is_read_as_it_where_nothing_supplies_the_key() 
     assert_eq!(reads("alone"), 0);
     assert!(reads("led") > 0);
     let text = |name: &str| {
-        let bts_lang::ElementId::Node(id) = model.names[name] else {
+        let bts_lang::ElementId::Vertex(id) = model.names[name] else {
             panic!("{name} is not a vertex")
         };
-        let field = (model.nodes[id.0].fields.iter())
+        let field = (model.vertices[id.0].fields.iter())
             .map(|binding| &model.bindings[binding.0])
             .find(|binding| binding.path == ["text"])
             .unwrap();
@@ -670,11 +678,13 @@ fn a_model_lists_its_provider_calls_with_their_owners() {
     assert!(compiled("(a:vars {plain: upper(\"x\")});").calls().is_empty());
 }
 
-fn named_fixture_node<'a>(ast: &'a bts_lang::syntax::Ast, name: &str) -> &'a GraphNodeDecl {
+fn named_fixture_vertex<'a>(ast: &'a bts_lang::syntax::Ast, name: &str) -> &'a GraphVertexDecl {
     ast.paths
         .iter()
         .find_map(|path| match &path.start {
-            GraphOrigin::Node(GraphNode::Declaration(node)) if node.header.name.as_deref() == Some(name) => Some(node),
+            GraphOrigin::Vertex(GraphVertex::Declaration(vertex)) if vertex.header.name.as_deref() == Some(name) => {
+                Some(vertex)
+            }
             _ => None,
         })
         .expect("fixture node must exist")
@@ -683,18 +693,18 @@ fn named_fixture_node<'a>(ast: &'a bts_lang::syntax::Ast, name: &str) -> &'a Gra
 #[test]
 fn parses_agent_fields_references_and_source_ranges() {
     let ast = parse(COMPILATION_SOURCE).unwrap();
-    let settings = named_fixture_node(&ast, "settings");
+    let settings = named_fixture_vertex(&ast, "settings");
     assert_eq!(settings.header.kind, "vars");
     assert_eq!(settings.header.props.as_ref().unwrap()[0].key, "evaluate");
     assert!(matches!(field(settings, "request_id").kind, ExprKind::Func { .. }));
-    let intake = named_fixture_node(&ast, "intake");
+    let intake = named_fixture_vertex(&ast, "intake");
     assert_eq!(intake.header.kind, "agent");
     assert!(matches!(field(intake, "input").kind, ExprKind::Object(_)));
-    let references = named_fixture_node(&ast, "graph_references");
+    let references = named_fixture_vertex(&ast, "graph_references");
     assert!(matches!(
         field(references, "node").kind,
         ExprKind::GraphRef {
-            kind: GraphReferenceKind::Node,
+            kind: GraphReferenceKind::Vertex,
             ..
         }
     ));
@@ -711,7 +721,7 @@ fn parses_agent_fields_references_and_source_ranges() {
         &COMPILATION_SOURCE[qualified.range.start..qualified.range.end],
         "|patient_checks|.|coverage|"
     );
-    let patterns = named_fixture_node(&ast, "pattern_references");
+    let patterns = named_fixture_vertex(&ast, "pattern_references");
     assert!(matches!(field(patterns, "tool_node").kind, ExprKind::PatternRef(_)));
     assert!(matches!(&field(patterns, "next_edge").kind,
         ExprKind::GraphRef { kind: GraphReferenceKind::Edge, target } if matches!(target.kind, ExprKind::PatternRef(_))
@@ -731,7 +741,7 @@ fn separates_graph_syntax_from_semantic_resolution() {
     assert!(errors.iter().any(|error| error.when == DiagPhase::Parsing));
     assert!(bts_lang::syntax::parse("").unwrap().paths.is_empty());
     assert!(compile("").is_err());
-    assert!(bts_lang::semantics::compile_module("", true).unwrap().nodes.is_empty());
+    assert!(bts_lang::semantics::compile_module("", true).unwrap().vertices.is_empty());
 }
 
 #[test]
@@ -739,11 +749,11 @@ fn parses_nested_splits_and_joins_in_the_fixture() {
     let ast = parse(COMPILATION_SOURCE).unwrap();
     let intake = &ast.paths[2];
     assert_eq!(
-        node_declaration(&edge(&intake.steps[0]).target).header.name.as_deref(),
+        vertex_declaration(&edge(&intake.steps[0]).target).header.name.as_deref(),
         Some("collect")
     );
     assert_eq!(
-        node_declaration(&edge(&intake.steps[1]).target).header.name.as_deref(),
+        vertex_declaration(&edge(&intake.steps[1]).target).header.name.as_deref(),
         Some("lookup")
     );
     let route = split(&intake.steps[2]);
@@ -762,7 +772,7 @@ fn parses_nested_splits_and_joins_in_the_fixture() {
     assert_eq!(join.inputs.len(), 2);
     assert!(matches!(
         &join.target,
-        bts_lang::syntax::GraphJoinTarget::Endpoint(node) if matches!(node.as_ref(), GraphNode::Reference(_))
+        bts_lang::syntax::GraphJoinTarget::Endpoint(vertex) if matches!(vertex.as_ref(), GraphVertex::Reference(_))
     ));
     assert!(checks.continuations[0].steps.is_empty());
 }
@@ -770,21 +780,21 @@ fn parses_nested_splits_and_joins_in_the_fixture() {
 #[test]
 fn parses_companion_definitions_from_the_fixture() {
     let ast = parse(COMPILATION_SOURCE).unwrap();
-    let scorer = named_fixture_node(&ast, "routing_correct");
+    let scorer = named_fixture_vertex(&ast, "routing_correct");
     assert_eq!(scorer.header.kind, "scorer");
     assert!(matches!(&scorer.header.props.as_ref().unwrap()[0].value.kind, ExprKind::Str(lang) if lang == "python"));
     assert!(matches!(field(scorer, "score").kind, ExprKind::Cond { .. }));
-    let dataset = named_fixture_node(&ast, "intake_cases");
+    let dataset = named_fixture_vertex(&ast, "intake_cases");
     assert_eq!(dataset.header.kind, "dataset");
     let ExprKind::Array(cases) = &field(dataset, "cases").kind else {
         panic!("expected cases")
     };
     assert_eq!(cases.len(), 1);
     assert!(matches!(cases[0].kind, ExprKind::GraphRef { .. }));
-    let case = named_fixture_node(&ast, "appointment_case");
+    let case = named_fixture_vertex(&ast, "appointment_case");
     assert_eq!(case.header.kind, "case");
     assert!(matches!(field(case, "expected").kind, ExprKind::Object(_)));
-    let experiment = named_fixture_node(&ast, "routing_check");
+    let experiment = named_fixture_vertex(&ast, "routing_check");
     assert_eq!(experiment.header.kind, "experiment");
     for name in ["dataset", "task"] {
         assert!(matches!(field(experiment, name).kind, ExprKind::GraphRef { .. }));
@@ -810,11 +820,11 @@ fn parses_public_traversal_paths() {
     assert!(parse_traversal("trace[0].output").is_err());
 }
 
-fn origin_node(origin: &GraphOrigin) -> &GraphNode {
-    let GraphOrigin::Node(node) = origin else {
+fn origin_vertex(origin: &GraphOrigin) -> &GraphVertex {
+    let GraphOrigin::Vertex(vertex) = origin else {
         panic!("expected node origin")
     };
-    node
+    vertex
 }
 
 fn edge(step: &GraphStep) -> &bts_lang::syntax::GraphEdgeStep {
@@ -824,19 +834,19 @@ fn edge(step: &GraphStep) -> &bts_lang::syntax::GraphEdgeStep {
     edge
 }
 
-fn declaration(origin: &GraphOrigin) -> &GraphNodeDecl {
-    node_declaration(origin_node(origin))
+fn declaration(origin: &GraphOrigin) -> &GraphVertexDecl {
+    vertex_declaration(origin_vertex(origin))
 }
 
-fn node_declaration(node: &GraphNode) -> &GraphNodeDecl {
-    let GraphNode::Declaration(node) = node else {
+fn vertex_declaration(vertex: &GraphVertex) -> &GraphVertexDecl {
+    let GraphVertex::Declaration(vertex) = vertex else {
         panic!("expected a declaration")
     };
-    node
+    vertex
 }
 
-fn field<'a>(node: &'a GraphNodeDecl, key: &str) -> &'a Expr {
-    &node
+fn field<'a>(vertex: &'a GraphVertexDecl, key: &str) -> &'a Expr {
+    &vertex
         .body
         .as_ref()
         .unwrap()
@@ -861,13 +871,13 @@ fn separates_declarations_references_properties_and_bodies() {
     assert!(declaration(&graph.paths[1].start).header.name.is_none());
     assert!(declaration(&graph.paths[1].start).body.is_none());
     assert_eq!(declaration(&graph.paths[2].start).body, Some(vec![]));
-    let GraphNode::Reference(reference) = origin_node(&graph.paths[3].start) else {
+    let GraphVertex::Reference(reference) = origin_vertex(&graph.paths[3].start) else {
         panic!("expected reference")
     };
     let ExprKind::GraphRef { kind, target } = &reference.kind else {
         panic!("expected graph reference")
     };
-    assert_eq!(*kind, GraphReferenceKind::Node);
+    assert_eq!(*kind, GraphReferenceKind::Vertex);
     assert!(matches!(&target.kind, ExprKind::Ref { path } if path == &["patient lookup"]));
 }
 
@@ -882,7 +892,7 @@ fn preserves_edge_lists_cycles_and_complete_source_ranges() {
     assert_eq!(edge(&path.steps[0]).edges[0].name.as_deref(), Some("advance"));
     assert_eq!(edge(&path.steps[0]).edges[1].kind, "data");
     assert_eq!(
-        node_declaration(&edge(&path.steps[0]).target).header.name.as_deref(),
+        vertex_declaration(&edge(&path.steps[0]).target).header.name.as_deref(),
         Some("b")
     );
     let range = edge(&path.steps[1]).range;
@@ -892,24 +902,24 @@ fn preserves_edge_lists_cycles_and_complete_source_ranges() {
 #[test]
 fn keeps_graph_qualification_distinct_from_value_indexing() {
     let graph = parse("(refs:vars {node: (lookup), edge: |found|, selected: |checks|.|coverage|, indexed: |checks|.paths[0][0]}); (|checks|.|coverage|.target)-|:control|->(done);").unwrap();
-    let node = declaration(&graph.paths[0].start);
+    let vertex = declaration(&graph.paths[0].start);
     assert!(matches!(
-        field(node, "node").kind,
+        field(vertex, "node").kind,
         ExprKind::GraphRef {
-            kind: GraphReferenceKind::Node,
+            kind: GraphReferenceKind::Vertex,
             ..
         }
     ));
     assert!(matches!(
-        field(node, "edge").kind,
+        field(vertex, "edge").kind,
         ExprKind::GraphRef {
             kind: GraphReferenceKind::Edge,
             ..
         }
     ));
-    assert!(matches!(&field(node, "selected").kind, ExprKind::GraphMember { name, .. } if name == "coverage"));
-    assert!(matches!(field(node, "indexed").kind, ExprKind::Index { .. }));
-    let GraphNode::Reference(reference) = origin_node(&graph.paths[1].start) else {
+    assert!(matches!(&field(vertex, "selected").kind, ExprKind::GraphMember { name, .. } if name == "coverage"));
+    assert!(matches!(field(vertex, "indexed").kind, ExprKind::Index { .. }));
+    let GraphVertex::Reference(reference) = origin_vertex(&graph.paths[1].start) else {
         panic!("expected reference")
     };
     let ExprKind::GraphRef { target, .. } = &reference.kind else {
@@ -925,17 +935,17 @@ fn keeps_graph_qualification_distinct_from_value_indexing() {
 #[test]
 fn reuses_precedence_with_explicit_expression_grouping() {
     let graph = parse("(values:vars {grouped: ${1 + 2} * 3, plain: 1 + 2 * 3, reference: (x), empty: uuid()});").unwrap();
-    let node = declaration(&graph.paths[0].start);
-    let ExprKind::Binary { op: BinOp::Mul, lhs, .. } = &field(node, "grouped").kind else {
+    let vertex = declaration(&graph.paths[0].start);
+    let ExprKind::Binary { op: BinOp::Mul, lhs, .. } = &field(vertex, "grouped").kind else {
         panic!("expected multiply")
     };
     assert!(matches!(lhs.kind, ExprKind::Binary { op: BinOp::Add, .. }));
-    let ExprKind::Binary { op: BinOp::Add, rhs, .. } = &field(node, "plain").kind else {
+    let ExprKind::Binary { op: BinOp::Add, rhs, .. } = &field(vertex, "plain").kind else {
         panic!("expected add")
     };
     assert!(matches!(rhs.kind, ExprKind::Binary { op: BinOp::Mul, .. }));
-    assert!(matches!(field(node, "reference").kind, ExprKind::GraphRef { .. }));
-    assert!(matches!(&field(node, "empty").kind, ExprKind::Func { args, .. } if args.is_empty()));
+    assert!(matches!(field(vertex, "reference").kind, ExprKind::GraphRef { .. }));
+    assert!(matches!(&field(vertex, "empty").kind, ExprKind::Func { args, .. } if args.is_empty()));
 }
 
 #[test]
@@ -950,23 +960,23 @@ fn parses_arrays_comprehensions_spreads_and_full_expression_interpolation() {
         text: "Mode ${ready ? "yes" : hex(8)}",
     });"#;
     let graph = parse(source).unwrap();
-    let node = declaration(&graph.paths[0].start);
-    assert!(matches!(&field(node, "empty").kind, ExprKind::Array(items) if items.is_empty()));
-    assert!(matches!(&field(node, "one").kind, ExprKind::Array(items) if items.len() == 1));
+    let vertex = declaration(&graph.paths[0].start);
+    assert!(matches!(&field(vertex, "empty").kind, ExprKind::Array(items) if items.is_empty()));
+    assert!(matches!(&field(vertex, "one").kind, ExprKind::Array(items) if items.len() == 1));
     assert!(matches!(
-        field(node, "list").kind,
+        field(vertex, "list").kind,
         ExprKind::For {
             cond: Some(_),
             key: None,
             ..
         }
     ));
-    assert!(matches!(field(node, "map").kind, ExprKind::For { key: Some(_), .. }));
-    let ExprKind::Object(items) = &field(node, "object").kind else {
+    assert!(matches!(field(vertex, "map").kind, ExprKind::For { key: Some(_), .. }));
+    let ExprKind::Object(items) = &field(vertex, "object").kind else {
         panic!("expected object")
     };
     assert!(matches!(items[0], ObjectItem::Spread(_)));
-    let ExprKind::Template(parts) = &field(node, "text").kind else {
+    let ExprKind::Template(parts) = &field(vertex, "text").kind else {
         panic!("expected template")
     };
     assert!(matches!(&parts[1], TemplatePart::Ref { expr, .. } if matches!(expr.kind, ExprKind::Cond { .. })));
@@ -1090,8 +1100,8 @@ fn parses_root_joins_with_qualified_inputs_and_following_edges() {
         matches!(&join.inputs[0], bts_lang::syntax::GraphJoinInput::Reference(expr) if matches!(expr.kind, ExprKind::GraphMember { .. }))
     );
     assert_eq!(
-        node_declaration(match &join.target {
-            bts_lang::syntax::GraphJoinTarget::Endpoint(node) => node,
+        vertex_declaration(match &join.target {
+            bts_lang::syntax::GraphJoinTarget::Endpoint(vertex) => vertex,
             _ => panic!("expected an endpoint"),
         })
         .header
@@ -1110,7 +1120,7 @@ fn preserves_mixed_sibling_continuations_and_cycle_selection() {
     assert_eq!(split.continuations.len(), 2);
     assert_eq!(edge(&split.continuations[0].steps[0]).edges[0].kind, "again");
     assert!(matches!(split.continuations[1].start, GraphOrigin::Join(_)));
-    assert!(matches!(split.entries[0].target, GraphNode::Declaration(_)));
+    assert!(matches!(split.entries[0].target, GraphVertex::Declaration(_)));
 }
 
 #[test]
@@ -1151,14 +1161,14 @@ fn rejects_ambiguous_or_unattached_graph_continuations() {
     }
 }
 
-// every edge as its source and target node names, in declaration order
+// every edge as its source and target vertex names, in declaration order
 fn endpoints(source: &str) -> Vec<(String, String)> {
     let model = compiled(source);
-    let name = |id: bts_lang::NodeId| model.nodes[id.0].name.clone().unwrap();
+    let name = |id: bts_lang::VertexId| model.vertices[id.0].name.clone().unwrap();
     model
         .edges
         .iter()
-        .map(|edge| (name(edge.source.node_end()), name(edge.target.node_end())))
+        .map(|edge| (name(edge.source.vertex_end()), name(edge.target.vertex_end())))
         .collect()
 }
 
@@ -1193,7 +1203,7 @@ fn deeper_continuation_lines_chain() {
 }
 
 #[test]
-fn a_single_continuation_line_attaches_to_the_last_node_above() {
+fn a_single_continuation_line_attaches_to_the_last_vertex_above() {
     assert_eq!(endpoints("(a:vertex)\n    -|:control|->(b:vertex);"), pairs(&[("a", "b")]));
     assert_eq!(
         endpoints("(a:vertex)-|:control|->(b:vertex)\n    -|:control|->(c:vertex);"),
@@ -1235,7 +1245,10 @@ fn a_split_is_an_arm_beside_aligned_edges() {
     assert_eq!(arms.len(), 3);
     assert_eq!(split(&arms[1][0]).continuations.len(), 1);
     let model = compiled(source);
-    assert_eq!(model.nodes[model.splits[0].source.node_end().0].name.as_deref(), Some("a"));
+    assert_eq!(
+        model.vertices[model.splits[0].source.vertex_end().0].name.as_deref(),
+        Some("a")
+    );
     assert_eq!(
         endpoints(source),
         pairs(&[("a", "b"), ("a", "c"), ("a", "d"), ("c", "e"), ("a", "g")])
@@ -1325,7 +1338,7 @@ fn parses_compilation_fixture() {
 }
 
 #[test]
-fn public_expressions_use_the_same_syntax_as_node_fields() {
+fn public_expressions_use_the_same_syntax_as_vertex_fields() {
     for source in [
         "[1, 2]",
         "{key: 1}",
@@ -1369,42 +1382,42 @@ fn pattern_step(pattern: &bts_lang::syntax::GraphPattern, index: usize) -> &bts_
 }
 
 #[test]
-fn pattern_references_select_nodes_or_edges_without_declarations() {
-    use bts_lang::syntax::GraphPatternNode;
+fn pattern_references_select_vertices_or_edges_without_declarations() {
+    use bts_lang::syntax::GraphPatternVertex;
     let source = "(refs:vars {node: /:all (collect)-|:control|->(matched:vertex)/.(matched), edge: /:all (collect)-|matched:control|->(lookup)/.|matched|});";
     let graph = parse(source).unwrap();
     let refs = declaration(&graph.paths[0].start);
-    let ExprKind::PatternRef(node) = &field(refs, "node").kind else {
+    let ExprKind::PatternRef(vertex) = &field(refs, "node").kind else {
         panic!("expected pattern")
     };
-    assert!(matches!(node.paths[0].start, Some(GraphPatternNode::Reference(_))));
-    let GraphPatternNode::Constraint(target) = &pattern_step(node, 0).target else {
+    assert!(matches!(vertex.paths[0].start, Some(GraphPatternVertex::Reference(_))));
+    let GraphPatternVertex::Constraint(target) = &pattern_step(vertex, 0).target else {
         panic!("expected node constraint")
     };
     assert_eq!(target.name.as_deref(), Some("matched"));
     assert_eq!(target.kind, "vertex");
-    assert!(pattern_step(node, 0).edges[0].name.is_none());
+    assert!(pattern_step(vertex, 0).edges[0].name.is_none());
     let ExprKind::PatternRef(edge) = &field(refs, "edge").kind else {
         panic!("expected pattern")
     };
     assert_eq!(pattern_step(edge, 0).edges[0].name.as_deref(), Some("matched"));
     assert_eq!(pattern_step(edge, 0).edges[0].kind, "control");
-    assert!(matches!(pattern_step(edge, 0).target, GraphPatternNode::Reference(_)));
+    assert!(matches!(pattern_step(edge, 0).target, GraphPatternVertex::Reference(_)));
     assert_eq!(
-        &source[node.range.start..node.range.end],
+        &source[vertex.range.start..vertex.range.end],
         "/:all (collect)-|:control|->(matched:vertex)/.(matched)"
     );
 }
 
 #[test]
 fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
-    use bts_lang::syntax::GraphPatternNode;
+    use bts_lang::syntax::GraphPatternVertex;
     let source = "/:all (matched:vertex{name: \"start\"})-|:control{when: score > 1}, :data|->(:vertex{tags: [\"a\"]})-|:data|->(start)/.(matched)";
     let expr = bts_lang::syntax::parse_expression(source).unwrap();
     let ExprKind::PatternRef(pattern) = expr.kind else {
         panic!("expected pattern")
     };
-    let Some(GraphPatternNode::Constraint(start)) = &pattern.paths[0].start else {
+    let Some(GraphPatternVertex::Constraint(start)) = &pattern.paths[0].start else {
         panic!("expected constraint")
     };
     assert_eq!(start.name.as_deref(), Some("matched"));
@@ -1417,7 +1430,7 @@ fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
 fn pattern_references_work_in_endpoints_joins_and_accessors() {
     let source = "(a)-|:control|->(/:all (b)-|:control|->(matched:vertex)/.(matched)); [/:all (a)-|matched:control|->(b)/.|matched|, |other|]=|:synchronize|=>(done); (values:vars {name: /:all (a)-|:control|->(matched:vertex)/.(matched).props.name, text: \"Found ${/:all (matched:vertex)/.(matched).props.name}\"});";
     let graph = parse(source).unwrap();
-    let GraphNode::Reference(expr) = &edge(&graph.paths[0].steps[0]).target else {
+    let GraphVertex::Reference(expr) = &edge(&graph.paths[0].steps[0]).target else {
         panic!("expected reference")
     };
     let ExprKind::GraphRef { target, .. } = &expr.kind else {
@@ -1495,9 +1508,9 @@ fn lowers_the_compilation_fixture_to_a_domain_neutral_graph() {
     let model = compile_fixture();
     assert_eq!(model.paths.len(), 84);
     // the fixture's handoff edge supplies its key to both steps downstream
-    let supplied = |node: &str| {
-        let bts_lang::ElementId::Node(id) = model.names[node] else {
-            panic!("{node}")
+    let supplied = |vertex: &str| {
+        let bts_lang::ElementId::Vertex(id) = model.names[vertex] else {
+            panic!("{vertex}")
         };
         (model.context[id.0].iter())
             .find(|supply| supply.key == "assigned_by")
@@ -1506,7 +1519,7 @@ fn lowers_the_compilation_fixture_to_a_domain_neutral_graph() {
     assert!(supplied("triage").is_none());
     assert!(matches!(supplied("assess").as_deref(), Some([bts_lang::ElementId::Edge(_)])));
     assert_eq!(supplied("assess"), supplied("discharge"));
-    assert!(model.nodes.len() > 30);
+    assert!(model.vertices.len() > 30);
     assert!(model.edges.len() > 30);
     assert!(model.splits.len() > 5);
     assert!(model.joins.len() > 2);
@@ -1533,8 +1546,8 @@ fn compiled(source: &str) -> bts_lang::Model {
     compile(source).unwrap_or_else(|errors| panic!("{source}\n{errors:#?}"))
 }
 
-fn binding<'a>(model: &'a bts_lang::Model, node: &str, field: &str) -> &'a bts_lang::Binding {
-    let owner = model.names[node];
+fn binding<'a>(model: &'a bts_lang::Model, vertex: &str, field: &str) -> &'a bts_lang::Binding {
+    let owner = model.names[vertex];
     model
         .bindings
         .iter()
@@ -1551,14 +1564,14 @@ fn expression(source: &str) -> Value {
 fn lowers_open_kinds_forward_references_and_identity_aliases() {
     let model =
         compiled("(a:vertex{custom: true} {destination: (b)}) -|advance:link|->(a.destination); (b:vertex {value: 42});");
-    let bts_lang::ElementId::Node(a) = model.names["a"] else {
+    let bts_lang::ElementId::Vertex(a) = model.names["a"] else {
         panic!()
     };
-    let bts_lang::ElementId::Node(b) = model.names["b"] else {
+    let bts_lang::ElementId::Vertex(b) = model.names["b"] else {
         panic!()
     };
-    assert_eq!(model.edges[0].source.node_end(), a);
-    assert_eq!(model.edges[0].target.node_end(), b);
+    assert_eq!(model.edges[0].source.vertex_end(), a);
+    assert_eq!(model.edges[0].target.vertex_end(), b);
     let Value::GraphRef { ref_id, .. } = binding(&model, "a", "destination").value else {
         panic!()
     };
@@ -1653,7 +1666,7 @@ fn resolves_edge_context_against_explicit_endpoints() {
     assert!(matches!(
         binding(&model, "v", "external").value,
         Value::Context {
-            owner: bts_lang::ElementId::Node(_),
+            owner: bts_lang::ElementId::Vertex(_),
             ..
         }
     ));
@@ -1776,7 +1789,7 @@ fn patterns_collect_in_spreads_subgraphs_and_join_inputs() {
         assert_eq!(value.elem.len(), size);
     }
     assert!(matches!(binding(&model, "refs", "single").value, Value::GraphRef { .. }));
-    assert_eq!(model.subgraphs[0].nodes.len(), 3);
+    assert_eq!(model.subgraphs[0].vertices.len(), 3);
     assert_eq!(model.subgraphs[0].edges, model.joins[0].inputs);
     assert_eq!(model.joins[0].inputs.len(), 2);
 }
@@ -1953,7 +1966,7 @@ fn preserves_generic_compilation_policy_and_rule_inventory() {
     assert!(
         bts_lang::semantics::compile_module("# empty module", true)
             .unwrap()
-            .nodes
+            .vertices
             .is_empty()
     );
     assert!(bts_lang::semantics::compile_module("(missing);", true).is_err());
@@ -2097,7 +2110,7 @@ fn keeps_join_properties_separate_from_destination_properties() {
     assert!(
         matches!(&model.bindings[props[1].0].value, Value::Context {owner: bts_lang::ElementId::Join(id), path} if id.0 == 0 && path == &["request_id"])
     );
-    let target = &model.nodes[model.joins[0].target.node_end().0];
+    let target = &model.vertices[model.joins[0].target.vertex_end().0];
     assert!(matches!(&model.bindings[target.props[0].0].value, Value::Str(value) if value == "each"));
     assert_eq!(model.joins[1].props.len(), 1);
     for props in [
@@ -2263,7 +2276,7 @@ fn fixture_lowers_kind_schemas_upstream_inputs_and_destinations() {
     assert_eq!(ast.definitions[4].head.header.kind, "edge");
     assert_eq!(ast.definitions[5].head.header.kind, "split");
     assert_eq!(ast.definitions[6].head.header.kind, "join");
-    let marker = field(node_declaration(&edge(&ast.paths[37].steps[0]).target), "patient_id");
+    let marker = field(vertex_declaration(&edge(&ast.paths[37].steps[0]).target), "patient_id");
     assert!(matches!(&marker.kind, ExprKind::Port(port) if matches!(port.direction, bts_lang::syntax::PortDirection::Take(_))));
     assert_eq!(
         &COMPILATION_SOURCE[marker.range.start..marker.range.end],
@@ -2668,7 +2681,7 @@ fn validates_explicit_subgraph_membership_and_preserves_runtime_obligations() {
     let model = compiled(&format!("(g:subgraph (a), (b), (c), |ab|); {definitions}"));
     let old = compile("(g:network{nodes: [], edges: []});").unwrap_err();
     assert!(old.iter().any(|error| error.what.contains("use subgraph")));
-    assert_eq!(model.subgraphs[0].nodes.len(), 3);
+    assert_eq!(model.subgraphs[0].vertices.len(), 3);
     assert_eq!(model.subgraphs[0].edges.len(), 1);
 }
 
@@ -2783,7 +2796,7 @@ fn weighted_each_and_reduce_validate_configuration_without_executing() {
     ]
     .concat();
     let model = compiled(source);
-    assert_eq!(model.nodes.len(), 3);
+    assert_eq!(model.vertices.len(), 3);
     assert_eq!(model.splits[0].kind, "batch");
     assert_eq!(model.joins[0].kind, "sum");
     for props in [
@@ -2866,7 +2879,7 @@ fn supplied_kinds_cover_every_construct_and_cross_source_forward_inheritance() {
     "#,
     };
     let model = compile_with_definitions(source, &definitions).unwrap();
-    assert!(model.kind_of(model.names["a"]).derives(kinds::Node));
+    assert!(model.kind_of(model.names["a"]).derives(kinds::Vertex));
     assert!(model.kind_of(model.names["one"]).data().is_some());
     assert!(model.kind_of(model.names["two"]).control().is_some());
     assert!(model.kind_of(model.names["branches"]).derives(kinds::Parallel));
@@ -2982,7 +2995,7 @@ fn empty_user_modules_do_not_bypass_provider_validation() {
     }];
     assert!(compile_with_definitions(source, &definitions).is_err());
     let model = compile_module_with_definitions(source, &definitions, true).unwrap();
-    assert!(model.nodes.is_empty());
+    assert!(model.vertices.is_empty());
     assert_eq!(model.kinds.len(), 12);
     assert!(
         compile_module_with_definitions(
@@ -3007,7 +3020,7 @@ fn empty_user_modules_do_not_bypass_provider_validation() {
     )
     .unwrap();
     assert_eq!(model.sources, ["user.bt"]);
-    assert_eq!(model.nodes[0].range.source, 0);
+    assert_eq!(model.vertices[0].range.source, 0);
 }
 
 #[test]
@@ -3018,10 +3031,10 @@ fn input_roles_preserve_fallbacks_without_folding_caller_reads() {
             .bindings
             .iter()
             .find(|binding| {
-                let bts_lang::ElementId::Node(node) = binding.owner else {
+                let bts_lang::ElementId::Vertex(vertex) = binding.owner else {
                     return false;
                 };
-                model.nodes[node.0].name.as_deref() == Some("caller_values") && binding.path == [field]
+                model.vertices[vertex.0].name.as_deref() == Some("caller_values") && binding.path == [field]
             })
             .unwrap()
     };
@@ -3776,9 +3789,9 @@ fn edge_kinds_provide_context_and_models_record_suppliers() {
             [|e10|, |e11|]=|:claimed|=>(x2:vertex {{by: context.owner}});
         "#
     ));
-    let suppliers = |node: &str, key: &str| -> Vec<bts_lang::ElementId> {
-        let bts_lang::ElementId::Node(id) = model.names[node] else {
-            panic!("{node}")
+    let suppliers = |vertex: &str, key: &str| -> Vec<bts_lang::ElementId> {
+        let bts_lang::ElementId::Vertex(id) = model.names[vertex] else {
+            panic!("{vertex}")
         };
         (model.context[id.0].iter())
             .find(|supply| supply.key == key)
@@ -3790,7 +3803,7 @@ fn edge_kinds_provide_context_and_models_record_suppliers() {
         ids.sort();
         ids
     };
-    assert_eq!(model.context.len(), model.nodes.len());
+    assert_eq!(model.context.len(), model.vertices.len());
     // the key reaches the edge's target and continues along next
     assert_eq!(suppliers("a", "owner"), []);
     assert_eq!(suppliers("b", "owner"), named(&["e1"]));
@@ -3800,7 +3813,7 @@ fn edge_kinds_provide_context_and_models_record_suppliers() {
     // an edge kind provides its own keys whatever its primitive, and carries nothing else across
     assert_eq!(suppliers("g", "owner"), named(&["e3"]));
     assert_eq!(suppliers("h", "owner"), []);
-    // a vertex kind supplies along next, and an edge kind is nearer than its source node
+    // a vertex kind supplies along next, and an edge kind is nearer than its source vertex
     assert_eq!(suppliers("p", "owner"), named(&["n"]));
     // two paths give two suppliers
     assert_eq!(suppliers("q", "owner"), named(&["e4", "e5"]));
@@ -3906,7 +3919,7 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
         (other:intake_kind{{tenant: "globex"}})-|:control|->(k:billed);
         "#
     ));
-    let total = |node: &str| binding(&model, node, "total").value.clone();
+    let total = |vertex: &str| binding(&model, vertex, "total").value.clone();
     assert!(matches!(total("a"), Value::Num(Int(12))));
     // a value reads the default of a sibling the instance omitted, and satisfies required
     assert!(matches!(total("b"), Value::Num(Int(4))));
@@ -3920,10 +3933,10 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
     assert!(matches!(total("h"), Value::Num(Int(6))));
     assert!(matches!(&binding(&model, "i", "label").value, Value::Str(text) if text == "order A1"));
     // each instance reads its own context, and the read is recorded for it
-    for node in ["j", "k"] {
-        let owner = model.names[node];
+    for vertex in ["j", "k"] {
+        let owner = model.names[vertex];
         assert!(
-            matches!(&binding(&model, node, "account").value, Value::Context { owner: read, path } if *read == owner && path == &["tenant"])
+            matches!(&binding(&model, vertex, "account").value, Value::Context { owner: read, path } if *read == owner && path == &["tenant"])
         );
         assert!(
             model
@@ -3932,10 +3945,10 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
                 .any(|read| read.owner == owner && read.path == ["tenant"])
         );
         // a sampled value is left for a consumer, once for each instance
-        assert!(matches!(binding(&model, node, "jitter").value, Value::Func { .. }));
+        assert!(matches!(binding(&model, vertex, "jitter").value, Value::Func { .. }));
         // a computed field is one of its instance's fields, in the kind's order after what was written
-        let bts_lang::ElementId::Node(id) = owner else { panic!() };
-        let fields: Vec<_> = (model.nodes[id.0].fields.iter())
+        let bts_lang::ElementId::Vertex(id) = owner else { panic!() };
+        let fields: Vec<_> = (model.vertices[id.0].fields.iter())
             .map(|binding| model.bindings[binding.0].path.join("."))
             .collect();
         assert_eq!(fields, ["account", "jitter", "shout", "parts"]);
@@ -3955,17 +3968,17 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
         (c:sized {size: {}});
         "#,
     );
-    let keys = |node: &str| -> Vec<String> {
-        let Value::Object(object) = &binding(&model, node, "size").value else {
-            panic!("{node}")
+    let keys = |vertex: &str| -> Vec<String> {
+        let Value::Object(object) = &binding(&model, vertex, "size").value else {
+            panic!("{vertex}")
         };
         object.elem.iter().map(|entry| entry.key.clone()).collect()
     };
-    let entry = |node: &str, key: &str| -> Value {
-        let owner = model.names[node];
+    let entry = |vertex: &str, key: &str| -> Value {
+        let owner = model.names[vertex];
         (model.bindings.iter())
             .find(|binding| binding.owner == owner && binding.path == ["size", key])
-            .unwrap_or_else(|| panic!("{node}.{key}"))
+            .unwrap_or_else(|| panic!("{vertex}.{key}"))
             .value
             .clone()
     };
@@ -3974,7 +3987,7 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
     // a key the instance writes replaces the kind's, and the kind's other keys read it
     assert!(matches!(entry("a", "width"), Value::Num(Int(5))));
     assert!(matches!(entry("a", "height"), Value::Num(Int(15))));
-    // what the instance writes may name other nodes, and a nested object is replaced, not merged
+    // what the instance writes may name other vertices, and a nested object is replaced, not merged
     assert!(matches!(entry("a", "depth"), Value::Num(Int(7))));
     let Value::Object(area) = entry("a", "area") else { panic!() };
     assert_eq!(area.elem.len(), 1);
@@ -4011,17 +4024,17 @@ fn computed_fields_are_lowered_for_each_instance_that_omits_them() {
         (f:sized);
         "#,
     );
-    let keys = |node: &str| -> Vec<String> {
-        let Value::Object(object) = &binding(&model, node, "size").value else {
-            panic!("{node}")
+    let keys = |vertex: &str| -> Vec<String> {
+        let Value::Object(object) = &binding(&model, vertex, "size").value else {
+            panic!("{vertex}")
         };
         object.elem.iter().map(|entry| entry.key.clone()).collect()
     };
-    let entry = |node: &str, key: &str| -> Value {
-        let owner = model.names[node];
+    let entry = |vertex: &str, key: &str| -> Value {
+        let owner = model.names[vertex];
         (model.bindings.iter())
             .find(|binding| binding.owner == owner && binding.path == ["size", key])
-            .unwrap_or_else(|| panic!("{node}.{key}"))
+            .unwrap_or_else(|| panic!("{vertex}.{key}"))
             .value
             .clone()
     };
@@ -4151,7 +4164,7 @@ fn computed_fields_are_restricted_and_report_at_the_instance() {
         &source[errors[0].r#where.start..errors[0].r#where.end],
         "(b:copy {held: {yours: a.held}})"
     );
-    // the name is rejected for the value alone, the fields it reads may name other nodes
+    // the name is rejected for the value alone, the fields it reads may name other vertices
     let model = compiled(
         r#"+(copy:vertex {from: {type: "any"}, held: {value: self.from}}); (a:vertex {held: 1}); (b:copy {from: a.held});"#,
     );
@@ -4203,11 +4216,11 @@ fn provided_context_keys_carry_values_lowered_for_each_element() {
     // an edge supplies a value that reads its endpoints
     assert_eq!(supplied("e", "stamp").owner, model.names["e"]);
     // a supplied value is not one of its element's fields or properties
-    let bts_lang::ElementId::Node(a) = model.names["a"] else {
+    let bts_lang::ElementId::Vertex(a) = model.names["a"] else {
         panic!()
     };
-    assert_eq!(model.nodes[a.0].fields.len(), 1);
-    assert_eq!(model.nodes[a.0].props.len(), 1);
+    assert_eq!(model.vertices[a.0].fields.len(), 1);
+    assert_eq!(model.vertices[a.0].props.len(), 1);
 
     for (source, message, at) in [
         (
@@ -4259,8 +4272,8 @@ fn graph_members_resolve_in_their_lexical_scope() {
         (policy:vertex)-|rule:link|->(kitchen).|route|;
     "#;
     let model = compiled(source);
-    let kitchen = &model.graphs[&model.names["kitchen"].node_end()];
-    let other = &model.graphs[&model.names["other"].node_end()];
+    let kitchen = &model.graphs[&model.names["kitchen"].vertex_end()];
+    let other = &model.graphs[&model.names["other"].vertex_end()];
     assert_ne!(kitchen.names["prep"], other.names["prep"]);
     assert_ne!(kitchen.names["prep"], model.names["prep"]);
     assert!(!model.names.contains_key("cook"));
@@ -4296,13 +4309,13 @@ fn short_hyperedges_keep_one_identity_and_their_vertex_sets() {
     let both = compiled(
         "(:set (a:vertex))-|h:link|-(:set (b:vertex)); (long:hyperedge); (view:vars {found: [.../:all (item:hyperedge)/.(item)]});",
     );
-    let hits = &both.nodes[both.names["view"].node_end().0].fields;
+    let hits = &both.vertices[both.names["view"].vertex_end().0].fields;
     let bts_lang::Value::Array(hits) = &both.bindings[hits[0].0].value else {
         panic!()
     };
     assert_eq!(hits.elem.len(), 1);
     assert_eq!(model.edges.len(), 2);
-    let record = &model.nodes[model.names["record"].node_end().0];
+    let record = &model.vertices[model.names["record"].vertex_end().0];
     for (id, wanted) in record
         .fields
         .iter()
@@ -4354,7 +4367,7 @@ fn files_share_names_and_keep_file_local_ranges() {
         assert_eq!(model.user_sources, 2);
         assert_eq!(model.edges[0].target, model.names["request"]);
         assert_eq!(
-            model.sources[model.nodes[model.names["request"].node_end().0].range.source],
+            model.sources[model.vertices[model.names["request"].vertex_end().0].range.source],
             "request.bt"
         );
     }
@@ -4382,7 +4395,7 @@ fn vertex_families_generate_and_resolve_in_scope() {
     };
     let model = compile_files(&[paths, declarations], &PROVIDER, false).unwrap();
     for i in 0..4 {
-        let step = &model.nodes[i];
+        let step = &model.vertices[i];
         assert_eq!(step.name, Some(format!("step[{i}]")));
         assert!(
             matches!(&model.bindings[step.props[0].0].value, bts_lang::Value::Num(bts_lang::Number::Int(n)) if *n == i as i64)
@@ -4393,7 +4406,7 @@ fn vertex_families_generate_and_resolve_in_scope() {
         model
             .edges
             .iter()
-            .map(|e| (e.source.node_end().0, e.target.node_end().0))
+            .map(|e| (e.source.vertex_end().0, e.target.vertex_end().0))
             .collect::<Vec<_>>(),
         [(0, 1), (1, 2), (2, 3), (5, 6)]
     );
@@ -4425,7 +4438,7 @@ fn indexed_edges_and_grids_keep_their_identities() {
         (catalog:vertex {spokes: |spoke|.members, cells: (cell).members, workers: (worker), item: [7,8][1]});
     "#,
     );
-    let fields = &model.nodes[model.names["catalog"].node_end().0].fields;
+    let fields = &model.vertices[model.names["catalog"].vertex_end().0].fields;
     let members = |field: usize| {
         let Value::Array(list) = &model.bindings[fields[field].0].value else {
             panic!()
@@ -4444,7 +4457,7 @@ fn indexed_edges_and_grids_keep_their_identities() {
     let cells = members(1);
     let workers = members(2);
     assert_eq!((spokes.len(), cells.len(), workers.len()), (3, 9, 3));
-    assert_eq!(model.nodes.len(), 14);
+    assert_eq!(model.vertices.len(), 14);
     assert_eq!(model.edges.len(), 18);
     for (i, id) in spokes.iter().enumerate() {
         let ElementId::Edge(id) = id else { panic!() };
@@ -4458,7 +4471,7 @@ fn indexed_edges_and_grids_keep_their_identities() {
     }
     for (i, cell) in cells.iter().enumerate() {
         assert_eq!(
-            model.nodes[cell.node_end().0].name,
+            model.vertices[cell.vertex_end().0].name,
             Some(format!("cell[{}][{}]", i / 3, i % 3))
         );
     }
@@ -4522,7 +4535,7 @@ fn removal_rules_cascade_and_keep_surviving_join_inputs() {
         (d)-|audit:link|->|ab|; (e:vertex)-|audit_again:link|->|audit|;
         /:all (n:vertex{obsolete:true})/ => !(n);";
     let model = compiled(graph);
-    assert_eq!(model.nodes.len(), 4);
+    assert_eq!(model.vertices.len(), 4);
     assert_eq!(model.edges.len(), 1);
     assert_eq!(model.joins.len(), 1);
     assert_eq!(model.joins[0].inputs, [bts_lang::EdgeId(0)]);
@@ -4534,27 +4547,27 @@ fn removal_rules_cascade_and_keep_surviving_join_inputs() {
     }
     let model = compiled("(a:vertex)-|one:link,two:link|->(b:vertex); /:all (a)-|old:link|->(b)/ => !|old|;");
     assert!(model.edges.is_empty());
-    assert_eq!(model.nodes.len(), 2);
+    assert_eq!(model.vertices.len(), 2);
     let model = compiled(
         "(a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex); (alone:vertex);
         /:all (a) /route:all[2] -|:link|->(:vertex)/ / => !/route/;",
     );
-    assert_eq!(model.nodes.len(), 1);
+    assert_eq!(model.vertices.len(), 1);
     assert!(model.names.contains_key("alone"));
     let model = compiled(
         "(a:vertex {id: ~|:data {1}|~>})-|:control|->(b:vertex {value: <~|id|~});
         /:all (a)-|wire:data|->(b)/ => !|wire|;",
     );
     assert_eq!(model.edges.len(), 1);
-    assert!(model.nodes[1].fields.is_empty());
-    assert_eq!(model.nodes[0].fields.len(), 1);
+    assert!(model.vertices[1].fields.is_empty());
+    assert_eq!(model.vertices[0].fields.len(), 1);
     assert!(compile("(a:vertex); /:all (a)/ => !|missing|;").is_err());
 }
 
 #[test]
 fn rewrite_patterns_share_one_snapshot_across_files() {
     use bts_lang::semantics::{Source, compile_files};
-    let nodes = Source {
+    let vertices = Source {
         name: "nodes.bt",
         text: "(a:vertex);",
     };
@@ -4566,17 +4579,17 @@ fn rewrite_patterns_share_one_snapshot_across_files() {
         name: "read.bt",
         text: "/:all (n:vertex{marked:true})/ => (n {extra:1});",
     };
-    for files in [[nodes, mark, read], [nodes, read, mark]] {
+    for files in [[vertices, mark, read], [vertices, read, mark]] {
         let model = compile_files(&files, &PROVIDER, false).unwrap();
-        let node = &model.nodes[model.names["a"].node_end().0];
-        assert!(node.fields.is_empty());
-        assert!(node.props.iter().any(|id| model.bindings[id.0].path == ["marked"]));
+        let vertex = &model.vertices[model.names["a"].vertex_end().0];
+        assert!(vertex.fields.is_empty());
+        assert!(vertex.props.iter().any(|id| model.bindings[id.0].path == ["marked"]));
     }
     let conflicting = Source {
         name: "other.bt",
         text: "/:all (n:vertex)/ => (n{marked:false});",
     };
-    for files in [[nodes, mark, conflicting], [nodes, conflicting, mark]] {
+    for files in [[vertices, mark, conflicting], [vertices, conflicting, mark]] {
         let errors = compile_files(&files, &PROVIDER, false).unwrap_err();
         assert!(errors.iter().any(|e| e.what.contains("multiple rewrite assignments")));
     }
@@ -4863,7 +4876,7 @@ fn graph_definitions_copy_their_local_paths_into_each_instance() {
     };
     for files in [[instances, definition], [definition, instances]] {
         let model = compile_files(&files, &PROVIDER, false).unwrap();
-        let graph = |name: &str| &model.graphs[&model.names[name].node_end()];
+        let graph = |name: &str| &model.graphs[&model.names[name].vertex_end()];
         let legal = graph("legal");
         let finance = graph("finance");
         for name in ["draft", "check", "approve", "approved"] {
@@ -4876,8 +4889,8 @@ fn graph_definitions_copy_their_local_paths_into_each_instance() {
         };
         assert_eq!(edge("cross").target, legal.names["check"]);
         assert_eq!(edge("evidence").target, finance.names["approved"]);
-        assert_eq!(model.containers[&edge("copy").target], model.names["finance"].node_end());
-        assert_eq!(model.nodes.len(), 14);
+        assert_eq!(model.containers[&edge("copy").target], model.names["finance"].vertex_end());
+        assert_eq!(model.vertices.len(), 14);
         assert_eq!(model.edges.len(), 13);
     }
     for source in [
@@ -4900,15 +4913,15 @@ fn subgraph_definitions_select_members_at_each_instance() {
     let model = compiled(source);
     assert_eq!(model.subgraphs.len(), 2);
     assert_eq!(
-        model.subgraphs[0].nodes,
-        [model.names["a"].node_end(), model.names["b"].node_end()]
+        model.subgraphs[0].vertices,
+        [model.names["a"].vertex_end(), model.names["b"].vertex_end()]
     );
     assert_eq!(model.subgraphs[0].edges.len(), 1);
-    assert_eq!(model.subgraphs[1].nodes, [model.names["c"].node_end()]);
+    assert_eq!(model.subgraphs[1].vertices, [model.names["c"].vertex_end()]);
     assert!(model.subgraphs[1].edges.is_empty());
     for name in ["legal", "finance"] {
-        let node = &model.nodes[model.names[name].node_end().0];
-        assert!(matches!(&model.bindings[node.fields[0].0].value,Value::Str(text) if text==name));
+        let vertex = &model.vertices[model.names[name].vertex_end().0];
+        assert!(matches!(&model.bindings[vertex.fields[0].0].value,Value::Str(text) if text==name));
     }
     for bad in [
         "+(view:subgraph (a)); (a:vertex);",
@@ -4921,13 +4934,13 @@ fn subgraph_definitions_select_members_at_each_instance() {
 
 #[test]
 fn family_bounds_and_vertex_sets() {
-    assert!(compiled("(empty[i in 3..2]:vertex);").nodes.is_empty());
+    assert!(compiled("(empty[i in 3..2]:vertex);").vertices.is_empty());
     let model = compiled(
         r#"("team lead"[i in -1..1]:vertex); (staff:set ("team lead")); ("team lead"[-1])-|:link|->("team lead"[1]);"#,
     );
-    assert_eq!(model.nodes[3].members.nodes.len(), 3);
-    assert_eq!(model.edges[0].source.node_end().0, 0);
-    assert_eq!(model.edges[0].target.node_end().0, 2);
+    assert_eq!(model.vertices[3].members.vertices.len(), 3);
+    assert_eq!(model.edges[0].source.vertex_end().0, 0);
+    assert_eq!(model.edges[0].target.vertex_end().0, 2);
     let edges = compiled("(root:vertex)-|wire[i in 0..2]:link|->(:vertex); |wire[i in 1..2]|-|:link|->(root);");
     assert_eq!(edges.edges.len(), 5);
     assert_eq!(edges.edges[3].source, bts_lang::ElementId::Edge(bts_lang::EdgeId(1)));
@@ -4948,17 +4961,17 @@ fn family_bounds_and_vertex_sets() {
 #[test]
 fn index_bounds_are_constant_integer_expressions() {
     let model = compiled(r#"(lot[i in -1..len(["a", "b", "c"]) - 1]:vertex{zone: i});"#);
-    assert_eq!(model.nodes.len(), 4);
-    let names: Vec<_> = model.nodes.iter().filter_map(|node| node.name.as_deref()).collect();
+    assert_eq!(model.vertices.len(), 4);
+    let names: Vec<_> = model.vertices.iter().filter_map(|vertex| vertex.name.as_deref()).collect();
     assert_eq!(names, ["lot[-1]", "lot[0]", "lot[1]", "lot[2]"]);
     // a later bracket reads the variable of an earlier one
     let triangle = compiled("(cell[i in 0..3][j in 0..i]:vertex); (cell[3][3])-|:link|->(cell[0][0]);");
-    assert_eq!(triangle.nodes.len(), 10);
+    assert_eq!(triangle.vertices.len(), 10);
     let shifted = compiled("(cell[i in 0..max(1, 2)][j in i..i + 1]:vertex); (cell[2][3])-|:link|->(cell[0][0]);");
-    assert_eq!(shifted.nodes.len(), 6);
+    assert_eq!(shifted.vertices.len(), 6);
     assert_eq!(
         compiled("(cell[i in 0..1][j in 0..${i == 0 ? 1 : 0} * 2]:vertex);")
-            .nodes
+            .vertices
             .len(),
         4
     );
@@ -5140,7 +5153,7 @@ fn a_scoped_wire_must_connect_the_selected_ports() {
     let wired = model.edges.iter().position(|edge| edge.wire.is_some()).unwrap();
     assert_eq!(
         model.containers[&bts_lang::ElementId::Edge(bts_lang::EdgeId(wired))],
-        model.names["checkout"].node_end()
+        model.names["checkout"].vertex_end()
     );
     let invalid = source.replace("(checkout).|handoff|", "(returns).|handoff|");
     let errors = compile(&invalid).unwrap_err();
@@ -5302,9 +5315,9 @@ fn properties_hug_and_one_spaced_brace_group_is_the_body() {
         });
         "#,
     );
-    assert_eq!(model.nodes[model.names["both"].node().unwrap().0].props.len(), 1);
-    assert_eq!(model.nodes[model.names["both"].node().unwrap().0].fields.len(), 1);
-    assert_eq!(model.nodes[model.names["filled"].node().unwrap().0].props.len(), 0);
+    assert_eq!(model.vertices[model.names["both"].vertex().unwrap().0].props.len(), 1);
+    assert_eq!(model.vertices[model.names["both"].vertex().unwrap().0].fields.len(), 1);
+    assert_eq!(model.vertices[model.names["filled"].vertex().unwrap().0].props.len(), 0);
 }
 
 #[test]
@@ -5500,7 +5513,7 @@ fn endpoint_patterns_keep_junctions_scoped_members_and_indexed_edges() {
         );
     }
     assert_eq!(selected_instances(&model, "indexed"), [model.names["scoped"]]);
-    let roads = &model.nodes[model.names["g"].node_end().0].members.edges;
+    let roads = &model.vertices[model.names["g"].vertex_end().0].members.edges;
     let roads: Vec<_> = roads.iter().copied().map(bts_lang::ElementId::Edge).collect();
     assert_eq!(selected_instances(&model, "targets"), [roads[1]]);
     assert_eq!(selected_instances(&model, "local_roads"), roads);
@@ -5553,7 +5566,7 @@ fn hyperedge_filter_selects_edge_identity_and_preserves_declared_kinds() {
         );
     }
     assert!(matches!(binding(&model, "q", "ordinary").value, Value::Bool(false)));
-    assert_eq!((model.nodes.len(), model.edges.len()), (7, 6));
+    assert_eq!((model.vertices.len(), model.edges.len()), (7, 6));
     assert_eq!(model.edges[0].kind, "control");
     assert_eq!(model.edges[1].kind, "link");
     assert_eq!(model.edges[0].direction, bts_lang::Direction::Directed);
@@ -5576,8 +5589,8 @@ fn complete_predicates_on_a_directed_triangle_preserve_the_authored_cycle() {
             assert_eq!(e.direction, bts_lang::Direction::Directed);
             (
                 e.name.as_deref().unwrap(),
-                model.nodes[e.source.node_end().0].name.as_deref().unwrap(),
-                model.nodes[e.target.node_end().0].name.as_deref().unwrap(),
+                model.vertices[e.source.vertex_end().0].name.as_deref().unwrap(),
+                model.vertices[e.target.vertex_end().0].name.as_deref().unwrap(),
             )
         })
         .collect();
@@ -5675,7 +5688,7 @@ fn coloring_checks_each_component_and_backtracks_when_three_colors_suffice() {
     let triangle = format!("{path}(a)-|:link|-(c),");
     let backtracking = "(a)-|:link|-(c),(a)-|:link|-(e),(a)-|:link|-(f),(b)-|:link|-(c),(b)-|:link|-(d),
         (b)-|:link|-(g),(c)-|:link|-(e),(d)-|:link|-(f),(e)-|:link|-(g),(f)-|:link|-(g),";
-    let nodes = "(a:vertex),(b:vertex),(c:vertex),(d:vertex),(e:vertex),(f:vertex),(g:vertex),";
+    let vertices = "(a:vertex),(b:vertex),(c:vertex),(d:vertex),(e:vertex),(f:vertex),(g:vertex),";
     for (edges, two, three) in [
         (format!("{path}(e)-|:link|-(d),(a)-|:link|->(b),"), true, true),
         (triangle.clone(), false, true),
@@ -5762,7 +5775,7 @@ fn graph_and_subgraph_publish_the_same_structural_obligations() {
             assert_eq!(graph.validate, selection.validate);
             assert_eq!(graph.connected, selection.connected);
             assert_eq!(graph.degree, selection.degree);
-            assert_eq!(graph.nodes, selection.nodes);
+            assert_eq!(graph.vertices, selection.vertices);
             assert_eq!(graph.edges, selection.edges);
         }
     }

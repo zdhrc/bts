@@ -21,8 +21,8 @@ pub struct Model {
     pub schemas: Vec<Schema>,
     /// Schema names share the kind namespace, so no name is in both maps.
     pub schema_names: BTreeMap<String, SchemaId>,
-    /// Node definitions in declaration order.
-    pub nodes: Vec<Node>,
+    /// Vertex definitions in declaration order.
+    pub vertices: Vec<Vertex>,
     /// Directed and undirected connections.
     pub edges: Vec<Edge>,
     /// Split definitions and their attached continuations.
@@ -32,9 +32,9 @@ pub struct Model {
     /// Resolved subgraph memberships and structural validation policies.
     pub subgraphs: Vec<Subgraph>,
     /// Local names and statements of each graph vertex.
-    pub graphs: BTreeMap<NodeId, GraphBody>,
+    pub graphs: BTreeMap<VertexId, GraphBody>,
     /// The graph that directly contains an element.
-    pub containers: BTreeMap<ElementId, NodeId>,
+    pub containers: BTreeMap<ElementId, VertexId>,
     /// Authored root paths.
     pub paths: Vec<GraphPath>,
     /// Field and property expressions indexed by binding identity.
@@ -43,7 +43,7 @@ pub struct Model {
     pub refs: Vec<ResolvedRef>,
     /// The document-wide namespace shared by named graph elements.
     pub names: BTreeMap<String, ElementId>,
-    /// For each node, the context keys that reach it and their suppliers.
+    /// For each vertex, the context keys that reach it and their suppliers.
     pub context: Vec<Vec<ContextSupply>>,
     /// The values elements supply for the context keys their kinds provide with a value.
     pub context_values: Vec<ContextValue>,
@@ -88,7 +88,7 @@ impl Model {
     pub fn lookup(&self, name: &str, owner: Option<ElementId>) -> Option<ElementId> {
         let mut scope = owner.and_then(|owner| {
             owner
-                .node()
+                .vertex()
                 .filter(|id| self.graphs.contains_key(id))
                 .or_else(|| self.containers.get(&owner).copied())
         });
@@ -96,7 +96,7 @@ impl Model {
             if let Some(member) = self.graphs[&id].names.get(name) {
                 return Some(*member);
             }
-            scope = self.containers.get(&ElementId::Node(id)).copied();
+            scope = self.containers.get(&ElementId::Vertex(id)).copied();
         }
         self.names.get(name).copied()
     }
@@ -131,7 +131,7 @@ macro_rules! identity {
         pub struct $name(pub usize);
     };
 }
-identity!(NodeId, "A node index within its owning model.");
+identity!(VertexId, "A vertex index within its owning model.");
 identity!(EdgeId, "An edge index within its owning model.");
 identity!(SplitId, "A split index within its owning model.");
 identity!(JoinId, "A join index within its owning model.");
@@ -358,17 +358,17 @@ impl GraphClass {
     }
 }
 
-/// A subgraph node's resolved selection and enforcement contract.
+/// A subgraph vertex's resolved selection and enforcement contract.
 #[derive(Debug, Clone)]
 pub struct Subgraph {
     /// The vertex kinds assigning each member to one part.
     pub partition: Vec<String>,
     /// The graph classes this selection must satisfy.
     pub classes: Vec<GraphClass>,
-    /// The node carrying this configuration.
-    pub node: NodeId,
-    /// Explicit participating nodes, including isolated nodes.
-    pub nodes: Vec<NodeId>,
+    /// The vertex carrying this configuration.
+    pub vertex: VertexId,
+    /// Explicit participating vertices, including isolated vertices.
+    pub vertices: Vec<VertexId>,
     /// Explicit participating edges.
     pub edges: Vec<EdgeId>,
     /// Required validation stage.
@@ -381,9 +381,9 @@ pub struct Subgraph {
     pub self_loops: bool,
     /// Optional limit per endpoint pair and direction category.
     pub max_parallel: Option<usize>,
-    /// Directed incoming degree bounds for every included node.
+    /// Directed incoming degree bounds for every included vertex.
     pub indegree: DegreeBounds,
-    /// Directed outgoing degree bounds for every included node.
+    /// Directed outgoing degree bounds for every included vertex.
     pub outdegree: DegreeBounds,
     /// Incident end bounds, counting every loop twice.
     pub degree: DegreeBounds,
@@ -404,7 +404,7 @@ pub struct Kind {
     pub direction: Option<Directions>,
     /// Effective property schema, including inherited entries.
     pub props: Vec<FieldSchema>,
-    /// Effective node content schema, including inherited entries.
+    /// Effective vertex content schema, including inherited entries.
     pub fields: Vec<FieldSchema>,
     /// Whether a vertex of this kind accepts content fields the kind does not declare.
     pub open: bool,
@@ -431,7 +431,7 @@ pub struct Schema {
     pub on: Vec<Construct>,
     /// Effective property schema, including entries of extended schemas.
     pub props: Vec<FieldSchema>,
-    /// Effective node content schema, including entries of extended schemas.
+    /// Effective vertex content schema, including entries of extended schemas.
     pub fields: Vec<FieldSchema>,
     /// Context keys a kind with this schema supplies to what it leads to.
     pub provides: Vec<FieldSchema>,
@@ -573,8 +573,8 @@ use traits::{Call, Connector, Control, Data, Element, Endpoint, Selection};
 /// The elements a [`Selection`](traits::Selection) picks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Members {
-    /// The selected nodes, in the order written.
-    pub nodes: Vec<NodeId>,
+    /// The selected vertices, in the order written.
+    pub vertices: Vec<VertexId>,
     /// The selected edges, in the order written.
     pub edges: Vec<EdgeId>,
 }
@@ -1083,8 +1083,8 @@ built!(JoinKind, Join, "A built join kind.");
 /// The identity and category of a graph element.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum ElementId {
-    /// A node definition.
-    Node(NodeId),
+    /// A vertex definition.
+    Vertex(VertexId),
     /// An edge definition.
     Edge(EdgeId),
     /// All facets of one inline connection, from the first through the last.
@@ -1104,40 +1104,40 @@ impl ElementId {
         }
     }
 
-    /// The node this identity names, or nothing when it names another sort of element.
-    pub fn node(self) -> Option<NodeId> {
+    /// The vertex this identity names, or nothing when it names another sort of element.
+    pub fn vertex(self) -> Option<VertexId> {
         match self {
-            Self::Node(node) => Some(node),
+            Self::Vertex(vertex) => Some(vertex),
             _ => None,
         }
     }
 
-    /// The node at an end of a connection, for a reader that only makes sense of nodes.
+    /// The vertex at an end of a connection, for a reader that only makes sense of vertices.
     ///
     /// # Panics
     ///
     /// When the endpoint names another kind of element.
-    pub fn node_end(self) -> NodeId {
-        self.node().expect("a vertex endpoint is required here")
+    pub fn vertex_end(self) -> VertexId {
+        self.vertex().expect("a vertex endpoint is required here")
     }
 }
 
-impl From<NodeId> for ElementId {
-    fn from(node: NodeId) -> Self {
-        Self::Node(node)
+impl From<VertexId> for ElementId {
+    fn from(vertex: VertexId) -> Self {
+        Self::Vertex(vertex)
     }
 }
 
-/// An authored node with no domain-specific schema.
+/// An authored vertex with no domain-specific schema.
 #[derive(Debug, Clone)]
-pub struct Node {
+pub struct Vertex {
     /// The vertices and edges selected in this vertex's wrapper.
     pub members: Members,
     /// The element's resolved definition.
     pub def: KindDef,
     /// Optional authored name.
     pub name: Option<String>,
-    /// Open node-kind identifier.
+    /// Open vertex-kind identifier.
     pub kind: String,
     /// Configuration properties.
     pub props: Vec<BindingId>,
@@ -1265,7 +1265,7 @@ pub enum PathStep {
     Edges(Vec<EdgeId>),
     /// A split and its attached continuations.
     Split(SplitId),
-    /// Sibling chains sharing the node reached so far as their origin.
+    /// Sibling chains sharing the vertex reached so far as their origin.
     Arms(Vec<Vec<PathStep>>),
 }
 
@@ -1976,7 +1976,7 @@ pub struct ObjectField {
 /// includes what a function computes: a [`FunctionDesc`] says only how it is called.
 ///
 /// A kind is supported when it is listed or derives from a listed kind. Listing a
-/// construct root, such as `node`, supports that kind alone, since a kind derived
+/// construct root, such as `vertex`, supports that kind alone, since a kind derived
 /// from a root is a new kind the provider knows nothing about. A context key is
 /// supported when it is listed, or when a definition that provides the key supplies
 /// its value, which needs no provider.
@@ -1992,7 +1992,7 @@ pub struct ProviderSchema<'a> {
     /// `n + 1` lies in `definitions[n]`.
     pub definitions: &'a [crate::semantics::Source<'a>],
     /// Supported vertex kinds.
-    pub nodes: &'a [&'a str],
+    pub vertices: &'a [&'a str],
     /// Supported edge kinds.
     pub edges: &'a [&'a str],
     /// Supported split kinds.
@@ -2157,7 +2157,12 @@ impl Model {
         for element in elements {
             let (construct, kind, range, supported) = match *element {
                 ElementId::Connection(_, _) => continue,
-                ElementId::Node(id) => ("vertex", &model.nodes[id.0].kind, model.nodes[id.0].range, provider.nodes),
+                ElementId::Vertex(id) => (
+                    "vertex",
+                    &model.vertices[id.0].kind,
+                    model.vertices[id.0].range,
+                    provider.vertices,
+                ),
                 ElementId::Edge(id) => ("edge", &model.edges[id.0].kind, model.edges[id.0].range, provider.edges),
                 ElementId::Split(id) => ("split", &model.splits[id.0].kind, model.splits[id.0].range, provider.splits),
                 ElementId::Join(id) => ("join", &model.joins[id.0].kind, model.joins[id.0].range, provider.joins),
@@ -2177,7 +2182,7 @@ impl Model {
             }
             // a definition that provides the key with a value supplies it without a provider
             let supplied = match read.owner {
-                ElementId::Node(node) => (model.context.get(node.0).into_iter().flatten())
+                ElementId::Vertex(vertex) => (model.context.get(vertex.0).into_iter().flatten())
                     .filter(|supply| &supply.key == key)
                     .flat_map(|supply| &supply.suppliers)
                     .any(|supplier| (model.context_values.iter()).any(|value| &value.key == key && value.owner == *supplier)),
@@ -2226,26 +2231,26 @@ pub struct Move {
     /// What the edge is to the composition.
     pub role: Role,
     /// The state the edge leads to.
-    pub to: NodeId,
+    pub to: VertexId,
 }
 
 /// One member of a composition, read as an automaton.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     /// The member graph.
-    pub graph: NodeId,
+    pub graph: VertexId,
     /// The compositions the member sits in, the outermost first.
-    pub holders: Vec<NodeId>,
+    pub holders: Vec<VertexId>,
     /// The entry edge.
     pub entry: EdgeId,
     /// The state the member starts in.
-    pub start: NodeId,
+    pub start: VertexId,
     /// The states, in the order written.
-    pub states: Vec<NodeId>,
+    pub states: Vec<VertexId>,
     /// The edges out of each state, in the order written.
-    pub moves: BTreeMap<NodeId, Vec<Move>>,
+    pub moves: BTreeMap<VertexId, Vec<Move>>,
     /// The states the member can finish in.
-    pub exits: BTreeSet<NodeId>,
+    pub exits: BTreeSet<VertexId>,
     /// Every action kind the member emits.
     pub emits: BTreeSet<String>,
     /// Every action kind the member accepts.
@@ -2258,7 +2263,7 @@ pub struct Member {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     /// The composition.
-    pub composition: NodeId,
+    pub composition: VertexId,
     /// The members. A member that is a composition is replaced by its own members.
     pub members: Vec<Member>,
     /// The action kinds the composition emits to what is outside it.
@@ -2274,7 +2279,7 @@ impl Layout {
     }
 
     /// The edges by which a member accepts an action from a state.
-    pub fn accepting(&self, model: &Model, member: usize, state: NodeId, action: &str) -> Vec<&Move> {
+    pub fn accepting(&self, model: &Model, member: usize, state: VertexId, action: &str) -> Vec<&Move> {
         (self.members[member].moves.get(&state).into_iter().flatten())
             .filter(|step| step.role == Role::Accept && model.derives(action, &model.edges[step.edge.0].kind))
             .collect()
@@ -2288,20 +2293,20 @@ impl Layout {
     /// The compositions that see an action: those that hold its emitter or its
     /// acceptor, from the innermost that holds both down. An action that leaves
     /// is seen by every composition around its emitter.
-    pub fn witnesses(&self, emitter: usize, acceptor: Option<usize>) -> Vec<NodeId> {
+    pub fn witnesses(&self, emitter: usize, acceptor: Option<usize>) -> Vec<VertexId> {
         let from = &self.members[emitter].holders;
         let Some(acceptor) = acceptor else { return from.clone() };
         let to = &self.members[acceptor].holders;
         let shared = from.iter().zip(to).take_while(|(a, b)| a == b).count();
-        let mut seen: Vec<NodeId> = from[shared.saturating_sub(1)..].to_vec();
+        let mut seen: Vec<VertexId> = from[shared.saturating_sub(1)..].to_vec();
         seen.extend(to[shared..].iter().copied());
         seen
     }
 
     /// The direct member of a composition that holds a member of the layout.
-    pub fn within(&self, model: &Model, composition: NodeId, member: usize) -> NodeId {
+    pub fn within(&self, model: &Model, composition: VertexId, member: usize) -> VertexId {
         let mut at = self.members[member].graph;
-        while let Some(&holder) = model.containers.get(&ElementId::Node(at)) {
+        while let Some(&holder) = model.containers.get(&ElementId::Vertex(at)) {
             if holder == composition {
                 break;
             }
@@ -2313,7 +2318,7 @@ impl Layout {
     /// Whether the members take turns: no reachable state leaves two members a step
     /// of their own to take. Conditions are taken to hold.
     pub fn takes_turns(&self, model: &Model) -> bool {
-        let start: Vec<NodeId> = self.members.iter().map(|member| member.start).collect();
+        let start: Vec<VertexId> = self.members.iter().map(|member| member.start).collect();
         let mut seen = BTreeSet::from([start.clone()]);
         let mut pending = vec![start];
         while let Some(state) = pending.pop() {
@@ -2355,18 +2360,18 @@ impl Layout {
 
 impl Model {
     /// Whether a vertex is a composition.
-    pub fn composes(&self, node: NodeId) -> bool {
-        (self.nodes[node.0].def.container()).is_some_and(|container| container.composes())
+    pub fn composes(&self, vertex: VertexId) -> bool {
+        (self.vertices[vertex.0].def.container()).is_some_and(|container| container.composes())
     }
 
     /// The composition a vertex is a member of.
-    pub fn composition_of(&self, node: NodeId) -> Option<NodeId> {
-        (self.containers.get(&ElementId::Node(node)).copied()).filter(|&holder| self.composes(holder))
+    pub fn composition_of(&self, vertex: VertexId) -> Option<VertexId> {
+        (self.containers.get(&ElementId::Vertex(vertex)).copied()).filter(|&holder| self.composes(holder))
     }
 
     /// The name an author gave a vertex, or its kind.
-    pub fn label(&self, node: NodeId) -> &str {
-        let vertex = &self.nodes[node.0];
+    pub fn label(&self, vertex: VertexId) -> &str {
+        let vertex = &self.vertices[vertex.0];
         vertex.name.as_deref().unwrap_or(&vertex.kind)
     }
 }

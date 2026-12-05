@@ -4,7 +4,7 @@
 use bts_lang::walking::{
     Address, Datum, Draw, Environment, Occurred, Outcome, Part, Plan, Position, Resolved, resolve, run, unfold,
 };
-use bts_lang::{ElementId, Model, NodeId, Range};
+use bts_lang::{ElementId, Model, Range, VertexId};
 use std::collections::HashMap;
 
 // draws that are a plain function of where they are made
@@ -130,11 +130,11 @@ fn seen(plan: &Plan, outcome: &Outcome, reader: usize, element: ElementId) -> Fo
 /// the occurrences say it is. Returns the number of reads checked.
 pub fn agree(name: &str, model: &Model) -> usize {
     let mut checked = 0;
-    for node in (0..model.nodes.len()).map(NodeId) {
-        if !model.derives(&model.nodes[node.0].kind, "agent") {
+    for vertex in (0..model.vertices.len()).map(VertexId) {
+        if !model.derives(&model.vertices[vertex.0].kind, "agent") {
             continue;
         }
-        let Ok(plan) = unfold(model, ElementId::Node(node)) else {
+        let Ok(plan) = unfold(model, ElementId::Vertex(vertex)) else {
             continue;
         };
         let reads = resolve(model, &plan);

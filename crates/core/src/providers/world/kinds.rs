@@ -179,7 +179,7 @@ pub(super) const SAYING: bts_lang::semantics::Source = bts_lang::semantics::Sour
 
 static WALK: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("walk")
-        .extends(kinds::Node)
+        .extends(kinds::Vertex)
         .describes(Build::Steps)
         .closed()
         .property("per", T::Any)
@@ -193,7 +193,7 @@ static WALK: LazyLock<VertexKind> = LazyLock::new(|| {
 
 static GIVEN: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("given")
-        .extends(kinds::Node)
+        .extends(kinds::Vertex)
         .describes(Stated)
         .closed()
         .property("value", T::Any)
@@ -205,7 +205,7 @@ static GIVEN: LazyLock<VertexKind> = LazyLock::new(|| {
 
 static EITHER: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("either")
-        .extends(kinds::Node)
+        .extends(kinds::Vertex)
         .closed()
         .field("gives", T::Any)
         .value("null")
@@ -261,7 +261,7 @@ static PERSONA: LazyLock<VertexKind> = LazyLock::new(|| {
 
 static SERIES: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("series")
-        .extends(kinds::Node)
+        .extends(kinds::Vertex)
         .describes(Build::Series)
         .closed()
         .property("turns", T::Number)
@@ -292,7 +292,7 @@ static SERIES: LazyLock<VertexKind> = LazyLock::new(|| {
 
 static PART: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("part")
-        .extends(kinds::Node)
+        .extends(kinds::Vertex)
         .describes(Verb::Property)
         .closed()
         .property("subject", T::Any)
@@ -380,7 +380,7 @@ static SENTENCE: LazyLock<VertexKind> = LazyLock::new(|| {
 
 static CONDITION: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("condition")
-        .extends(kinds::Node)
+        .extends(kinds::Vertex)
         .describes(Verb::Property)
         .closed()
         .property("subject", T::String)

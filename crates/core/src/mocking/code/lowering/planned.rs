@@ -36,9 +36,9 @@ enum Sort {
     Holder,
 }
 
-fn sort(graph: &graph::Model, node: graph::NodeId) -> Sort {
+fn sort(graph: &graph::Model, vertex: graph::VertexId) -> Sort {
     use crate::providers::braintrust::kinds::Output;
-    match graph.nodes[node.0].def.detail::<Output>() {
+    match graph.vertices[vertex.0].def.detail::<Output>() {
         Some(Output::Span(_)) => Sort::Span,
         Some(Output::Score) => Sort::Scorer,
         None => Sort::Holder,
@@ -48,7 +48,7 @@ fn sort(graph: &graph::Model, node: graph::NodeId) -> Sort {
 // a step that emits a span, which runs as a function of its own
 struct Frame<'a> {
     address: Address,
-    node: graph::NodeId,
+    vertex: graph::VertexId,
     // the function that runs the step, and the name its span is held under
     function: String,
     state: String,
@@ -172,7 +172,7 @@ struct Emitter<'a> {
     graph: &'a graph::Model,
     walked: &'a Walked,
     plan: &'a Plan,
-    agent: graph::NodeId,
+    agent: graph::VertexId,
     lang: ScorerLang,
     frames: Vec<Frame<'a>>,
     // the values declared under a name of their own, with the name
@@ -221,15 +221,15 @@ pub(super) fn body(
     };
     let mut entry = first;
     // a graph the agent enters emits nothing, so the run is the step its entry leads to
-    while let Some(node) = entry.element.node()
-        && graph.nodes[node.0].def.container().is_some_and(|container| !container.composes())
+    while let Some(vertex) = entry.element.vertex()
+        && graph.vertices[vertex.0].def.container().is_some_and(|container| !container.composes())
         && let Some([Part::Step(first), exits @ ..]) = entry.inside.as_ref().map(|inside| inside.parts.as_slice())
         // what follows the first step is only the way out of the graph
         && (exits.iter()).all(|part| matches!(part, Part::Split(split) if split.branches.iter().all(|branch| branch.parts.is_empty())))
     {
         entry = first;
     }
-    let ElementId::Node(root) = entry.element else {
+    let ElementId::Vertex(root) = entry.element else {
         return Err("an agent enters a vertex".into());
     };
     let mut used = reserved();
@@ -239,13 +239,13 @@ pub(super) fn body(
     // steps written once in a definition and run once for each of its instances
     let mut written: Vec<(graph::SrcRange, Vec<usize>)> = Vec::new();
     for (index, frame) in frames.iter().enumerate().skip(1) {
-        let range = graph.nodes[frame.node.0].range;
+        let range = graph.vertices[frame.vertex.0].range;
         match written.iter_mut().find(|(known, _)| *known == range) {
             Some((_, twins)) => twins.push(index),
             None => written.push((range, vec![index])),
         }
     }
-    let names: BTreeSet<&String> = graph.nodes.iter().filter_map(|node| node.name.as_ref()).collect();
+    let names: BTreeSet<&String> = graph.vertices.iter().filter_map(|vertex| vertex.name.as_ref()).collect();
     let constant = |value: &Value| match resolved(graph, value) {
         Value::Str(text) => Some(Expr::string(text.clone())),
         Value::Num(graph::Number::Int(number)) => Some(Expr::number(number)),
@@ -261,24 +261,26 @@ pub(super) fn body(
         // beside it, is what the instances are passed: each constant field every one of them writes.
         let mut passed = Vec::new();
         for name in &names {
-            let seen: Option<Vec<graph::NodeId>> = (steps.iter())
-                .map(|step| graph.lookup(name, Some(ElementId::Node(frames[*step].node)))?.node())
+            let seen: Option<Vec<graph::VertexId>> = (steps.iter())
+                .map(|step| graph.lookup(name, Some(ElementId::Vertex(frames[*step].vertex)))?.vertex())
                 .collect();
             let Some(seen) = seen else { continue };
-            if seen.iter().all(|node| *node == seen[0])
-                || !seen.iter().all(|node| graph.nodes[node.0].def.derives(graph::kinds::Vars))
+            if seen.iter().all(|vertex| *vertex == seen[0])
+                || !seen
+                    .iter()
+                    .all(|vertex| graph.vertices[vertex.0].def.derives(graph::kinds::Vars))
             {
                 continue;
             }
-            let field = |node: graph::NodeId, path: &[String]| {
-                (graph.nodes[node.0].fields.iter())
+            let field = |vertex: graph::VertexId, path: &[String]| {
+                (graph.vertices[vertex.0].fields.iter())
                     .map(|id| &graph.bindings[id.0])
                     .find(|binding| !binding.property && binding.path == path)
                     .map(|binding| &binding.value)
             };
-            for id in &graph.nodes[seen[0].0].fields {
+            for id in &graph.vertices[seen[0].0].fields {
                 let binding = &graph.bindings[id.0];
-                let values: Option<Vec<&Value>> = seen.iter().map(|node| field(*node, &binding.path)).collect();
+                let values: Option<Vec<&Value>> = seen.iter().map(|vertex| field(*vertex, &binding.path)).collect();
                 if let (false, [key], Some(values)) = (binding.property, binding.path.as_slice(), values) {
                     let name = allocate(&format!("{name}_{key}"), "", lang, &mut HashSet::new());
                     match values.iter().map(|value| constant(value)).collect() {
@@ -290,24 +292,24 @@ pub(super) fn body(
         }
         // The graphs around each instance, innermost first, pass what they were given as properties:
         // a definition that provides a property to its steps as a context key reads it under that key.
-        let mut around: Vec<Option<graph::NodeId>> = (steps.iter())
-            .map(|step| graph.containers.get(&ElementId::Node(frames[*step].node)).copied())
+        let mut around: Vec<Option<graph::VertexId>> = (steps.iter())
+            .map(|step| graph.containers.get(&ElementId::Vertex(frames[*step].vertex)).copied())
             .collect();
-        while let Some(holders) = around.iter().copied().collect::<Option<Vec<graph::NodeId>>>() {
+        while let Some(holders) = around.iter().copied().collect::<Option<Vec<graph::VertexId>>>() {
             // a graph that holds every instance passes them all the same
             if holders.iter().all(|holder| *holder == holders[0]) {
                 break;
             }
             if holders.iter().skip(1).all(|holder| *holder != holders[0]) {
-                let given = |node: graph::NodeId, path: &[String]| {
-                    (graph.nodes[node.0].props.iter())
+                let given = |vertex: graph::VertexId, path: &[String]| {
+                    (graph.vertices[vertex.0].props.iter())
                         .map(|id| &graph.bindings[id.0])
                         .find(|binding| binding.path == path)
                         .map(|binding| &binding.value)
                 };
-                for id in &graph.nodes[holders[0].0].props {
+                for id in &graph.vertices[holders[0].0].props {
                     let binding = &graph.bindings[id.0];
-                    let values: Option<Vec<&Value>> = holders.iter().map(|node| given(*node, &binding.path)).collect();
+                    let values: Option<Vec<&Value>> = holders.iter().map(|vertex| given(*vertex, &binding.path)).collect();
                     if let ([key], Some(values)) = (binding.path.as_slice(), values) {
                         let name = allocate(key, "", lang, &mut HashSet::new());
                         match values.iter().map(|value| constant(value)).collect() {
@@ -318,16 +320,16 @@ pub(super) fn body(
                 }
             }
             around = (holders.iter())
-                .map(|holder| graph.containers.get(&ElementId::Node(*holder)).copied())
+                .map(|holder| graph.containers.get(&ElementId::Vertex(*holder)).copied())
                 .collect();
         }
         // what tells the instances apart by name: the nearest graphs around them that are each called something else
         let mut told = Vec::new();
-        let mut level: Vec<Option<graph::NodeId>> = (steps.iter())
-            .map(|step| graph.containers.get(&ElementId::Node(frames[*step].node)).copied())
+        let mut level: Vec<Option<graph::VertexId>> = (steps.iter())
+            .map(|step| graph.containers.get(&ElementId::Vertex(frames[*step].vertex)).copied())
             .collect();
-        while let Some(holders) = level.iter().copied().collect::<Option<Vec<graph::NodeId>>>() {
-            let called: Option<Vec<&String>> = holders.iter().map(|holder| graph.nodes[holder.0].name.as_ref()).collect();
+        while let Some(holders) = level.iter().copied().collect::<Option<Vec<graph::VertexId>>>() {
+            let called: Option<Vec<&String>> = holders.iter().map(|holder| graph.vertices[holder.0].name.as_ref()).collect();
             if let Some(called) = called
                 && (0..called.len()).all(|index| !called[..index].contains(&called[index]))
             {
@@ -337,7 +339,7 @@ pub(super) fn body(
                 break;
             }
             level = (holders.iter())
-                .map(|holder| graph.containers.get(&ElementId::Node(*holder)).copied())
+                .map(|holder| graph.containers.get(&ElementId::Vertex(*holder)).copied())
                 .collect();
         }
         twins.push(super::Twins {
@@ -390,7 +392,7 @@ pub(super) fn body(
     let mut carried: Vec<Carried> = Vec::new();
     for part in loops(&plan.root.parts) {
         let header = (frames.iter().skip(1))
-            .find(|frame| ElementId::Node(frame.node) == part.header)
+            .find(|frame| ElementId::Vertex(frame.vertex) == part.header)
             .map_or_else(|| "loop".to_owned(), |frame| frame.function.clone());
         cycles.push(Cycle {
             address: part.address.clone(),
@@ -459,10 +461,10 @@ pub(super) fn body(
     // the members of a composition are each held under their name, in the state they are in
     let mut composed = Vec::new();
     for step in plan.steps() {
-        let Some(node) = step.element.node().filter(|_| plan.composes(step.element)) else {
+        let Some(vertex) = step.element.vertex().filter(|_| plan.composes(step.element)) else {
             continue;
         };
-        let layout = graph.composition(node).map_err(|_| "a composition has no layout")?;
+        let layout = graph.composition(vertex).map_err(|_| "a composition has no layout")?;
         if layout.members.iter().any(|member| member.holders.len() > 1) {
             return Err("a composition that is a member of a composition is not generated yet".into());
         }
@@ -478,7 +480,7 @@ pub(super) fn body(
             // the state's own span, and the span of every step that runs inside the state
             for frame in (frames.iter()).filter(|frame| frame.address.within(&state.address) && !frame.scorer) {
                 for key in PAYLOAD {
-                    let carries = (graph.nodes[frame.node.0].fields.iter()).any(|id| graph.bindings[id.0].path == [key]);
+                    let carries = (graph.vertices[frame.vertex.0].fields.iter()).any(|id| graph.bindings[id.0].path == [key]);
                     if carries {
                         // the name of the function with the field after it, as each language joins words
                         let own = match lang {
@@ -517,12 +519,12 @@ pub(super) fn body(
         history_reads(&binding.value, &mut read);
         for (reader, name) in read {
             let found = (plan.steps().into_iter())
-                .find(|step| step.element == ElementId::Node(reader))
+                .find(|step| step.element == ElementId::Vertex(reader))
                 .zip(graph.names.get(name).copied())
                 .and_then(|(step, element)| plan.history(&step.address, element));
             // a state of a member of a composition is read by the name it has where the reader stands
             if found.is_none()
-                && let Some(element) = graph.lookup(name, Some(ElementId::Node(reader)))
+                && let Some(element) = graph.lookup(name, Some(ElementId::Vertex(reader)))
                 && let Some(step) = plan.steps().into_iter().find(|step| step.element == element)
                 && let Some(composed) = (composed.iter_mut())
                     .filter(|composed| step.address != composed.address && step.address.within(&composed.address))
@@ -559,7 +561,7 @@ pub(super) fn body(
             let field = &graph.bindings[read.binding.0];
             read.reach.how == Resolved::Round
                 && !field.property
-                && field.owner.node().is_some()
+                && field.owner.vertex().is_some()
                 && field.path.first().is_some_and(|key| PAYLOAD.contains(&key.as_str()))
                 && read.reach.target.as_ref().is_some_and(|target| {
                     target > &read.reader
@@ -578,7 +580,7 @@ pub(super) fn body(
         graph,
         walked,
         plan,
-        agent: agent.node,
+        agent: agent.vertex,
         lang,
         frames,
         names: Vec::new(),
@@ -618,7 +620,7 @@ pub(super) fn body(
         if step == root {
             return Some(allocate(&trace_name, "", lang, &mut HashSet::new()));
         }
-        (emitter.frames.iter().find(|frame| frame.node == step)).map(|frame| frame.function.clone())
+        (emitter.frames.iter().find(|frame| frame.vertex == step)).map(|frame| frame.function.clone())
     };
     // how many steps keep a value under each name
     let mut kept = HashMap::<String, usize>::new();
@@ -704,7 +706,7 @@ pub(super) fn body(
                 }
                 let stated = match value {
                     Value::BindingRef(id, _) => match graph.bindings[id.0].owner {
-                        ElementId::Node(node) => graph.nodes[node.0].name.clone(),
+                        ElementId::Vertex(vertex) => graph.vertices[vertex.0].name.clone(),
                         _ => None,
                     },
                     _ => None,
@@ -716,7 +718,7 @@ pub(super) fn body(
             .collect();
         twins[group].passed.push((parameter, names));
     }
-    let output = (emitter.field(agent.node, "output")).ok_or("agent needs an output field")?;
+    let output = (emitter.field(agent.vertex, "output")).ok_or("agent needs an output field")?;
     let returned = |at: &At| -> Result<Statement, String> {
         Ok(Statement::Return(Expr::call(
             "_agent_result",
@@ -837,16 +839,16 @@ fn unread<'n>(body: &mut Vec<Statement>, names: impl Iterator<Item = &'n str>) {
     }
 }
 
-// the reads of the earlier rounds of a step that a value makes: the node that reads, and the step's name
-fn history_reads<'v>(value: &'v Value, found: &mut Vec<(graph::NodeId, &'v str)>) {
+// the reads of the earlier rounds of a step that a value makes: the vertex that reads, and the step's name
+fn history_reads<'v>(value: &'v Value, found: &mut Vec<(graph::VertexId, &'v str)>) {
     if let Value::Context {
-        owner: ElementId::Node(node),
+        owner: ElementId::Vertex(vertex),
         path,
     } = value
         && let [key, name, ..] = path.as_slice()
         && key == "history"
     {
-        found.push((*node, name));
+        found.push((*vertex, name));
     }
     for operand in value.operands() {
         history_reads(operand, found);
@@ -945,35 +947,37 @@ fn held_name(held: Held) -> String {
 // join's firings are worked out from arrivals it kept, which already have the name of its arrivals.
 fn label(walked: &Walked, held: Held, logged: bool) -> Option<String> {
     let graph = &walked.graph;
-    let node = |id: graph::NodeId| {
-        let node = &graph.nodes[id.0];
-        node.name.clone().unwrap_or_else(|| node.kind.clone())
+    let vertex = |id: graph::VertexId| {
+        let vertex = &graph.vertices[id.0];
+        vertex.name.clone().unwrap_or_else(|| vertex.kind.clone())
     };
     let id = match held {
         Held::Value(id) => id,
         Held::Pick(split) => {
             let split = graph.splits.get(split.0)?;
-            let stem = split.name.clone().unwrap_or_else(|| node(split.source.node_end()));
+            let stem = split.name.clone().unwrap_or_else(|| vertex(split.source.vertex_end()));
             return Some(format!("{stem}_route"));
         }
         Held::Firings(join) => {
-            let target = node(graph.joins.get(join.0)?.target.node_end());
+            let target = vertex(graph.joins.get(join.0)?.target.vertex_end());
             return Some(format!("{target}_{}", if logged { "firings" } else { "arrivals" }));
         }
     };
     let binding = graph.bindings.get(id.0)?;
     match binding.owner {
         // a supplied context value is known by its key
-        ElementId::Node(_) if binding.path.first().is_some_and(|key| key == CONTEXT_VALUE) => Some(binding.path[1..].join("_")),
+        ElementId::Vertex(_) if binding.path.first().is_some_and(|key| key == CONTEXT_VALUE) => {
+            Some(binding.path[1..].join("_"))
+        }
         // a value from beside the agent is known by what it belongs to
-        ElementId::Node(owner) if walked.supplied.walks(owner) => {
+        ElementId::Vertex(owner) if walked.supplied.walks(owner) => {
             Some(format!("{}_{}", beside_name(graph, owner), binding.path.join("_")))
         }
         // a value a step keeps for itself is known by its own name
-        ElementId::Node(owner) => {
+        ElementId::Vertex(owner) => {
             let own: Vec<_> = (binding.path.iter()).filter(|key| *key != "local").cloned().collect();
             Some(if own.is_empty() {
-                format!("{}_local", node(owner))
+                format!("{}_local", vertex(owner))
             } else {
                 own.join("_")
             })
@@ -984,13 +988,13 @@ fn label(walked: &Walked, held: Held, logged: bool) -> Option<String> {
             Some(
                 edge.name
                     .clone()
-                    .unwrap_or_else(|| format!("runs_{}", node(edge.target.node().unwrap_or(edge.source.node_end())))),
+                    .unwrap_or_else(|| format!("runs_{}", vertex(edge.target.vertex().unwrap_or(edge.source.vertex_end())))),
             )
         }
         // how many rounds a split starts is known by the split, or by the step it leaves
         ElementId::Split(split) => {
             let split = &graph.splits[split.0];
-            let stem = split.name.clone().unwrap_or_else(|| node(split.source.node_end()));
+            let stem = split.name.clone().unwrap_or_else(|| vertex(split.source.vertex_end()));
             Some(format!("{stem}_{}", binding.path[0]))
         }
         ElementId::Connection(_, _) | ElementId::Join(_) => None,
@@ -999,11 +1003,11 @@ fn label(walked: &Walked, held: Held, logged: bool) -> Option<String> {
 
 // The step a value belongs to, for a value a step keeps for itself. Two steps may keep values
 // under one name, and the step tells them apart.
-fn owner(walked: &Walked, held: Held) -> Option<graph::NodeId> {
+fn owner(walked: &Walked, held: Held) -> Option<graph::VertexId> {
     let Held::Value(id) = held else { return None };
     let binding = walked.graph.bindings.get(id.0)?;
     match binding.owner {
-        ElementId::Node(owner)
+        ElementId::Vertex(owner)
             if !walked.supplied.walks(owner) && binding.path.first().is_none_or(|key| key != CONTEXT_VALUE) =>
         {
             Some(owner)
@@ -1013,41 +1017,41 @@ fn owner(walked: &Walked, held: Held) -> Option<graph::NodeId> {
 }
 
 // the named step an unnamed step beside the agent is reached from
-fn reached_from(graph: &graph::Model, node: graph::NodeId) -> Option<graph::NodeId> {
-    let mut at = node;
+fn reached_from(graph: &graph::Model, vertex: graph::VertexId) -> Option<graph::VertexId> {
+    let mut at = vertex;
     let mut seen = HashSet::new();
     loop {
-        if graph.nodes[at.0].name.is_some() {
+        if graph.vertices[at.0].name.is_some() {
             return Some(at);
         }
         if !seen.insert(at) {
             return None;
         }
         at = (graph.edges.iter())
-            .find(|edge| edge.target.node() == Some(at) && edge.def.control().is_some())?
+            .find(|edge| edge.target.vertex() == Some(at) && edge.def.control().is_some())?
             .source
-            .node()?;
+            .vertex()?;
     }
 }
 
 // A readable name for a step beside the agent. A step without a name is known by the named step
 // it is reached from, its kind, and its place among the steps of that kind reached from there.
-fn beside_name(graph: &graph::Model, node: graph::NodeId) -> String {
-    let own = &graph.nodes[node.0];
+fn beside_name(graph: &graph::Model, vertex: graph::VertexId) -> String {
+    let own = &graph.vertices[vertex.0];
     if let Some(name) = &own.name {
         return name.clone();
     }
-    let Some(start) = reached_from(graph, node) else {
+    let Some(start) = reached_from(graph, vertex) else {
         return own.kind.clone();
     };
-    let alike: Vec<usize> = (0..graph.nodes.len())
+    let alike: Vec<usize> = (0..graph.vertices.len())
         .filter(|index| {
-            let other = &graph.nodes[*index];
-            other.name.is_none() && other.kind == own.kind && reached_from(graph, graph::NodeId(*index)) == Some(start)
+            let other = &graph.vertices[*index];
+            other.name.is_none() && other.kind == own.kind && reached_from(graph, graph::VertexId(*index)) == Some(start)
         })
         .collect();
-    let stem = format!("{}_{}", graph.nodes[start.0].name.as_deref().unwrap_or_default(), own.kind);
-    match alike.iter().position(|index| *index == node.0) {
+    let stem = format!("{}_{}", graph.vertices[start.0].name.as_deref().unwrap_or_default(), own.kind);
+    match alike.iter().position(|index| *index == vertex.0) {
         Some(place) if alike.len() > 1 => format!("{stem}_{}", place + 1),
         _ => stem,
     }
@@ -1086,10 +1090,10 @@ fn frames<'a>(
         below(&inside.parts, &mut steps);
     }
     let name = |step: &Step| -> Result<String, String> {
-        let node = step.element.node().ok_or("a step is a vertex")?;
-        emitted(graph, node).ok_or_else(|| "mocking span names must be constant strings".to_owned())
+        let vertex = step.element.vertex().ok_or("a step is a vertex")?;
+        emitted(graph, vertex).ok_or_else(|| "mocking span names must be constant strings".to_owned())
     };
-    let sort = |step: &Step| step.element.node().map(|node| sort(graph, node));
+    let sort = |step: &Step| step.element.vertex().map(|vertex| sort(graph, vertex));
     // a step that only holds values has no frame, what it holds runs in the frame around it
     steps.retain(|step| sort(step) != Some(Sort::Holder));
     // how many steps print under each name
@@ -1099,7 +1103,7 @@ fn frames<'a>(
     }
     let mut frames = vec![Frame {
         address: entry.address.clone(),
-        node: entry.element.node().ok_or("a step is a vertex")?,
+        vertex: entry.element.vertex().ok_or("a step is a vertex")?,
         function: String::new(),
         state: "root".into(),
         scorer: false,
@@ -1107,17 +1111,17 @@ fn frames<'a>(
         children: Vec::new(),
     }];
     for step in steps {
-        let node = step.element.node().ok_or("a step is a vertex")?;
+        let vertex = step.element.vertex().ok_or("a step is a vertex")?;
         let name = name(step)?;
         let stem = identifier_stem(&name).unwrap_or_default();
         let scorer = sort(step) == Some(Sort::Scorer);
-        let readable = match &graph.nodes[node.0].name {
+        let readable = match &graph.vertices[vertex.0].name {
             Some(label) if !scorer && shared.get(&stem).copied().unwrap_or(0) > 1 => label.clone(),
             _ => name,
         };
         frames.push(Frame {
             address: step.address.clone(),
-            node,
+            vertex,
             function: allocate(&readable, "", lang, used),
             state: allocate(&readable, "span", lang, used),
             scorer,
@@ -1137,22 +1141,24 @@ fn frames<'a>(
 }
 
 impl Emitter<'_> {
-    fn field(&self, node: graph::NodeId, name: &str) -> Option<BindingId> {
-        (self.graph.nodes[node.0].fields.iter().copied()).find(|id| self.graph.bindings[id.0].path == [name])
+    fn field(&self, vertex: graph::VertexId, name: &str) -> Option<BindingId> {
+        (self.graph.vertices[vertex.0].fields.iter().copied()).find(|id| self.graph.bindings[id.0].path == [name])
     }
 
     // the steps of the plan, in order
-    fn steps(&self) -> Vec<graph::NodeId> {
+    fn steps(&self) -> Vec<graph::VertexId> {
         (self.plan.steps().into_iter())
-            .filter_map(|step| step.element.node())
+            .filter_map(|step| step.element.vertex())
             .collect()
     }
 
     // whether a field of a step is a value of its own and not part of what its span carries
     fn own(&self, id: BindingId) -> bool {
         let binding = &self.graph.bindings[id.0];
-        let ElementId::Node(node) = binding.owner else { return false };
-        !self.graph.nodes[node.0]
+        let ElementId::Vertex(vertex) = binding.owner else {
+            return false;
+        };
+        !self.graph.vertices[vertex.0]
             .def
             .detail::<crate::providers::braintrust::kinds::Output>()
             .is_some()
@@ -1167,8 +1173,8 @@ impl Emitter<'_> {
         let mut declared = Vec::new();
         for (index, binding) in graph.bindings.iter().enumerate() {
             let id = BindingId(index);
-            if let ElementId::Node(node) = binding.owner
-                && steps.contains(&node)
+            if let ElementId::Vertex(vertex) = binding.owner
+                && steps.contains(&vertex)
                 && !binding.property
                 && !resolved(graph, &binding.value).is_graph_reference()
                 && (self.own(id) || self.forward.iter().any(|r| r.binding == id))
@@ -1181,16 +1187,16 @@ impl Emitter<'_> {
         for id in &declared {
             self.beside(&graph.bindings[id.0].value, &mut vec![*id], &mut read);
         }
-        for node in steps.iter().copied().chain([self.agent]) {
-            for id in &graph.nodes[node.0].fields {
-                if !self.own(*id) || node == self.agent {
+        for vertex in steps.iter().copied().chain([self.agent]) {
+            for id in &graph.vertices[vertex.0].fields {
+                if !self.own(*id) || vertex == self.agent {
                     self.beside(&graph.bindings[id.0].value, &mut vec![*id], &mut read);
                 }
             }
         }
         // a split of a step reads from beside the agent too: what an each split runs over or how many times
         for split in &graph.splits {
-            if split.source.node().is_some_and(|source| steps.contains(&source)) {
+            if split.source.vertex().is_some_and(|source| steps.contains(&source)) {
                 for id in &split.props {
                     self.beside(&graph.bindings[id.0].value, &mut vec![*id], &mut read);
                 }
@@ -1245,8 +1251,8 @@ impl Emitter<'_> {
     }
 
     // the value a definition supplies for a context key that reaches a vertex
-    fn supplied(&self, node: graph::NodeId, key: &str) -> Option<Vec<BindingId>> {
-        let supply = (self.graph.context.get(node.0)?.iter()).find(|supply| supply.key == key)?;
+    fn supplied(&self, vertex: graph::VertexId, key: &str) -> Option<Vec<BindingId>> {
+        let supply = (self.graph.context.get(vertex.0)?.iter()).find(|supply| supply.key == key)?;
         let values: Vec<_> = (self.graph.context_values.iter())
             .filter(|value| value.key == key && supply.suppliers.contains(&value.owner))
             .map(|value| value.binding)
@@ -1258,17 +1264,17 @@ impl Emitter<'_> {
     fn sort(&self, id: BindingId) -> Read {
         let binding = &self.graph.bindings[id.0];
         match binding.owner {
-            ElementId::Node(node) if self.walked.supplied.walks(node) => {
+            ElementId::Vertex(vertex) if self.walked.supplied.walks(vertex) => {
                 if binding.property {
                     Read::Written
                 } else {
                     Read::Held
                 }
             }
-            ElementId::Node(node) if node == self.agent => Read::Field(node),
-            ElementId::Node(_) if binding.property => Read::Written,
-            ElementId::Node(_) if self.own(id) => Read::Held,
-            ElementId::Node(node) => Read::Field(node),
+            ElementId::Vertex(vertex) if vertex == self.agent => Read::Field(vertex),
+            ElementId::Vertex(_) if binding.property => Read::Written,
+            ElementId::Vertex(_) if self.own(id) => Read::Held,
+            ElementId::Vertex(vertex) => Read::Field(vertex),
             ElementId::Edge(_) if binding.path == ["when"] => Read::Held,
             ElementId::Split(_) if matches!(binding.path[0].as_str(), "items" | "count") => Read::Held,
             _ => Read::Computed,
@@ -1279,11 +1285,9 @@ impl Emitter<'_> {
     fn beside(&self, value: &Value, building: &mut Building, found: &mut BTreeSet<BindingId>) {
         let mut read = BTreeSet::new();
         self.reads(value, building, &mut read);
-        found.extend(
-            read.into_iter().filter(
-                |id| matches!(self.graph.bindings[id.0].owner, ElementId::Node(node) if self.walked.supplied.walks(node)),
-            ),
-        );
+        found.extend(read.into_iter().filter(
+            |id| matches!(self.graph.bindings[id.0].owner, ElementId::Vertex(vertex) if self.walked.supplied.walks(vertex)),
+        ));
     }
 
     // gathers the values held under a name of their own that a value reads where it is computed
@@ -1317,13 +1321,13 @@ impl Emitter<'_> {
                 }
             }
             Value::Context {
-                owner: ElementId::Node(node),
+                owner: ElementId::Vertex(vertex),
                 path,
             } => {
                 let Some(key) = path.first() else { return };
-                if let Some(supplied) = self.walked.supplied.value(*node, key) {
+                if let Some(supplied) = self.walked.supplied.value(*vertex, key) {
                     self.reads(supplied, building, found);
-                } else if let Some([id]) = self.supplied(*node, key).as_deref() {
+                } else if let Some([id]) = self.supplied(*vertex, key).as_deref() {
                     if self.member(*id) {
                         read(self, *id, building, found);
                     } else {
@@ -1435,7 +1439,7 @@ impl Emitter<'_> {
             };
             // what a step keeps for itself is declared in the step when only the step reads it
             let own = match (decision, held) {
-                (None, Held::Value(id)) if matches!(self.graph.bindings[id.0].owner, ElementId::Node(_)) => {
+                (None, Held::Value(id)) if matches!(self.graph.bindings[id.0].owner, ElementId::Vertex(_)) => {
                     (self.frames.iter().position(|frame| frame.address == home)).filter(|frame| *frame != 0)
                 }
                 _ => None,
@@ -1499,8 +1503,8 @@ impl Emitter<'_> {
                 if self.early_effect(&self.graph.bindings[id.0].value, &read.reader, &mut BTreeSet::new()) {
                     let name = binding
                         .owner
-                        .node()
-                        .and_then(|node| self.graph.nodes[node.0].name.as_deref())
+                        .vertex()
+                        .and_then(|vertex| self.graph.vertices[vertex.0].name.as_deref())
                         .unwrap_or("producer");
                     return Err(format!(
                         "reading `{name}.{}` in this round would require an effect before control reaches the producer",
@@ -1602,12 +1606,12 @@ impl Emitter<'_> {
             }
         }
         for (index, frame) in self.frames.iter().enumerate() {
-            let node = if index == 0 { self.agent } else { frame.node };
-            for id in (self.graph.nodes[frame.node.0].fields.iter()).chain(&self.graph.nodes[node.0].fields) {
+            let vertex = if index == 0 { self.agent } else { frame.vertex };
+            for id in (self.graph.vertices[frame.vertex.0].fields.iter()).chain(&self.graph.vertices[vertex.0].fields) {
                 let binding = &self.graph.bindings[id.0];
-                if matches!(binding.path[0].as_str(), "duration") && binding.owner == ElementId::Node(frame.node) {
+                if matches!(binding.path[0].as_str(), "duration") && binding.owner == ElementId::Vertex(frame.vertex) {
                     parts.push((self.stands_for(Held::Value(*id)), frame.address.clone()));
-                } else if !self.own(*id) || node == self.agent {
+                } else if !self.own(*id) || vertex == self.agent {
                     parts.extend(read(*id).into_iter().map(|read| (read, frame.address.clone())));
                 }
             }
@@ -1671,7 +1675,7 @@ impl Emitter<'_> {
 
     // whether a value belongs to a step of the plan
     fn member(&self, id: BindingId) -> bool {
-        matches!(self.graph.bindings[id.0].owner, ElementId::Node(owner) if self.steps().contains(&owner))
+        matches!(self.graph.bindings[id.0].owner, ElementId::Vertex(owner) if self.steps().contains(&owner))
     }
 
     // The value another value stands for, when it is that value and nothing more.
@@ -1702,12 +1706,12 @@ impl Emitter<'_> {
                 _ => None,
             },
             Value::Context {
-                owner: ElementId::Node(node),
+                owner: ElementId::Vertex(vertex),
                 path,
             } if path.len() == 1 => {
-                if let Some(supplied) = self.walked.supplied.value(*node, &path[0]) {
+                if let Some(supplied) = self.walked.supplied.value(*vertex, &path[0]) {
                     self.alone(supplied, building)
-                } else if let Some([id]) = self.supplied(*node, &path[0]).as_deref() {
+                } else if let Some([id]) = self.supplied(*vertex, &path[0]).as_deref() {
                     if self.member(*id) {
                         read(self, *id, building)
                     } else {
@@ -1732,7 +1736,7 @@ impl Emitter<'_> {
                 !self.plan.is_back(self.graph, graph::EdgeId(*index))
                     && edge
                         .source
-                        .node()
+                        .vertex()
                         .is_some_and(|source| source == self.agent || steps.contains(&source))
             })
             .filter_map(|(_, edge)| edge.wire.as_ref())
@@ -1759,8 +1763,8 @@ impl Emitter<'_> {
             return self.read(wire.give, at, building);
         }
         let join = target
-            .node()
-            .and_then(|node| self.leads_to(node))
+            .vertex()
+            .and_then(|vertex| self.leads_to(vertex))
             .ok_or("multiple port inputs require an arriving control edge")?;
         let arrivals = self.arrivals(join, at)?;
         let first = Expr::call("_index", vec![arrivals, Expr::number(0)]);
@@ -1848,16 +1852,16 @@ impl Emitter<'_> {
     }
 
     // a read of a field a step's span carries, with the keys that select inside it
-    fn carried(&self, node: graph::NodeId, id: BindingId, at: &At) -> Result<Expr, String> {
+    fn carried(&self, vertex: graph::VertexId, id: BindingId, at: &At) -> Result<Expr, String> {
         let binding = &self.graph.bindings[id.0];
         // the input of the agent, or a key of it, is held by the step it enters
-        let target = if node == self.agent {
+        let target = if vertex == self.agent {
             if binding.path.first().is_none_or(|key| key != "input") {
                 return Err("only agent input can be read by its steps".into());
             }
             self.frames[0].address.clone()
         } else {
-            let reach = self.plan.reach(&at.reader, ElementId::Node(node));
+            let reach = self.plan.reach(&at.reader, ElementId::Vertex(vertex));
             match (reach.how, reach.target) {
                 // after a loop a step is read as its last round left it
                 // inside a composition a state is read as it last ran, which its span is kept as
@@ -2011,7 +2015,7 @@ impl Emitter<'_> {
             Read::Held => self.held(id, at),
             Read::Written => self.value(&self.graph.bindings[id.0].value, at, building),
             Read::Computed => self.binding(id, at, building),
-            Read::Field(node) => self.carried(node, id, at),
+            Read::Field(vertex) => self.carried(vertex, id, at),
         }
     }
 
@@ -2168,22 +2172,22 @@ impl Emitter<'_> {
                 return Err("`context.parent` is supplied to the provider and cannot be read by a field".into());
             }
             Value::Context {
-                owner: ElementId::Node(node),
+                owner: ElementId::Vertex(vertex),
                 path,
             } if path
                 .first()
-                .is_some_and(|key| self.walked.supplied.value(*node, key).is_some()) =>
+                .is_some_and(|key| self.walked.supplied.value(*vertex, key).is_some()) =>
             {
                 // the contributor that walks this vertex says what the key holds
-                let supplied = self.walked.supplied.value(*node, &path[0]).expect("checked above");
+                let supplied = self.walked.supplied.value(*vertex, &path[0]).expect("checked above");
                 index(self.value(supplied, at, building)?, &path[1..])
             }
             Value::Context {
-                owner: ElementId::Node(node),
+                owner: ElementId::Vertex(vertex),
                 path,
-            } if path.first().is_some_and(|key| self.supplied(*node, key).is_some()) => {
+            } if path.first().is_some_and(|key| self.supplied(*vertex, key).is_some()) => {
                 // the definition that provides this key supplies its value
-                let supplied = self.supplied(*node, &path[0]).expect("checked above");
+                let supplied = self.supplied(*vertex, &path[0]).expect("checked above");
                 let [id] = supplied.as_slice() else {
                     return Err(format!("`context.{}` reaches this step from more than one supplier", path[0]));
                 };
@@ -2195,7 +2199,7 @@ impl Emitter<'_> {
                 index(value, &path[1..])
             }
             Value::Context {
-                owner: ElementId::Node(_) | ElementId::Edge(_),
+                owner: ElementId::Vertex(_) | ElementId::Edge(_),
                 path,
             } if matches!(path.first().map(String::as_str), Some("item" | "index" | "count")) => {
                 // the round the reader runs in, of the innermost instances around it
@@ -2211,10 +2215,10 @@ impl Emitter<'_> {
                 index(value, &path[1..])
             }
             Value::Context {
-                owner: ElementId::Node(node),
+                owner: ElementId::Vertex(vertex),
                 path,
             } if matches!(path.first().map(String::as_str), Some("arrivals" | "accumulator")) => {
-                let join = self.leads_to(*node).ok_or("context.arrivals requires a join target")?;
+                let join = self.leads_to(*vertex).ok_or("context.arrivals requires a join target")?;
                 let value = if path[0] == "arrivals" {
                     self.arrivals(join, at)?
                 } else {
@@ -2259,26 +2263,27 @@ impl Emitter<'_> {
                 index(value, &path[1..])
             }
             Value::Context {
-                owner: ElementId::Node(node),
+                owner: ElementId::Vertex(vertex),
                 path,
             } if matches!(
                 path.first().map(String::as_str),
                 Some("input" | "output" | "expected" | "metadata")
-            ) && sort(self.graph, *node) == Sort::Scorer =>
+            ) && sort(self.graph, *vertex) == Sort::Scorer =>
             {
                 // a scorer reads the span it scores, which is the step it runs inside
-                let frame = (self.frames.iter().position(|frame| frame.node == *node)).ok_or("scorer span needs a parent")?;
+                let frame =
+                    (self.frames.iter().position(|frame| frame.vertex == *vertex)).ok_or("scorer span needs a parent")?;
                 let parent = (self.frames.iter())
                     .find(|parent| parent.children.contains(&frame))
                     .ok_or("scorer span needs a parent")?;
-                let value = match self.field(parent.node, &path[0]) {
+                let value = match self.field(parent.vertex, &path[0]) {
                     Some(id) => self.read(id, at, building)?,
                     None => Expr::Null,
                 };
                 index(value, &path[1..])
             }
             Value::Context {
-                owner: owner @ ElementId::Node(_),
+                owner: owner @ ElementId::Vertex(_),
                 path,
             } if path.first().is_some_and(|key| key == "history") => {
                 // the rounds before the reader's, kept in a list as each round ends
@@ -2369,7 +2374,7 @@ impl Emitter<'_> {
                 Expr::call(helper.name, args)
             }
             // how many rounds came before is the length of the list they are kept in, with no copy made
-            Func::Len { target } if matches!(&**target, Value::Context { owner: ElementId::Node(_), path } if path.len() == 2 && path[0] == "history") => {
+            Func::Len { target } if matches!(&**target, Value::Context { owner: ElementId::Vertex(_), path } if path.len() == 2 && path[0] == "history") => {
                 match self.value(target, at, building)? {
                     Expr::Array(items) => match items.as_slice() {
                         [Expr::Spread(list)] => Expr::call("_len", vec![(**list).clone()]),
@@ -2480,7 +2485,7 @@ impl Emitter<'_> {
 
     // what a step's span carries, each field under its key, in the order a span logs them
     fn fields(&self, frame: usize, at: &At, root: bool) -> Result<Vec<(String, Expr)>, String> {
-        let node = self.frames[frame].node;
+        let vertex = self.frames[frame].vertex;
         let mut fields = Vec::new();
         // a scorer logs a score and not fields of its own
         if self.frames[frame].scorer {
@@ -2489,7 +2494,7 @@ impl Emitter<'_> {
         for key in [
             "input", "output", "expected", "error", "metadata", "metrics", "tags", "duration",
         ] {
-            let found = self.field(node, key);
+            let found = self.field(vertex, key);
             let mut value = match (key, found) {
                 // the entry step's input is the agent's, unless the caller gives one
                 ("input", _) if root => {
@@ -2918,14 +2923,14 @@ impl Emitter<'_> {
         let mut provides = Vec::new();
         let mut code = Vec::new();
         // what arriving at each state runs: a function is declared once, and called at each arrival
-        let mut arrivals: HashMap<graph::NodeId, Vec<Statement>> = HashMap::new();
+        let mut arrivals: HashMap<graph::VertexId, Vec<Statement>> = HashMap::new();
         // the names of the values that belong to a state
         let mut belonging: Vec<String> = Vec::new();
         for part in step.inside.iter().flat_map(|inside| &inside.parts) {
             let Part::Step(state) = part else {
                 return Err("a composition holds the states of its members".into());
             };
-            let node = state.element.node().ok_or("a state is a vertex")?;
+            let vertex = state.element.vertex().ok_or("a state is a vertex")?;
             let operation = self.part(part, frame, at, moved)?;
             // A value that belongs to the state is given when a member arrives, before the state runs
             // or after it when it reads what the state made. Its name is declared before the loop.
@@ -3004,12 +3009,12 @@ impl Emitter<'_> {
             // a step whose earlier times are read adds its record, the fields its kind gives a role
             for (step, list) in composed.histories.iter().filter(|(step, _)| step.within(&state.address)) {
                 let Some((below, ran)) = down(step) else { continue };
-                let node = self.frames[ran].node;
+                let vertex = self.frames[ran].vertex;
                 let record = self.descend(Expr::Name(self.frames[base].state.clone()), &below, &|found| {
                     Expr::Object(
                         (["input", "output", "expected", "metadata"].into_iter())
                             .map(|key| {
-                                let value = match self.field(node, key) {
+                                let value = match self.field(vertex, key) {
                                     Some(_) => read_field(found.clone(), key, true),
                                     None => Expr::Null,
                                 };
@@ -3024,7 +3029,7 @@ impl Emitter<'_> {
                     vec![record],
                 )));
             }
-            arrivals.insert(node, run);
+            arrivals.insert(vertex, run);
         }
         let mutable = |name: &str, value| {
             Statement::Variable(Variable::Declare {
@@ -3051,12 +3056,12 @@ impl Emitter<'_> {
                 args: vec![Expr::string(&message)],
             })
         };
-        let label = |node: graph::NodeId| graph.label(node);
-        let is_in = |member: usize, state: graph::NodeId| {
+        let label = |vertex: graph::VertexId| graph.label(vertex);
+        let is_in = |member: usize, state: graph::VertexId| {
             Expr::Name(composed.members[member].clone()).binary(BinOp::Eq, Expr::string(label(state)))
         };
         // a member arrives at a state: it is held there, and the state runs
-        let arrive = |member: usize, state: graph::NodeId| {
+        let arrive = |member: usize, state: graph::VertexId| {
             let mut arrived = vec![assign(&composed.members[member], Expr::string(label(state)))];
             arrived.extend(arrivals.get(&state).cloned().unwrap_or_default());
             arrived
@@ -3103,7 +3108,7 @@ impl Emitter<'_> {
                     continue;
                 }
                 let mut here = at.clone();
-                here.reader = self.site_of(ElementId::Node(*state));
+                here.reader = self.site_of(ElementId::Vertex(*state));
                 let mut steps = Vec::new();
                 for step in &own {
                     let edge = &graph.edges[step.edge.0];
@@ -3328,14 +3333,14 @@ impl Emitter<'_> {
                 return Err("history target needs a payload field".into());
             };
             let start = (chain.iter().rposition(|frame| at.running.contains(frame))).unwrap_or(0);
-            let node = self.frames[step].node;
+            let vertex = self.frames[step].vertex;
             let direct = at.direct;
             // the fields the kind gives a role, each null when the step does not write it
             let record = |frame: Expr| {
                 Expr::Object(
                     (["input", "output", "expected", "metadata"].into_iter())
                         .map(|key| {
-                            let value = match self.field(node, key) {
+                            let value = match self.field(vertex, key) {
                                 Some(_) => read_field(frame.clone(), key, direct),
                                 None => Expr::Null,
                             };
@@ -3378,8 +3383,8 @@ impl Emitter<'_> {
                 let mut own = at.clone();
                 own.reader = place.clone();
                 let value = match join.enabled.observe {
-                    Observe::Result => match self.graph.edges[input.edge.0].target.node() {
-                        Some(node) => match self.field(node, "output") {
+                    Observe::Result => match self.graph.edges[input.edge.0].target.vertex() {
+                        Some(vertex) => match self.field(vertex, "output") {
                             Some(output) => self.read(output, &own, &mut Vec::new())?,
                             None => Expr::Null,
                         },
@@ -3419,8 +3424,9 @@ impl Emitter<'_> {
     }
 
     // the join that leads to a step
-    fn leads_to(&self, node: graph::NodeId) -> Option<&Join> {
-        (joins(&self.plan.root.parts).into_iter()).find(|join| self.graph.joins[join.join.0].target == ElementId::Node(node))
+    fn leads_to(&self, vertex: graph::VertexId) -> Option<&Join> {
+        (joins(&self.plan.root.parts).into_iter())
+            .find(|join| self.graph.joins[join.join.0].target == ElementId::Vertex(vertex))
     }
 
     // The branches an input of a join comes through that the join itself is not in, outermost
@@ -3466,10 +3472,10 @@ impl Emitter<'_> {
         own.reader = join.address.clone();
         match join.enabled.observe {
             Observe::Result => {
-                let Some(node) = self.graph.edges[input.edge.0].target.node() else {
+                let Some(vertex) = self.graph.edges[input.edge.0].target.vertex() else {
                     return Ok(None);
                 };
-                (self.field(node, "output"))
+                (self.field(vertex, "output"))
                     .map(|output| self.read(output, &own, &mut Vec::new()))
                     .transpose()
             }
@@ -4094,14 +4100,14 @@ impl Emitter<'_> {
     // the span back, and the call that runs it inside the frame above.
     fn step(&self, frame: usize, held: &[Held], parent: usize, at: &At) -> Result<Operation, String> {
         let Frame {
-            node, function, state, ..
+            vertex, function, state, ..
         } = &self.frames[frame];
         let parent = &self.frames[parent].state;
         let mut within = at.clone();
         within.reader = self.frames[frame].address.clone();
         within.running.push(frame);
-        let name = emitted(self.graph, *node).ok_or("mocking span names must be constant strings")?;
-        let kind = match span_kind(self.graph, *node) {
+        let name = emitted(self.graph, *vertex).ok_or("mocking span names must be constant strings")?;
+        let kind = match span_kind(self.graph, *vertex) {
             _ if self.frames[frame].scorer => "scorer",
             SpanKind::Task => "task",
             SpanKind::Tool => "tool",
@@ -4111,8 +4117,8 @@ impl Emitter<'_> {
         let mut work = self.scope(frame, &self.placed(&Place::Frame(frame)), held, &within, false)?;
         if self.frames[frame].scorer {
             // a scorer scores the span it runs inside, with a reason when it gives one
-            let score = self.field(*node, "score").ok_or("scorer needs a score field")?;
-            let reason = match self.field(*node, "reason") {
+            let score = self.field(*vertex, "score").ok_or("scorer needs a score field")?;
+            let reason = match self.field(*vertex, "reason") {
                 Some(reason) => self.binding(reason, &within, &mut Vec::new())?,
                 None => Expr::Null,
             };
@@ -4178,7 +4184,7 @@ enum Read {
     // a value computed where it is read
     Computed,
     // a field the span of a step carries
-    Field(graph::NodeId),
+    Field(graph::VertexId),
 }
 
 // a binding that only reads another is that other

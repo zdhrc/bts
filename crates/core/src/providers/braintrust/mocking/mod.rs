@@ -24,9 +24,9 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     id: "braintrust",
     name: "Braintrust mocking",
     definitions: &[],
-    // a span and the kinds derived from it emit spans, node and vars carry values without one
+    // a span and the kinds derived from it emit spans, vertex and vars carry values without one
     // a composition walks its members together, and each state of a member is a step like any other
-    nodes: &["span", "vertex", "vars", "composition", "graph"],
+    vertices: &["span", "vertex", "vars", "composition", "graph"],
     // calls derives from next
     edges: &["control", "data"],
     splits: &["parallel", "inclusive", "exclusive", "each"],
@@ -58,33 +58,33 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
 /// every scorer. Other elements of the model are left to other consumers.
 pub fn elements(model: &graph::Model) -> Vec<graph::ElementId> {
     let mut elements = BTreeSet::new();
-    for (index, node) in model.nodes.iter().enumerate() {
-        let id = graph::NodeId(index);
-        if node.def.detail::<Output>() == Some(&Output::Score) {
-            elements.insert(graph::ElementId::Node(id));
+    for (index, vertex) in model.vertices.iter().enumerate() {
+        let id = graph::VertexId(index);
+        if vertex.def.detail::<Output>() == Some(&Output::Score) {
+            elements.insert(graph::ElementId::Vertex(id));
         }
-        if node.def.detail::<Resource>() != Some(&Resource::Agent) {
+        if vertex.def.detail::<Resource>() != Some(&Resource::Agent) {
             continue;
         }
         // a broken structure is reported by the lowering itself
         let Ok(Structure { members, .. }) = structure(model, id) else {
             continue;
         };
-        let walked = |node: &graph::NodeId| *node == id || members.contains(node);
-        elements.extend(members.iter().map(|member| graph::ElementId::Node(*member)));
+        let walked = |vertex: &graph::VertexId| *vertex == id || members.contains(vertex);
+        elements.extend(members.iter().map(|member| graph::ElementId::Vertex(*member)));
         elements.extend(
             (model.edges.iter().enumerate())
-                .filter(|(_, edge)| edge.source.node().as_ref().is_some_and(walked))
+                .filter(|(_, edge)| edge.source.vertex().as_ref().is_some_and(walked))
                 .map(|(edge, _)| graph::ElementId::Edge(graph::EdgeId(edge))),
         );
         elements.extend(
             (model.splits.iter().enumerate())
-                .filter(|(_, split)| split.source.node().as_ref().is_some_and(walked))
+                .filter(|(_, split)| split.source.vertex().as_ref().is_some_and(walked))
                 .map(|(split, _)| graph::ElementId::Split(graph::SplitId(split))),
         );
         elements.extend(
             (model.joins.iter().enumerate())
-                .filter(|(_, join)| join.target.node().is_some_and(|node| members.contains(&node)))
+                .filter(|(_, join)| join.target.vertex().is_some_and(|vertex| members.contains(&vertex)))
                 .map(|(join, _)| graph::ElementId::Join(graph::JoinId(join))),
         );
     }
@@ -114,7 +114,7 @@ pub fn unsupported(model: &graph::Model) -> graph::Diags {
 /// own, and those of any contributor it is joined with.
 ///
 /// A step may read a field of a vertex a contributor walks. The contributor supplies
-/// what that node's context holds, and each field read this way is computed once
+/// what that vertex's context holds, and each field read this way is computed once
 /// for a trace.
 pub fn lower(
     model: &graph::Model,
@@ -132,18 +132,18 @@ pub fn lower(
 }
 
 // whether a vertex is a graph that is a step: control that arrives starts its entries, and it follows its exits
-fn scoped(graph: &graph::Model, node: graph::NodeId) -> bool {
-    (graph.nodes[node.0].def.container()).is_some_and(|container| !container.composes())
+fn scoped(graph: &graph::Model, vertex: graph::VertexId) -> bool {
+    (graph.vertices[vertex.0].def.container()).is_some_and(|container| !container.composes())
 }
 
 // where control that arrives at a step starts: the step itself, or what the entries of a graph lead to
-fn started(graph: &graph::Model, node: graph::NodeId) -> Vec<graph::NodeId> {
-    if !scoped(graph, node) {
-        return vec![node];
+fn started(graph: &graph::Model, vertex: graph::VertexId) -> Vec<graph::VertexId> {
+    if !scoped(graph, vertex) {
+        return vec![vertex];
     }
     (graph.edges.iter())
-        .filter(|edge| edge.source == graph::ElementId::Node(node) && edge.def.derives(graph::kinds::Entry))
-        .filter_map(|edge| edge.target.node())
+        .filter(|edge| edge.source == graph::ElementId::Vertex(vertex) && edge.def.derives(graph::kinds::Entry))
+        .filter_map(|edge| edge.target.vertex())
         .flat_map(|target| started(graph, target))
         .collect()
 }
@@ -192,22 +192,22 @@ impl<T, E: Into<Error>> At<T> for Result<T, E> {
 // It takes no step and emits nothing, and is read as written wherever it is read, as a walk beside the agent is.
 fn held(model: &graph::Model, supplied: &Supplied) -> Supplied {
     let mut reached = HashSet::new();
-    for (index, node) in model.nodes.iter().enumerate() {
-        if node.def.detail::<Resource>() == Some(&Resource::Agent)
-            && let Ok(Structure { members, .. }) = structure(model, graph::NodeId(index))
+    for (index, vertex) in model.vertices.iter().enumerate() {
+        if vertex.def.detail::<Resource>() == Some(&Resource::Agent)
+            && let Ok(Structure { members, .. }) = structure(model, graph::VertexId(index))
         {
             reached.extend(members);
         }
     }
     let mut all = supplied.clone();
-    for (index, node) in model.nodes.iter().enumerate() {
-        let id = graph::NodeId(index);
-        if node.def.derives(graph::kinds::Vars)
-            && model.containers.contains_key(&graph::ElementId::Node(id))
+    for (index, vertex) in model.vertices.iter().enumerate() {
+        let id = graph::VertexId(index);
+        if vertex.def.derives(graph::kinds::Vars)
+            && model.containers.contains_key(&graph::ElementId::Vertex(id))
             && !reached.contains(&id)
             && !all.walks(id)
         {
-            all.elements.push(graph::ElementId::Node(id));
+            all.elements.push(graph::ElementId::Vertex(id));
         }
     }
     all
@@ -227,29 +227,29 @@ fn lower_model(
         ..Default::default()
     };
     let mut agents = Vec::new();
-    for (index, node) in model.nodes.iter().enumerate() {
-        if node.def.detail::<Resource>() != Some(&Resource::Agent) {
+    for (index, vertex) in model.vertices.iter().enumerate() {
+        if vertex.def.detail::<Resource>() != Some(&Resource::Agent) {
             continue;
         }
-        let agent = graph::NodeId(index);
-        let check = AgentCheck::new(model, agent, supplied, &mut result).at(node.range)?;
-        agents.push(check.check().at(node.range)?);
+        let agent = graph::VertexId(index);
+        let check = AgentCheck::new(model, agent, supplied, &mut result).at(vertex.range)?;
+        agents.push(check.check().at(vertex.range)?);
     }
-    for (index, node) in model.nodes.iter().enumerate() {
-        if node.def.detail::<Output>() != Some(&Output::Score) {
+    for (index, vertex) in model.vertices.iter().enumerate() {
+        if vertex.def.detail::<Output>() != Some(&Output::Score) {
             continue;
         }
-        result.scorers.push(scorer(model, graph::NodeId(index), functions)?);
+        result.scorers.push(scorer(model, graph::VertexId(index), functions)?);
     }
-    for (index, node) in model.nodes.iter().enumerate() {
-        resource(model, graph::NodeId(index), &agents, functions, &mut result).at(node.range)?;
+    for (index, vertex) in model.vertices.iter().enumerate() {
+        resource(model, graph::VertexId(index), &agents, functions, &mut result).at(vertex.range)?;
     }
     result.walked = std::sync::Arc::new(execution::Walked {
         graph: model.clone(),
         supplied: supplied.clone(),
         agents,
     });
-    if model.nodes.is_empty() {
+    if model.vertices.is_empty() {
         return Ok(result);
     }
     if result.agents.is_empty()
@@ -260,7 +260,7 @@ fn lower_model(
         && result.automations.is_empty()
     {
         return Err(located(
-            model.nodes[0].range,
+            model.vertices[0].range,
             "the graph declares no Braintrust resource to lower",
         ));
     }
@@ -271,18 +271,18 @@ fn lower_model(
 // That holds for a vertex whose value is the same wherever it is read: a statement, or a walk that draws nothing.
 fn scored(model: &graph::Model, functions: &[crate::mocking::Function], supplied: &Supplied) -> Result<graph::Model, Error> {
     let mut scored = model.clone();
-    for (index, node) in model.nodes.iter().enumerate() {
-        if node.def.detail::<Output>() != Some(&Output::Score) {
+    for (index, vertex) in model.vertices.iter().enumerate() {
+        if vertex.def.detail::<Output>() != Some(&Output::Score) {
             continue;
         }
         let mut written = Inlined {
             model,
             functions,
             supplied,
-            scorer: graph::NodeId(index),
+            scorer: graph::VertexId(index),
             reading: Vec::new(),
         };
-        for id in node.fields.iter().chain(&node.props) {
+        for id in vertex.fields.iter().chain(&vertex.props) {
             let binding = &mut scored.bindings[id.0];
             written.value(&mut binding.value, false).at(binding.range)?;
         }
@@ -294,7 +294,7 @@ struct Inlined<'a> {
     model: &'a graph::Model,
     functions: &'a [crate::mocking::Function],
     supplied: &'a Supplied,
-    scorer: graph::NodeId,
+    scorer: graph::VertexId,
     // the fields being written in, outermost first
     reading: Vec<graph::BindingId>,
 }
@@ -303,10 +303,10 @@ impl Inlined<'_> {
     // the value of a field of another vertex, written out, or none when the field is the scorer's own
     fn field(&mut self, id: graph::BindingId) -> Result<Option<graph::Value>, Error> {
         let binding = &self.model.bindings[id.0];
-        let graph::ElementId::Node(owner) = binding.owner else {
+        let graph::ElementId::Vertex(owner) = binding.owner else {
             return Ok(None);
         };
-        if owner == self.scorer || self.model.nodes[owner.0].def.detail::<Output>().is_some() {
+        if owner == self.scorer || self.model.vertices[owner.0].def.detail::<Output>().is_some() {
             return Ok(None);
         }
         if self.reading.contains(&id) {
@@ -340,15 +340,15 @@ impl Inlined<'_> {
                 }
             }
             G::Context {
-                owner: graph::ElementId::Node(node),
+                owner: graph::ElementId::Vertex(vertex),
                 path,
             } if inside => {
-                let Some(supplied) = path.first().and_then(|key| self.supplied.value(*node, key)) else {
+                let Some(supplied) = path.first().and_then(|key| self.supplied.value(*vertex, key)) else {
                     return Err(fixed.into());
                 };
                 let mut written = supplied.clone();
                 self.value(&mut written, true)?;
-                let range = self.model.nodes[node.0].range;
+                let range = self.model.vertices[vertex.0].range;
                 for key in &path[1..] {
                     written = G::Index {
                         target: Box::new(written),
@@ -419,8 +419,8 @@ impl Inlined<'_> {
     }
 }
 
-fn field<'a>(graph: &'a graph::Model, node: graph::NodeId, name: &str) -> Option<&'a graph::Value> {
-    graph.nodes[node.0].fields.iter().find_map(|id| {
+fn field<'a>(graph: &'a graph::Model, vertex: graph::VertexId, name: &str) -> Option<&'a graph::Value> {
+    graph.vertices[vertex.0].fields.iter().find_map(|id| {
         let binding = &graph.bindings[id.0];
         (binding.path == [name]).then_some(&binding.value)
     })
@@ -436,22 +436,22 @@ fn resolved<'a>(graph: &'a graph::Model, mut value: &'a graph::Value) -> &'a gra
     value
 }
 
-fn node_ref(graph: &graph::Model, value: &graph::Value, kind: Option<Resource>) -> Result<graph::NodeId, Error> {
+fn vertex_ref(graph: &graph::Model, value: &graph::Value, kind: Option<Resource>) -> Result<graph::VertexId, Error> {
     let graph::Value::GraphRef { ref_id, .. } = resolved(graph, value) else {
         return Err("expected a vertex reference".into());
     };
-    let graph::ElementId::Node(node) = graph.refs[ref_id.0].target else {
+    let graph::ElementId::Vertex(vertex) = graph.refs[ref_id.0].target else {
         return Err("expected a vertex reference".into());
     };
     if let Some(role) = kind
-        && graph.nodes[node.0].def.detail::<Resource>() != Some(&role)
+        && graph.vertices[vertex.0].def.detail::<Resource>() != Some(&role)
     {
         return Err(format!("expected a {} vertex", role.name()).into());
     }
-    Ok(node)
+    Ok(vertex)
 }
 
-fn node_refs(graph: &graph::Model, value: &graph::Value, kind: Option<Resource>) -> Result<Vec<graph::NodeId>, Error> {
+fn vertex_refs(graph: &graph::Model, value: &graph::Value, kind: Option<Resource>) -> Result<Vec<graph::VertexId>, Error> {
     let graph::Value::Array(array) = resolved(graph, value) else {
         return Err("expected an array of vertex references".into());
     };
@@ -459,14 +459,14 @@ fn node_refs(graph: &graph::Model, value: &graph::Value, kind: Option<Resource>)
         .elem
         .iter()
         .map(|item| match item {
-            graph::ArrayElem::Item(value) => node_ref(graph, value, kind),
+            graph::ArrayElem::Item(value) => vertex_ref(graph, value, kind),
             _ => Err("resource references must be explicit array entries".into()),
         })
         .collect()
 }
 
-fn node_name(graph: &graph::Model, node: graph::NodeId) -> Result<String, Error> {
-    for id in &graph.nodes[node.0].props {
+fn vertex_name(graph: &graph::Model, vertex: graph::VertexId) -> Result<String, Error> {
+    for id in &graph.vertices[vertex.0].props {
         if graph.bindings[id.0].path == ["name"] {
             if let graph::Value::Str(name) = &graph.bindings[id.0].value {
                 return Ok(name.clone());
@@ -474,31 +474,35 @@ fn node_name(graph: &graph::Model, node: graph::NodeId) -> Result<String, Error>
             return Err(located(graph.bindings[id.0].range, "resource names must be constant strings"));
         }
     }
-    graph.nodes[node.0]
+    graph.vertices[vertex.0]
         .name
         .clone()
-        .ok_or_else(|| located(graph.nodes[node.0].range, "provider resources must have names"))
+        .ok_or_else(|| located(graph.vertices[vertex.0].range, "provider resources must have names"))
 }
 
 // The step a resource names: an agent's entry, or a span an agent always arrives at.
 // The flag says whether it is an entry, which stands for the whole trace.
-fn task(graph: &graph::Model, node: graph::NodeId, agents: &[execution::WalkedAgent]) -> Result<(graph::NodeId, bool), Error> {
-    if graph.nodes[node.0].def.detail::<Resource>() == Some(&Resource::Agent) {
+fn task(
+    graph: &graph::Model,
+    vertex: graph::VertexId,
+    agents: &[execution::WalkedAgent],
+) -> Result<(graph::VertexId, bool), Error> {
+    if graph.vertices[vertex.0].def.detail::<Resource>() == Some(&Resource::Agent) {
         return (agents.iter())
-            .find(|agent| agent.node == node)
+            .find(|agent| agent.vertex == vertex)
             .map(|agent| (agent.entry, true))
-            .ok_or_else(|| located(graph.nodes[node.0].range, "agent has no entrypoint"));
+            .ok_or_else(|| located(graph.vertices[vertex.0].range, "agent has no entrypoint"));
     }
     for agent in agents {
-        if agent.entry == node {
-            return Ok((node, true));
+        if agent.entry == vertex {
+            return Ok((vertex, true));
         }
-        if fixed(graph, &agent.plan, node).is_some() {
-            return Ok((node, false));
+        if fixed(graph, &agent.plan, vertex).is_some() {
+            return Ok((vertex, false));
         }
     }
     Err(located(
-        graph.nodes[node.0].range,
+        graph.vertices[vertex.0].range,
         "resource task must reference a statically reachable emitted span",
     ))
 }
@@ -508,51 +512,56 @@ fn task(graph: &graph::Model, node: graph::NodeId, agents: &[execution::WalkedAg
 /// It is empty for the entry. There is none when the agent does not arrive at the
 /// step once in every trace: a condition, a pick, a round or a join decides it, or
 /// a composition holds it. A graph that is a step adds nothing to the path.
-pub(crate) fn fixed(graph: &graph::Model, plan: &graph::walking::Plan, node: graph::NodeId) -> Option<Vec<graph::NodeId>> {
+pub(crate) fn fixed(
+    graph: &graph::Model,
+    plan: &graph::walking::Plan,
+    vertex: graph::VertexId,
+) -> Option<Vec<graph::VertexId>> {
     use graph::walking::{Enabling, Part, Routing};
     // a step that emits a span of its own, which a scorer and a holder of values do not
-    let emits = |node: graph::NodeId| matches!(graph.nodes[node.0].def.detail::<Output>(), Some(Output::Span(_)));
+    let emits = |vertex: graph::VertexId| matches!(graph.vertices[vertex.0].def.detail::<Output>(), Some(Output::Span(_)));
     fn find(
         graph: &graph::Model,
         plan: &graph::walking::Plan,
         parts: &[Part],
-        node: graph::NodeId,
-        path: &mut Vec<graph::NodeId>,
-        emits: &dyn Fn(graph::NodeId) -> bool,
+        vertex: graph::VertexId,
+        path: &mut Vec<graph::VertexId>,
+        emits: &dyn Fn(graph::VertexId) -> bool,
     ) -> bool {
         for part in parts {
             let found = match part {
                 Part::Step(step) => {
-                    let graph::ElementId::Node(at) = step.element else {
+                    let graph::ElementId::Vertex(at) = step.element else {
                         continue;
                     };
                     if !emits(at) {
                         // a graph that is a step emits nothing, and what it holds runs where it stands
                         if scoped(graph, at)
-                            && (step.inside.as_ref()).is_some_and(|inside| find(graph, plan, &inside.parts, node, path, emits))
+                            && (step.inside.as_ref())
+                                .is_some_and(|inside| find(graph, plan, &inside.parts, vertex, path, emits))
                         {
                             return true;
                         }
                         continue;
                     }
                     path.push(at);
-                    let found = at == node
-                        || (step.inside.as_ref()).is_some_and(|inside| find(graph, plan, &inside.parts, node, path, emits));
+                    let found = at == vertex
+                        || (step.inside.as_ref()).is_some_and(|inside| find(graph, plan, &inside.parts, vertex, path, emits));
                     if !found {
                         path.pop();
                     }
                     found
                 }
-                Part::Scope(scope) => find(graph, plan, &scope.parts, node, path, emits),
+                Part::Scope(scope) => find(graph, plan, &scope.parts, vertex, path, emits),
                 // a branch with no condition is always taken
                 Part::Split(choice) if !matches!(choice.routing, Routing::OneOf(_)) => choice.branches.iter().any(|branch| {
                     let conditional = (branch.edges.iter())
                         .any(|edge| (graph.edges[edge.0].props.iter()).any(|id| graph.bindings[id.0].path == ["when"]));
-                    !conditional && find(graph, plan, &branch.parts, node, path, emits)
+                    !conditional && find(graph, plan, &branch.parts, vertex, path, emits)
                 }),
                 // a fold goes on once whatever arrives
                 Part::Join(gate) if !gate.repeats(plan) && matches!(gate.enabled.rule, Enabling::Fold { .. }) => {
-                    find(graph, plan, &gate.parts, node, path, emits)
+                    find(graph, plan, &gate.parts, vertex, path, emits)
                 }
                 _ => false,
             };
@@ -563,37 +572,37 @@ pub(crate) fn fixed(graph: &graph::Model, plan: &graph::walking::Plan, node: gra
         false
     }
     let mut path = Vec::new();
-    find(graph, plan, &plan.root.parts, node, &mut path, &emits).then(|| path.split_off(1))
+    find(graph, plan, &plan.root.parts, vertex, &mut path, &emits).then(|| path.split_off(1))
 }
 
 /// The name a step's span is emitted under, when it is a constant.
-pub(crate) fn emitted(graph: &graph::Model, node: graph::NodeId) -> Option<String> {
-    span_name(graph, node).ok()
+pub(crate) fn emitted(graph: &graph::Model, vertex: graph::VertexId) -> Option<String> {
+    span_name(graph, vertex).ok()
 }
 
 /// The kind of span a step emits.
-pub(crate) fn span_kind(graph: &graph::Model, node: graph::NodeId) -> execution::SpanKind {
-    match graph.nodes[node.0].def.detail::<Output>() {
+pub(crate) fn span_kind(graph: &graph::Model, vertex: graph::VertexId) -> execution::SpanKind {
+    match graph.vertices[vertex.0].def.detail::<Output>() {
         Some(Output::Span(kind)) => *kind,
         _ => execution::SpanKind::Task,
     }
 }
 
-// failures that name no narrower element are located at the resource node by the caller
+// failures that name no narrower element are located at the resource vertex by the caller
 fn resource(
     graph: &graph::Model,
-    id: graph::NodeId,
+    id: graph::VertexId,
     agents: &[execution::WalkedAgent],
     functions: &[crate::mocking::Function],
     result: &mut execution::Model,
 ) -> Result<(), Error> {
-    let node = &graph.nodes[id.0];
+    let vertex = &graph.vertices[id.0];
     let Some(resource @ (Resource::Dataset | Resource::Experiment | Resource::Facet | Resource::Automation)) =
-        node.def.detail::<Resource>()
+        vertex.def.detail::<Resource>()
     else {
         return Ok(());
     };
-    let name = node_name(graph, id)?;
+    let name = vertex_name(graph, id)?;
     let required = |key| field(graph, id, key).ok_or_else(|| format!("{name} needs {key}"));
     let description = field(graph, id, "description")
         .map(|value| match resolved(graph, value) {
@@ -697,8 +706,8 @@ fn resource(
         });
     } else if *resource == Resource::Dataset {
         let mut cases = Vec::new();
-        for case in node_refs(graph, required("cases")?, Some(Resource::Case))? {
-            let range = graph.nodes[case.0].range;
+        for case in vertex_refs(graph, required("cases")?, Some(Resource::Case))? {
+            let range = graph.vertices[case.0].range;
             let stated = |name: &str| field(graph, case, name).is_some();
             let source = if stated("input") {
                 if stated("source") || stated("traces") {
@@ -709,13 +718,13 @@ fn resource(
                 if stated("traces") {
                     return Err(located(range, "case needs exactly one input source"));
                 }
-                match task(graph, node_ref(graph, value, None).at(range)?, agents)? {
+                match task(graph, vertex_ref(graph, value, None).at(range)?, agents)? {
                     (entry, true) => execution::DatasetSource::Trace(entry),
                     (span, false) => execution::DatasetSource::Span(span),
                 }
             } else if let Some(value) = field(graph, case, "traces") {
-                let steps = (node_refs(graph, value, None).at(range)?.into_iter())
-                    .map(|node| task(graph, node, agents).map(|(step, _)| step))
+                let steps = (vertex_refs(graph, value, None).at(range)?.into_iter())
+                    .map(|vertex| task(graph, vertex, agents).map(|(step, _)| step))
                     .collect::<Result<_, _>>()?;
                 execution::DatasetSource::Group(steps)
             } else {
@@ -724,21 +733,21 @@ fn resource(
             // a case reads its own fields and what other elements hold as written
             let mut called = Called {
                 graph,
-                node: case,
+                vertex: case,
                 functions,
                 reading: vec![],
                 scorer: false,
                 agents,
             };
             for name in ["input", "expected", "metadata", "tags"] {
-                let stated = (graph.nodes[case.0].fields.iter().copied()).find(|id| graph.bindings[id.0].path == [name]);
+                let stated = (graph.vertices[case.0].fields.iter().copied()).find(|id| graph.bindings[id.0].path == [name]);
                 if let Some(binding) = stated {
                     called.value(&graph.bindings[binding.0].value).at(range)?;
                 }
             }
             cases.push(execution::DatasetCase {
-                node: case,
-                name: node_name(graph, case)?,
+                vertex: case,
+                name: vertex_name(graph, case)?,
                 source,
             });
         }
@@ -748,14 +757,14 @@ fn resource(
             cases,
         });
     } else {
-        let dataset = node_name(graph, node_ref(graph, required("dataset")?, Some(Resource::Dataset))?)?;
-        let (task, _) = task(graph, node_ref(graph, required("task")?, None)?, agents)?;
-        let scorers = node_refs(graph, required("scorers")?, Some(Resource::Scorer))?
+        let dataset = vertex_name(graph, vertex_ref(graph, required("dataset")?, Some(Resource::Dataset))?)?;
+        let (task, _) = task(graph, vertex_ref(graph, required("task")?, None)?, agents)?;
+        let scorers = vertex_refs(graph, required("scorers")?, Some(Resource::Scorer))?
             .into_iter()
-            .map(|id| node_name(graph, id))
+            .map(|id| vertex_name(graph, id))
             .collect::<Result<_, _>>()?;
         let baseline = field(graph, id, "baseline")
-            .map(|value| node_ref(graph, value, Some(Resource::Experiment)).and_then(|id| node_name(graph, id)))
+            .map(|value| vertex_ref(graph, value, Some(Resource::Experiment)).and_then(|id| vertex_name(graph, id)))
             .transpose()?;
         result.experiments.push(execution::Experiment {
             name,
@@ -769,13 +778,17 @@ fn resource(
     Ok(())
 }
 
-// One scorer, read from its node. Its expressions stay as the language holds them.
-fn scorer(model: &graph::Model, id: graph::NodeId, functions: &[crate::mocking::Function]) -> Result<execution::Scorer, Error> {
-    let node = &model.nodes[id.0];
-    let binding = |name: &str| (node.fields.iter().copied()).find(|field| model.bindings[field.0].path == [name]);
+// One scorer, read from its vertex. Its expressions stay as the language holds them.
+fn scorer(
+    model: &graph::Model,
+    id: graph::VertexId,
+    functions: &[crate::mocking::Function],
+) -> Result<execution::Scorer, Error> {
+    let vertex = &model.vertices[id.0];
+    let binding = |name: &str| (vertex.fields.iter().copied()).find(|field| model.bindings[field.0].path == [name]);
     let mut called = Called {
         graph: model,
-        node: id,
+        vertex: id,
         functions,
         reading: vec![],
         scorer: true,
@@ -783,7 +796,7 @@ fn scorer(model: &graph::Model, id: graph::NodeId, functions: &[crate::mocking::
     };
     let kind = if let Some(judge) = binding("judge") {
         if binding("score").is_some() || binding("steps").is_some() {
-            return Err(located(node.range, "a scorer must select expressions or a judge"));
+            return Err(located(vertex.range, "a scorer must select expressions or a judge"));
         }
         called.binding(judge)?;
         let judge_range = model.bindings[judge.0].range;
@@ -828,7 +841,9 @@ fn scorer(model: &graph::Model, id: graph::NodeId, functions: &[crate::mocking::
             options,
         }
     } else {
-        let score = binding("score").ok_or("scorer needs a score or judge field").at(node.range)?;
+        let score = binding("score")
+            .ok_or("scorer needs a score or judge field")
+            .at(vertex.range)?;
         called.binding(score)?;
         let steps = binding("steps");
         if let Some(steps) = steps {
@@ -836,12 +851,12 @@ fn scorer(model: &graph::Model, id: graph::NodeId, functions: &[crate::mocking::
         }
         execution::ScorerKind::Code {
             score: model.bindings[score.0].value.clone(),
-            steps: scorer_steps(model, steps.map(|id| &model.bindings[id.0].value)).at(node.range)?,
+            steps: scorer_steps(model, steps.map(|id| &model.bindings[id.0].value)).at(vertex.range)?,
         }
     };
     let mut lang = None;
     let mut file = None;
-    for prop in &node.props {
+    for prop in &vertex.props {
         let binding = &model.bindings[prop.0];
         match binding.path[0].as_str() {
             "lang" => {
@@ -859,7 +874,7 @@ fn scorer(model: &graph::Model, id: graph::NodeId, functions: &[crate::mocking::
         }
     }
     Ok(execution::Scorer {
-        node: id,
+        vertex: id,
         name: span_name(model, id)?,
         lang,
         file,
@@ -868,8 +883,8 @@ fn scorer(model: &graph::Model, id: graph::NodeId, functions: &[crate::mocking::
 }
 
 // the name a span is emitted under: the one written, or one made from its kind
-fn span_name(graph: &graph::Model, node: graph::NodeId) -> Result<String, Error> {
-    let n = &graph.nodes[node.0];
+fn span_name(graph: &graph::Model, vertex: graph::VertexId) -> Result<String, Error> {
+    let n = &graph.vertices[vertex.0];
     for id in &n.props {
         let binding = &graph.bindings[id.0];
         if binding.path == ["name"] {
@@ -879,7 +894,7 @@ fn span_name(graph: &graph::Model, node: graph::NodeId) -> Result<String, Error>
             return Err(located(binding.range, "mocking span names must be constant strings"));
         }
     }
-    Ok(n.name.clone().unwrap_or_else(|| format!("{}_{}", n.kind, node.0)))
+    Ok(n.name.clone().unwrap_or_else(|| format!("{}_{}", n.kind, vertex.0)))
 }
 
 // A scorer's steps, by the keys of each. The expressions stay as written.
@@ -928,11 +943,11 @@ fn scorer_steps(graph: &graph::Model, value: Option<&graph::Value>) -> Result<Ve
 // Anything else is refused here, where the element responsible can be named.
 struct Called<'a> {
     graph: &'a graph::Model,
-    node: graph::NodeId,
+    vertex: graph::VertexId,
     functions: &'a [crate::mocking::Function],
     // the fields being read, outermost first
     reading: Vec<graph::BindingId>,
-    // whether the node is a scorer, which is given arguments and reads no other element
+    // whether the vertex is a scorer, which is given arguments and reads no other element
     scorer: bool,
     // the agents whose steps a vertex that is not a scorer may read
     agents: &'a [execution::WalkedAgent],
@@ -951,20 +966,20 @@ impl Called<'_> {
     }
 
     fn read(&mut self, id: graph::BindingId) -> Result<(), Error> {
-        if self.graph.bindings[id.0].owner == graph::ElementId::Node(self.node) {
+        if self.graph.bindings[id.0].owner == graph::ElementId::Vertex(self.vertex) {
             return self.binding(id);
         }
         if self.scorer {
             return Err("callable scorers read external values through context".into());
         }
         // what a step of one agent holds is read as written, and that agent answers for it
-        if let graph::ElementId::Node(node) = self.graph.bindings[id.0].owner {
-            let step = graph::ElementId::Node(node);
+        if let graph::ElementId::Vertex(vertex) = self.graph.bindings[id.0].owner {
+            let step = graph::ElementId::Vertex(vertex);
             let owners = (self.agents.iter())
                 .filter(|agent| agent.plan.steps().iter().any(|found| found.element == step))
                 .count();
             if owners != 1 {
-                let named = match &self.graph.nodes[node.0].name {
+                let named = match &self.graph.vertices[vertex.0].name {
                     Some(name) => format!("`{name}`"),
                     None => "this vertex".to_owned(),
                 };
@@ -1039,17 +1054,21 @@ impl Called<'_> {
 
 /// An agent's members and the parent of each member below the entry.
 struct Structure {
-    members: HashSet<graph::NodeId>,
-    parents: HashMap<graph::NodeId, graph::NodeId>,
+    members: HashSet<graph::VertexId>,
+    parents: HashMap<graph::VertexId, graph::VertexId>,
 }
 
 // membership and parenting are derived from the edges the entry leads to
-fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Error> {
-    let named = |node: graph::NodeId| match &graph.nodes[node.0].name {
+fn structure(graph: &graph::Model, agent: graph::VertexId) -> Result<Structure, Error> {
+    let named = |vertex: graph::VertexId| match &graph.vertices[vertex.0].name {
         Some(name) => format!("`{name}`"),
         None => "this step".to_owned(),
     };
-    for edge in graph.edges.iter().filter(|edge| edge.source == graph::ElementId::Node(agent)) {
+    for edge in graph
+        .edges
+        .iter()
+        .filter(|edge| edge.source == graph::ElementId::Vertex(agent))
+    {
         if edge.def.detail::<graph::Membership>() == Some(&graph::Membership::Contains) {
             return Err(located(
                 edge.range,
@@ -1073,7 +1092,11 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         }
         Ok(())
     };
-    for edge in graph.edges.iter().filter(|edge| edge.source == graph::ElementId::Node(agent)) {
+    for edge in graph
+        .edges
+        .iter()
+        .filter(|edge| edge.source == graph::ElementId::Vertex(agent))
+    {
         check_delivery(edge)?;
     }
     // an agent that enters a graph starts at the step the graph's entry leads to
@@ -1081,25 +1104,25 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     // the graphs the agent enters on the way, which emit no span and so have no parent
     let mut entered = HashSet::new();
     let mut reached: Vec<_> = (graph.edges.iter())
-        .filter(|edge| edge.source == graph::ElementId::Node(agent) && edge.def.control().is_some())
-        .filter_map(|edge| edge.target.node())
+        .filter(|edge| edge.source == graph::ElementId::Vertex(agent) && edge.def.control().is_some())
+        .filter_map(|edge| edge.target.vertex())
         .rev()
         .collect();
-    while let Some(node) = reached.pop() {
-        if !scoped(graph, node) {
-            entries.push(node);
-        } else if entered.insert(node) {
+    while let Some(vertex) = reached.pop() {
+        if !scoped(graph, vertex) {
+            entries.push(vertex);
+        } else if entered.insert(vertex) {
             reached.extend(
                 (graph.edges.iter())
-                    .filter(|edge| edge.source == graph::ElementId::Node(node) && edge.def.derives(graph::kinds::Entry))
-                    .filter_map(|edge| edge.target.node())
+                    .filter(|edge| edge.source == graph::ElementId::Vertex(vertex) && edge.def.derives(graph::kinds::Entry))
+                    .filter_map(|edge| edge.target.vertex())
                     .rev(),
             );
         }
     }
-    for node in &entered {
+    for vertex in &entered {
         let after = |edge: &&graph::Edge| {
-            edge.source == graph::ElementId::Node(*node)
+            edge.source == graph::ElementId::Vertex(*vertex)
                 && edge.def.control().is_some()
                 && !edge.def.derives(graph::kinds::Entry)
         };
@@ -1108,50 +1131,50 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
                 edge.range,
                 format!(
                     "nothing follows {}, the first step of a graph the agent enters is the whole run, so write this under that step",
-                    named(*node)
+                    named(*vertex)
                 ),
             ));
         }
     }
-    // members are the nodes the entry leads to along control edges and through joins
+    // members are the vertices the entry leads to along control edges and through joins
     let mut members = HashSet::new();
     let mut pending = entries.clone();
     // the states of the members of a composition, each under its composition
     let mut composed = HashMap::new();
-    while let Some(node) = pending.pop() {
-        if !members.insert(node) {
+    while let Some(vertex) = pending.pop() {
+        if !members.insert(vertex) {
             continue;
         }
-        if graph.composes(node) {
-            let layout = graph.composition(node).map_err(|diags| match diags.into_iter().next() {
+        if graph.composes(vertex) {
+            let layout = graph.composition(vertex).map_err(|diags| match diags.into_iter().next() {
                 Some(diag) => located(diag.r#where, diag.what),
                 None => "this composition cannot be laid out".into(),
             })?;
             for state in layout.members.iter().flat_map(|member| &member.states) {
-                composed.insert(*state, node);
+                composed.insert(*state, vertex);
                 pending.push(*state);
             }
         }
         for edge in graph
             .edges
             .iter()
-            .filter(|edge| edge.source == graph::ElementId::Node(node) && edge.def.control().is_some())
+            .filter(|edge| edge.source == graph::ElementId::Vertex(vertex) && edge.def.control().is_some())
         {
             check_delivery(edge)?;
             // an exit of a member of a composition leads back to the member, which is no step,
             // and so does the exit of a graph the agent entered, whose first step is the root span
             pending.extend(
-                (edge.target.node()).filter(|target| graph.composition_of(*target).is_none() && !entered.contains(target)),
+                (edge.target.vertex()).filter(|target| graph.composition_of(*target).is_none() && !entered.contains(target)),
             );
         }
         for join in graph.joins.iter().filter(|join| {
             join.inputs
                 .iter()
-                .any(|input| graph.edges[input.0].source == graph::ElementId::Node(node))
+                .any(|input| graph.edges[input.0].source == graph::ElementId::Vertex(vertex))
         }) {
             pending.push(
                 join.target
-                    .node()
+                    .vertex()
                     .ok_or("mocking requires a join to deliver directly to a span")
                     .at(join.range)?,
             );
@@ -1159,17 +1182,17 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     }
     // a member's parent is the source of the calls edge that supplies its parent key
     let mut parents = HashMap::new();
-    for index in 0..graph.nodes.len() {
-        let node = graph::NodeId(index);
+    for index in 0..graph.vertices.len() {
+        let vertex = graph::VertexId(index);
         // an edge back to the entry is a cycle, which each lowering reports itself
-        if !members.contains(&node) || entries.contains(&node) {
+        if !members.contains(&vertex) || entries.contains(&vertex) {
             continue;
         }
         let sources: BTreeSet<_> = (graph.context.get(index).into_iter().flatten())
             .filter(|supply| supply.key == "parent")
             .flat_map(|supply| &supply.suppliers)
             .filter_map(|supplier| match supplier {
-                graph::ElementId::Edge(edge) => graph.edges[edge.0].source.node(),
+                graph::ElementId::Edge(edge) => graph.edges[edge.0].source.vertex(),
                 _ => None,
             })
             .filter(|source| members.contains(source))
@@ -1178,15 +1201,19 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
         match sources.as_slice() {
             [] => {
                 // a state, or a member its exit leads back to, sits under its composition
-                if let Some(composition) = composed.get(&node).copied().or_else(|| graph.composition_of(node)) {
-                    parents.insert(node, composition);
+                if let Some(composition) = composed.get(&vertex).copied().or_else(|| graph.composition_of(vertex)) {
+                    parents.insert(vertex, composition);
                 }
             }
             [parent] => {
-                parents.insert(node, *parent);
+                parents.insert(vertex, *parent);
             }
             [first, second, ..] => {
-                if let Some(join) = graph.joins.iter().find(|join| join.target == graph::ElementId::Node(node)) {
+                if let Some(join) = graph
+                    .joins
+                    .iter()
+                    .find(|join| join.target == graph::ElementId::Vertex(vertex))
+                {
                     let inputs: Option<Vec<_>> = (join.inputs.iter())
                         .map(|input| graph.edges[input.0].name.as_ref().map(|name| format!("`{name}`")))
                         .collect();
@@ -1198,14 +1225,14 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
                     };
                     return Err(located(
                         join.range,
-                        format!("join inputs{inputs} give {} different parent spans", named(node)),
+                        format!("join inputs{inputs} give {} different parent spans", named(vertex)),
                     ));
                 }
                 return Err(located(
-                    graph.nodes[index].range,
+                    graph.vertices[index].range,
                     format!(
                         "{} is reached under different parent spans, {} and {}",
-                        named(node),
+                        named(vertex),
                         named(*first),
                         named(*second)
                     ),
@@ -1215,28 +1242,28 @@ fn structure(graph: &graph::Model, agent: graph::NodeId) -> Result<Structure, Er
     }
     // without a calls edge out of the entry, its first step would be a second root
     if let [entry] = entries.as_slice() {
-        let missing = |node: &graph::NodeId| node != entry && !parents.contains_key(node) && !entered.contains(node);
+        let missing = |vertex: &graph::VertexId| vertex != entry && !parents.contains_key(vertex) && !entered.contains(vertex);
         if let Some(edge) = (graph.edges.iter()).find(|edge| {
-            edge.source == graph::ElementId::Node(*entry)
+            edge.source == graph::ElementId::Vertex(*entry)
                 && edge.def.control().is_some()
-                && edge.target.node().is_some_and(|node| missing(&node))
+                && edge.target.vertex().is_some_and(|vertex| missing(&vertex))
         }) {
             return Err(located(
                 edge.range,
                 format!(
                     "{} has no parent span, go down from {} with a `calls` edge, or indent this line under the step it follows",
-                    named(edge.target.node_end()),
+                    named(edge.target.vertex_end()),
                     named(*entry)
                 ),
             ));
         }
-        if let Some(node) = (0..graph.nodes.len())
-            .map(graph::NodeId)
-            .find(|node| members.contains(node) && missing(node))
+        if let Some(vertex) = (0..graph.vertices.len())
+            .map(graph::VertexId)
+            .find(|vertex| members.contains(vertex) && missing(vertex))
         {
             return Err(located(
-                graph.nodes[node.0].range,
-                format!("{} has no parent span", named(node)),
+                graph.vertices[vertex.0].range,
+                format!("{} has no parent span", named(vertex)),
             ));
         }
     }
@@ -1249,7 +1276,7 @@ enum Group {
     // the rounds of an each split
     Round(usize),
     // the rounds of a loop-back, named by the step it returns to
-    Loop(graph::NodeId),
+    Loop(graph::VertexId),
     // the emissions of a join, named by its index
     Emit(usize),
 }
@@ -1257,7 +1284,7 @@ enum Group {
 // where a scoped value is evaluated: once for a span, or once for each iteration of a group
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Scope {
-    Span(graph::NodeId),
+    Span(graph::VertexId),
     Group(Group),
 }
 
@@ -1272,30 +1299,30 @@ enum End {
 // a loop-back edge and the step it leaves
 struct LoopBack {
     edge: graph::EdgeId,
-    source: graph::NodeId,
+    source: graph::VertexId,
 }
 
 // What the plan of an agent says of each step: where it sits, and what decides whether and how often it runs.
 #[derive(Default)]
 struct Layout {
     // the steps in the order of the plan
-    order: Vec<graph::NodeId>,
+    order: Vec<graph::VertexId>,
     // for each step, the step it runs inside
-    parents: HashMap<graph::NodeId, graph::NodeId>,
+    parents: HashMap<graph::VertexId, graph::VertexId>,
     // for each step, the groups it runs in inside its parent, widest first
-    groups: HashMap<graph::NodeId, Vec<Group>>,
+    groups: HashMap<graph::VertexId, Vec<Group>>,
     // for each step, every condition on the way to it from the entry
-    guards: HashMap<graph::NodeId, Vec<graph::BindingId>>,
+    guards: HashMap<graph::VertexId, Vec<graph::BindingId>>,
     // for each step, every branch of a weighted split on the way to it
-    picks: HashMap<graph::NodeId, Vec<(usize, usize)>>,
+    picks: HashMap<graph::VertexId, Vec<(usize, usize)>>,
     // for each step, the joins that go on once at most and that it waits for inside its parent, outermost first
-    gates: HashMap<graph::NodeId, Vec<usize>>,
+    gates: HashMap<graph::VertexId, Vec<usize>>,
 }
 
 // where a walk of the plan is: what a step met here inherits
 #[derive(Clone, Default)]
 struct Reached {
-    parent: Option<graph::NodeId>,
+    parent: Option<graph::VertexId>,
     groups: Vec<Group>,
     guards: Vec<graph::BindingId>,
     picks: Vec<(usize, usize)>,
@@ -1314,23 +1341,23 @@ impl Layout {
         for part in parts {
             match part {
                 Part::Step(step) => {
-                    let graph::ElementId::Node(node) = step.element else {
+                    let graph::ElementId::Vertex(vertex) = step.element else {
                         continue;
                     };
                     // a step the plan reaches twice keeps the first place, and the lowering refuses it
-                    if !self.order.contains(&node) {
-                        self.order.push(node);
+                    if !self.order.contains(&vertex) {
+                        self.order.push(vertex);
                         if let Some(parent) = at.parent {
-                            self.parents.insert(node, parent);
+                            self.parents.insert(vertex, parent);
                         }
-                        self.groups.insert(node, at.groups.clone());
-                        self.guards.insert(node, at.guards.clone());
-                        self.picks.insert(node, at.picks.clone());
-                        self.gates.insert(node, at.gates.clone());
+                        self.groups.insert(vertex, at.groups.clone());
+                        self.guards.insert(vertex, at.guards.clone());
+                        self.picks.insert(vertex, at.picks.clone());
+                        self.gates.insert(vertex, at.gates.clone());
                     }
                     if let Some(inside) = &step.inside {
                         let within = Reached {
-                            parent: Some(node),
+                            parent: Some(vertex),
                             groups: Vec::new(),
                             gates: Vec::new(),
                             ..at.clone()
@@ -1355,7 +1382,7 @@ impl Layout {
                 }
                 Part::Loop(part) => {
                     let mut within = at.clone();
-                    if let graph::ElementId::Node(header) = part.header {
+                    if let graph::ElementId::Vertex(header) = part.header {
                         within.groups.push(Group::Loop(header));
                     }
                     self.parts(graph, plan, &part.parts, &within);
@@ -1412,16 +1439,16 @@ struct AgentCheck<'a> {
     plan: graph::walking::Plan,
     layout: Layout,
     graph: &'a graph::Model,
-    agent: graph::NodeId,
-    root: graph::NodeId,
-    order: Vec<graph::NodeId>,
-    guards: HashMap<graph::NodeId, Vec<graph::BindingId>>,
-    parents: HashMap<graph::NodeId, graph::NodeId>,
+    agent: graph::VertexId,
+    root: graph::VertexId,
+    order: Vec<graph::VertexId>,
+    guards: HashMap<graph::VertexId, Vec<graph::BindingId>>,
+    parents: HashMap<graph::VertexId, graph::VertexId>,
     inputs: HashMap<graph::BindingId, graph::BindingId>,
     // values fed along a loop-back, by the field they supply
     carried: HashMap<graph::BindingId, graph::BindingId>,
     // loop-backs by the step they return to
-    loops: HashMap<graph::NodeId, LoopBack>,
+    loops: HashMap<graph::VertexId, LoopBack>,
     building: Vec<graph::BindingId>,
     across: Vec<Group>,
     bare_arrival: bool,
@@ -1457,13 +1484,13 @@ fn emission_kind(graph: &graph::Model, join: &graph::Join) -> EmissionKind {
 impl<'a> AgentCheck<'a> {
     fn new(
         graph: &'a graph::Model,
-        agent: graph::NodeId,
+        agent: graph::VertexId,
         beside: &'a Supplied,
         result: &'a mut execution::Model,
     ) -> Result<Self, Error> {
         let Structure { members, parents } = structure(graph, agent)?;
         let plan =
-            graph::walking::unfold(graph, graph::ElementId::Node(agent)).map_err(|diags| match diags.into_iter().next() {
+            graph::walking::unfold(graph, graph::ElementId::Vertex(agent)).map_err(|diags| match diags.into_iter().next() {
                 Some(diag) => located(diag.r#where, diag.what),
                 None => "this agent cannot be laid out as a plan".into(),
             })?;
@@ -1472,11 +1499,12 @@ impl<'a> AgentCheck<'a> {
         }
         let iterates = |split: &graph::Split| split.instances(graph).is_some();
         for split in &graph.splits {
-            if split.source != graph::ElementId::Node(agent) && !split.source.node().is_some_and(|node| members.contains(&node))
+            if split.source != graph::ElementId::Vertex(agent)
+                && !split.source.vertex().is_some_and(|vertex| members.contains(&vertex))
             {
                 continue;
             }
-            if split.source == graph::ElementId::Node(agent)
+            if split.source == graph::ElementId::Vertex(agent)
                 && matches!(split.routing(graph), graph::walking::Routing::OneOf(_))
             {
                 return Err(located(
@@ -1498,41 +1526,47 @@ impl<'a> AgentCheck<'a> {
             edge.split
                 .is_some_and(|split| matches!(graph.splits[split.0].routing(graph), graph::walking::Routing::OneOf(_)))
         };
-        let mut next: HashMap<graph::NodeId, Vec<(graph::NodeId, Vec<graph::BindingId>)>> = HashMap::new();
+        let mut next: HashMap<graph::VertexId, Vec<(graph::VertexId, Vec<graph::BindingId>)>> = HashMap::new();
         let mut inputs = HashMap::new();
         let mut carried = HashMap::new();
-        let mut loops: HashMap<graph::NodeId, LoopBack> = HashMap::new();
+        let mut loops: HashMap<graph::VertexId, LoopBack> = HashMap::new();
         for (index, edge) in graph.edges.iter().enumerate() {
-            if edge.source != graph::ElementId::Node(agent) && !edge.source.node().is_some_and(|node| members.contains(&node)) {
+            if edge.source != graph::ElementId::Vertex(agent)
+                && !edge.source.vertex().is_some_and(|vertex| members.contains(&vertex))
+            {
                 continue;
             }
             if edge.direction != graph::Direction::Directed {
                 return Err(located(edge.range, "mocking requires directed paths"));
             }
             if let graph::ElementId::Join(id) = edge.target {
-                if !graph.joins[id.0].target.node().is_some_and(|node| members.contains(&node)) {
+                if !graph.joins[id.0]
+                    .target
+                    .vertex()
+                    .is_some_and(|vertex| members.contains(&vertex))
+                {
                     return Err(located(edge.range, "join input must belong to the same agent"));
                 }
                 continue;
             }
             if edge
                 .target
-                .node()
+                .vertex()
                 .is_some_and(|target| graph.composition_of(target).is_some())
             {
                 continue;
             }
             // a graph the agent enters emits no span and is no member: its entry starts the run and its exit ends it
-            let entered = (edge.target.node()).is_some_and(|target| scoped(graph, target) && !members.contains(&target));
+            let entered = (edge.target.vertex()).is_some_and(|target| scoped(graph, target) && !members.contains(&target));
             if entered && edge.def.derives(graph::kinds::Exit) {
                 continue;
             }
-            if !(entered && edge.source == graph::ElementId::Node(agent))
-                && !edge.target.node().is_some_and(|target| members.contains(&target))
+            if !(entered && edge.source == graph::ElementId::Vertex(agent))
+                && !edge.target.vertex().is_some_and(|target| members.contains(&target))
             {
                 return Err(located(edge.range, "agent edges must target a member of the same agent"));
             }
-            if edge.def.derives(graph::kinds::Entry) && edge.source.node().is_some_and(|source| scoped(graph, source)) {
+            if edge.def.derives(graph::kinds::Entry) && edge.source.vertex().is_some_and(|source| scoped(graph, source)) {
                 // an entry is where control that arrives at its graph starts, so it is no step from the graph
                 continue;
             }
@@ -1559,9 +1593,9 @@ impl<'a> AgentCheck<'a> {
                     }
                     let back = LoopBack {
                         edge: graph::EdgeId(index),
-                        source: edge.source.node_end(),
+                        source: edge.source.vertex_end(),
                     };
-                    if loops.insert(edge.target.node_end(), back).is_some() {
+                    if loops.insert(edge.target.vertex_end(), back).is_some() {
                         return Err(located(
                             edge.range,
                             "more than one loop-back to one step is not supported by mocking yet",
@@ -1569,12 +1603,12 @@ impl<'a> AgentCheck<'a> {
                     }
                     continue;
                 }
-                let targets = next.entry(edge.source.node_end()).or_default();
-                if targets.iter().any(|(target, _)| *target == edge.target.node_end()) {
+                let targets = next.entry(edge.source.vertex_end()).or_default();
+                if targets.iter().any(|(target, _)| *target == edge.target.vertex_end()) {
                     // between two states of a member, each edge is another step the member may take
                     let mut holder = graph.containers.get(&edge.source).copied();
                     while let Some(outer) = holder.filter(|outer| !graph.composes(*outer)) {
-                        holder = graph.containers.get(&graph::ElementId::Node(outer)).copied();
+                        holder = graph.containers.get(&graph::ElementId::Vertex(outer)).copied();
                     }
                     if holder.is_some() {
                         continue;
@@ -1585,9 +1619,9 @@ impl<'a> AgentCheck<'a> {
                     ));
                 }
                 if edge.def.derives(graph::kinds::Exit) {
-                    targets.push((edge.target.node_end(), guards));
+                    targets.push((edge.target.vertex_end(), guards));
                 } else {
-                    targets.extend((started(graph, edge.target.node_end()).into_iter()).map(|start| (start, guards.clone())));
+                    targets.extend((started(graph, edge.target.vertex_end()).into_iter()).map(|start| (start, guards.clone())));
                 }
             } else if edge.def.data().is_some() {
                 for id in &edge.props {
@@ -1618,26 +1652,27 @@ impl<'a> AgentCheck<'a> {
         }
         let mut joined = HashSet::new();
         for join in &graph.joins {
-            if !join.target.node().is_some_and(|node| members.contains(&node)) {
+            if !join.target.vertex().is_some_and(|vertex| members.contains(&vertex)) {
                 continue;
             }
-            if !joined.insert(join.target.node_end()) {
+            if !joined.insert(join.target.vertex_end()) {
                 return Err(located(
                     join.range,
                     "multiple join groups to one target require occurrence policies",
                 ));
             }
-            if join
-                .inputs
-                .iter()
-                .any(|input| !graph.edges[input.0].source.node().is_some_and(|node| members.contains(&node)))
-            {
+            if join.inputs.iter().any(|input| {
+                !graph.edges[input.0]
+                    .source
+                    .vertex()
+                    .is_some_and(|vertex| members.contains(&vertex))
+            }) {
                 return Err(located(join.range, "join group must belong to the same agent"));
             }
             let source = match join.split {
-                Some(split) => graph.splits[split.0].source.node_end(),
+                Some(split) => graph.splits[split.0].source.vertex_end(),
                 None => {
-                    let mut sources = join.inputs.iter().map(|input| graph.edges[input.0].source.node_end());
+                    let mut sources = join.inputs.iter().map(|input| graph.edges[input.0].source.vertex_end());
                     let first = sources.next().ok_or("a join needs an input").at(join.range)?;
                     if sources.all(|source| source == first) {
                         first
@@ -1647,7 +1682,7 @@ impl<'a> AgentCheck<'a> {
                         .any(|input| matches!(graph.edges[input.0].target, graph::ElementId::Join(_)))
                     {
                         *parents
-                            .get(&join.target.node_end())
+                            .get(&join.target.vertex_end())
                             .ok_or("the join target needs a parent span")
                             .at(join.range)?
                     } else {
@@ -1680,7 +1715,7 @@ impl<'a> AgentCheck<'a> {
                     ));
                 }
             }
-            next.entry(source).or_default().push((join.target.node_end(), vec![]));
+            next.entry(source).or_default().push((join.target.vertex_end(), vec![]));
         }
         let entries = next.get(&agent).ok_or("agent needs one next entry edge")?;
         if entries.len() != 1 || !entries[0].1.is_empty() {
@@ -1696,38 +1731,38 @@ impl<'a> AgentCheck<'a> {
         let mut ranges = HashMap::new();
         fn walk(
             graph: &graph::Model,
-            node: graph::NodeId,
+            vertex: graph::VertexId,
             inherited: Vec<graph::BindingId>,
-            next: &HashMap<graph::NodeId, Vec<(graph::NodeId, Vec<graph::BindingId>)>>,
-            order: &mut Vec<graph::NodeId>,
-            guards: &mut HashMap<graph::NodeId, Vec<graph::BindingId>>,
-            ranges: &mut HashMap<graph::NodeId, (usize, usize)>,
+            next: &HashMap<graph::VertexId, Vec<(graph::VertexId, Vec<graph::BindingId>)>>,
+            order: &mut Vec<graph::VertexId>,
+            guards: &mut HashMap<graph::VertexId, Vec<graph::BindingId>>,
+            ranges: &mut HashMap<graph::VertexId, (usize, usize)>,
         ) -> Result<(), Error> {
-            if guards.insert(node, inherited.clone()).is_some() {
+            if guards.insert(vertex, inherited.clone()).is_some() {
                 return Err(located(
-                    graph.nodes[node.0].range,
+                    graph.vertices[vertex.0].range,
                     "repeated arrivals require a join or an occurrence policy",
                 ));
             }
             let start = order.len();
-            order.push(node);
-            for (target, local) in next.get(&node).into_iter().flatten() {
+            order.push(vertex);
+            for (target, local) in next.get(&vertex).into_iter().flatten() {
                 let mut combined = inherited.clone();
                 combined.extend(local);
                 walk(graph, *target, combined, next, order, guards, ranges)?;
             }
-            ranges.insert(node, (start, order.len()));
+            ranges.insert(vertex, (start, order.len()));
             Ok(())
         }
         walk(graph, root, vec![], &next, &mut order, &mut guards, &mut ranges)?;
         for (index, edge) in graph.edges.iter().enumerate() {
-            if edge.target.node().is_some()
-                && edge.source.node().is_some_and(|node| members.contains(&node))
+            if edge.target.vertex().is_some()
+                && edge.source.vertex().is_some_and(|vertex| members.contains(&vertex))
                 && edge.def.data().is_some()
                 && !plan.is_back(graph, graph::EdgeId(index))
             {
-                let source = order.iter().position(|node| *node == edge.source.node_end());
-                let target = order.iter().position(|node| *node == edge.target.node_end());
+                let source = order.iter().position(|vertex| *vertex == edge.source.vertex_end());
+                let target = order.iter().position(|vertex| *vertex == edge.target.vertex_end());
                 if source >= target {
                     return Err(located(
                         edge.range,
@@ -1736,23 +1771,23 @@ impl<'a> AgentCheck<'a> {
                 }
             }
         }
-        for node in order.iter().skip(1) {
-            if !parents.contains_key(node) {
+        for vertex in order.iter().skip(1) {
+            if !parents.contains_key(vertex) {
                 return Err(located(
-                    graph.nodes[node.0].range,
+                    graph.vertices[vertex.0].range,
                     "each step after the entry needs a parent span",
                 ));
             }
         }
         // nested span execution must preserve the explicit progression order
         fn visit(
-            node: graph::NodeId,
-            order: &[graph::NodeId],
-            parents: &HashMap<graph::NodeId, graph::NodeId>,
-            out: &mut Vec<graph::NodeId>,
+            vertex: graph::VertexId,
+            order: &[graph::VertexId],
+            parents: &HashMap<graph::VertexId, graph::VertexId>,
+            out: &mut Vec<graph::VertexId>,
         ) {
-            out.push(node);
-            for child in order.iter().filter(|child| parents.get(child) == Some(&node)) {
+            out.push(vertex);
+            for child in order.iter().filter(|child| parents.get(child) == Some(&vertex)) {
                 visit(*child, order, parents, out);
             }
         }
@@ -1775,12 +1810,12 @@ impl<'a> AgentCheck<'a> {
                 ));
             }
             let level = parents[target];
-            for node in &order[start..end] {
-                let mut cursor = *node;
+            for vertex in &order[start..end] {
+                let mut cursor = *vertex;
                 while parents.get(&cursor) != Some(&level) {
                     cursor = *parents.get(&cursor).ok_or_else(|| {
                         located(
-                            graph.nodes[node.0].range,
+                            graph.vertices[vertex.0].range,
                             "a step repeated by a loop-back must stay under the span that holds the loop",
                         )
                     })?;
@@ -1788,7 +1823,7 @@ impl<'a> AgentCheck<'a> {
             }
         }
         for (into, value) in &carried {
-            let graph::ElementId::Node(target) = graph.bindings[into.0].owner else {
+            let graph::ElementId::Vertex(target) = graph.bindings[into.0].owner else {
                 continue;
             };
             if !loops.contains_key(&target) {
@@ -1805,7 +1840,7 @@ impl<'a> AgentCheck<'a> {
             }
         }
         for (into, _) in inputs.iter().filter(|(into, _)| !carried.contains_key(into)) {
-            if let graph::ElementId::Node(target) = graph.bindings[into.0].owner
+            if let graph::ElementId::Vertex(target) = graph.bindings[into.0].owner
                 && let Some(back) = loops.get(&target)
             {
                 return Err(located(
@@ -1843,8 +1878,8 @@ impl<'a> AgentCheck<'a> {
         })
     }
 
-    fn binding(&self, node: graph::NodeId, name: &str) -> Option<graph::BindingId> {
-        self.graph.nodes[node.0]
+    fn binding(&self, vertex: graph::VertexId, name: &str) -> Option<graph::BindingId> {
+        self.graph.vertices[vertex.0]
             .fields
             .iter()
             .copied()
@@ -1852,11 +1887,11 @@ impl<'a> AgentCheck<'a> {
     }
 
     fn check(mut self) -> Result<execution::WalkedAgent, Error> {
-        let name = node_name(self.graph, self.agent)?;
-        let root = &self.graph.nodes[self.root.0];
+        let name = vertex_name(self.graph, self.agent)?;
+        let root = &self.graph.vertices[self.root.0];
         if self.result.agents.iter().any(|agent| agent.entry == self.root) {
             return Err(located(
-                self.graph.nodes[self.root.0].range,
+                self.graph.vertices[self.root.0].range,
                 "shared agent entry spans are not supported by mocking yet",
             ));
         }
@@ -1866,7 +1901,7 @@ impl<'a> AgentCheck<'a> {
             .is_some_and(|entry| entry.accepts(&root.def))
         {
             return Err(located(
-                self.graph.nodes[self.root.0].range,
+                self.graph.vertices[self.root.0].range,
                 "the first mocking span must be a task or span",
             ));
         }
@@ -1874,7 +1909,7 @@ impl<'a> AgentCheck<'a> {
         let root_input = self
             .binding(self.root, "input")
             .ok_or("entry span needs an input field")
-            .at(self.graph.nodes[self.root.0].range)?;
+            .at(self.graph.vertices[self.root.0].range)?;
         if !matches!(self.graph.bindings[root_input.0].value, graph::Value::BindingRef(id, _) if id == agent_input) {
             return Err(located(
                 self.graph.bindings[root_input.0].range,
@@ -1887,12 +1922,12 @@ impl<'a> AgentCheck<'a> {
         self.binding_value(agent_input)?;
         self.check_children(self.root)?;
         for (index, binding) in self.graph.bindings.iter().enumerate() {
-            if let graph::ElementId::Node(node) = binding.owner
-                && self.order.contains(&node)
-                && self.enclosing(node).is_none()
+            if let graph::ElementId::Vertex(vertex) = binding.owner
+                && self.order.contains(&vertex)
+                && self.enclosing(vertex).is_none()
                 && !binding.property
                 && !resolved(self.graph, &binding.value).is_graph_reference()
-                && (self.graph.nodes[node.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
+                && (self.graph.vertices[vertex.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
             {
                 self.binding_value(graph::BindingId(index))?;
             }
@@ -1900,8 +1935,8 @@ impl<'a> AgentCheck<'a> {
         for edge in &self.graph.edges {
             if !edge
                 .source
-                .node()
-                .is_some_and(|node| self.order.contains(&node) && self.enclosing(node).is_none())
+                .vertex()
+                .is_some_and(|vertex| self.order.contains(&vertex) && self.enclosing(vertex).is_none())
             {
                 continue;
             }
@@ -1922,7 +1957,7 @@ impl<'a> AgentCheck<'a> {
                     .splits
                     .iter()
                     .filter(|split| {
-                        split.source.node().is_some_and(|node| self.order.contains(&node))
+                        split.source.vertex().is_some_and(|vertex| self.order.contains(&vertex))
                             && matches!(split.routing(self.graph), graph::walking::Routing::OneOf(_))
                     })
                     .flat_map(|split| split.branches.iter().flatten())
@@ -1935,7 +1970,7 @@ impl<'a> AgentCheck<'a> {
                 continue;
             }
             if let graph::ElementId::Edge(edge) = self.graph.bindings[id.0].owner
-                && self.enclosing(self.graph.edges[edge.0].source.node_end()).is_some()
+                && self.enclosing(self.graph.edges[edge.0].source.vertex_end()).is_some()
             {
                 continue;
             }
@@ -1970,15 +2005,15 @@ impl<'a> AgentCheck<'a> {
             entry: self.root,
         });
         Ok(execution::WalkedAgent {
-            node: self.agent,
+            vertex: self.agent,
             name,
             entry: self.root,
             plan: self.plan,
         })
     }
 
-    fn name(&self, node: graph::NodeId) -> Result<String, Error> {
-        span_name(self.graph, node)
+    fn name(&self, vertex: graph::VertexId) -> Result<String, Error> {
+        span_name(self.graph, vertex)
     }
 
     fn iterates(&self, split: &graph::Split) -> bool {
@@ -1986,18 +2021,18 @@ impl<'a> AgentCheck<'a> {
     }
 
     // the each split whose round a step runs in, inside its parent
-    fn round(&self, node: graph::NodeId) -> Option<(usize, &graph::Split)> {
-        self.level_groups(node).into_iter().find_map(|group| match group {
+    fn round(&self, vertex: graph::VertexId) -> Option<(usize, &graph::Split)> {
+        self.level_groups(vertex).into_iter().find_map(|group| match group {
             Group::Round(index) => Some((index, &self.graph.splits[index])),
             _ => None,
         })
     }
 
-    fn join_index(&self, node: graph::NodeId) -> Option<usize> {
+    fn join_index(&self, vertex: graph::VertexId) -> Option<usize> {
         self.graph
             .joins
             .iter()
-            .position(|join| join.target == graph::ElementId::Node(node))
+            .position(|join| join.target == graph::ElementId::Vertex(vertex))
     }
 
     fn join_kind(&self, join: &graph::Join) -> EmissionKind {
@@ -2024,31 +2059,31 @@ impl<'a> AgentCheck<'a> {
     }
 
     // the groups a step runs in on its own level, widest first, as the plan nests them
-    fn level_groups(&self, node: graph::NodeId) -> Vec<Group> {
-        self.layout.groups.get(&node).cloned().unwrap_or_default()
+    fn level_groups(&self, vertex: graph::VertexId) -> Vec<Group> {
+        self.layout.groups.get(&vertex).cloned().unwrap_or_default()
     }
 
     // the innermost group a step runs in, with the step on the group's level that holds it
-    fn enclosing(&self, mut node: graph::NodeId) -> Option<(Group, graph::NodeId)> {
+    fn enclosing(&self, mut vertex: graph::VertexId) -> Option<(Group, graph::VertexId)> {
         loop {
-            if let Some(group) = self.level_groups(node).pop() {
-                return Some((group, node));
+            if let Some(group) = self.level_groups(vertex).pop() {
+                return Some((group, vertex));
             }
-            node = *self.parents.get(&node)?;
+            vertex = *self.parents.get(&vertex)?;
         }
     }
 
-    fn within(&self, node: graph::NodeId, group: Group) -> bool {
-        self.order.contains(&node) && self.enclosing(node).is_some_and(|(found, _)| found == group)
+    fn within(&self, vertex: graph::VertexId, group: Group) -> bool {
+        self.order.contains(&vertex) && self.enclosing(vertex).is_some_and(|(found, _)| found == group)
     }
 
     // every group a step runs in, on its own level and above
-    fn all_groups(&self, mut node: graph::NodeId) -> Vec<Group> {
+    fn all_groups(&self, mut vertex: graph::VertexId) -> Vec<Group> {
         let mut groups = Vec::new();
         loop {
-            groups.extend(self.level_groups(node));
-            match self.parents.get(&node) {
-                Some(parent) => node = *parent,
+            groups.extend(self.level_groups(vertex));
+            match self.parents.get(&vertex) {
+                Some(parent) => vertex = *parent,
                 None => return groups,
             }
         }
@@ -2060,22 +2095,22 @@ impl<'a> AgentCheck<'a> {
             return groups.clone();
         }
         let Some(first) = self.building.first() else { return vec![] };
-        let node = match self.graph.bindings[first.0].owner {
+        let vertex = match self.graph.bindings[first.0].owner {
             graph::ElementId::Connection(_, _) => return vec![],
-            graph::ElementId::Node(node) => Some(node),
-            graph::ElementId::Edge(edge) => self.graph.edges[edge.0].source.node(),
-            graph::ElementId::Split(split) => self.graph.splits[split.0].source.node(),
-            graph::ElementId::Join(join) => self.graph.joins[join.0].target.node(),
+            graph::ElementId::Vertex(vertex) => Some(vertex),
+            graph::ElementId::Edge(edge) => self.graph.edges[edge.0].source.vertex(),
+            graph::ElementId::Split(split) => self.graph.splits[split.0].source.vertex(),
+            graph::ElementId::Join(join) => self.graph.joins[join.0].target.vertex(),
         };
-        node.map(|node| self.all_groups(node)).unwrap_or_default()
+        vertex.map(|vertex| self.all_groups(vertex)).unwrap_or_default()
     }
 
-    fn each_ancestor(&self, mut node: graph::NodeId) -> Option<(usize, &graph::Split)> {
+    fn each_ancestor(&self, mut vertex: graph::VertexId) -> Option<(usize, &graph::Split)> {
         loop {
-            if let Some(split) = self.round(node) {
+            if let Some(split) = self.round(vertex) {
                 return Some(split);
             }
-            node = *self.parents.get(&node)?;
+            vertex = *self.parents.get(&vertex)?;
         }
     }
 
@@ -2108,33 +2143,33 @@ impl<'a> AgentCheck<'a> {
         }
     }
 
-    fn check_split_values(&mut self, node: graph::NodeId) -> Result<(), Error> {
+    fn check_split_values(&mut self, vertex: graph::VertexId) -> Result<(), Error> {
         let ids: Vec<_> = self
             .graph
             .splits
             .iter()
-            .filter(|split| split.source == graph::ElementId::Node(node))
+            .filter(|split| split.source == graph::ElementId::Vertex(vertex))
             .flat_map(|split| split.props.iter().copied())
             .filter(|id| matches!(self.graph.bindings[id.0].path[0].as_str(), "count" | "items"))
             .collect();
-        self.check_weights(Scope::Span(node))?;
+        self.check_weights(Scope::Span(vertex))?;
         for id in ids {
             self.binding_value(id)?;
         }
-        self.check_joins(Scope::Span(node))
+        self.check_joins(Scope::Span(vertex))
     }
 
     // every branch of a weighted split on the way to a step, as the plan nests them
-    fn weighted_branches(&self, node: graph::NodeId) -> Vec<(usize, usize)> {
-        self.layout.picks.get(&node).cloned().unwrap_or_default()
+    fn weighted_branches(&self, vertex: graph::VertexId) -> Vec<(usize, usize)> {
+        self.layout.picks.get(&vertex).cloned().unwrap_or_default()
     }
 
     // whether a step runs at all: every guard and weighted pick on the way to it
     // the guards and weighted picks that decide a step beyond those that decide its parent span
-    fn own_gates(&self, node: graph::NodeId) -> (Vec<graph::BindingId>, Vec<(usize, usize)>) {
-        let guards = &self.guards[&node];
-        let picks = self.weighted_branches(node);
-        let Some(parent) = (self.parents.get(&node)).filter(|parent| self.guards.contains_key(parent)) else {
+    fn own_gates(&self, vertex: graph::VertexId) -> (Vec<graph::BindingId>, Vec<(usize, usize)>) {
+        let guards = &self.guards[&vertex];
+        let picks = self.weighted_branches(vertex);
+        let Some(parent) = (self.parents.get(&vertex)).filter(|parent| self.guards.contains_key(parent)) else {
             return (guards.clone(), picks);
         };
         let inherited = &self.guards[parent];
@@ -2162,12 +2197,12 @@ impl<'a> AgentCheck<'a> {
     // the innermost scope that holds a weighted split and every step it may select
     fn weighted_owner(&self, split: &graph::Split) -> Scope {
         let targets: Vec<_> = (split.branches.iter().flatten())
-            .map(|id| self.graph.edges[id.0].target.node_end())
+            .map(|id| self.graph.edges[id.0].target.vertex_end())
             .collect();
-        let under = |scope: Scope, node: graph::NodeId| match scope {
-            Scope::Group(group) => self.all_groups(node).contains(&group),
+        let under = |scope: Scope, vertex: graph::VertexId| match scope {
+            Scope::Group(group) => self.all_groups(vertex).contains(&group),
             Scope::Span(span) => {
-                let mut cursor = node;
+                let mut cursor = vertex;
                 loop {
                     if cursor == span {
                         return true;
@@ -2179,15 +2214,15 @@ impl<'a> AgentCheck<'a> {
                 }
             }
         };
-        let mut node = split.source.node_end();
+        let mut vertex = split.source.vertex_end();
         loop {
-            let mut scopes = vec![Scope::Span(node)];
-            scopes.extend(self.level_groups(node).into_iter().rev().map(Scope::Group));
+            let mut scopes = vec![Scope::Span(vertex)];
+            scopes.extend(self.level_groups(vertex).into_iter().rev().map(Scope::Group));
             if let Some(scope) = (scopes.into_iter()).find(|scope| targets.iter().all(|target| under(*scope, *target))) {
                 return scope;
             }
-            match self.parents.get(&node) {
-                Some(parent) => node = *parent,
+            match self.parents.get(&vertex) {
+                Some(parent) => vertex = *parent,
                 None => return Scope::Span(self.root),
             }
         }
@@ -2195,7 +2230,7 @@ impl<'a> AgentCheck<'a> {
 
     fn check_weights(&mut self, owner: Scope) -> Result<(), Error> {
         for split in &self.graph.splits {
-            if !split.source.node().is_some_and(|node| self.order.contains(&node))
+            if !split.source.vertex().is_some_and(|vertex| self.order.contains(&vertex))
                 || !matches!(split.routing(self.graph), graph::walking::Routing::OneOf(_))
                 || self.weighted_owner(split) != owner
             {
@@ -2236,19 +2271,19 @@ impl<'a> AgentCheck<'a> {
         for id in 0..self.graph.bindings.len() {
             let binding = &self.graph.bindings[id];
             let evaluated = match binding.owner {
-                graph::ElementId::Node(node) => {
-                    self.within(node, group)
+                graph::ElementId::Vertex(vertex) => {
+                    self.within(vertex, group)
                         && !binding.property
                         && !resolved(self.graph, &binding.value).is_graph_reference()
-                        && (self.graph.nodes[node.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
+                        && (self.graph.vertices[vertex.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
                 }
                 graph::ElementId::Edge(edge) => {
                     binding.path == ["when"]
                         && !self.weighted_guard(graph::BindingId(id))
                         && self.graph.edges[edge.0]
                             .source
-                            .node()
-                            .is_some_and(|node| self.within(node, group))
+                            .vertex()
+                            .is_some_and(|vertex| self.within(vertex, group))
                 }
                 _ => false,
             };
@@ -2261,14 +2296,14 @@ impl<'a> AgentCheck<'a> {
             // a correlation key is read in the round whose arrivals it groups
             for index in 0..self.graph.joins.len() {
                 let join = &self.graph.joins[index];
-                if !join.target.node().is_some_and(|node| self.order.contains(&node))
+                if !join.target.vertex().is_some_and(|vertex| self.order.contains(&vertex))
                     || join.split.map(|split| split.0) != Some(split)
                 {
                     continue;
                 }
                 if let Some(id) = self.join_prop(join, "correlate") {
                     let member = self.graph.splits[split].branches.iter().flatten().next();
-                    let member = member.map(|edge| self.graph.edges[edge.0].target.node_end());
+                    let member = member.map(|edge| self.graph.edges[edge.0].target.vertex_end());
                     self.readers
                         .push(member.map(|member| self.all_groups(member)).unwrap_or_default());
                     let value = self.binding_value(id);
@@ -2283,7 +2318,7 @@ impl<'a> AgentCheck<'a> {
 
     // the scope that holds the repeat a join's emissions run in
     fn emission_scope(&self, index: usize) -> Scope {
-        let target = self.graph.joins[index].target.node_end();
+        let target = self.graph.joins[index].target.vertex_end();
         let groups = self.level_groups(target);
         match groups.iter().position(|group| *group == Group::Emit(index)) {
             Some(position) if position > 0 => Scope::Group(groups[position - 1]),
@@ -2293,7 +2328,7 @@ impl<'a> AgentCheck<'a> {
 
     fn check_joins(&mut self, scope: Scope) -> Result<(), Error> {
         for index in 0..self.graph.joins.len() {
-            let Some(target) = self.graph.joins[index].target.node() else {
+            let Some(target) = self.graph.joins[index].target.vertex() else {
                 continue;
             };
             if !self.order.contains(&target) || !self.emits(index) || self.emission_scope(index) != scope {
@@ -2312,23 +2347,23 @@ impl<'a> AgentCheck<'a> {
         Ok(())
     }
 
-    fn route(&mut self, node: graph::NodeId, end: End) -> Result<(), Error> {
-        let mut nodes = vec![];
-        let mut cursor = node;
+    fn route(&mut self, vertex: graph::VertexId, end: End) -> Result<(), Error> {
+        let mut vertices = vec![];
+        let mut cursor = vertex;
         while cursor != self.root {
-            nodes.push(cursor);
+            vertices.push(cursor);
             cursor = *(self.parents.get(&cursor))
                 .ok_or("value references must stay within the selected agent")
-                .at(self.graph.nodes[node.0].range)?;
+                .at(self.graph.vertices[vertex.0].range)?;
         }
-        nodes.reverse();
+        vertices.reverse();
         let reader = self.reader();
-        let range = self.graph.nodes[node.0].range;
-        let named = match &self.graph.nodes[node.0].name {
+        let range = self.graph.vertices[vertex.0].range;
+        let named = match &self.graph.vertices[vertex.0].name {
             Some(name) => format!("`{name}`"),
             None => "this step".to_owned(),
         };
-        for current in nodes {
+        for current in vertices {
             for group in self.level_groups(current) {
                 match group {
                     _ if self.across.contains(&group) || reader.contains(&group) => {}
@@ -2348,11 +2383,11 @@ impl<'a> AgentCheck<'a> {
                         ));
                     }
                 }
-                if current == node && matches!(end, End::Iteration(found) if found == group) {
+                if current == vertex && matches!(end, End::Iteration(found) if found == group) {
                     return Ok(());
                 }
             }
-            if current == node && matches!(end, End::Guard) && self.gated(current) {
+            if current == vertex && matches!(end, End::Guard) && self.gated(current) {
                 return Ok(());
             }
         }
@@ -2360,7 +2395,7 @@ impl<'a> AgentCheck<'a> {
     }
 
     // reads a value declared in the scope of a member, by name when the reader shares that scope
-    fn scoped(&mut self, member: graph::NodeId) -> Result<Written, Error> {
+    fn scoped(&mut self, member: graph::VertexId) -> Result<Written, Error> {
         if let Some((group, holder)) = self.enclosing(member)
             && (self.across.contains(&group) || !self.reader().contains(&group))
         {
@@ -2375,11 +2410,11 @@ impl<'a> AgentCheck<'a> {
         if (join.props.iter())
             .any(|id| matches!(&self.graph.bindings[id.0].value, graph::Value::Str(value) if value == "result"))
         {
-            if let Some(id) = edge.target.node().and_then(|node| self.binding(node, "output")) {
+            if let Some(id) = edge.target.vertex().and_then(|vertex| self.binding(vertex, "output")) {
                 self.reference(id)?;
             }
         } else if edge.wire.is_some() {
-            self.scoped(edge.source.node_end())?;
+            self.scoped(edge.source.vertex_end())?;
         }
         Ok(())
     }
@@ -2403,7 +2438,7 @@ impl<'a> AgentCheck<'a> {
         }
         for id in &join.inputs {
             let edge = &self.graph.edges[id.0];
-            let target = edge.target.node().unwrap_or(edge.source.node_end());
+            let target = edge.target.vertex().unwrap_or(edge.source.vertex_end());
             if round.is_some() && self.gated(target) {
                 self.route(target, End::Guard)?;
             }
@@ -2419,7 +2454,7 @@ impl<'a> AgentCheck<'a> {
                     .ok_or("a correlated join needs a split branch")
                     .at(join.range)?;
                 self.route(
-                    self.graph.edges[edge.0].target.node_end(),
+                    self.graph.edges[edge.0].target.vertex_end(),
                     End::Iteration(Group::Round(split)),
                 )?;
             }
@@ -2432,8 +2467,8 @@ impl<'a> AgentCheck<'a> {
         Ok(())
     }
 
-    fn arrivals(&mut self, node: graph::NodeId) -> Result<Written, Error> {
-        let index = self.join_index(node).ok_or("context.arrivals requires a join target")?;
+    fn arrivals(&mut self, vertex: graph::VertexId) -> Result<Written, Error> {
+        let index = self.join_index(vertex).ok_or("context.arrivals requires a join target")?;
         let join = &self.graph.joins[index];
         if self.emits(index) {
             return Ok(Written::Computed);
@@ -2455,7 +2490,7 @@ impl<'a> AgentCheck<'a> {
         }
         for id in self.arrival_order(join).iter().map(|&position| join.inputs[position]).rev() {
             let edge = &self.graph.edges[id.0];
-            let guarded = self.gated(edge.target.node().unwrap_or(edge.source.node_end()));
+            let guarded = self.gated(edge.target.vertex().unwrap_or(edge.source.vertex_end()));
             if kind == EmissionKind::First {
                 result = if guarded { Written::Computed } else { Written::Array(None) };
             }
@@ -2467,9 +2502,9 @@ impl<'a> AgentCheck<'a> {
     }
 
     // the values upstream elements supply for a context key that reaches a vertex
-    fn supplied(&self, node: graph::NodeId, path: &[String]) -> Option<Vec<graph::BindingId>> {
+    fn supplied(&self, vertex: graph::VertexId, path: &[String]) -> Option<Vec<graph::BindingId>> {
         let key = path.first()?;
-        let supply = (self.graph.context.get(node.0)?.iter()).find(|supply| &supply.key == key)?;
+        let supply = (self.graph.context.get(vertex.0)?.iter()).find(|supply| &supply.key == key)?;
         let values: Vec<_> = (self.graph.context_values.iter())
             .filter(|value| &value.key == key && supply.suppliers.contains(&value.owner))
             .map(|value| value.binding)
@@ -2478,29 +2513,29 @@ impl<'a> AgentCheck<'a> {
     }
 
     // a step that may not run when its parent span does sits under a gate
-    fn gated(&self, node: graph::NodeId) -> bool {
-        let (guards, picks) = self.own_gates(node);
+    fn gated(&self, vertex: graph::VertexId) -> bool {
+        let (guards, picks) = self.own_gates(vertex);
         let guarded = !guards.is_empty() || !picks.is_empty();
         // the count of emissions decides how often a target runs
-        if self.join_index(node).is_some_and(|index| self.emits(index)) {
+        if self.join_index(vertex).is_some_and(|index| self.emits(index)) {
             return false;
         }
         // a step waits for the joins it comes after, and a reduce always goes on
         let waits =
-            (self.waits_for(node).iter()).any(|index| self.join_kind(&self.graph.joins[*index]) != EmissionKind::Reduce);
+            (self.waits_for(vertex).iter()).any(|index| self.join_kind(&self.graph.joins[*index]) != EmissionKind::Reduce);
         guarded || waits
     }
 
     // The joins that go on once at most and that a step comes after inside its parent, outermost first:
     // the one it is the target of, and any whose target leads to it.
-    fn waits_for(&self, node: graph::NodeId) -> Vec<usize> {
-        self.layout.gates.get(&node).cloned().unwrap_or_default()
+    fn waits_for(&self, vertex: graph::VertexId) -> Vec<usize> {
+        self.layout.gates.get(&vertex).cloned().unwrap_or_default()
     }
 
     // the folded value a reduce join hands its target
-    fn accumulator(&mut self, node: graph::NodeId) -> Result<(), Error> {
+    fn accumulator(&mut self, vertex: graph::VertexId) -> Result<(), Error> {
         let index = self
-            .join_index(node)
+            .join_index(vertex)
             .filter(|index| emission_kind(self.graph, &self.graph.joins[*index]) == EmissionKind::Reduce)
             .ok_or("context.accumulator requires a reduce join target")?;
         let join = self.graph.joins[index].clone();
@@ -2511,8 +2546,8 @@ impl<'a> AgentCheck<'a> {
         let output = match join.inputs.as_slice() {
             [input] if result => self.graph.edges[input.0]
                 .target
-                .node()
-                .and_then(|node| self.binding(node, "output")),
+                .vertex()
+                .and_then(|vertex| self.binding(vertex, "output")),
             _ => None,
         };
         // one step observed across the rounds of its split folds its results directly
@@ -2522,7 +2557,7 @@ impl<'a> AgentCheck<'a> {
             self.reference(output)?;
             self.across.pop();
         } else {
-            self.arrivals(node)?;
+            self.arrivals(vertex)?;
         }
         let outer = std::mem::replace(&mut self.bare_arrival, round.is_some() && output.is_some());
         let checked = self.binding_value(combine);
@@ -2532,21 +2567,21 @@ impl<'a> AgentCheck<'a> {
         Ok(())
     }
 
-    fn check_back_edge(&mut self, target: graph::NodeId) -> Result<(), Error> {
+    fn check_back_edge(&mut self, target: graph::VertexId) -> Result<(), Error> {
         let back = &self.loops[&target];
         let source = back.source;
         let edge = &self.graph.edges[back.edge.0];
         let level = self.parents[&target];
-        let mut node = source;
+        let mut vertex = source;
         loop {
-            if self.gated(node) {
-                self.route(node, End::Guard)?;
+            if self.gated(vertex) {
+                self.route(vertex, End::Guard)?;
                 break;
             }
-            if self.parents[&node] == level {
+            if self.parents[&vertex] == level {
                 break;
             }
-            node = self.parents[&node];
+            vertex = self.parents[&vertex];
         }
         for id in &edge.props {
             if self.graph.bindings[id.0].path == ["when"] && !self.weighted_guard(*id) {
@@ -2584,68 +2619,68 @@ impl<'a> AgentCheck<'a> {
         Ok(())
     }
 
-    fn check_children(&mut self, parent: graph::NodeId) -> Result<(), Error> {
-        let nodes: Vec<_> = self
+    fn check_children(&mut self, parent: graph::VertexId) -> Result<(), Error> {
+        let vertices: Vec<_> = self
             .order
             .iter()
             .copied()
-            .filter(|node| self.parents.get(node) == Some(&parent))
+            .filter(|vertex| self.parents.get(vertex) == Some(&parent))
             .collect();
-        for &node in &nodes {
-            let range = self.graph.nodes[node.0].range;
-            let rounds = self.level_groups(node);
+        for &vertex in &vertices {
+            let range = self.graph.vertices[vertex.0].range;
+            let rounds = self.level_groups(vertex);
             if let Some(Group::Round(index)) = rounds.first()
-                && self.graph.splits[*index].source.node_end() != parent
+                && self.graph.splits[*index].source.vertex_end() != parent
             {
                 return Err(located(range, "each branch spans must be children of the split source"));
             }
-            let output = self.graph.nodes[node.0].def.detail::<Output>();
+            let output = self.graph.vertices[vertex.0].def.detail::<Output>();
             if output == Some(&Output::Score) {
-                if self.parents.values().any(|parent| *parent == node) {
+                if self.parents.values().any(|parent| *parent == vertex) {
                     return Err(located(range, "scorer spans cannot contain child spans yet"));
                 }
-                let score = self.binding(node, "score").ok_or("scorer needs a score field").at(range)?;
-                if let Some(reason) = self.binding(node, "reason") {
+                let score = self.binding(vertex, "score").ok_or("scorer needs a score field").at(range)?;
+                if let Some(reason) = self.binding(vertex, "reason") {
                     self.binding_value(reason)?;
                 }
-                self.name(node)?;
+                self.name(vertex)?;
                 self.binding_value(score)?;
-                self.check_split_values(node)?;
+                self.check_split_values(vertex)?;
             } else {
                 if matches!(output, Some(Output::Span(_))) {
-                    self.name(node)?;
-                    self.fields(node)?;
+                    self.name(vertex)?;
+                    self.fields(vertex)?;
                 }
                 // what an action carries is written by the state that emits it
                 let carried: Vec<graph::BindingId> = (self.graph.edges.iter())
-                    .filter(|edge| edge.source == graph::ElementId::Node(node))
+                    .filter(|edge| edge.source == graph::ElementId::Vertex(vertex))
                     .flat_map(|edge| edge.fields.iter().copied())
                     .collect();
                 for id in carried {
                     self.binding_value(id)?;
                 }
-                self.check_split_values(node)?;
-                self.check_children(node)?;
+                self.check_split_values(vertex)?;
+                self.check_children(vertex)?;
             }
-            if self.gated(node) {
-                for index in self.waits_for(node) {
+            if self.gated(vertex) {
+                for index in self.waits_for(vertex) {
                     if self.join_kind(&self.graph.joins[index]) == EmissionKind::Quorum {
                         self.emissions(index)?;
                     }
                 }
             }
         }
-        self.check_groups(&nodes, 0)
+        self.check_groups(&vertices, 0)
     }
 
-    fn check_groups(&mut self, nodes: &[graph::NodeId], depth: usize) -> Result<(), Error> {
-        let mut groups = Vec::<(Group, Vec<graph::NodeId>)>::new();
-        for node in nodes {
-            if let Some(&group) = self.layout.groups.get(node).and_then(|groups| groups.get(depth)) {
+    fn check_groups(&mut self, vertices: &[graph::VertexId], depth: usize) -> Result<(), Error> {
+        let mut groups = Vec::<(Group, Vec<graph::VertexId>)>::new();
+        for vertex in vertices {
+            if let Some(&group) = self.layout.groups.get(vertex).and_then(|groups| groups.get(depth)) {
                 if let Some((_, members)) = groups.iter_mut().find(|(found, _)| *found == group) {
-                    members.push(*node);
+                    members.push(*vertex);
                 } else {
-                    groups.push((group, vec![*node]));
+                    groups.push((group, vec![*vertex]));
                 }
             }
         }
@@ -2663,8 +2698,8 @@ impl<'a> AgentCheck<'a> {
         )
     }
 
-    fn fields(&mut self, node: graph::NodeId) -> Result<(), Error> {
-        for &id in &self.graph.nodes[node.0].fields {
+    fn fields(&mut self, vertex: graph::VertexId) -> Result<(), Error> {
+        for &id in &self.graph.vertices[vertex.0].fields {
             let binding = &self.graph.bindings[id.0];
             let name = binding.path[0].as_str();
             if !Self::payload(name) && !matches!(name, "duration" | "wait" | "scores") {
@@ -2690,8 +2725,8 @@ impl<'a> AgentCheck<'a> {
 
     fn reference(&mut self, id: graph::BindingId) -> Result<Written, Error> {
         let binding = &self.graph.bindings[id.0];
-        if let graph::ElementId::Node(node) = binding.owner
-            && self.beside.walks(node)
+        if let graph::ElementId::Vertex(vertex) = binding.owner
+            && self.beside.walks(vertex)
         {
             if binding.property {
                 return self.value(&binding.value.clone());
@@ -2700,21 +2735,21 @@ impl<'a> AgentCheck<'a> {
             self.read_beside.insert(id);
             return Ok(Written::Computed);
         }
-        if let graph::ElementId::Node(node) = binding.owner
-            && !self.order.contains(&node)
-            && node != self.agent
+        if let graph::ElementId::Vertex(vertex) = binding.owner
+            && !self.order.contains(&vertex)
+            && vertex != self.agent
         {
             let mut owners = Vec::new();
-            for (index, candidate) in self.graph.nodes.iter().enumerate() {
-                let agent = graph::NodeId(index);
+            for (index, candidate) in self.graph.vertices.iter().enumerate() {
+                let agent = graph::VertexId(index);
                 if candidate.def.detail::<Resource>() == Some(&Resource::Agent)
-                    && structure(self.graph, agent)?.members.contains(&node)
+                    && structure(self.graph, agent)?.members.contains(&vertex)
                 {
                     owners.push(agent);
                 }
             }
             if owners.len() != 1 {
-                let named = match &self.graph.nodes[node.0].name {
+                let named = match &self.graph.vertices[vertex.0].name {
                     Some(name) => format!("`{name}`"),
                     None => "this vertex".to_owned(),
                 };
@@ -2733,14 +2768,14 @@ impl<'a> AgentCheck<'a> {
             self.read_beside.extend(read);
             return Ok(value);
         }
-        let graph::ElementId::Node(mut node) = binding.owner else {
+        let graph::ElementId::Vertex(mut vertex) = binding.owner else {
             match binding.owner {
                 graph::ElementId::Split(_) if matches!(binding.path[0].as_str(), "items" | "count") => {}
                 graph::ElementId::Edge(edge) if matches!(binding.path.as_slice(),[key] if key == "when" || key == "value") => {
                     let edge = &self.graph.edges[edge.0];
                     return self.scoped(
                         edge.source
-                            .node()
+                            .vertex()
                             .ok_or("mocking needs a span source for this property")
                             .at(edge.range)?,
                     );
@@ -2749,23 +2784,23 @@ impl<'a> AgentCheck<'a> {
             }
             return Ok(Written::Computed);
         };
-        if node == self.agent {
+        if vertex == self.agent {
             // the input or a key of it, which the entry span holds
             if binding.path.first().is_none_or(|key| key != "input") {
                 return Err("only agent input can be read by its steps".into());
             }
-            node = self.root;
+            vertex = self.root;
         }
-        if !self.order.contains(&node) {
+        if !self.order.contains(&vertex) {
             return Err("value references must stay within the selected agent".into());
         }
         if binding.property {
             return self.value(&binding.value.clone());
         }
-        if self.graph.nodes[node.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]) {
-            return self.scoped(node);
+        if self.graph.vertices[vertex.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]) {
+            return self.scoped(vertex);
         }
-        self.route(node, End::Span)?;
+        self.route(vertex, End::Span)?;
         Ok(Written::Payload)
     }
 
@@ -2786,26 +2821,26 @@ impl<'a> AgentCheck<'a> {
                 return Err("`context.parent` is supplied to the provider and cannot be read by a field".into());
             }
             G::Context {
-                owner: graph::ElementId::Node(node),
+                owner: graph::ElementId::Vertex(vertex),
                 path,
-            } if path.first().is_some_and(|key| self.beside.value(*node, key).is_some()) => {
+            } if path.first().is_some_and(|key| self.beside.value(*vertex, key).is_some()) => {
                 // the contributor that walks this vertex says what the key holds
-                let supplied = self.beside.value(*node, &path[0]).unwrap().clone();
+                let supplied = self.beside.value(*vertex, &path[0]).unwrap().clone();
                 let value = self.value(&supplied)?;
                 if path.len() == 1 { value } else { Written::Computed }
             }
             G::Context {
-                owner: graph::ElementId::Node(node),
+                owner: graph::ElementId::Vertex(vertex),
                 path,
-            } if self.supplied(*node, path).is_some() => {
+            } if self.supplied(*vertex, path).is_some() => {
                 // the definition that provides this key supplies its value
-                let supplied = self.supplied(*node, path).unwrap();
+                let supplied = self.supplied(*vertex, path).unwrap();
                 let [binding] = supplied.as_slice() else {
                     return Err(format!("`context.{}` reaches this step from more than one supplier", path[0]).into());
                 };
                 let member = matches!(
                     self.graph.bindings[binding.0].owner,
-                    graph::ElementId::Node(owner) if self.order.contains(&owner)
+                    graph::ElementId::Vertex(owner) if self.order.contains(&owner)
                 );
                 let value = if member {
                     self.reference(*binding)?
@@ -2819,7 +2854,7 @@ impl<'a> AgentCheck<'a> {
                     return Err("upstream field has no data edge".into());
                 }
                 if self.carried.contains_key(binding) {
-                    let graph::ElementId::Node(target) = self.graph.bindings[binding.0].owner else {
+                    let graph::ElementId::Vertex(target) = self.graph.bindings[binding.0].owner else {
                         return Err("a fed field belongs to a vertex".into());
                     };
                     let group = Group::Loop(target);
@@ -2914,43 +2949,44 @@ impl<'a> AgentCheck<'a> {
                 }
             }
             G::Context {
-                owner: graph::ElementId::Node(node),
+                owner: graph::ElementId::Vertex(vertex),
                 path,
             } if path.first().is_some_and(|key| key == "history") => {
                 let name = path.get(1).ok_or("history needs a vertex name")?;
                 // a state of a member of a composition has a record for each earlier time it was reached
-                let composed = |mut at: graph::NodeId| loop {
-                    at = *self.graph.containers.get(&graph::ElementId::Node(at))?;
+                let composed = |mut at: graph::VertexId| loop {
+                    at = *self.graph.containers.get(&graph::ElementId::Vertex(at))?;
                     if self.graph.composes(at) {
                         return Some(at);
                     }
                 };
                 if let Some(state) =
-                    (self.graph.lookup(name, Some(graph::ElementId::Node(*node)))).and_then(|found| found.node())
+                    (self.graph.lookup(name, Some(graph::ElementId::Vertex(*vertex)))).and_then(|found| found.vertex())
                     && let Some(composition) = composed(state)
                 {
-                    if composed(*node) != Some(composition) {
+                    if composed(*vertex) != Some(composition) {
                         return Err("the history of a state is read inside its composition".into());
                     }
-                    if !(self.graph.nodes[state.0].fields.iter()).any(|id| Self::payload(&self.graph.bindings[id.0].path[0])) {
+                    if !(self.graph.vertices[state.0].fields.iter()).any(|id| Self::payload(&self.graph.bindings[id.0].path[0]))
+                    {
                         return Err("history target needs a payload field".into());
                     }
                     return Ok(Written::Computed);
                 }
                 let target = self
                     .graph
-                    .nodes
+                    .vertices
                     .iter()
-                    .position(|node| node.name.as_ref() == Some(name))
-                    .map(graph::NodeId)
+                    .position(|vertex| vertex.name.as_ref() == Some(name))
+                    .map(graph::VertexId)
                     .ok_or("history vertex does not exist")?;
                 // the earlier rounds of the innermost group the reader and the step share
                 let (group, _) = self.enclosing(target).ok_or("history requires a repetition group")?;
-                if !self.all_groups(*node).contains(&group) {
+                if !self.all_groups(*vertex).contains(&group) {
                     return Err("history must stay within the current repetition group".into());
                 }
                 // any payload field locates the step, a field of its own such as local does not
-                let binding = (self.graph.nodes[target.0].fields.iter().copied())
+                let binding = (self.graph.vertices[target.0].fields.iter().copied())
                     .find(|id| Self::payload(&self.graph.bindings[id.0].path[0]))
                     .ok_or("history target needs a payload field")?;
                 self.across.push(group);
@@ -2962,17 +2998,17 @@ impl<'a> AgentCheck<'a> {
                 Written::Computed
             }
             G::Context {
-                owner: graph::ElementId::Node(node),
+                owner: graph::ElementId::Vertex(vertex),
                 path,
             } if path.first().is_some_and(|key| key == "arrivals") => {
-                let value = self.arrivals(*node)?;
+                let value = self.arrivals(*vertex)?;
                 if path.len() == 1 { value } else { Written::Computed }
             }
             G::Context {
-                owner: graph::ElementId::Node(node),
+                owner: graph::ElementId::Vertex(vertex),
                 path,
             } if path.first().is_some_and(|key| key == "accumulator") => {
-                self.accumulator(*node)?;
+                self.accumulator(*vertex)?;
                 Written::Computed
             }
             G::Context {
@@ -3008,21 +3044,23 @@ impl<'a> AgentCheck<'a> {
                 Written::Computed
             }
             G::Context { owner, path }
-                if matches!(owner, graph::ElementId::Node(_) | graph::ElementId::Edge(_))
+                if matches!(owner, graph::ElementId::Vertex(_) | graph::ElementId::Edge(_))
                     && path
                         .first()
                         .is_some_and(|key| key == "item" || key == "index" || key == "count") =>
             {
-                let node = match *owner {
+                let vertex = match *owner {
                     graph::ElementId::Edge(edge) => self.graph.edges[edge.0]
                         .source
-                        .node()
+                        .vertex()
                         .ok_or("item and index require an each occurrence")?,
-                    graph::ElementId::Node(node) => node,
+                    graph::ElementId::Vertex(vertex) => vertex,
                     _ => unreachable!(),
                 };
-                let (split, _) = self.each_ancestor(node).ok_or("item and index require an each occurrence")?;
-                let innermost = self.enclosing(node).is_some_and(|(group, _)| group == Group::Round(split));
+                let (split, _) = self
+                    .each_ancestor(vertex)
+                    .ok_or("item and index require an each occurrence")?;
+                let innermost = self.enclosing(vertex).is_some_and(|(group, _)| group == Group::Round(split));
                 self.round_value(split, &path[0], innermost)?;
                 Written::Computed
             }
@@ -3036,13 +3074,13 @@ impl<'a> AgentCheck<'a> {
                 if !matches!(first.as_str(), "input" | "output" | "expected" | "metadata") {
                     return Err(format!("unsupported mocking context field {first:?}").into());
                 }
-                let graph::ElementId::Node(node) = owner else {
+                let graph::ElementId::Vertex(vertex) = owner else {
                     return Err("scorer context requires a vertex".into());
                 };
-                if self.graph.nodes[node.0].def.detail::<Output>() != Some(&Output::Score) {
+                if self.graph.vertices[vertex.0].def.detail::<Output>() != Some(&Output::Score) {
                     return Err("this context requires a scorer vertex".into());
                 }
-                let parent = *self.parents.get(node).ok_or("scorer span needs a parent")?;
+                let parent = *self.parents.get(vertex).ok_or("scorer span needs a parent")?;
                 let value = match self.binding(parent, first) {
                     Some(id) => self.reference(id)?,
                     None => Written::Null,

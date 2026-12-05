@@ -19,7 +19,7 @@ pub mod world;
 
 use crate::mocking::{Function, code, data};
 use bts_lang::semantics::Source;
-use bts_lang::{Diag, DiagPhase, Diags, ElementId, Model, NodeId, ProviderSchema, Value};
+use bts_lang::{Diag, DiagPhase, Diags, ElementId, Model, ProviderSchema, Value, VertexId};
 use std::any::TypeId;
 use std::sync::Mutex;
 
@@ -70,11 +70,11 @@ pub struct Supplied {
     pub context: Vec<Supply>,
 }
 
-/// The value a contributor gives one context key on one node.
+/// The value a contributor gives one context key on one vertex.
 #[derive(Clone, Debug)]
 pub struct Supply {
-    /// The node that reads the key.
-    pub node: NodeId,
+    /// The vertex that reads the key.
+    pub vertex: VertexId,
     /// The key, read as `context.key`.
     pub key: String,
     /// What the key holds.
@@ -83,14 +83,14 @@ pub struct Supply {
 
 impl Supplied {
     /// Whether a contributor walks a vertex.
-    pub fn walks(&self, node: NodeId) -> bool {
-        self.elements.contains(&ElementId::Node(node))
+    pub fn walks(&self, vertex: VertexId) -> bool {
+        self.elements.contains(&ElementId::Vertex(vertex))
     }
 
     /// The value supplied for a context key on a vertex.
-    pub fn value(&self, node: NodeId, key: &str) -> Option<&Value> {
+    pub fn value(&self, vertex: VertexId, key: &str) -> Option<&Value> {
         (self.context.iter())
-            .find(|supply| supply.node == node && supply.key == key)
+            .find(|supply| supply.vertex == vertex && supply.key == key)
             .map(|supply| &supply.value)
     }
 
@@ -305,7 +305,7 @@ impl<P: Provider + 'static, C: Contributor + 'static> With<P, C> {
         let built: &'static Joined = Box::leak(Box::new(Joined {
             schema: ProviderSchema {
                 definitions: both(base.definitions, added.definitions),
-                nodes: both(base.nodes, added.nodes),
+                vertices: both(base.vertices, added.vertices),
                 edges: both(base.edges, added.edges),
                 splits: both(base.splits, added.splits),
                 joins: both(base.joins, added.joins),
@@ -373,7 +373,7 @@ impl<P: Provider + 'static, C: Contributor + 'static> Contributor for With<P, C>
                 continue;
             }
             let range = match element {
-                ElementId::Node(id) => model.nodes[id.0].range,
+                ElementId::Vertex(id) => model.vertices[id.0].range,
                 ElementId::Connection(id, _) | ElementId::Edge(id) => model.edges[id.0].range,
                 ElementId::Split(id) => model.splits[id.0].range,
                 ElementId::Join(id) => model.joins[id.0].range,

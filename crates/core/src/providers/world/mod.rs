@@ -30,10 +30,10 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     id: "world",
     name: "World",
     definitions: &[kinds::SPEAKER, kinds::SAYING],
-    // a step of a walk is any node that gives something, so only the walk is listed beside the series
+    // a step of a walk is any vertex that gives something, so only the walk is listed beside the series
     // a relation says which walks belong together
     // a subgraph gathers walks under one name
-    nodes: &["walk", "series", "hyperedge", "subgraph"],
+    vertices: &["walk", "series", "hyperedge", "subgraph"],
     edges: &["control", "incidence"],
     // a walk takes one branch at a split, or every branch of a repeat split once for each round
     splits: &["exclusive", "each"],

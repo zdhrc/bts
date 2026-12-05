@@ -64,14 +64,14 @@ fn scripted_event_precedes_cancellation_in_its_instance() {
         .steps()
         .map(|(i, occurrence)| {
             let Occurred::Step {
-                element: bts_lang::ElementId::Node(node),
+                element: bts_lang::ElementId::Vertex(vertex),
                 ..
             } = occurrence.what
             else {
                 panic!()
             };
             (
-                model.nodes[node.0].name.as_deref().unwrap(),
+                model.vertices[vertex.0].name.as_deref().unwrap(),
                 outcome.yielded(i, "output").unwrap().clone(),
             )
         })

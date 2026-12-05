@@ -496,7 +496,7 @@ fn guarded_splits_select_the_same_spans_in_data_and_code() {
 }
 
 #[test]
-fn scorer_node_supports_span_and_callable_behaviors() {
+fn scorer_vertex_supports_span_and_callable_behaviors() {
     use bts_core::mocking::ScorerKind;
     use code::Emitter;
     let source = r#"

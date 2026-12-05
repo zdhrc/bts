@@ -7,7 +7,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     id: "test",
     name: "Test",
     definitions: &[],
-    nodes: &[],
+    vertices: &[],
     edges: &[],
     splits: &[],
     joins: &[],
@@ -619,7 +619,7 @@ fn a_walk_rejects_deferred_constraints_on_its_materialization() {
             .what
             .contains("cannot enforce materialized graph constraints for `region`")
     );
-    assert_eq!(errors[0].r#where, model.nodes[model.names["region"].node_end().0].range);
+    assert_eq!(errors[0].r#where, model.vertices[model.names["region"].vertex_end().0].range);
     let unrelated = compile(&format!("{source} (other:vertex);"));
     unfold(&unrelated, unrelated.names["other"]).unwrap();
 }

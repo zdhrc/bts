@@ -1,7 +1,7 @@
 //! Walking a world graph.
 //!
-//! A node whose kind derives from `walk` is built by the steps it leads to. The walk
-//! visits what leaves each node in the order written, depth first, along `control`
+//! A vertex whose kind derives from `walk` is built by the steps it leads to. The walk
+//! visits what leaves each vertex in the order written, depth first, along `control`
 //! edges. A `weighted` split takes one branch by a draw and an `exclusive` split takes
 //! the branch whose guard holds. Each visited step gives one value, its `gives`
 //! field, and the walk reads them in order as `context.steps`.
@@ -27,8 +27,8 @@ use crate::mocking::{EvaluateError, Evaluation, Known};
 use crate::providers::{Supplied, Supply};
 use bts_lang::walking::{self, Part, Routing, Split};
 use bts_lang::{
-    Array, ArrayElem, BindingId, Diag, DiagPhase, Diags, Direction, EdgeId, ElementId, FieldType, Func, Model, NodeId, Object,
-    SplitId, SrcRange, Value as Graph,
+    Array, ArrayElem, BindingId, Diag, DiagPhase, Diags, Direction, EdgeId, ElementId, FieldType, Func, Model, Object, SplitId,
+    SrcRange, Value as Graph, VertexId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,28 +76,28 @@ const PLACE_SHAPE: bts_lang::ResultShape = bts_lang::ResultShape::Object(&[
     ("length", bts_lang::ResultShape::Scalar(FieldType::Number)),
 ]);
 
-fn roots(model: &Model) -> impl Iterator<Item = NodeId> + '_ {
-    (model.nodes.iter().enumerate())
-        .filter(|(_, node)| node.def.detail::<Build>() == Some(&Build::Steps))
-        .map(|(index, _)| NodeId(index))
+fn roots(model: &Model) -> impl Iterator<Item = VertexId> + '_ {
+    (model.vertices.iter().enumerate())
+        .filter(|(_, vertex)| vertex.def.detail::<Build>() == Some(&Build::Steps))
+        .map(|(index, _)| VertexId(index))
 }
 
 // The name a walk draws under. A walk written inside a graph is named with the graphs
 // around it, outermost first, so the walk each of two members holds draws for itself.
-fn qualified(model: &Model, walk: NodeId, name: String) -> String {
+fn qualified(model: &Model, walk: VertexId, name: String) -> String {
     let mut names = vec![name];
-    let mut around = model.containers.get(&ElementId::Node(walk)).copied();
+    let mut around = model.containers.get(&ElementId::Vertex(walk)).copied();
     while let Some(holder) = around {
         names.push(model.label(holder).to_owned());
-        around = model.containers.get(&ElementId::Node(holder)).copied();
+        around = model.containers.get(&ElementId::Vertex(holder)).copied();
     }
     names.reverse();
     names.join(".")
 }
 
 // the `per` a walk states, when it states one
-fn stated(model: &Model, walk: NodeId) -> Option<Graph> {
-    (model.nodes[walk.0].props.iter())
+fn stated(model: &Model, walk: VertexId) -> Option<Graph> {
+    (model.vertices[walk.0].props.iter())
         .map(|id| &model.bindings[id.0])
         .find(|binding| binding.path == [PER])
         .map(|binding| binding.value.clone())
@@ -105,20 +105,20 @@ fn stated(model: &Model, walk: NodeId) -> Option<Graph> {
 }
 
 // the walks a walk leads to as steps, up to each of them
-fn inner(model: &Model, walk: NodeId) -> Vec<NodeId> {
+fn inner(model: &Model, walk: VertexId) -> Vec<VertexId> {
     let mut found = Vec::new();
     let mut seen = BTreeSet::from([walk]);
     let mut pending = vec![walk];
-    while let Some(node) = pending.pop() {
+    while let Some(vertex) = pending.pop() {
         for edge in &model.edges {
-            let Some(target) = edge.target.node() else { continue };
-            if edge.source != ElementId::Node(node)
+            let Some(target) = edge.target.vertex() else { continue };
+            if edge.source != ElementId::Vertex(vertex)
                 || !edge.def.control().is_some() && edge.def.call().is_none()
                 || !seen.insert(target)
             {
                 continue;
             }
-            if model.nodes[target.0].def.detail::<Build>() == Some(&Build::Steps) {
+            if model.vertices[target.0].def.detail::<Build>() == Some(&Build::Steps) {
                 found.push(target);
             } else {
                 pending.push(target);
@@ -134,8 +134,8 @@ fn inner(model: &Model, walk: NodeId) -> Vec<NodeId> {
 /// does not say is drawn for what that walk is drawn for, so a split nested in a walk
 /// drawn for a conversation is the same on every turn of it. A walk that is a step of
 /// several walks takes `per` from them only when one walk states it for them all.
-fn drawn_per(model: &Model) -> Result<BTreeMap<NodeId, Option<Graph>>, Diag> {
-    let mut outer: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+fn drawn_per(model: &Model) -> Result<BTreeMap<VertexId, Option<Graph>>, Diag> {
+    let mut outer: BTreeMap<VertexId, Vec<VertexId>> = BTreeMap::new();
     for root in roots(model) {
         for step in inner(model, root) {
             outer.entry(step).or_default().push(root);
@@ -144,10 +144,10 @@ fn drawn_per(model: &Model) -> Result<BTreeMap<NodeId, Option<Graph>>, Diag> {
     // the walk whose `per` a walk is drawn for, itself when it states one
     fn states(
         model: &Model,
-        outer: &BTreeMap<NodeId, Vec<NodeId>>,
-        walk: NodeId,
-        path: &mut Vec<NodeId>,
-    ) -> Result<Option<NodeId>, Diag> {
+        outer: &BTreeMap<VertexId, Vec<VertexId>>,
+        walk: VertexId,
+        path: &mut Vec<VertexId>,
+    ) -> Result<Option<VertexId>, Diag> {
         if stated(model, walk).is_some() {
             return Ok(Some(walk));
         }
@@ -156,12 +156,12 @@ fn drawn_per(model: &Model) -> Result<BTreeMap<NodeId, Option<Graph>>, Diag> {
             return Ok(None);
         }
         path.push(walk);
-        let mut found: Option<Option<NodeId>> = None;
+        let mut found: Option<Option<VertexId>> = None;
         for holder in outer.get(&walk).into_iter().flatten() {
             let from = states(model, outer, *holder, path)?;
             if found.is_some_and(|known| known != from) {
                 return Err(fail(
-                    model.nodes[walk.0].range,
+                    model.vertices[walk.0].range,
                     format!(
                         "this walk is a step of walks that are not drawn for the same thing, so say what it is drawn for with `{PER}`"
                     ),
@@ -180,21 +180,21 @@ fn drawn_per(model: &Model) -> Result<BTreeMap<NodeId, Option<Graph>>, Diag> {
         .collect()
 }
 
-fn each_series(model: &Model) -> impl Iterator<Item = NodeId> + '_ {
-    (model.nodes.iter().enumerate())
-        .filter(|(_, node)| node.def.detail::<Build>() == Some(&Build::Series))
-        .map(|(index, _)| NodeId(index))
+fn each_series(model: &Model) -> impl Iterator<Item = VertexId> + '_ {
+    (model.vertices.iter().enumerate())
+        .filter(|(_, vertex)| vertex.def.detail::<Build>() == Some(&Build::Series))
+        .map(|(index, _)| VertexId(index))
 }
 
 /// The elements the world provider checks against its schema: what it walks, without the walks and their steps.
 ///
-/// A step is any node that gives something, whatever its kind, and [`supply`] reports one that gives nothing.
+/// A step is any vertex that gives something, whatever its kind, and [`supply`] reports one that gives nothing.
 /// A walk is a walk by its kind, and a key its kind requires that nothing leads to it with is null.
 pub fn checked(model: &Model) -> Vec<ElementId> {
     (elements(model).into_iter())
         .filter(|element| match element {
-            ElementId::Node(node) => {
-                let def = &model.nodes[node.0].def;
+            ElementId::Vertex(vertex) => {
+                let def = &model.vertices[vertex.0].def;
                 matches!(def.detail::<Build>(), Some(Build::Series | Build::Members))
                     || def.detail::<bts_lang::Participants>().is_some()
             }
@@ -207,43 +207,48 @@ fn settings(model: &Model) -> impl Iterator<Item = &bts_lang::Subgraph> {
     model
         .subgraphs
         .iter()
-        .filter(|s| model.nodes[s.node.0].def.detail::<Build>() == Some(&Build::Members))
+        .filter(|s| model.vertices[s.vertex.0].def.detail::<Build>() == Some(&Build::Members))
 }
 
 /// The elements the world provider walks: every walk, and the steps, edges and splits it leads to.
 ///
 /// A join that joins any of them is included, so it is reported as unsupported.
 pub fn elements(model: &Model) -> Vec<ElementId> {
-    let mut nodes = BTreeSet::new();
-    let mut pending: Vec<NodeId> = roots(model).chain(each_series(model)).collect();
+    let mut vertices = BTreeSet::new();
+    let mut pending: Vec<VertexId> = roots(model).chain(each_series(model)).collect();
     let mut elements = BTreeSet::new();
-    while let Some(node) = pending.pop() {
-        if !nodes.insert(node) {
+    while let Some(vertex) = pending.pop() {
+        if !vertices.insert(vertex) {
             continue;
         }
-        elements.insert(ElementId::Node(node));
+        elements.insert(ElementId::Vertex(vertex));
         for (index, edge) in model.edges.iter().enumerate() {
-            if edge.source == ElementId::Node(node) {
+            if edge.source == ElementId::Vertex(vertex) {
                 elements.insert(ElementId::Edge(EdgeId(index)));
                 if edge.def.control().is_some() && edge.def.call().is_none() {
-                    pending.extend(edge.target.node());
+                    pending.extend(edge.target.vertex());
                 }
             }
         }
         for (index, split) in model.splits.iter().enumerate() {
-            if split.source == ElementId::Node(node) {
+            if split.source == ElementId::Vertex(vertex) {
                 elements.insert(ElementId::Split(SplitId(index)));
             }
         }
     }
-    elements.extend(settings(model).map(|selection| ElementId::Node(selection.node)));
+    elements.extend(settings(model).map(|selection| ElementId::Vertex(selection.vertex)));
     for (relation, joined) in relations(model) {
-        elements.insert(ElementId::Node(relation));
+        elements.insert(ElementId::Vertex(relation));
         elements.extend(joined.into_iter().map(|(edge, _)| ElementId::Edge(edge)));
     }
     for (index, join) in model.joins.iter().enumerate() {
-        let joins = join.target.node().is_some_and(|node| nodes.contains(&node))
-            || (join.inputs.iter()).any(|input| model.edges[input.0].source.node().is_some_and(|node| nodes.contains(&node)));
+        let joins = join.target.vertex().is_some_and(|vertex| vertices.contains(&vertex))
+            || (join.inputs.iter()).any(|input| {
+                model.edges[input.0]
+                    .source
+                    .vertex()
+                    .is_some_and(|vertex| vertices.contains(&vertex))
+            });
         if joins {
             elements.insert(ElementId::Join(bts_lang::JoinId(index)));
         }
@@ -260,8 +265,8 @@ pub fn elements(model: &Model) -> Vec<ElementId> {
 pub fn verbs(model: &Model) -> Diags {
     let mut diags = Diags::new();
     for binding in &model.bindings {
-        let ElementId::Node(node) = binding.owner else { continue };
-        let verb = model.nodes[node.0].def.detail::<Verb>();
+        let ElementId::Vertex(vertex) = binding.owner else { continue };
+        let verb = model.vertices[vertex.0].def.detail::<Verb>();
         let written = if binding.property {
             binding.path == [VERB] && verb == Some(&Verb::Property)
         } else {
@@ -299,26 +304,26 @@ pub fn samples(model: &Model) -> Diags {
             continue;
         }
         // the walk and what it leads to, up to a walk that is a step, which is looked at for itself
-        let mut owners = BTreeSet::from([ElementId::Node(root)]);
+        let mut owners = BTreeSet::from([ElementId::Vertex(root)]);
         let mut pending = vec![root];
-        while let Some(node) = pending.pop() {
+        while let Some(vertex) = pending.pop() {
             for (index, edge) in model.edges.iter().enumerate() {
-                if edge.source == ElementId::Node(node)
+                if edge.source == ElementId::Vertex(vertex)
                     && edge.def.control().is_some()
                     && edge.def.call().is_none()
                     && owners.insert(ElementId::Edge(EdgeId(index)))
                 {
                     let target = edge.target;
-                    if let Some(node) = target.node()
-                        && model.nodes[node.0].def.detail::<Build>() != Some(&Build::Steps)
+                    if let Some(vertex) = target.vertex()
+                        && model.vertices[vertex.0].def.detail::<Build>() != Some(&Build::Steps)
                         && owners.insert(target)
                     {
-                        pending.extend(edge.target.node());
+                        pending.extend(edge.target.vertex());
                     }
                 }
             }
             for (index, split) in model.splits.iter().enumerate() {
-                if split.source == ElementId::Node(node) {
+                if split.source == ElementId::Vertex(vertex) {
                     owners.insert(ElementId::Split(SplitId(index)));
                 }
             }
@@ -526,7 +531,7 @@ struct Walker<'a> {
     // the round of each repeat split being walked, outermost first
     rounds: Vec<usize>,
     // the walks that are steps of this one
-    inner: Vec<NodeId>,
+    inner: Vec<VertexId>,
     // the field of a step the walk takes: what it gives, or its grammar for a walk that joins sentences
     takes: &'static str,
 }
@@ -541,14 +546,14 @@ impl Walker<'_> {
     }
 
     // what a step gives, without the keys it was not written with
-    fn gives(&self, step: NodeId) -> Result<Graph, Diag> {
-        let node = &self.model.nodes[step.0];
-        let binding = (node.fields.iter())
+    fn gives(&self, step: VertexId) -> Result<Graph, Diag> {
+        let vertex = &self.model.vertices[step.0];
+        let binding = (vertex.fields.iter())
             .map(|id| &self.model.bindings[id.0])
             .find(|binding| binding.path == [self.takes])
             .ok_or_else(|| {
                 fail(
-                    node.range,
+                    vertex.range,
                     if self.takes == CLAUSE {
                         format!("`{}` joins sentences, and this step is not one", self.name)
                     } else {
@@ -558,7 +563,7 @@ impl Walker<'_> {
             })?;
         Ok(match &binding.value {
             // a part states only the properties it was given, and a `given` states what its author wrote
-            Graph::Object(object) if node.def.detail::<Stated>().is_none() => Graph::Object(Object {
+            Graph::Object(object) if vertex.def.detail::<Stated>().is_none() => Graph::Object(Object {
                 elem: (object.elem.iter())
                     .filter(|field| !matches!(self.resolved(&field.value), Graph::Null))
                     .cloned()
@@ -573,15 +578,15 @@ impl Walker<'_> {
         for part in parts {
             match part {
                 Part::Step(step) => {
-                    let target = step.element.node_end();
+                    let target = step.element.vertex_end();
                     let gives = self.gives(target)?;
                     if !matches!(gives, Graph::Null) {
                         steps.push(ArrayElem::Item(gives));
                     }
-                    if self.model.nodes[target.0].def.detail::<Build>() == Some(&Build::Steps) {
+                    if self.model.vertices[target.0].def.detail::<Build>() == Some(&Build::Steps) {
                         if !self.rounds.is_empty() {
                             return Err(fail(
-                                self.model.nodes[target.0].range,
+                                self.model.vertices[target.0].range,
                                 "a walk inside an each split is built once for all rounds. Put an `either` with a split under it in the each branch",
                             ));
                         }
@@ -744,29 +749,29 @@ fn role(model: &Model, edge: EdgeId) -> &str {
         .unwrap_or("member")
 }
 
-fn relations(model: &Model) -> Vec<(NodeId, Vec<(EdgeId, NodeId)>)> {
+fn relations(model: &Model) -> Vec<(VertexId, Vec<(EdgeId, VertexId)>)> {
     let mut found = Vec::new();
-    for (index, node) in model.nodes.iter().enumerate() {
-        if node.def.detail::<bts_lang::Participants>().is_none() {
+    for (index, vertex) in model.vertices.iter().enumerate() {
+        if vertex.def.detail::<bts_lang::Participants>().is_none() {
             continue;
         }
-        let relation = NodeId(index);
+        let relation = VertexId(index);
         let joined: Vec<_> = (model.edges.iter().enumerate())
             .filter(|(_, edge)| edge.def.detail::<bts_lang::Membership>() == Some(&bts_lang::Membership::Incidence))
             .filter_map(|(edge, joins)| {
                 match (
-                    joins.source == ElementId::Node(relation),
-                    joins.target == ElementId::Node(relation),
+                    joins.source == ElementId::Vertex(relation),
+                    joins.target == ElementId::Vertex(relation),
                 ) {
-                    (true, false) => joins.target.node().map(|node| (EdgeId(edge), node)),
-                    (false, true) => joins.source.node().map(|node| (EdgeId(edge), node)),
+                    (true, false) => joins.target.vertex().map(|vertex| (EdgeId(edge), vertex)),
+                    (false, true) => joins.source.vertex().map(|vertex| (EdgeId(edge), vertex)),
                     _ => None,
                 }
             })
             .collect();
         if joined
             .iter()
-            .any(|(_, other)| model.nodes[other.0].def.detail::<Build>() == Some(&Build::Steps))
+            .any(|(_, other)| model.vertices[other.0].def.detail::<Build>() == Some(&Build::Steps))
         {
             found.push((relation, joined));
         }
@@ -775,13 +780,13 @@ fn relations(model: &Model) -> Vec<(NodeId, Vec<(EdgeId, NodeId)>)> {
 }
 
 // what a walk is related to: for each relation it is part of, what the other walks in it give
-fn related(model: &Model, walk: NodeId) -> Result<Graph, Diag> {
+fn related(model: &Model, walk: VertexId) -> Result<Graph, Diag> {
     let mut elem = Vec::new();
     for (relation, joined) in relations(model) {
         if !joined.iter().any(|(_, other)| *other == walk) {
             continue;
         }
-        let node = &model.nodes[relation.0];
+        let vertex = &model.vertices[relation.0];
         let mut others = Vec::new();
         // in a relation with a direction an input reads the outputs and an output reads the inputs
         let own: Vec<_> = (joined.iter())
@@ -795,20 +800,20 @@ fn related(model: &Model, walk: NodeId) -> Result<Graph, Diag> {
         };
         for (edge, other) in joined.iter().filter(|(edge, other)| *other != walk && read(*edge)) {
             let gives = (model.bindings.iter())
-                .position(|binding| binding.owner == ElementId::Node(*other) && !binding.property && binding.path == [GIVES])
-                .filter(|_| model.nodes[other.0].def.detail::<Build>() == Some(&Build::Steps))
+                .position(|binding| binding.owner == ElementId::Vertex(*other) && !binding.property && binding.path == [GIVES])
+                .filter(|_| model.vertices[other.0].def.detail::<Build>() == Some(&Build::Steps))
                 .ok_or_else(|| {
                     fail(
                         model.edges[edge.0].range,
                         "a relation in a world joins walks, and this is not one",
                     )
                 })?;
-            others.push(ArrayElem::Item(Graph::BindingRef(BindingId(gives), node.range)));
+            others.push(ArrayElem::Item(Graph::BindingRef(BindingId(gives), vertex.range)));
         }
-        let key = node.name.clone().unwrap_or_else(|| node.kind.clone());
+        let key = vertex.name.clone().unwrap_or_else(|| vertex.kind.clone());
         if elem.iter().any(|field: &bts_lang::ObjectField| field.key == key) {
             return Err(fail(
-                node.range,
+                vertex.range,
                 format!("two relations of one walk are both known as `{key}`, name them apart"),
             ));
         }
@@ -827,7 +832,7 @@ fn related(model: &Model, walk: NodeId) -> Result<Graph, Diag> {
 pub fn supply(model: &Model) -> Result<Supplied, Diag> {
     if let Some(selection) = settings(model).find(|s| s.validate != bts_lang::ValidationStage::Definition) {
         return Err(fail(
-            model.nodes[selection.node.0].range,
+            model.vertices[selection.vertex.0].range,
             "world settings cannot enforce materialized graph constraints",
         ));
     }
@@ -844,13 +849,13 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
     for element in &supplied.elements {
         let ElementId::Edge(id) = element else { continue };
         let edge = &model.edges[id.0];
-        let Some(source) = edge.source.node() else { continue };
+        let Some(source) = edge.source.vertex() else { continue };
         if edge.def.detail::<bts_lang::Membership>() == Some(&bts_lang::Membership::Incidence)
-            && model.nodes[source.0].def.detail::<bts_lang::Participants>().is_some()
+            && model.vertices[source.0].def.detail::<bts_lang::Participants>().is_some()
         {
             continue;
         }
-        if model.nodes[source.0].def.detail::<Build>() == Some(&Build::Series) {
+        if model.vertices[source.0].def.detail::<Build>() == Some(&Build::Series) {
             continue;
         }
         if !Build::accepts_step(edge) {
@@ -874,26 +879,26 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
     }
     // a series has no steps, and its identifier is drawn for its number
     for series in each_series(model) {
-        let node = &model.nodes[series.0];
-        if let Some(edge) = model.edges.iter().find(|edge| edge.source == ElementId::Node(series)) {
+        let vertex = &model.vertices[series.0];
+        if let Some(edge) = model.edges.iter().find(|edge| edge.source == ElementId::Vertex(series)) {
             return Err(fail(edge.range, "a series has no steps, so nothing leaves it"));
         }
-        if let Some(split) = model.splits.iter().find(|split| split.source == ElementId::Node(series)) {
+        if let Some(split) = model.splits.iter().find(|split| split.source == ElementId::Vertex(series)) {
             return Err(fail(split.range, "a series has no steps, so nothing leaves it"));
         }
         let number = (model.bindings.iter())
-            .position(|binding| binding.owner == ElementId::Node(series) && !binding.property && binding.path == ["number"])
-            .ok_or_else(|| fail(node.range, "a series needs a `number` field"))?;
-        let name = node.name.clone().unwrap_or_else(|| format!("series{}", series.0));
+            .position(|binding| binding.owner == ElementId::Vertex(series) && !binding.property && binding.path == ["number"])
+            .ok_or_else(|| fail(vertex.range, "a series needs a `number` field"))?;
+        let name = vertex.name.clone().unwrap_or_else(|| format!("series{}", series.0));
         // where a trace sits is worked out from its index, the fewest turns and the most
         let prop = |key: &str| {
-            (node.props.iter())
+            (vertex.props.iter())
                 .map(|id| &model.bindings[id.0])
                 .find(|binding| binding.path == [key])
                 .map(|binding| binding.value.clone())
         };
         supplied.context.push(Supply {
-            node: series,
+            vertex: series,
             key: PLACE.to_owned(),
             value: Graph::Func {
                 func: Func::Call {
@@ -901,7 +906,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
                     args: vec![
                         Graph::Str(name.clone()),
                         Graph::Context {
-                            owner: ElementId::Node(series),
+                            owner: ElementId::Vertex(series),
                             path: vec!["trace_index".to_owned()],
                         },
                         prop("turns").unwrap_or(Graph::Num(bts_lang::Number::Int(1))),
@@ -911,28 +916,28 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
                     returns: FieldType::Object,
                     shape: Some(PLACE_SHAPE),
                 },
-                range: node.range,
+                range: vertex.range,
             },
         });
         supplied.context.push(Supply {
-            node: series,
+            vertex: series,
             key: IDENTITY.to_owned(),
             value: Graph::Func {
                 func: Func::Call {
                     function: ID.to_owned(),
-                    args: vec![Graph::Str(name), Graph::BindingRef(BindingId(number), node.range)],
+                    args: vec![Graph::Str(name), Graph::BindingRef(BindingId(number), vertex.range)],
                     returns: FieldType::String,
                     shape: None,
                 },
-                range: node.range,
+                range: vertex.range,
             },
         });
     }
-    let mut within: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    let mut within: BTreeMap<VertexId, Vec<VertexId>> = BTreeMap::new();
     let mut drawn = drawn_per(model)?;
     for root in roots(model) {
-        let node = &model.nodes[root.0];
-        let name = qualified(model, root, node.name.clone().unwrap_or_else(|| format!("walk{}", root.0)));
+        let vertex = &model.vertices[root.0];
+        let name = qualified(model, root, vertex.name.clone().unwrap_or_else(|| format!("walk{}", root.0)));
         let per = drawn.remove(&root).flatten();
         let mut walker = Walker {
             model,
@@ -941,13 +946,13 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             splits: Vec::new(),
             rounds: Vec::new(),
             inner: Vec::new(),
-            takes: match node.def.detail::<Takes>() {
+            takes: match vertex.def.detail::<Takes>() {
                 Some(Takes::Clauses) => CLAUSE,
                 None => GIVES,
             },
         };
-        let plan = walking::unfold_until(model, ElementId::Node(root), |node| {
-            model.nodes[node.0].def.detail::<Build>() == Some(&Build::Steps)
+        let plan = walking::unfold_until(model, ElementId::Vertex(root), |vertex| {
+            model.vertices[vertex.0].def.detail::<Build>() == Some(&Build::Steps)
         })
         .map_err(|diags| {
             let diag = diags.into_iter().next().expect("unfold reports its failure");
@@ -968,12 +973,12 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         let plan = walking::unroll(model, plan, 64);
         let steps = walker.parts(&plan.root.parts)?;
         supplied.context.push(Supply {
-            node: root,
+            vertex: root,
             key: STEPS.to_owned(),
             value: Graph::Array(Array { elem: steps }),
         });
         supplied.context.push(Supply {
-            node: root,
+            vertex: root,
             key: RELATED.to_owned(),
             value: related(model, root)?,
         });
@@ -981,7 +986,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         let mut address = vec![Graph::Str(name.clone())];
         address.extend(walker.per.clone());
         supplied.context.push(Supply {
-            node: root,
+            vertex: root,
             key: DRAWS_KEY.to_owned(),
             value: Graph::Func {
                 func: Func::Call {
@@ -990,23 +995,26 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
                     returns: FieldType::Array,
                     shape: None,
                 },
-                range: node.range,
+                range: vertex.range,
             },
         });
         // a key the walk's kind requires and nothing leads to it with is null, so a kind can ask whether it is there
-        let required = (model.kind_names.get(&node.kind).into_iter())
+        let required = (model.kind_names.get(&vertex.kind).into_iter())
             .flat_map(|kind| &model.kinds[kind.0].requires)
             .map(|key| key.name.as_str());
         for key in required {
             let known = [STEPS, RELATED, DRAWS_KEY, "trace_index", "history"].contains(&key)
-                || supplied.context.iter().any(|supply| supply.node == root && supply.key == key);
+                || supplied
+                    .context
+                    .iter()
+                    .any(|supply| supply.vertex == root && supply.key == key);
             let led = (model.context.get(root.0).into_iter().flatten())
                 .filter(|supply| supply.key == key)
                 .flat_map(|supply| &supply.suppliers)
                 .any(|supplier| (model.context_values.iter()).any(|value| value.key == key && value.owner == *supplier));
             if !known && !led {
                 supplied.context.push(Supply {
-                    node: root,
+                    vertex: root,
                     key: key.to_owned(),
                     value: Graph::Null,
                 });
@@ -1021,7 +1029,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         while let Some(inner) = pending.pop() {
             if inner == root {
                 return Err(fail(
-                    model.nodes[root.0].range,
+                    model.vertices[root.0].range,
                     "this walk is a step of a walk that is a step of it, and a walk cannot build itself",
                 ));
             }
@@ -1033,24 +1041,24 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
     // a subgraph gathers walks under one name, and reads what each of them gives
     for subgraph in settings(model) {
         let mut elem = Vec::new();
-        for member in &subgraph.nodes {
-            let node = &model.nodes[member.0];
+        for member in &subgraph.vertices {
+            let vertex = &model.vertices[member.0];
             let gives = (model.bindings.iter())
-                .position(|binding| binding.owner == ElementId::Node(*member) && !binding.property && binding.path == [GIVES])
-                .filter(|_| node.def.detail::<Build>() == Some(&Build::Steps));
-            let (Some(gives), Some(name)) = (gives, &node.name) else {
+                .position(|binding| binding.owner == ElementId::Vertex(*member) && !binding.property && binding.path == [GIVES])
+                .filter(|_| vertex.def.detail::<Build>() == Some(&Build::Steps));
+            let (Some(gives), Some(name)) = (gives, &vertex.name) else {
                 return Err(fail(
-                    node.range,
+                    vertex.range,
                     "a subgraph in a world gathers named walks, and this is not one",
                 ));
             };
             elem.push(bts_lang::ObjectField {
                 key: name.clone(),
-                value: Graph::BindingRef(BindingId(gives), model.nodes[subgraph.node.0].range),
+                value: Graph::BindingRef(BindingId(gives), model.vertices[subgraph.vertex.0].range),
             });
         }
         supplied.context.push(Supply {
-            node: subgraph.node,
+            vertex: subgraph.vertex,
             key: MEMBERS.to_owned(),
             value: Graph::Object(Object { elem }),
         });
@@ -1272,9 +1280,9 @@ fn written(value: &Graph) -> Option<Value> {
 pub fn bounds(model: &Model) -> Diags {
     let mut diags = Diags::new();
     for series in each_series(model) {
-        let node = &model.nodes[series.0];
+        let vertex = &model.vertices[series.0];
         let prop = |key: &str| {
-            (node.props.iter())
+            (vertex.props.iter())
                 .map(|id| &model.bindings[id.0])
                 .find(|binding| binding.path == [key])
         };
@@ -1291,7 +1299,7 @@ pub fn bounds(model: &Model) -> Diags {
         };
         if let Err(EvaluateError::Invalid(what)) = lengths(&turns, &up_to, &weights) {
             let at = if what == WEIGHTS_SHAPE { prop("weights") } else { None };
-            diags.push(fail(at.map_or(node.range, |binding| binding.range), what));
+            diags.push(fail(at.map_or(vertex.range, |binding| binding.range), what));
         }
     }
     diags
