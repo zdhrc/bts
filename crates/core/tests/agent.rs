@@ -1729,7 +1729,7 @@ fn calls_parents_each_occurrence_of_a_repeated_step() {
         assert!(spans.contains(&("file".into(), json!(item), "request".into(), json!("hi"))));
         assert!(spans.contains(&("parse".into(), json!(item), "file".into(), json!(item))));
     }
-    // a reduce join on the rounds: each probe sits under its own round and the fold follows the loop
+    // a reduce join on the iterations: each probe sits under its own iteration and the fold follows the loop
     let flowing = r#"
 (chat:agent {input: "hi", output: closing.output});
 (chat)-|:control|->(request:task {input: chat.input, output: closing.output});

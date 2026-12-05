@@ -6488,6 +6488,78 @@ pub(super) fn model(
     user_count: usize,
     definition_count: usize,
 ) -> Result<Model> {
+    let (result, expanded) = model_once(&ast, functions, built, renamed, user_count, definition_count);
+    // the body of a graph definition is modeled where it is instantiated, so one that
+    // nothing instantiates is instantiated once on the side and its mistakes are kept
+    let unused: Vec<_> = (ast.definitions.iter())
+        .filter(|definition| {
+            let header = &definition.head.header;
+            header.kind == "graph"
+                && definition.range.source < user_count
+                && header.name.as_ref().is_some_and(|name| !expanded.contains(name))
+        })
+        .collect();
+    if unused.is_empty() {
+        return result;
+    }
+    let mut probe = ast.clone();
+    for definition in &unused {
+        let header = &definition.head.header;
+        let range = header.name_range.unwrap_or(header.range);
+        probe.paths.push(ast::GraphPath {
+            start: ast::GraphOrigin::Vertex(ast::GraphVertex::Declaration(ast::GraphVertexDecl {
+                vertices: Vec::new(),
+                paths: Vec::new(),
+                members: Vec::new(),
+                header: ast::GraphHeader {
+                    indices: Vec::new(),
+                    name: None,
+                    name_range: None,
+                    kind: header.name.clone().unwrap_or_default(),
+                    kind_range: range,
+                    props: None,
+                    body: None,
+                    range,
+                },
+                body: None,
+                range,
+            })),
+            steps: Vec::new(),
+            range,
+        });
+    }
+    // the instance on the side has no properties and no surroundings, so only what
+    // is wrong inside a body is reported
+    let inside = |diag: &Diag| {
+        unused.iter().any(|definition| {
+            let (body, at) = (definition.head.range, diag.r#where);
+            at.source == body.source && at.start >= definition.head.header.range.end && at.end <= body.end
+        })
+    };
+    let found: Diags = (model_once(&probe, functions, built, renamed, user_count, definition_count).0)
+        .err()
+        .into_iter()
+        .flatten()
+        .filter(inside)
+        .collect();
+    match result {
+        Ok(model) if found.is_empty() => Ok(model),
+        Ok(_) => Err(found),
+        Err(mut diags) => {
+            diags.extend(found);
+            Err(dedup(diags))
+        }
+    }
+}
+
+fn model_once(
+    ast: &ast::GraphDocument,
+    functions: &[FunctionDesc],
+    built: &[fn() -> KindDef],
+    renamed: &[HashMap<String, String>],
+    user_count: usize,
+    definition_count: usize,
+) -> (Result<Model>, HashSet<String>) {
     let mut modeler = Modeler::new(functions);
     // no phase stops the next one: a failed element is marked, and later checks that
     // depend on it are skipped, so each independent mistake is reported once

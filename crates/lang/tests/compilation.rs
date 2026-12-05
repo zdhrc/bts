@@ -5113,6 +5113,32 @@ fn a_call_cannot_wait_for_its_parent_to_finish() {
 }
 
 #[test]
+fn a_graph_definition_nothing_instantiates_has_its_body_checked() {
+    let good = r#"+(ask:edge {content: {type: "string"}})-|:extends|->(action);
++(customer:graph
+    -|:entry|->(opening:vertex)
+        -|:ask {content: "hi"}|->(waiting:vertex)
+            -|:exit|->,
+)
+    -|:emits|->(ask);"#;
+    compiled(good);
+    for (change, message) in [
+        (r#"{content: "hi"}"#.replace("content", "wrong"), "unknown field `wrong`"),
+        ("(waiting:vertex)".replace("vertex", "nokind"), "unknown vertex kind `nokind`"),
+    ] {
+        let from = if message.contains("field") {
+            r#"{content: "hi"}"#
+        } else {
+            "(waiting:vertex)"
+        };
+        let errors = compile(&good.replace(from, &change)).unwrap_err();
+        assert!(errors.iter().any(|error| error.what.contains(message)), "{errors:#?}");
+        // each mistake is located in the definition and reported once
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+    }
+}
+
+#[test]
 fn a_named_transition_exposes_its_policies_and_requires_both_sides() {
     let source = r#"[(a:vertex)-|:control|->]=|gate:transition{join:"partial",count:1,split:"parallel"}|=>[-|:control|->(done:vertex)];
         (settings:vars {policy: |gate|.props.join});"#;
