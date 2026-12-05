@@ -216,6 +216,8 @@ struct Modeler {
     split_state: Vec<u8>,
     join_state: Vec<u8>,
     slots: HashMap<Slot, BindingId>,
+    // bindings of fields that a rule made stale, by the field they belong to
+    retired: HashMap<Slot, BindingId>,
     visiting: HashSet<Slot>,
     source_reads: HashSet<ElementId>,
     defaults: HashMap<Slot, Value>,
@@ -268,6 +270,7 @@ impl Modeler {
             split_state: Vec::new(),
             join_state: Vec::new(),
             slots: HashMap::new(),
+            retired: HashMap::new(),
             visiting: HashSet::new(),
             source_reads: HashSet::new(),
             defaults: HashMap::new(),
@@ -1804,7 +1807,18 @@ impl Modeler {
             ty: self.field_type(&slot),
             value: Value::Null,
             range: expr.range,
-        });
+        };
+        // a field lowered again after a rule keeps its binding, so the model holds one for each field
+        let id = match self.retired.remove(&slot) {
+            Some(id) => {
+                self.model.bindings[id.0] = binding;
+                id
+            }
+            None => {
+                self.model.bindings.push(binding);
+                BindingId(self.model.bindings.len() - 1)
+            }
+        };
         self.slots.insert(slot.clone(), id);
         self.visiting.insert(slot.clone());
         let computed = (!slot.property)
@@ -6092,7 +6106,8 @@ impl Modeler {
                 }
                 self.rule_scope = None;
             }
-            self.slots.clear();
+            let lowered: Vec<_> = self.slots.drain().collect();
+            self.retired.extend(lowered);
         }
         if self.errors.is_empty() {
             self.remove_elements(removed);

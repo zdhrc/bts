@@ -6128,3 +6128,20 @@ fn query_selectors_check_element_category_membership_and_cardinality() {
         assert!(compile(&format!("{graph} {use_site}")).is_err(), "{use_site}");
     }
 }
+
+#[test]
+fn a_rule_leaves_one_binding_for_each_field() {
+    // a rule lowers fields before and after it applies, and a port's wire must name the binding its field has
+    let model =
+        compiled("(a:vertex {id: ~|:data {1}|~>})-|:control|->(b:vertex {id: <~}); /:all (t:vertex)/ => (t {note: 1});");
+    let mut seen = std::collections::HashSet::new();
+    for binding in &model.bindings {
+        assert!(
+            seen.insert((binding.owner, binding.property, binding.path.clone())),
+            "{binding:?}"
+        );
+    }
+    let wire = model.edges.iter().find_map(|edge| edge.wire.as_ref()).unwrap();
+    let taker = model.names["b"].vertex().unwrap();
+    assert!(model.vertices[taker.0].fields.contains(&wire.take));
+}
