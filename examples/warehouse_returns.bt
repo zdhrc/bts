@@ -1,0 +1,101 @@
+# A warehouse returns desk decides what to do with an item a customer sent back.
+# The authorization number and the item travel along the path through ports: the lookup gives them
+# and each later step takes them, so no step reaches back by name for what it was handed.
+# One rule matches every tool on the path and records the system it runs against.
+
+# the return as it arrives at the dock: the item, why it came back and the state it is in
+(parcel:entity)
+    -|:control|->(:given{value: {carrier: "UPS", dock: "D4"}})
+    =|:exclusive|=>[
+        -|:control{weight: 4}|->(:given{value: {
+            rma: "RMA-20418",
+            sku: "KETTLE-1.7L-STEEL",
+            reason: "arrived dented",
+            condition: "damaged",
+            price: 64.00,
+        }}),
+        -|:control{weight: 3}|->(:given{value: {
+            rma: "RMA-20455",
+            sku: "DESK-LAMP-BRASS",
+            reason: "changed my mind",
+            condition: "unopened",
+            price: 89.50,
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            rma: "RMA-20471",
+            sku: "THROW-WOOL-GREY",
+            reason: "not as described",
+            condition: "used",
+            price: 120.00,
+        }}),
+    ];
+
+# a tool that works on one return carries its authorization number and its item
++(return_tool:vertex {rma: {type: "string"}, sku: {type: "string"}})-|:extends|->(tool);
+
+(returns_desk:agent {input: {tracking: "1Z84A20E0391557421", dock: parcel.attributes.dock}, output: receive.output});
+(returns_desk)-|:control|->(receive:task{name: "process_return"} {
+    input: returns_desk.input,
+    output: refund.output,
+    metadata: {carrier: parcel.attributes.carrier},
+    tags: ["returns"],
+})
+    # the lookup gives the authorization number and the item to whatever follows it
+    -|:calls|->(lookup:return_tool{name: "find_authorization"} {
+        rma: ~|:data {parcel.attributes.rma}|~>,
+        sku: ~|:data {parcel.attributes.sku}|~>,
+        input: {tracking: receive.input.tracking},
+        output: {rma: parcel.attributes.rma, sku: parcel.attributes.sku, reason: parcel.attributes.reason},
+        duration: range(0.1, 0.3),
+    })
+        # the inspection takes both and relays them onward with what it found
+        -|:control|->(inspect:return_tool{name: "record_inspection"} {
+            rma: <~|:data rma|~>,
+            sku: <~|:data sku|~>,
+            input: {rma: self.rma, sku: self.sku, dock: receive.input.dock},
+            output: {condition: parcel.attributes.condition, photos: range(2, 5)},
+            duration: range(0.4, 1.2),
+        })
+            -|:control|->(decide:llm{name: "decide_disposition"} {
+                input: [
+                    {
+                        role: "system",
+                        content: "Decide what happens to a returned item. Unopened items are restocked. Damaged items are refunded in full and scrapped. Used items are refunded less a 20 percent fee.",
+                    },
+                    {
+                        role: "user",
+                        content: format(
+                            "{} came back as {} because it {}.",
+                            lookup.output.sku,
+                            inspect.output.condition,
+                            lookup.output.reason,
+                        ),
+                    },
+                ],
+                output: {
+                    role: "assistant",
+                    content: inspect.output.condition == "unopened"
+                        ? "Restock it and refund the full price."
+                        : inspect.output.condition == "damaged"
+                            ? "Scrap it and refund the full price."
+                            : "Refund the price less the 20 percent fee and send it to outlet.",
+                },
+                metadata: {model: "claude-haiku-4-5", temperature: 0},
+                duration: lognormal(0.9, 0.3),
+            })
+                # the refund takes the authorization number from the inspection, two steps back
+                -|:control|->(refund:return_tool{name: "issue_refund"} {
+                    rma: <~|(inspect).rma|~,
+                    sku: <~|(inspect).sku|~,
+                    input: {
+                        rma: self.rma,
+                        amount: inspect.output.condition == "used"
+                            ? decimal(parcel.attributes.price * 0.8, 2)
+                            : parcel.attributes.price,
+                    },
+                    output: {rma: self.rma, refunded: self.input.amount, restocked: inspect.output.condition == "unopened"},
+                    duration: range(0.2, 0.6),
+                });
+
+# every tool that works on a return runs against the warehouse system
+/:all (t:return_tool)/ => (t {metadata: {system: "wms", dock: parcel.attributes.dock}});
