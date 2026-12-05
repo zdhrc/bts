@@ -96,7 +96,7 @@ fn a_guard_on_an_edge_is_a_split_that_holds_what_the_edge_leads_to() {
     let (model, plan) = plan(
         r#"
 (root:vertex)-|:control|->(a:vertex {ok: true});
-(a)-|:control{when: a.ok}|->(b:vertex)-|:control|->(c:vertex);
+(a)-|:control{guard: a.ok}|->(b:vertex)-|:control|->(c:vertex);
 (a)-|:control|->(d:vertex);
 "#,
     );
@@ -118,7 +118,7 @@ scope root
         panic!()
     };
     assert!(!disjoint);
-    assert_eq!(model.bindings[conditions[0][0].0].path, ["when"]);
+    assert_eq!(model.bindings[conditions[0][0].0].path, ["guard"]);
     // a step knows the edge that leads to it
     let Part::Step(b) = &split.branches[0].parts[0] else {
         panic!()
@@ -149,21 +149,22 @@ fn each_split_kind_describes_its_routing() {
         split.routing.clone()
     };
     assert_eq!(routing(source("parallel", ["", ""])), Routing::All);
-    let Routing::Where { conditions, disjoint } = routing(source("inclusive", ["{when: a.n > 0}", ""])) else {
+    let Routing::Where { conditions, disjoint } = routing(source("inclusive", ["{guard: a.n > 0}", ""])) else {
         panic!()
     };
     assert_eq!((conditions[0].len(), conditions[1].len(), disjoint), (1, 0, false));
-    let Routing::Where { conditions, disjoint } = routing(source("exclusive", ["{when: a.n == 1}", "{when: a.n == 2}"])) else {
+    let Routing::Where { conditions, disjoint } = routing(source("exclusive", ["{guard: a.n == 1}", "{guard: a.n == 2}"]))
+    else {
         panic!()
     };
     assert_eq!((conditions[0].len(), conditions[1].len(), disjoint), (1, 1, true));
-    let Routing::OneOf(weights) = routing(source("exclusive", ["{weight: 1, when: a.n > 0}", "{weight: 3}"])) else {
+    let Routing::OneOf(weights) = routing(source("exclusive", ["{weight: 1, guard: a.n > 0}", "{weight: 3}"])) else {
         panic!()
     };
     assert_eq!(weights.len(), 2);
-    assert_eq!((weights[0].weights.len(), weights[0].when.len()), (1, 1));
-    assert_eq!((weights[1].weights.len(), weights[1].when.len()), (1, 0));
-    // the root split takes every branch whose conditions hold
+    assert_eq!((weights[0].weights.len(), weights[0].guard.len()), (1, 1));
+    assert_eq!((weights[1].weights.len(), weights[1].guard.len()), (1, 0));
+    // the root split takes every branch whose guards hold
     let Routing::Where { disjoint, .. } = routing(source("split", ["", ""])) else {
         panic!()
     };
@@ -215,7 +216,7 @@ fn a_back_edge_marks_a_loop_at_its_header_and_is_not_unrolled() {
         r#"
 (root:vertex)-|:control|->(entry:vertex);
 (entry)-|:calls|->(before:vertex)-|:control|->(head:vertex {again: true})-|:control|->(body:vertex);
-(body)-|:control{when: head.again, max_traversals: 3}|->(head);
+(body)-|:control{guard: head.again, max_traversals: 3}|->(head);
 (body)-|:control|->(after:vertex);
 "#,
     );
@@ -319,7 +320,7 @@ fn each_join_kind_describes_when_it_goes_on() {
     assert_eq!((enabled.rule, repeats), (Enabling::First, true));
     let (enabled, _, repeats) = join("synchronize");
     assert_eq!((enabled.rule, repeats), (Enabling::Every, true));
-    let (enabled, _, _) = join("quorum{count: 1}");
+    let (enabled, _, _) = join("partial{count: 1}");
     assert!(matches!(enabled.rule, Enabling::Count(_)));
     // a fold takes every round into one value, unless a key groups the rounds
     let (enabled, _, repeats) = join("reduce{initial: 0, combine: context.accumulator + 1}");

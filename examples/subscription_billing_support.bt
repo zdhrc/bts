@@ -47,8 +47,8 @@
     -|:control|->(refund:sentence)
         -|:control|->(:part{subject: "customers", number: "plural", modal: "can", verb: "request"})
         =|:exclusive|=>[
-            -|:control{when: plan.attributes.interval == "annual"}|->(:part{complement: "a refund within 30 days"}),
-            -|:control{when: plan.attributes.interval == "monthly"}|->(:part{complement: "a refund within 14 days"}),
+            -|:control{guard: plan.attributes.interval == "annual"}|->(:part{complement: "a refund within 30 days"}),
+            -|:control{guard: plan.attributes.interval == "monthly"}|->(:part{complement: "a refund within 14 days"}),
         ]
     -|:control|->(:policy{subject: "refunds", number: "plural", verb: "return", complement: "to the original card"});
 
@@ -57,8 +57,8 @@
     -|:control|->(:sentence)
         -|:control|->(:part{subject: "you", person: "second", verb: "charge", tense: "past"})
         =|:exclusive|=>[
-            -|:control{when: topic.value == "charged_twice"}|->(:part{complement: "me twice this month"}),
-            -|:control{when: topic.value == "charged_after_canceling"}|->(:part{complement: "me after I canceled"}),
+            -|:control{guard: topic.value == "charged_twice"}|->(:part{complement: "me twice this month"}),
+            -|:control{guard: topic.value == "charged_after_canceling"}|->(:part{complement: "me after I canceled"}),
         ]
     -|:control|->(:sentence)
         -|:control|->(:part{subject: "the invoice number", verb: "be", complement: invoice.attributes.id})
@@ -76,8 +76,8 @@
     -|:control|->(:sentence)
         -|:control|->(:part{subject: "I", person: "first", modal: "can", verb: "look"})
         =|:exclusive|=>[
-            -|:control{when: topic.value == "charged_twice"}|->(:part{complement: "into the second charge"}),
-            -|:control{when: topic.value == "charged_after_canceling"}|->(:part{complement: "into the charge after you canceled"}),
+            -|:control{guard: topic.value == "charged_twice"}|->(:part{complement: "into the second charge"}),
+            -|:control{guard: topic.value == "charged_after_canceling"}|->(:part{complement: "into the charge after you canceled"}),
         ]
     -|:control|->(:sentence)
         -|:control|->(:part{

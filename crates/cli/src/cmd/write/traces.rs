@@ -40,11 +40,11 @@ pub struct Args {
     offset: Option<Duration>,
 
     /// The window start, including a time zone offset, such as `2026-08-27T14:00:00Z`.
-    #[arg(long, value_name = "TIMESTAMP", value_parser = parse_timestamp, requires = "end")]
+    #[arg(long, value_name = "TIMESTAMP", value_parser = parse_timestamp, requires = "end", conflicts_with = "over")]
     start: Option<SystemTime>,
 
     /// The window end, including a time zone offset. Use with `--start`.
-    #[arg(long, value_name = "TIMESTAMP", value_parser = parse_timestamp, requires = "start")]
+    #[arg(long, value_name = "TIMESTAMP", value_parser = parse_timestamp, requires = "start", conflicts_with = "over")]
     end: Option<SystemTime>,
 
     /// How to distribute traces over the time window.

@@ -150,11 +150,11 @@
             });
 (review)
     =|:exclusive|=>[
-        -|flagged:control{when: screen.output.hit}|->(escalate:task{name: "escalate_to_analyst"} {
+        -|flagged:control{guard: screen.output.hit}|->(escalate:task{name: "escalate_to_analyst"} {
             input: {company: company.attributes.name, match: company.attributes.director},
             output: {decision: "escalated", queue: "compliance", case: format("KYC-{}", company.attributes.registration)},
         }),
-        -|lacking:control{when: !screen.output.hit && !review.local.clear}|->(ask:llm{name: "request_document"} {
+        -|lacking:control{guard: !screen.output.hit && !review.local.clear}|->(ask:llm{name: "request_document"} {
             input: [
                 {role: "system", content: "Tell the applicant which document to send again."},
                 {role: "user", content: json(review.input)},
@@ -162,7 +162,7 @@
             output: {role: "assistant", content: letter.text},
             metadata: {model: "claude-sonnet-4-5"},
         }),
-        -|clean:control{when: !screen.output.hit && review.local.clear}|->(open:tool{name: "open_account"} {
+        -|clean:control{guard: !screen.output.hit && review.local.clear}|->(open:tool{name: "open_account"} {
             input: {registration: company.attributes.registration},
             output: {decision: "approved", account: format("GB29-{}", company.attributes.registration)},
         }),

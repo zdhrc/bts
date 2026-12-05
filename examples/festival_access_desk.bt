@@ -57,20 +57,20 @@
         })
         -|:control|->(want:sentence)
             =|:exclusive|=>[
-                -|:control{when: goal.value == "film"}|->(:part{
+                -|:control{guard: goal.value == "film"}|->(:part{
                     subject: "I",
                     person: "first",
                     verb: "come",
                     tense: "past",
                     complement: format("to see {}", screening.attributes.film),
                 }),
-                -|:control{when: goal.value == "friends"}|->(:part{
+                -|:control{guard: goal.value == "friends"}|->(:part{
                     subject: "my friends",
                     number: "plural",
                     verb: "be",
                     complement: "already inside",
                 }),
-                -|:control{when: goal.value == "hurry"}|->(:part{
+                -|:control{guard: goal.value == "hurry"}|->(:part{
                     subject: "I",
                     person: "first",
                     verb: "have",
@@ -105,9 +105,9 @@
     # with no seat to reserve, the goal decides: wait in line, ask for a person, or give up
     (waiting)-|:direct|->(stranded:vertex)
         =|:exclusive|=>[
-            -|:accept{when: goal.value == "film"} {content: queue.text}|->(settled),
-            -|:press{when: goal.value == "friends"} {content: person.text}|->(escalated:vertex),
-            -|:decline{when: goal.value == "hurry"} {content: skip.text}|->(settled),
+            -|:accept{guard: goal.value == "film"} {content: queue.text}|->(settled),
+            -|:press{guard: goal.value == "friends"} {content: person.text}|->(escalated:vertex),
+            -|:decline{guard: goal.value == "hurry"} {content: skip.text}|->(settled),
         ],
     (escalated)-|:hand_over|->(content),
 )
@@ -182,18 +182,18 @@
     # the wallet decides first: a guest with a ticket is shown where it is
     (admitting)
         =|:exclusive|=>[
-            -|:control{when: admitting.output.ticket == "tonight"}|->(pointing:reply{grounding: admitting.output.rules} {
+            -|:control{guard: admitting.output.ticket == "tonight"}|->(pointing:reply{grounding: admitting.output.rules} {
                 output: {
                     role: "assistant",
                     content: "Your wallet has a seat for ${screening.attributes.film} tonight. The door scans the ticket, not the pass, so open Tickets in the app and show that code.",
                 },
             }),
-            -|:control{when: admitting.output.ticket != "tonight"}|->(unticketed:vertex),
+            -|:control{guard: admitting.output.ticket != "tonight"}|->(unticketed:vertex),
         ],
     # without a ticket, the seats that are left decide between an offer and the rush line
     (unticketed)
         =|:exclusive|=>[
-            -|:control{when: admitting.output.seats > 0}|->(proposing:reply{grounding: admitting.output.rules} {
+            -|:control{guard: admitting.output.seats > 0}|->(proposing:reply{grounding: admitting.output.rules} {
                 output: {
                     role: "assistant",
                     content: format(
@@ -202,7 +202,7 @@
                     ),
                 },
             }),
-            -|:control{when: admitting.output.seats <= 0}|->(sending:reply{grounding: admitting.output.rules} {
+            -|:control{guard: admitting.output.seats <= 0}|->(sending:reply{grounding: admitting.output.rules} {
                 output: {
                     role: "assistant",
                     content: "Your pass is active but it has no ticket for tonight, and every seat is reserved. The rush line at the ${screening.attributes.rush} admits guests in order if seats are released.",

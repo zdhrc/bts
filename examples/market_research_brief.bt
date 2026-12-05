@@ -148,7 +148,7 @@
 # the checker follows the brief when the client asked for it, and the brief does not wait on it
 (synthesis)
     =|:inclusive|=>[
-        -|:control{when: scrutiny.value}|->(checking:task{name: "fact_check"} {
+        -|:control{guard: scrutiny.value}|->(checking:task{name: "fact_check"} {
             input: {claim: (sizing).(thread).(work).output},
             output: {claim: self.input.claim, supported: verdict.output.content},
         }),

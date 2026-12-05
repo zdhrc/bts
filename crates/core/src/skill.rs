@@ -140,11 +140,11 @@ pub fn reference(spec: &DslSpec) -> String {
         }
     }
 
-    writeln!(output, "## Graph primitives\n").unwrap();
-    for primitive in spec.primitives {
-        writeln!(output, "### {} ({})\n", inline_code(primitive.name), primitive.construct).unwrap();
-        writeln!(output, "{}\n", primitive.summary).unwrap();
-        for (label, keys) in [("Provides", primitive.provides), ("Requires", primitive.requires)] {
+    writeln!(output, "## Built-in kinds\n").unwrap();
+    for builtin in spec.kinds {
+        writeln!(output, "### {} ({})\n", inline_code(builtin.name), builtin.construct).unwrap();
+        writeln!(output, "{}\n", builtin.summary).unwrap();
+        for (label, keys) in [("Provides", builtin.provides), ("Requires", builtin.requires)] {
             if !keys.is_empty() {
                 let listed: Vec<_> = keys
                     .iter()

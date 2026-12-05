@@ -27,13 +27,13 @@
     (manner:persona{style: "text_message"})
         -|:control|->(complaint:sentence)
             =|:exclusive|=>[
-                -|:control{when: suspicion.value == "router"}|->(:part{
+                -|:control{guard: suspicion.value == "router"}|->(:part{
                     subject: "my router",
                     verb: "die",
                     aspect: "perfect",
                     complement: format("at {}", line.attributes.address),
                 }),
-                -|:control{when: suspicion.value == "area"}|->(:part{
+                -|:control{guard: suspicion.value == "area"}|->(:part{
                     subject: "the internet",
                     verb: "be",
                     complement: format("down on {}", line.attributes.street),
@@ -59,8 +59,8 @@
         -|:report {content: complaint.text}|->(waiting:vertex)
             -|:diagnose|->(deciding:vertex)
                 =|:exclusive|=>[
-                    -|:accept{when: line.attributes.status == "outage"} {content: relief.text}|->(settled:vertex),
-                    -|:insist{when: line.attributes.status != "outage"} {content: paragraph([still_down.text, visit.text])}|->(pressing:vertex),
+                    -|:accept{guard: line.attributes.status == "outage"} {content: relief.text}|->(settled:vertex),
+                    -|:insist{guard: line.attributes.status != "outage"} {content: paragraph([still_down.text, visit.text])}|->(pressing:vertex),
                 ],
     (pressing)-|:schedule|->(booked:vertex)
         -|:accept {content: thanks.text}|->(settled),
@@ -142,12 +142,12 @@
     # what the first answer comes to, which follows the line record
     (grounded:sentence)
         =|:exclusive|=>[
-            -|:control{when: line.attributes.status == "outage"}|->(:part{
+            -|:control{guard: line.attributes.status == "outage"}|->(:part{
                 subject: "your area",
                 verb: "have",
                 complement: format("an outage that should clear by {}", line.attributes.restored),
             }),
-            -|:control{when: line.attributes.status != "outage"}|->(:part{
+            -|:control{guard: line.attributes.status != "outage"}|->(:part{
                 subject: "your line",
                 verb: "test",
                 complement: "clean from our side so please restart the router",

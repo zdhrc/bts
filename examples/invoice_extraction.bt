@@ -153,11 +153,11 @@
                         duration: range(0.4, 0.9),
                     })
                         =|:exclusive|=>[
-                            -|clean:control{when: decide.local.matched}|->(post:tool{name: "post_to_ledger"} {
+                            -|clean:control{guard: decide.local.matched}|->(post:tool{name: "post_to_ledger"} {
                                 input: {invoice: invoice.attributes.number, vendor: context.vendor, terms: invoice.attributes.terms},
                                 output: {status: "scheduled", batch: format("AP-{}", alphanum(6))},
                             }),
-                            -|held:control{when: !decide.local.matched}|->(exception:task{name: "open_exception"} {
+                            -|held:control{guard: !decide.local.matched}|->(exception:task{name: "open_exception"} {
                                 input: {invoice: invoice.attributes.number, assignee: find.output.buyer},
                                 output: {status: "awaiting buyer", assignee: self.input.assignee},
                             }),

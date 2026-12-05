@@ -12,12 +12,12 @@
 });
 (request)
     =|:exclusive|=>[
-        -|:calls{when: request.local.position == 0}|->(opening:task{name: "turn"} {
+        -|:calls{guard: request.local.position == 0}|->(opening:task{name: "turn"} {
             input: "Why does my worker pool deadlock on shutdown?",
             output: "Your workers block on the results channel. Drain results before joining them.",
             metadata: {window: 0},
         }),
-        -|:calls{when: request.local.position == 1}|->(later:task{name: "turn"} {
+        -|:calls{guard: request.local.position == 1}|->(later:task{name: "turn"} {
             input: "Now the shutdown races with the metrics flush.",
             output: "Flush from the shutdown coordinator after the workers have joined.",
             metadata: {window: 3},

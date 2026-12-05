@@ -48,8 +48,8 @@ fn a_branch_with_parallel_edges_visits_its_target_once() {
         ];"#;
     assert_eq!(outputs(&shape(world, "w.items"), 0..1), [json!(["hello"])]);
     let guarded = world
-        .replacen("weight: 1", "when: true", 1)
-        .replace("weight: 1", "when: false");
+        .replacen("weight: 1", "guard: true", 1)
+        .replace("weight: 1", "guard: false");
     assert_eq!(outputs(&shape(&guarded, "w.items"), 0..1), [json!([])]);
 }
 
@@ -157,8 +157,8 @@ fn a_walk_takes_the_branch_whose_guard_holds() {
     let world = r#"(said:sentence)
     -|:control|->(mood:part{subject: "I", person: "first", tense: "past"})
     =|:exclusive|=>[
-        -|:control{when: mood.props.tense == "past"}|->(:part{verb: "go"}),
-        -|:control{when: mood.props.tense != "past"}|->(:part{verb: "stay"}),
+        -|:control{guard: mood.props.tense == "past"}|->(:part{verb: "go"}),
+        -|:control{guard: mood.props.tense != "past"}|->(:part{verb: "stay"}),
     ];"#;
     assert_eq!(outputs(&shape(world, "said.text"), 1..2), [json!("I went.")]);
     let present = world.replace(r#"tense: "past"}"#, r#"tense: "present"}"#);
@@ -529,8 +529,8 @@ fn a_fact_has_a_value_and_an_entity_has_attributes() {
     // the world a caller meets depends on the input
     let world = r#"(perk:fact)
     =|:exclusive|=>[
-        -|:control{when: a.input == "gold"}|->(:given{value: "lounge access"}),
-        -|:control{when: a.input != "gold"}|->(:given{value: "a seat"}),
+        -|:control{guard: a.input == "gold"}|->(:given{value: "lounge access"}),
+        -|:control{guard: a.input != "gold"}|->(:given{value: "a seat"}),
     ];"#;
     assert_eq!(outputs(&shape(world, "perk.value"), 1..2), [json!("a seat")]);
     assert_eq!(

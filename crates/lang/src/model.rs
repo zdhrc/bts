@@ -482,7 +482,7 @@ pub mod traits {
     /// holds for every trait below.
     pub trait Control: Connector {
         /// Describes what traversing one edge does: where it leads, under what
-        /// condition, and whether it goes forward or loops back.
+        /// guard, and whether it goes forward or loops back.
         fn traverse(&self, site: &Site<'_>) -> Traversal {
             match site.above(|kind| &kind.control) {
                 Some((base, site)) => base.traverse(&site),
@@ -2316,7 +2316,7 @@ impl Layout {
     }
 
     /// Whether the members take turns: no reachable state leaves two members a step
-    /// of their own to take. Conditions are taken to hold.
+    /// of their own to take. Guards are taken to hold.
     pub fn takes_turns(&self, model: &Model) -> bool {
         let start: Vec<VertexId> = self.members.iter().map(|member| member.start).collect();
         let mut seen = BTreeSet::from([start.clone()]);

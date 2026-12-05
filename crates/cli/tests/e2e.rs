@@ -446,7 +446,7 @@ fn dry_run_varies_trace_shapes_through_dynamic_blocks() {
 (session) =|:exclusive|=>[-|:calls{weight: 1}|->(get_order_status), -|:calls{weight: 1}|->(summarize_session)];
 (get_order_status:tool);
 (summarize_session:function);
-(session) =|:inclusive|=>[-|:calls{when: chance(0.25)}|->(escalation)];
+(session) =|:inclusive|=>[-|:calls{guard: chance(0.25)}|->(escalation)];
 (escalation:task);
 "#,
     );
@@ -2884,8 +2884,8 @@ fn agent_branches_preserve_selection_nulls_and_lazy_execution() {
     -|:calls{when: source.local.route == 1}|->(right_route:tool {output: {side: "right", other: null}}),
 ];
 (root) =|:inclusive|=>[
-    -|:calls{when: false}|->(bad:tool {output: root.input.missing}),
-    -|:calls{when: true}|->(good:tool {output: "yes"}),
+    -|:calls{guard: false}|->(bad:tool {output: root.input.missing}),
+    -|:calls{guard: true}|->(good:tool {output: "yes"}),
 ];
 (root)
     =|:each{items: 0..1}|=>[-|item:calls|->(row:task {
@@ -2898,8 +2898,8 @@ fn agent_branches_preserve_selection_nulls_and_lazy_execution() {
     })]
         [|item|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(results:task {output: context.accumulator});
 (row) =|:exclusive|=>[
-    -|:calls{when: source.local.included && source.local.pick == 0}|->(fast:tool {output: format("request-{}", context.index)}),
-    -|:calls{when: source.local.included && source.local.pick == 1}|->(manual:tool {output: format("request-{}", context.index)}),
+    -|:calls{guard: source.local.included && source.local.pick == 0}|->(fast:tool {output: format("request-{}", context.index)}),
+    -|:calls{guard: source.local.included && source.local.pick == 1}|->(manual:tool {output: format("request-{}", context.index)}),
 ];
 "#,
     )

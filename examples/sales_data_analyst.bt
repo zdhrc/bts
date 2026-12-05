@@ -145,12 +145,12 @@
                     -|:exit|->,
         )
             =|:exclusive|=>[
-                -|broken:control{when: slip.value}|->(refused:warehouse_query {
+                -|broken:control{guard: slip.value}|->(refused:warehouse_query {
                     input: {sql: (first).(draft).(work).output},
                     output: null,
                     error: format("column {} does not exist in {}", subject.attributes.missing, subject.attributes.table),
                 }),
-                -|sound:control{when: !slip.value}|->(accepted:vars {sql: (first).(draft).(work).output}),
+                -|sound:control{guard: !slip.value}|->(accepted:vars {sql: (first).(draft).(work).output}),
             ]
                 ->(refused)-|:control|->(repair:graph
                     -|:entry|->(brief:vars {measure: subject.attributes.measure, feedback: refused.error})

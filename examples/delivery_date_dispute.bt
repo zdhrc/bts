@@ -55,8 +55,8 @@
         -|:ask {content: opener.text}|->(waiting:vertex)
             -|:answer|->(deciding:vertex)
                 =|:exclusive|=>[
-                    -|:accept{when: recalled.value == order.attributes.delivery} {content: relief.text}|->(satisfied:vertex),
-                    -|:control{when: recalled.value != order.attributes.delivery}|->(objecting:vertex),
+                    -|:accept{guard: recalled.value == order.attributes.delivery} {content: relief.text}|->(satisfied:vertex),
+                    -|:control{guard: recalled.value != order.attributes.delivery}|->(objecting:vertex),
                 ],
     (objecting)-|:calls|->(words:composition {text: paragraph(context.actions)}
         (voice:objector),

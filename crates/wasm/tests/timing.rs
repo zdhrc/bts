@@ -14,7 +14,7 @@ const SOURCE: &str = r#"
 (start)-|:control|->(done:task {output: context.index});
 (start)-|slow:control{after:10}|->(work:task {output: context.index});
 (start)-|:control{after:2,event:"paid"}|->(paid:task {output: context.index});
-(start)-|:control{after:4,when:context.index == 0}|->(stop:task {output: context.index});
+(start)-|:control{after:4,guard:context.index == 0}|->(stop:task {output: context.index});
 (stop)-|:cancels|->|slow|;
 "#;
 

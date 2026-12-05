@@ -31,12 +31,12 @@
 (claimant:persona)
     -|:control|->(account:sentence {defaults: {tense: "past"}})
         =|:exclusive|=>[
-            -|:control{when: claim.attributes.peril == "collision"}|->(:part{
+            -|:control{guard: claim.attributes.peril == "collision"}|->(:part{
                 subject: "another driver",
                 verb: "hit",
                 complement: "my car at a junction",
             }),
-            -|:control{when: claim.attributes.peril != "collision"}|->(:part{
+            -|:control{guard: claim.attributes.peril != "collision"}|->(:part{
                 subject: "a hailstorm",
                 verb: "damage",
                 complement: "my car while it was parked",
@@ -161,15 +161,15 @@
             });
 (decision)
     =|:exclusive|=>[
-        -|suspect:control{when: screener.output.risk == "high"}|->(refer:tool{name: "refer_to_investigations"} {
+        -|suspect:control{guard: screener.output.risk == "high"}|->(refer:tool{name: "refer_to_investigations"} {
             input: {claim: context.claim, prior_claims: screener.output.prior_claims},
             output: {status: "referred", message: "An investigator will call you within two working days before we go further."},
         }),
-        -|excluded:control{when: screener.output.risk != "high" && !assessor.output.covered}|->(decline:tool{name: "record_denial"} {
+        -|excluded:control{guard: screener.output.risk != "high" && !assessor.output.covered}|->(decline:tool{name: "record_denial"} {
             input: {claim: context.claim, reason: "peril not covered"},
             output: {status: "denied", message: "Your policy does not include collision cover, so we cannot pay for this repair."},
         }),
-        -|payable:control{when: screener.output.risk != "high" && assessor.output.covered}|->(settle:tool{name: "approve_repair"} {
+        -|payable:control{guard: screener.output.risk != "high" && assessor.output.covered}|->(settle:tool{name: "approve_repair"} {
             input: {claim: context.claim, amount: decision.local.payable},
             output: {
                 status: decision.local.payable < 2500 ? "fast track" : "adjuster review",

@@ -115,12 +115,12 @@
         })
             -|:control|->(subagent:diagnosis)
                 =|:exclusive|=>[
-                    -|frozen:control{when: freeze.value}|->(refused:tool{name: "apply_mitigation"} {
+                    -|frozen:control{guard: freeze.value}|->(refused:tool{name: "apply_mitigation"} {
                         input: {action: (subagent).(work).output.mitigation, target: incident.attributes.target},
                         output: null,
                         error: "change_freeze: production changes need incident commander approval",
                     }),
-                    -|open:control{when: !freeze.value}|->(cleared:vars {approval: "not required"}),
+                    -|open:control{guard: !freeze.value}|->(cleared:vars {approval: "not required"}),
                 ]
                     ->(refused)-|:control|->(escalate:task{name: "page_incident_commander"} {
                         input: format("Mitigation {} was refused ({}).", (subagent).(work).output.mitigation, refused.error),

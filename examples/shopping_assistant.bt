@@ -20,8 +20,8 @@
 +(opener:graph
     -|:entry|->(silent:vertex)
         =|:exclusive|=>[
-            -|:request{when: habit.value == "asks first"} {text: want.text}|->(asked:vertex),
-            -|:reason{when: habit.value == "explains first"} {text: need.value.why}|->(explained:vertex),
+            -|:request{guard: habit.value == "asks first"} {text: want.text}|->(asked:vertex),
+            -|:reason{guard: habit.value == "explains first"} {text: need.value.why}|->(explained:vertex),
         ],
     (asked)-|:reason {text: need.value.why}|->(told:vertex)
         -|:exit|->,
@@ -69,8 +69,8 @@
     (opening)-|:ask {content: words.text}|->(waiting:vertex)
         -|:offer|->(weighing:vertex)
             =|:exclusive|=>[
-                -|:accept{when: verdict.value == "within budget"} {content: take.text}|->(buying:vertex),
-                -|:haggle{when: verdict.value != "within budget"} {content: cheaper.text}|->(hoping:vertex),
+                -|:accept{guard: verdict.value == "within budget"} {content: take.text}|->(buying:vertex),
+                -|:haggle{guard: verdict.value != "within budget"} {content: cheaper.text}|->(hoping:vertex),
             ],
     (hoping)-|:offer|->(relieved:vertex)
         -|:accept {content: take.text}|->(buying),
@@ -186,13 +186,13 @@
         # the two products the catalogue has for it, the better one and the cheaper one
         (top:entity)
             =|:exclusive|=>[
-                -|:control{when: need.value.kind == "pack"}|->(:given{value: {sku: "PK-2204", label: "the Ridgeline 22 daypack", price: 89}}),
-                -|:control{when: need.value.kind != "pack"}|->(:given{value: {sku: "TN-0612", label: "the Larkspur two-person tent", price: 249}}),
+                -|:control{guard: need.value.kind == "pack"}|->(:given{value: {sku: "PK-2204", label: "the Ridgeline 22 daypack", price: 89}}),
+                -|:control{guard: need.value.kind != "pack"}|->(:given{value: {sku: "TN-0612", label: "the Larkspur two-person tent", price: 249}}),
             ],
         (runner_up:entity)
             =|:exclusive|=>[
-                -|:control{when: need.value.kind == "pack"}|->(:given{value: {sku: "PK-1180", label: "the Harbor 18 daypack", price: 59}}),
-                -|:control{when: need.value.kind != "pack"}|->(:given{value: {sku: "TN-0377", label: "the Sparrow two-person tent", price: 65}}),
+                -|:control{guard: need.value.kind == "pack"}|->(:given{value: {sku: "PK-1180", label: "the Harbor 18 daypack", price: 59}}),
+                -|:control{guard: need.value.kind != "pack"}|->(:given{value: {sku: "TN-0377", label: "the Sparrow two-person tent", price: 65}}),
             ],
         (visitor:shopper),
         (clerk:assistant),

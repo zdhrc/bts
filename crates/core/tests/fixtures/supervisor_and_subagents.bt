@@ -40,7 +40,7 @@
 # an optional specialist follows the synthesis without becoming a required join input
 (synthesis)
     =|:inclusive|=>[
-        -|:control{when: request.local.profiled}|->(profiler:task{name: "profiler_agent"} {
+        -|:control{guard: request.local.profiled}|->(profiler:task{name: "profiler_agent"} {
             input: "Profile the fraud check under load.",
             output: profile_reply.output,
         }),

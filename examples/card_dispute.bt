@@ -21,8 +21,8 @@
     # what the cardholder makes of the charge: a second charge they did not expect, or a name they do not know
     (concern:fact)
         =|:exclusive|=>[
-            -|:control{when: charge.attributes.finding == "duplicate"}|->(:given{value: "charged twice"}),
-            -|:control{when: charge.attributes.finding != "duplicate"}|->(:given{value: "unknown name"}),
+            -|:control{guard: charge.attributes.finding == "duplicate"}|->(:given{value: "charged twice"}),
+            -|:control{guard: charge.attributes.finding != "duplicate"}|->(:given{value: "unknown name"}),
         ],
     (manner:persona)
         -|:control|->(twice:sentence {defaults: {tense: "past"}})
@@ -42,8 +42,8 @@
 
     -|:entry|->(noticing:vertex)
         =|:exclusive|=>[
-            -|:report{when: concern.value == "charged twice"} {content: twice.text}|->(waiting:vertex),
-            -|:report{when: concern.value != "charged twice"} {content: unknown.text}|->(waiting),
+            -|:report{guard: concern.value == "charged twice"} {content: twice.text}|->(waiting:vertex),
+            -|:report{guard: concern.value != "charged twice"} {content: unknown.text}|->(waiting),
         ],
     (waiting)-|:explain|->(reassured:vertex)
         -|:accept {content: relief.text}|->(settled:vertex)
@@ -116,7 +116,7 @@
             -|:calls|->(probe:fraud_check),
     (investigating)
         =|:exclusive|=>[
-            -|:control{when: investigating.output.finding == "known merchant"}|->(explaining:reply {
+            -|:control{guard: investigating.output.finding == "known merchant"}|->(explaining:reply {
                 output: {
                     role: "assistant",
                     content: format(
@@ -127,11 +127,11 @@
                     ),
                 },
             }),
-            -|:control{when: investigating.output.finding == "duplicate"}|->(refund:tool{name: "issue_provisional_credit"} {
+            -|:control{guard: investigating.output.finding == "duplicate"}|->(refund:tool{name: "issue_provisional_credit"} {
                 input: {card: charge.attributes.card, amount: charge.attributes.amount},
                 output: {status: "credited", amount: charge.attributes.amount, review_days: 10},
             }),
-            -|:control{when: investigating.output.finding == "fraud"}|->(freeze:tool{name: "block_card"} {
+            -|:control{guard: investigating.output.finding == "fraud"}|->(freeze:tool{name: "block_card"} {
                 input: {card: charge.attributes.card, reason: "charge not made by cardholder"},
                 output: {status: "blocked", replacement_days: 5},
             }),

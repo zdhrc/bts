@@ -85,11 +85,11 @@
                 duration: range(0.5, 1.2),
             })
                 =|:exclusive|=>[
-                    -|met:control{when: weigh.output.outcome == "approve"}|->(approve:tool{name: "issue_authorization"} {
+                    -|met:control{guard: weigh.output.outcome == "approve"}|->(approve:tool{name: "issue_authorization"} {
                         input: {member: review.input.member, code: review.input.code},
                         output: {status: "approved", reference: format("PA-{}", alphanum(8)), valid_days: 60},
                     }),
-                    -|unmet:control{when: weigh.output.outcome == "deny"}|->(deny:llm{name: "draft_denial"} {
+                    -|unmet:control{guard: weigh.output.outcome == "deny"}|->(deny:llm{name: "draft_denial"} {
                         input: [
                             {role: "system", content: "Explain the denial in one sentence and name the criterion."},
                             {role: "user", content: therapy.text},
@@ -97,7 +97,7 @@
                         output: {status: "denied", reason: denial.text},
                         metadata: {model: "claude-haiku-4-5"},
                     }),
-                    -|flagged:control{when: weigh.output.outcome == "refer"}|->(refer:task{name: "nurse_review"} {
+                    -|flagged:control{guard: weigh.output.outcome == "refer"}|->(refer:task{name: "nurse_review"} {
                         input: {member: review.input.member, note: (clinical).(chart).(pull).output.note},
                         output: {status: "referred", queue: "nurse reviewer"},
                     }),

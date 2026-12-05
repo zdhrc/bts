@@ -665,7 +665,7 @@ impl Walker<'_> {
             Routing::OneOf(routes) => {
                 let mut weights = Vec::new();
                 for (route, (edge, _)) in routes.iter().zip(&branches) {
-                    if let Some(guard) = route.when.first() {
+                    if let Some(guard) = route.guard.first() {
                         return Err(fail(
                             self.model.bindings[guard.0].range,
                             "a weighted split in a walk chooses by weight alone, guards are not supported yet",
@@ -714,7 +714,7 @@ impl Walker<'_> {
                         .ok_or_else(|| {
                             fail(
                                 self.model.edges[edge.0].range,
-                                "a branch of an exclusive split in a walk needs a `when` guard",
+                                "a branch of an exclusive split in a walk needs a `guard`",
                             )
                         })?;
                     taken = Graph::Cond {

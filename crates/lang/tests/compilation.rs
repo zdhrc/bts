@@ -883,7 +883,7 @@ fn separates_declarations_references_properties_and_bodies() {
 
 #[test]
 fn preserves_edge_lists_cycles_and_complete_source_ranges() {
-    let source = "(a:vertex)-|advance:control{when: source.ready}, :data|->(b:vertex)-|retry:control|->(a);";
+    let source = "(a:vertex)-|advance:control{guard: source.ready}, :data|->(b:vertex)-|retry:control|->(a);";
     let graph = parse(source).unwrap();
     let path = &graph.paths[0];
     assert_eq!(path.range, SrcRange::new(0, source.len()));
@@ -901,7 +901,7 @@ fn preserves_edge_lists_cycles_and_complete_source_ranges() {
 
 #[test]
 fn keeps_graph_qualification_distinct_from_value_indexing() {
-    let graph = parse("(refs:vars {node: (lookup), edge: |found|, selected: |checks|.|coverage|, indexed: |checks|.paths[0][0]}); (|checks|.|coverage|.target)-|:control|->(done);").unwrap();
+    let graph = parse("(refs:vars {node: (lookup), edge: |found|, selected: |checks|.|coverage|, indexed: |checks|.branches[0][0]}); (|checks|.|coverage|.target)-|:control|->(done);").unwrap();
     let vertex = declaration(&graph.paths[0].start);
     assert!(matches!(
         field(vertex, "node").kind,
@@ -986,7 +986,7 @@ fn parses_arrays_comprehensions_spreads_and_full_expression_interpolation() {
 fn rejects_declarations_in_values_and_content_on_references() {
     for source in [
         "(a) {output: true};",
-        "(a {when: true});",
+        "(a {guard: true});",
         "(a:vertex {(b:vertex)});",
         "(a:vertex{value: (b:vertex)});",
         "(a:vertex{value: {nested: [(:vertex)]}});",
@@ -1412,7 +1412,7 @@ fn pattern_references_select_vertices_or_edges_without_declarations() {
 #[test]
 fn patterns_preserve_constraints_chains_edge_lists_and_cycles() {
     use bts_lang::syntax::GraphPatternVertex;
-    let source = "/:all (matched:vertex{name: \"start\"})-|:control{when: score > 1}, :data|->(:vertex{tags: [\"a\"]})-|:data|->(start)/.(matched)";
+    let source = "/:all (matched:vertex{name: \"start\"})-|:control{guard: score > 1}, :data|->(:vertex{tags: [\"a\"]})-|:data|->(start)/.(matched)";
     let expr = bts_lang::syntax::parse_expression(source).unwrap();
     let ExprKind::PatternRef(pattern) = expr.kind else {
         panic!("expected pattern")
@@ -1596,7 +1596,7 @@ fn reports_semantic_errors_at_valid_source_ranges() {
         ),
         ("(a:vertex {value: source.value});", "endpoint"),
         ("(a:vars{evaluate: \"sometimes\"});", "evaluate"),
-        ("(a:vertex)-|:control{when: 1}|->(:vertex);", "boolean"),
+        ("(a:vertex)-|:control{guard: 1}|->(:vertex);", "boolean"),
         ("(a:vertex); (b:vertex {value: a.output});", "unknown field"),
     ] {
         let errors = compile(source).expect_err(source);
@@ -1733,26 +1733,26 @@ fn enforces_split_membership() {
 fn validates_graph_primitives_without_demanding_defaults() {
     for (kind, guards, valid) in [
         ("parallel", "-|:control|->(:vertex), -|:control|->(:vertex)", true),
-        ("parallel", "-|:control{when: true}|->(:vertex)", false),
+        ("parallel", "-|:control{guard: true}|->(:vertex)", false),
         (
             "inclusive",
-            "-|:control{when: true}|->(:vertex), -|:control{when: true}|->(:vertex)",
+            "-|:control{guard: true}|->(:vertex), -|:control{guard: true}|->(:vertex)",
             true,
         ),
         (
             "exclusive",
-            "-|:control{when: false}|->(:vertex), -|:control{when: false}|->(:vertex)",
+            "-|:control{guard: false}|->(:vertex), -|:control{guard: false}|->(:vertex)",
             true,
         ),
         ("exclusive", "-|:control|->(:vertex), -|:control|->(:vertex)", false),
         (
             "exclusive",
-            "-|:control{when: source.flag}|->(:vertex), -|:control{when: !source.flag}|->(:vertex)",
+            "-|:control{guard: source.flag}|->(:vertex), -|:control{guard: !source.flag}|->(:vertex)",
             true,
         ),
         (
             "exclusive",
-            "-|:control{when: chance(0.5)}|->(:vertex), -|:control{when: !chance(0.5)}|->(:vertex)",
+            "-|:control{guard: chance(0.5)}|->(:vertex), -|:control{guard: !chance(0.5)}|->(:vertex)",
             false,
         ),
     ] {
@@ -2062,7 +2062,7 @@ fn resolves_edge_expressions_and_stored_split_paths() {
     let model = compiled(
         r#"+(limited:edge{limit: {type: "number"}})-|:extends|->(control);
         (a:vertex) =|split:parallel|=>[-|input_left:limited{limit: 3}|->(:vertex), -|input_right:control|->(:vertex)];
-        (refs:vars {paths: |split|.paths, edges: [|input_left|, |input_right|], alias: self.edges[0]});
+        (refs:vars {paths: |split|.branches, edges: [|input_left|, |input_right|], alias: self.edges[0]});
         (refs.paths[0][0].target)-|follow:limited{limit: |refs.alias|.props.limit}|->(b:vertex);
         [|refs.alias|, |refs.edges[1]|]=|:synchronize|=>(b);"#,
     );
@@ -2217,8 +2217,8 @@ fn requires_typed_joins_with_enclosed_properties() {
 
 #[test]
 fn registers_edge_primitives_and_requires_defined_consumer_kinds() {
-    for kind in ["link", "control", "requires", "contains", "data"] {
-        let primitive = bts_lang::spec::SPEC.primitive("edge", kind).unwrap();
+    for kind in ["link", "control", "depends", "contains", "data"] {
+        let primitive = bts_lang::spec::SPEC.kind("edge", kind).unwrap();
         assert_eq!(primitive.name, kind);
         let model = compiled(&format!("(a:vertex)-|:{kind}|->(b:vertex);"));
         assert_eq!(model.edges[0].kind, kind);
@@ -2232,9 +2232,9 @@ fn registers_edge_primitives_and_requires_defined_consumer_kinds() {
 #[test]
 fn validates_builtin_join_configuration() {
     let definitions = "(a:vertex)-|input_left:link|->(b:vertex); (a)-|input_right:link|->(c:vertex);";
-    for kind in ["synchronize", "multimerge", "discriminator", "quorum"] {
-        assert!(bts_lang::spec::SPEC.primitive("join", kind).is_some());
-        let props = if kind == "quorum" { "{count: 2}" } else { "{}" };
+    for kind in ["synchronize", "multimerge", "discriminator", "partial"] {
+        assert!(bts_lang::spec::SPEC.kind("join", kind).is_some());
+        let props = if kind == "partial" { "{count: 2}" } else { "{}" };
         let model = compiled(&format!(
             "{definitions} [|input_left|, |input_right|]=|:{kind}{props}|=>(d:vertex);"
         ));
@@ -2256,7 +2256,7 @@ fn validates_builtin_join_configuration() {
     ] {
         assert!(
             compile(&format!(
-                "{definitions} [|input_left|, |input_right|]=|:quorum{props}|=>(d:vertex);"
+                "{definitions} [|input_left|, |input_right|]=|:partial{props}|=>(d:vertex);"
             ))
             .is_err()
         );
@@ -2432,8 +2432,8 @@ fn each_wire_connects_one_pair_of_ports() {
 fn specialized_primitives_keep_their_builtin_validation() {
     for source in [
         "+(choice:split)-|:extends|->(exclusive); (:vertex)=|:choice|=>[-|:control|->(:vertex), -|:control|->(:vertex)];",
-        "+(all:split)-|:extends|->(parallel); (:vertex)=|:all|=>[-|:control{when: true}|->(:vertex)];",
-        "+(some:join)-|:extends|->(quorum); (:vertex)-|e:link|->(:vertex); [|e|]=|:some{count: 2}|=>(:vertex);",
+        "+(all:split)-|:extends|->(parallel); (:vertex)=|:all|=>[-|:control{guard: true}|->(:vertex)];",
+        "+(some:join)-|:extends|->(partial); (:vertex)-|e:link|->(:vertex); [|e|]=|:some{count: 2}|=>(:vertex);",
         "+(values:vertex)-|:extends|->(vars); (:values{evaluate: \"sometimes\"});",
     ] {
         assert!(compile(source).is_err(), "{source}");
@@ -2771,7 +2771,7 @@ fn weighted_each_and_reduce_validate_configuration_without_executing() {
         assert_eq!(compile(&source).is_ok(), valid, "{source}");
     }
     compiled("(a:vertex) =|:exclusive|=>[-|:link{weight: 2}, :link{weight: 2}|-(b:vertex)];");
-    compiled("(a:vertex) =|:exclusive|=>[-|:control{weight: 0, when: false}|->(b:vertex)];");
+    compiled("(a:vertex) =|:exclusive|=>[-|:control{weight: 0, guard: false}|->(b:vertex)];");
     compiled(&format!(
         "(a:supplied) =|:each{{items: context.items, concurrency: context.limit}}|=>[-|:control|->(b:vertex)]; {SUPPLIED}"
     ));
@@ -3070,8 +3070,8 @@ fn input_roles_preserve_fallbacks_without_folding_caller_reads() {
 +(flags:vertex {first: {type: "boolean", role: "input"}, second: {type: "boolean", role: "input"}});
 (a:flags {first: true, second: false})
     =|:exclusive|=>[
-        -|:control{when: a.first}|->(b:vertex),
-        -|:control{when: a.second}|->(c:vertex),
+        -|:control{guard: a.first}|->(b:vertex),
+        -|:control{guard: a.second}|->(c:vertex),
     ];
 "#;
     assert!(compile(source).is_err(), "fallbacks cannot prove caller inputs disjoint");
@@ -3089,7 +3089,7 @@ fn each_intervals_require_integer_endpoints() {
         "(a:vertex)=|:repeat|=>[-|:control|->(b:vertex)];",
         "(a:vertex)=|:each{items: 0..1.5 - 1}|=>[-|:control|->(b:vertex)];",
         "(a:vertex)=|:each{items: 0..true - 1}|=>[-|:control|->(b:vertex)];",
-        "(a:vertex)=|:each{items: 0..1}|=>[-|:control{when: true}|->(b:vertex)];",
+        "(a:vertex)=|:each{items: 0..1}|=>[-|:control{guard: true}|->(b:vertex)];",
     ] {
         assert!(bts_lang::semantics::compile(source).is_err(), "{source}");
     }
@@ -3117,9 +3117,9 @@ fn split_branches_preserve_cycle_identity_and_bundle_configuration() {
 (a:supplied {input: ~|:data {self.output.value}|~>, output: context.decision});
 (b:vertex {input: <~});
 (a) =|:exclusive|=>[
-    -|retry:control{when: source.output.retry, max_traversals: 3},
-      carried:data{when: source.output.retry}|->(b),
-    -|done:control{when: !source.output.retry}|->(finish:vertex),
+    -|retry:control{guard: source.output.retry, max_traversals: 3},
+      carried:data{guard: source.output.retry}|->(b),
+    -|done:control{guard: !source.output.retry}|->(finish:vertex),
 ];
 "#,
             SUPPLIED,
@@ -3140,10 +3140,10 @@ fn reports_every_independent_mistake_at_its_own_location_without_cascades() {
 (start:vertex {value: 1});
 (start:vertex {value: 2});
 (start)-|:control|->(a:vertex {seen: missing.value, again: self.seen});
-(a)-|:control{when: 5}|->(b:vertex);
+(a)-|:control{guard: 5}|->(b:vertex);
 (b)-|:control|->(nowhere)-|:control|->(c:vertex);
 (c)=|:parallel|=>[-|one:control|->(d:vertex), -|two:control|->(e:vertex)]
-    [|one|, |ghost|]=|:quorum{count: 9}|=>(f:vertex);
+    [|one|, |ghost|]=|:partial{count: 9}|=>(f:vertex);
 "#;
     let errors = compile(source).unwrap_err();
     let reported: Vec<_> = errors
@@ -3156,12 +3156,12 @@ fn reports_every_independent_mistake_at_its_own_location_without_cascades() {
         ("start", "previous declaration of `start`"),
         // an unresolved endpoint, reported once for the two edges that share it
         ("nowhere", "unresolved graph name `nowhere`"),
-        // a bad join input, without a quorum count error for the unresolved join
+        // a bad join input, without a partial join count error for the unresolved join
         ("ghost", "unresolved graph name `ghost`"),
         // an unresolved field reference, reported once although `again` reads the same field
         ("missing.value", "unresolved graph name `missing`"),
         // a guard with the wrong type
-        ("when: 5", "expects boolean operands"),
+        ("guard: 5", "expects boolean operands"),
     ];
     assert_eq!(reported.len(), expected.len(), "{reported:#?}");
     for ((text, what), (expected_text, expected_what)) in reported.iter().zip(expected) {
@@ -3555,7 +3555,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
 
         # a kind reads what it requires, its edges, splits and joins read what it provides
         (a:intake_kind{name: context.caller})
-            -|first:handoff{when: context.tenant == "acme"}|->(b:vertex {tenant: context.tenant, region: context.region})
+            -|first:handoff{guard: context.tenant == "acme"}|->(b:vertex {tenant: context.tenant, region: context.region})
                 -|:control|->(c:vertex {records: [1, 2], id: context.request_id, earlier: context.history.b});
         # split keys reach branch destinations and what follows them along control edges
         (c)
@@ -3567,7 +3567,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
                     total: context.accumulator,
                     seen: context.arrivals,
                 });
-        # a loop-back carries context, and a vertex reached by several paths reads what any of them carries
+        # a back edge carries context, and a vertex reached by several paths reads what any of them carries
         (g:vertex {tenant: context.tenant});
         (b)-|:control|->(g);
         (g)-|:control|->(g);
@@ -3640,7 +3640,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
         ),
         // an edge reads what its source carries, not what its target receives
         (
-            "(a:vertex)-|e:link|->(b:vertex); [|e|]=|:multimerge|=>(c:vertex)-|:control{when: context.arrivals == 1}|->(d:vertex); (x:vertex)-|:control{when: context.arrivals == 1}|->(c);".to_owned(),
+            "(a:vertex)-|e:link|->(b:vertex); [|e|]=|:multimerge|=>(c:vertex)-|:control{guard: context.arrivals == 1}|->(d:vertex); (x:vertex)-|:control{guard: context.arrivals == 1}|->(c);".to_owned(),
             "context key `arrivals` is not available here (none are available)",
             "context.arrivals",
         ),
@@ -3661,7 +3661,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
             "context.history.lokup",
         ),
         (
-            "(a:vertex)-|e:control{when: len(context.history.a) > 1}|->(b:vertex);".to_owned(),
+            "(a:vertex)-|e:control{guard: len(context.history.a) > 1}|->(b:vertex);".to_owned(),
             "context key `history` is not available here (none are available)",
             "context.history.a",
         ),
@@ -3761,7 +3761,7 @@ fn edge_kinds_provide_context_and_models_record_suppliers() {
             -|:extends|->(control)
             -|:provides{owner: {type: "string"}}|->(context);
         +(gated:edge{direction: "directed"})
-            -|:extends|->(requires)
+            -|:extends|->(depends)
             -|:provides{owner: {type: "string"}}|->(context);
         +(owning:vertex{open: true})-|:provides{owner: {type: "string"}}|->(context);
         +(counted:edge{direction: "directed"})
@@ -3778,7 +3778,7 @@ fn edge_kinds_provide_context_and_models_record_suppliers() {
         (c)-|e2:delegated|->(d:vertex {{by: context.owner}});
         (d)-|:control|->(d);
         (a)-|e3:gated|->(g:vertex {{by: context.owner}});
-        (c)-|:requires|->(h:vertex);
+        (c)-|:depends|->(h:vertex);
         (n:owning)-|:control|->(p:vertex {{by: context.owner}});
         (n)-|e4:delegated|->(q:vertex {{by: context.owner}});
         (b)-|e5:delegated|->(q);
@@ -3835,7 +3835,7 @@ fn edge_kinds_provide_context_and_models_record_suppliers() {
         ("(a:vertex)-|:delegated{note: context.owner}|->(b:vertex);", "context.owner"),
         // an edge of another primitive carries no keys from its source
         (
-            "(n:owning)-|:gated|->(g:vertex); (n)-|:requires|->(h:vertex {by: context.owner});",
+            "(n:owning)-|:gated|->(g:vertex); (n)-|:depends|->(h:vertex {by: context.owner});",
             "context.owner",
         ),
     ] {
@@ -4497,7 +4497,7 @@ fn partition_checks_each_graph_instance_and_inherited_members() {
         ))
         .is_err()
     );
-    assert!(compile("(a:vertex)-|:control{order:0.5}|->(b:vertex);").is_err());
+    assert!(compile("(a:vertex)-|:control{rank:0.5}|->(b:vertex);").is_err());
 }
 
 #[test]
@@ -4517,7 +4517,7 @@ fn rules_over_sets_match_each_unordered_pair_once() {
             .props
             .iter()
             .map(|id| &model.bindings[id.0])
-            .find(|b| b.path == ["when"])
+            .find(|b| b.path == ["guard"])
             .unwrap();
         if matches!(guard.value, Value::Bool(true)) {
             active += 1
@@ -4741,8 +4741,8 @@ fn elements_report_their_kind_by_definition_identity() {
         (a:town)-|first:ask|->(b:town);
         (c:vertex)-|second:ask|->(d:vertex);
         (b)-|third:step|->(a);
-        (s:vertex)=|pick:route|=>[-|:control{when: true}|->(t:vertex)];
-        (s)=|plain:exclusive|=>[-|:control{when: false}|->(t)];
+        (s:vertex)=|pick:route|=>[-|:control{guard: true}|->(t:vertex)];
+        (s)=|plain:exclusive|=>[-|:control{guard: false}|->(t)];
         [(t)-|done:control|->]=|merge:multimerge|=>(u:vertex);
         (v:vertex {
             vertex: a.kind == b.kind,
@@ -5027,7 +5027,7 @@ fn graph_classes_constrain_the_selected_members_together() {
 
 #[test]
 fn timed_control_edges_check_their_event_and_delay() {
-    let source = r#"(start:vertex)-|:control{event:"paid", after:1.5, when:true}|->(finish:vertex);"#;
+    let source = r#"(start:vertex)-|:control{event:"paid", after:1.5, guard:true}|->(finish:vertex);"#;
     compiled(source);
     for invalid in [
         source.replace("1.5", "-1"),
@@ -5060,7 +5060,8 @@ fn a_named_transition_exposes_its_policies_and_requires_both_sides() {
     for bad in [
         source.replace("gate:transition", "gate:quorum"),
         source.replace("[-|:control|->(done:vertex)]", "(done:vertex)"),
-        source.replace("split:\"parallel\"", "split:\"quorum\""),
+        source.replace("split:\"parallel\"", "split:\"partial\""),
+        source.replace("join:\"partial\"", "join:\"exclusive\""),
     ] {
         assert!(compile(&bad).is_err(), "{bad}");
     }
@@ -5216,7 +5217,7 @@ fn properties_hug_and_one_spaced_brace_group_is_the_body() {
         ("(a:vertex {label: 2}) {more: 3};", inside, "{"),
         ("(a:vertex) {label: 2};", inside, "{"),
         ("(a:vertex{zone: 1}{label: 2});", spacing, "{"),
-        ("(a:vertex)-|:control {when: true} {x: 1}|->(b:vertex);", hug, "{"),
+        ("(a:vertex)-|:control {guard: true} {x: 1}|->(b:vertex);", hug, "{"),
         ("(a:vertex {id: ~|:data {} {17}|~>});", hug, "{"),
         ("(a:vertex {id: ~|:data{batch: 3}{17}|~>});", spacing, "{"),
         (
@@ -5239,9 +5240,9 @@ fn properties_hug_and_one_spaced_brace_group_is_the_body() {
         ),
         // a name its kind declares elsewhere is told where it goes
         (
-            "(a:vertex)-|:control {when: true}|->(b:vertex);",
-            "`when` is a property of `control`, write `control{when: ...}`",
-            "when",
+            "(a:vertex)-|:control {guard: true}|->(b:vertex);",
+            "`guard` is a property of `control`, write `control{guard: ...}`",
+            "guard",
         ),
         (
             "(a:vertex) =|:each {items: [1]}|=>[-|:control|->(b:vertex)];",
@@ -5249,8 +5250,8 @@ fn properties_hug_and_one_spaced_brace_group_is_the_body() {
             "items",
         ),
         (
-            "(a:vertex)-|e:control|->(b:vertex); [|e|]=|:quorum {count: 1}|=>(c:vertex);",
-            "`count` is a property of `quorum`, write `quorum{count: ...}`",
+            "(a:vertex)-|e:control|->(b:vertex); [|e|]=|:partial {count: 1}|=>(c:vertex);",
+            "`count` is a property of `partial`, write `partial{count: ...}`",
             "count",
         ),
         (
@@ -5308,10 +5309,10 @@ fn properties_hug_and_one_spaced_brace_group_is_the_body() {
         (configured:tool{retries: 2});
         (filled:tool {input: 1});
         (both:tool{retries: 2} {input: 1})
-            -|:control{when: true}|->(sent:vertex {id: ~|wire:shipment{batch: 3} {17}|~>, none: ~|:data|~>})
+            -|:control{guard: true}|->(sent:vertex {id: ~|wire:shipment{batch: 3} {17}|~>, none: ~|:data|~>})
                 -|:control|->(got:vertex {id: <~|(sent).id|~, none: <~});
         (v:vars {
-            hops: /:all{shortest: true} {select: r} (both)-|r:control[1..2]{when: true}|->(:vertex)/,
+            hops: /:all{shortest: true} {select: r} (both)-|r:control[1..2]{guard: true}|->(:vertex)/,
         });
         "#,
     );

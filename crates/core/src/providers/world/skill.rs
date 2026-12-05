@@ -10,7 +10,7 @@ In a graph, different wordings can express the same decision, and the same words
 
 A departure can be cancelled while a passenger is talking to the agent. Keep its opening status in a `fact`. When dispatch issues an update, have a step such as `notice` return the departure ID and its new status. Each time the lookup runs, use the latest completed update for that departure in `context.history.notice`, falling back to the opening status until one arrives. The first lookup can then say the train is scheduled and the second can report the cancellation. This reads the same on an agent's path with a return edge and inside a composition, where `context.history.notice` lists each earlier time the `notice` state ran. Once the agent tells the passenger, they can ask for the next train.
 
-In the world provider, English is graph. A `sentence` is built from parts, and a split wherever there is more than one way to say something gives a speaker several wordings of one meaning. A `fact` that a split's weights read lets one person favor a way of talking across a conversation. A message with several pieces, such as a request and the reason for it, is said piece by piece by a speaker graph, and the order the pieces come in is that speaker's own choice. Where a walk is written says who knows it: beside the members of a conversation it is what is true for both, and inside one member it is what that member believes. The World definitions section describes these. The visible result is variety in how people ask, clarify and respond while the facts, permissions and tool evidence still agree.
+In the world provider, English is graph. A `sentence` is built from parts, and a split wherever there is more than one way to say something gives a speaker several wordings of one meaning. A `fact` that a split's weights read lets one person favor a way of talking across a conversation. A message with several pieces, such as a request and the reason for it, is said piece by piece by a speaker graph, and the order the pieces come in is that speaker's own choice. Where a walk is written says who knows it: beside the components of a conversation it is what is true for both, and inside one component it is what that component believes. The World definitions section describes these. The visible result is variety in how people ask, clarify and respond while the facts, permissions and tool evidence still agree.
 
 "#;
 
@@ -38,9 +38,9 @@ A scorer reads a sentence the same way, by name, as in `score: context.output ==
 A `walk` is something the provider builds by walking a graph. Write it as its own root statement, beside the agent and not on its path. The steps it leads to say how one instance is put together.
 
 - The provider starts at the walk and takes what leaves each vertex in the order written, along `control` edges. Hang the steps under the walk on aligned lines, so the lines read top to bottom as the order. Reordering the lines changes what is built.
-- An `exclusive` split draws one eligible branch when its edges have weights. With guards alone, it takes the branch whose `when` guard holds. A split needs no join after it. The walk carries on with the next line. Write a nested split as its own statement that starts from a named step, since a branch list holds single steps.
+- An `exclusive` split draws one eligible branch when its edges have weights. With guards alone, it takes the branch whose `guard` holds. A split needs no join after it. The walk carries on with the next line. Write a nested split as its own statement that starts from a named step, since a branch list holds single steps.
 - Each visited step hands the walk one value, its `gives` field. The walk reads them in order as `context.steps`, and its kind says what they become.
-- An `each` split with a fixed collection walks its branches once per item, and a split inside a round draws for that round alone. An `either` is a step that gives nothing and holds a split, so `=|:each{items: 0..2}|=>[-|:control|->(pick:either)]` with a weighted split under `pick` gives three values, each drawn for itself. A walk is built once. Put the steps that vary inside the split.
+- An `each` split with a fixed collection walks its branches once per item, and a split inside an iteration draws for that iteration alone. An `either` is a step that gives nothing and holds a split, so `=|:each{items: 0..2}|=>[-|:control|->(pick:either)]` with a weighted split under `pick` gives three values, each drawn for itself. A walk is built once. Put the steps that vary inside the split.
 - A walk can be a step of another walk. It gives the outer walk what it built, a sentence its text and an entity its attributes, and the lines indented under it are its own steps. This is how one item of a list varies and is still read by name: make it a `sentence` with a split and read `fee.text`.
 - A walk emits no span and so do its steps. Joins, `calls`, `parallel`, `each` and cycles are rejected in a walk.
 
@@ -64,7 +64,7 @@ A `setting` gathers walks under one name. List the walks inside the subgraph: `(
 
 A walk reads another walk by name, wherever a value is written: in a property, as `(customer:persona{style: tone.value})`, in a guard, as `when: plan.attributes.interval == "annual"`, and in what a step gives, as `(:given{value: {amount: plan.attributes.price}})`. This is how one part of a world depends on another.
 
-A property of a `part` or a `statement` takes an expression like any other property, so a `complement` can be `invoice.attributes.id` or `format("invoice {} for {} dollars", invoice.attributes.id, invoice.attributes.amount)`. A subject or a complement is a piece of one sentence, so it holds no comma, question mark, exclamation mark or semicolon and does not end in a full stop. A value that does, such as the default `format_date`, passes `bts check syntax` and fails the run at the sentence. A guard can read a sentence too, such as one a persona says: `when: ask.plain == "I need a refund."` on one branch and the same with `!=` on the other. Read `plain` there, since `text` and `said` change with the way of talking. An exclusive split needs guards it can tell apart. `==` and `!=` on one value are told apart, and `contains` beside its negation is not. With more than two ways to go, draw a `fact` and guard on its value.
+A property of a `part` or a `statement` takes an expression like any other property, so a `complement` can be `invoice.attributes.id` or `format("invoice {} for {} dollars", invoice.attributes.id, invoice.attributes.amount)`. A subject or a complement is a piece of one sentence, so it holds no comma, question mark, exclamation mark or semicolon and does not end in a full stop. A value that does, such as the default `format_date`, passes `bts check syntax` and fails the run at the sentence. A guard can read a sentence too, such as one a persona says: `guard: ask.plain == "I need a refund."` on one branch and the same with `!=` on the other. Read `plain` there, since `text` and `said` change with the way of talking. An exclusive split needs guards it can tell apart. `==` and `!=` on one value are told apart, and `contains` beside its negation is not. With more than two ways to go, draw a `fact` and guard on its value.
 
 An agent reads a world by name: `policies.text`, `ask.text`, or the field of a step, such as `fee.clause`. A step's own fields say what the step is, whether or not a walk visits it, so read the walk to know what was built. No edge joins the two.
 
@@ -99,9 +99,9 @@ A message with more than one piece is a composition of two graphs. The speaker e
 
 - `say` is the action every piece extends, and its `text` field is the words of the piece. The pieces are `request`, `reason`, `outcome`, `current`, `constraint`, `answer`, `correction`, `acknowledgment`, `clarification` and `detail`.
 - `message` is the graph that accepts them, and it accepts only the orders that make a message: a request alone or followed by its reason, a reason, an outcome or a constraint followed by the request, the current state followed by the outcome wanted, and an answer, a correction, an acknowledgment or a clarification alone. A detail may follow any of them.
-- A speaker is a graph of your own that `emits` `say`. Its states are what has been said so far, and each emit edge says one piece and gives its words in the body. Where the order is the speaker's choice, write an `exclusive` split with a `when` guard on a `fact`, so the order is drawn with the world and is the same in data and in a generated agent.
+- A speaker is a graph of your own that `emits` `say`. Its states are what has been said so far, and each emit edge says one piece and gives its words in the body. Where the order is the speaker's choice, write an `exclusive` split with a `guard` on a `fact`, so the order is drawn with the world and is the same in data and in a generated agent.
 - Compose the two where the message is needed, as what a state `calls`. `paragraph(context.actions)` in the body of the composition is the message said so far, so the state's own edge reads it as `words.text`.
-- A piece says what it is about in `about`, a list of names and of entities, each an object that holds `id`. `mentioned(context.actions, thing)` is whether anything said so far is about a thing, so a guard such as `when: !mentioned(context.actions, "pickup_hours")` keeps a detail from being said twice. `reference(context.actions, entity)` is the words for an entity after what has been said: its `label` until a piece is about it, and its pronoun after, as long as the pronoun is clear. An entity holds `id` and `label` and may hold `pronouns` with `subject`, `object`, `possessive_determiner` and `possessive`, and a third argument picks the form.
+- A piece says what it is about in `about`, a list of names and of entities, each an object that holds `id`. `mentioned(context.actions, thing)` is whether anything said so far is about a thing, so a guard such as `guard: !mentioned(context.actions, "pickup_hours")` keeps a detail from being said twice. `reference(context.actions, entity)` is the words for an entity after what has been said: its `label` until a piece is about it, and its pronoun after, as long as the pronoun is clear. An entity holds `id` and `label` and may hold `pronouns` with `subject`, `object`, `possessive_determiner` and `possessive`, and a third argument picks the form.
 - A piece is named by its role, and the roles are ordinary words. Where a shape has a kind of its own under the same name, such as an `answer` action between a customer and an agent, the bare name is the shape's kind and the provider's is written `world.answer`. Any kind of the provider can be written that way.
 - A speaker that says a piece the form has no place for, or that stops where the message is unfinished, is an error where the shape compiles, and the error names the two states.
 
@@ -122,8 +122,8 @@ A message with more than one piece is a composition of two graphs. The speaker e
 +(rider:graph
     -|:entry|->(silent:vertex)
         =|:exclusive|=>[
-            -|:request{when: visit.value.leads == "request"} {text: wish.text}|->(asked:vertex),
-            -|:reason{when: visit.value.leads == "reason"} {text: visit.value.symptom}|->(explained:vertex),
+            -|:request{guard: visit.value.leads == "request"} {text: wish.text}|->(asked:vertex),
+            -|:reason{guard: visit.value.leads == "reason"} {text: visit.value.symptom}|->(explained:vertex),
         ],
     (asked)-|:reason {text: visit.value.symptom}|->(told:vertex)
         -|:exit|->,
@@ -153,14 +153,14 @@ Here `ask` and `offer` are actions of the conversation the customer takes part i
 Where a walk is written says who can read it.
 
 - A walk written as a root statement is read by everything in the shape.
-- A walk written inside a composition, beside its members, is what that conversation holds as true. Every member reads it by name, and it takes no part in the exchange. Write the order record, the account or the timetable there, so the tool that looks it up and the person who asks about it read one thing.
-- A walk written inside a member graph, beside its states, is that member's own: what a customer remembers or believes, or what an agent has on file. The member reads it by name and no other member can. Two members that each hold a walk of one name draw for themselves.
+- A walk written inside a composition, beside its components, is a state variable of that conversation, true for all of them. Every component reads it by name, and it takes no part in the exchange. Write the order record, the account or the timetable there, so the tool that looks it up and the person who asks about it read one thing.
+- A walk written inside a component graph, beside its states, is a state variable of that component: what a customer remembers or believes, or what an agent has on file. The component reads it by name and no other component can. Two components that each declare a walk of one name draw for themselves.
 
-A belief is about something, so it reads the record it is about. A `fact` whose split gives the record's value on one branch and another value on the other is a belief that is right most of the time. Guard the member's choice on the belief and the record, with `==` on one branch and `!=` on the other. The turn where the two part ways is then drawn with the world, so it is the same turn in data and in a generated agent for one seed.
+A belief is about something, so it reads the record it is about. A `fact` whose split gives the record's value on one branch and another value on the other is a belief that is right most of the time. Guard the component's choice on the belief and the record, with `==` on one branch and `!=` on the other. The turn where the two part ways is then drawn with the world, so it is the same turn in data and in a generated agent for one seed.
 
 What a member says is worded beside its belief, as the steps of a `persona` or as a `sentence` the member holds. A `statement` held on its own is on no path, so make it a step of one of those.
 
-From outside the composition, read what is held through the graphs that hold it: `(talk).(order).attributes.id` for the record, and `(talk).(shopper).(recalled).value` for what the customer remembers.
+From outside the composition, read a state variable through the graphs that declare it: `(talk).(order).attributes.id` for the record, and `(talk).(shopper).(recalled).value` for what the customer remembers.
 
 ```bts
 +(customer:graph
@@ -176,8 +176,8 @@ From outside the composition, read what is held through the graphs that hold it:
         -|:ask {content: "I'm checking on my order."}|->(waiting:vertex)
             -|:answer|->(deciding:vertex)
                 =|:exclusive|=>[
-                    -|:accept{when: recalled.value == order.attributes.delivery} {content: "That matches what I have."}|->(done:vertex),
-                    -|:dispute{when: recalled.value != order.attributes.delivery} {content: claim.text}|->(done),
+                    -|:accept{guard: recalled.value == order.attributes.delivery} {content: "That matches what I have."}|->(done:vertex),
+                    -|:dispute{guard: recalled.value != order.attributes.delivery} {content: claim.text}|->(done),
                 ],
     (done)-|:exit|->,
 )
@@ -242,8 +242,8 @@ One shape with each piece in place: a series, a fact that sets what a thread is 
     -|:control|->(refund:sentence)
         -|:control|->(:part{subject: "customers", number: "plural", modal: "can", verb: "request"})
         =|:exclusive|=>[
-            -|:control{when: plan.attributes.interval == "annual"}|->(:part{complement: "a refund within 30 days"}),
-            -|:control{when: plan.attributes.interval == "monthly"}|->(:part{complement: "a refund within 14 days"}),
+            -|:control{guard: plan.attributes.interval == "annual"}|->(:part{complement: "a refund within 30 days"}),
+            -|:control{guard: plan.attributes.interval == "monthly"}|->(:part{complement: "a refund within 14 days"}),
         ]
     -|:control|->(:policy{subject: "refunds", number: "plural", verb: "return", complement: "to the original card"});
 
@@ -252,8 +252,8 @@ One shape with each piece in place: a series, a fact that sets what a thread is 
     -|:control|->(:sentence)
         -|:control|->(:part{subject: "you", person: "second", verb: "charge", tense: "past"})
         =|:exclusive|=>[
-            -|:control{when: topic.value == "charged_twice"}|->(:part{complement: "me twice this month"}),
-            -|:control{when: topic.value == "charged_after_canceling"}|->(:part{complement: "me after I canceled"}),
+            -|:control{guard: topic.value == "charged_twice"}|->(:part{complement: "me twice this month"}),
+            -|:control{guard: topic.value == "charged_after_canceling"}|->(:part{complement: "me after I canceled"}),
         ]
     -|:control|->(:sentence)
         -|:control|->(:part{subject: "the invoice number", verb: "be", complement: invoice.attributes.id})
@@ -267,8 +267,8 @@ One shape with each piece in place: a series, a fact that sets what a thread is 
     -|:control|->(:sentence)
         -|:control|->(:part{subject: "I", person: "first", modal: "can", verb: "look"})
         =|:exclusive|=>[
-            -|:control{when: topic.value == "charged_twice"}|->(:part{complement: "into the second charge"}),
-            -|:control{when: topic.value == "charged_after_canceling"}|->(:part{complement: "into the charge after you canceled"}),
+            -|:control{guard: topic.value == "charged_twice"}|->(:part{complement: "into the second charge"}),
+            -|:control{guard: topic.value == "charged_after_canceling"}|->(:part{complement: "into the charge after you canceled"}),
         ]
     -|:control|->(:sentence)
         -|:control|->(:part{

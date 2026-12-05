@@ -20,7 +20,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 // Statements that have no single order are printed deferred, each computed when it is first read.
 // What runs in rounds has no deferred form: a loop, instances, a join that goes on several times.
 const ROUNDS_UNORDERED: &str =
-    "a step reads a step that runs after it, and steps that run in rounds cannot be generated in that order";
+    "a step reads a step that runs after it, and steps that run in iterations cannot be generated in that order";
 
 // the fields of a step that its span carries
 const PAYLOAD: [&str; 7] = ["input", "output", "expected", "error", "metadata", "metrics", "tags"];
@@ -72,7 +72,7 @@ enum Place {
 // a value declared under a name of its own
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
-    // what a binding holds: a value a step keeps for itself, a value an edge carries, a condition
+    // what a binding holds: a value a step keeps for itself, a value an edge carries, a guard
     Value(BindingId),
     // the branch a weighted split takes
     Pick(graph::SplitId),
@@ -97,7 +97,7 @@ struct At {
     bare: Option<Expr>,
 }
 
-// The arrivals of a join whose inputs sit in rounds, kept in a list in the order they happen. Each
+// The arrivals of a join whose inputs sit in iterations, kept in a list in the order they happen. Each
 // input adds to it where it arrives, and the join works out its firings from it.
 struct Log {
     join: graph::JoinId,
@@ -116,8 +116,8 @@ struct History {
     optional: bool,
 }
 
-// A value carried round a loop: a field of a step in the loop that an entry edge feeds for the first
-// round and a back edge feeds for each round after. It is one name, given again when a round goes on.
+// A value carried iteration a loop: a field of a step in the loop that an entry edge feeds for the first
+// iteration and a back edge feeds for each iteration after. It is one name, given again when a iteration goes on.
 struct Carried {
     // the loop, and the field
     rounds: Address,
@@ -776,7 +776,7 @@ pub(super) fn body(
         // statements that cannot be put in one order are emitted lazily instead
         Err(error) if !emitter.forward.is_empty() => {
             return Err(format!(
-                "a same-round forward read requires a later step or effect before control reaches it: {error}"
+                "a same-iteration forward read requires a later step or effect before control reaches it: {error}"
             ));
         }
         Err(_) => {
@@ -982,7 +982,7 @@ fn label(walked: &Walked, held: Held, logged: bool) -> Option<String> {
                 own.join("_")
             })
         }
-        // a condition is known by its edge, or by the step it lets run
+        // a guard is known by its edge, or by the step it lets run
         ElementId::Edge(edge) => {
             let edge = &graph.edges[edge.0];
             Some(
@@ -1275,7 +1275,7 @@ impl Emitter<'_> {
             ElementId::Vertex(_) if binding.property => Read::Written,
             ElementId::Vertex(_) if self.own(id) => Read::Held,
             ElementId::Vertex(vertex) => Read::Field(vertex),
-            ElementId::Edge(_) if binding.path == ["when"] => Read::Held,
+            ElementId::Edge(_) if binding.path == ["guard"] => Read::Held,
             ElementId::Split(_) if matches!(binding.path[0].as_str(), "items" | "count") => Read::Held,
             _ => Read::Computed,
         }
@@ -1368,7 +1368,7 @@ impl Emitter<'_> {
     // the branch too. Otherwise it is declared further out, where every reader can name it: a
     // branch around that one, or the frame. So a value of a step on a branch not taken is not computed.
     fn placement(&self, named: &[Held]) -> Result<Vec<(Held, Place)>, String> {
-        // the branches and rounds of the plan, each with whether it is a round
+        // the branches and iterations of the plan, each with whether it is a iteration
         fn containers(plan: &Plan, parts: &[Part], found: &mut Vec<(Address, bool)>) {
             for part in parts {
                 match part {
@@ -1410,7 +1410,7 @@ impl Emitter<'_> {
         }
         let mut all = Vec::new();
         containers(self.plan, &self.plan.root.parts, &mut all);
-        // the branches and rounds a place lies in, innermost first
+        // the branches and iterations a place lies in, innermost first
         let around = |address: &Address| {
             let mut found: Vec<(Address, bool)> = (all.iter())
                 .filter(|(container, _)| container != address && address.within(container))
@@ -1488,7 +1488,7 @@ impl Emitter<'_> {
                     let split = (self.weighted(self.frames[0].parts, *split)).ok_or("a weighted split is not in the plan")?;
                     if let Routing::OneOf(weights) = &split.routing {
                         for weight in weights {
-                            values.extend(weight.when.iter().map(|id| (self.stands_for(Held::Value(*id)), *held)));
+                            values.extend(weight.guard.iter().map(|id| (self.stands_for(Held::Value(*id)), *held)));
                             for id in &weight.weights {
                                 values.extend(read(*id).into_iter().map(|read| (read, *held)));
                             }
@@ -1534,7 +1534,7 @@ impl Emitter<'_> {
         for (held, split, _) in &decisions {
             parts.push((self.stands_for(*held), split.clone()));
         }
-        // a loop reads, when a round has run, whether a back edge was traversed, what it carries and its bound
+        // a loop reads, when a iteration has run, whether a back edge was traversed, what it carries and its bound
         for part in loops(&self.plan.root.parts) {
             let mut read: Vec<BindingId> = Vec::new();
             for back in &part.back {
@@ -2804,7 +2804,7 @@ impl Emitter<'_> {
         }))
     }
 
-    // What a branch, a round or a join holds, in order: its parts as the plan orders them, and each
+    // What a branch, a iteration or a join holds, in order: its parts as the plan orders them, and each
     // value and list that belongs to it alone as early as what it reads allows. The reads and what
     // is made are added to those of the part around it.
     #[allow(clippy::too_many_arguments)]
@@ -3066,7 +3066,7 @@ impl Emitter<'_> {
             arrived.extend(arrivals.get(&state).cloned().unwrap_or_default());
             arrived
         };
-        // the first of some alternatives whose condition holds, and the last when it has none
+        // the first of some alternatives whose guard holds, and the last when it has none
         let first_of = |alternatives: Vec<(Option<Expr>, Vec<Statement>)>, otherwise: Vec<Statement>| {
             let mut chain = otherwise;
             for (condition, body) in alternatives.into_iter().rev() {
@@ -3138,8 +3138,8 @@ impl Emitter<'_> {
                                     }
                                     return Err("a state that accepts one action by several edges is not generated yet".into());
                                 };
-                                if property(accept.edge, "when").is_some() {
-                                    return Err("a condition on an accepted action is not generated yet".into());
+                                if property(accept.edge, "guard").is_some() {
+                                    return Err("a guard on an accepted action is not generated yet".into());
                                 }
                                 accepted.push((Some(is_in(partner, *from)), arrive(partner, accept.to)));
                             }
@@ -3164,13 +3164,15 @@ impl Emitter<'_> {
                     label(*state)
                 ));
                 let mut condition = |edge: graph::EdgeId| -> Result<Option<Expr>, String> {
-                    let Some(when) = property(edge, "when") else { return Ok(None) };
-                    let holds = Expr::call("_boolean", vec![self.binding(when, &here, &mut Vec::new())?]);
+                    let Some(guard) = property(edge, "guard") else {
+                        return Ok(None);
+                    };
+                    let holds = Expr::call("_boolean", vec![self.binding(guard, &here, &mut Vec::new())?]);
                     reads.extend(holds.references());
                     Ok(Some(holds))
                 };
                 let body = if weighted {
-                    // a step is drawn by its weight among those whose conditions hold
+                    // a step is drawn by its weight among those whose guards hold
                     let mut weights = Vec::new();
                     let mut drawn = Vec::new();
                     for (position, (step, taken)) in steps.into_iter().enumerate() {
@@ -3226,7 +3228,7 @@ impl Emitter<'_> {
             Routing::All | Routing::Exited => None,
             Routing::Where { conditions, .. } => {
                 let mut all: Option<Expr> = None;
-                // a condition written again on another edge of the branch is tested once
+                // a guard written again on another edge of the branch is tested once
                 let mut tested: Vec<String> = Vec::new();
                 for condition in conditions.get(index).into_iter().flatten() {
                     let mut written = at.clone();
@@ -3259,7 +3261,7 @@ impl Emitter<'_> {
         })
     }
 
-    // the list a join keeps its arrivals in, when its inputs sit in rounds
+    // the list a join keeps its arrivals in, when its inputs sit in iterations
     fn log(&self, join: &Join) -> Option<&Log> {
         self.logs.iter().find(|log| log.join == join.join)
     }
@@ -3318,8 +3320,8 @@ impl Emitter<'_> {
             .collect()
     }
 
-    // What one round keeps for the rounds after it, added when the round has run: the record of
-    // each step whose earlier rounds are read, or null for a step that did not run in the round.
+    // What one iteration keeps for the iterations after it, added when the iteration has run: the record of
+    // each step whose earlier iterations are read, or null for a step that did not run in the iteration.
     fn remember(&self, rounds: &Address, at: &At) -> Result<Vec<Statement>, String> {
         let mut kept = Vec::new();
         for history in self.histories.iter().filter(|history| history.rounds == *rounds) {
@@ -3520,7 +3522,7 @@ impl Emitter<'_> {
         let kind = match join.enabled.rule {
             Enabling::Each => "multimerge",
             Enabling::First => "discriminator",
-            Enabling::Count(_) => "quorum",
+            Enabling::Count(_) => "partial",
             Enabling::Fold { .. } => "reduce",
             _ => "synchronize",
         };
@@ -3746,7 +3748,7 @@ impl Emitter<'_> {
         })
     }
 
-    // A split: each branch runs where its conditions hold, or where the pick fell on it. A branch
+    // A split: each branch runs where its guards hold, or where the pick fell on it. A branch
     // with nothing to decide it runs as it is.
 
     fn split(&self, split: &Split, frame: usize, at: &At, moved: &[(usize, Held)]) -> Result<Operation, String> {
@@ -3793,8 +3795,8 @@ impl Emitter<'_> {
         })
     }
 
-    // The values the splits a frame holds decide by, in the order of the plan: the conditions of
-    // each branch, and the pick of a weighted routing after the conditions that make a branch eligible.
+    // The values the splits a frame holds decide by, in the order of the plan: the guards of
+    // each branch, and the pick of a weighted routing after the guards that make a branch eligible.
     fn decided(&self, frame: usize) -> Result<Vec<Held>, String> {
         Ok(self.splits(frame)?.into_iter().map(|(held, _)| held).collect())
     }
@@ -3856,7 +3858,7 @@ impl Emitter<'_> {
                         let ElementId::Split(split) = split.by else {
                             return Err("a weighted routing is drawn by a split of its own".into());
                         };
-                        found.extend(weights.iter().flat_map(|weight| &weight.when).map(|id| at(Held::Value(*id))));
+                        found.extend(weights.iter().flat_map(|weight| &weight.guard).map(|id| at(Held::Value(*id))));
                         found.push(at(Held::Pick(split)));
                     }
                     _ => return Err("this routing of a split is not printed yet".into()),
@@ -3882,7 +3884,7 @@ impl Emitter<'_> {
     }
 
     // The branch a weighted split takes: each branch by the weights its edges state, which count
-    // for nothing where its conditions do not hold.
+    // for nothing where its guards do not hold.
     fn pick(&self, split: graph::SplitId, at: &At) -> Result<Expr, String> {
         let split = self
             .weighted(self.frames[0].parts, split)
@@ -3895,7 +3897,7 @@ impl Emitter<'_> {
         let mut branches = Vec::new();
         for weight in weights {
             let mut eligible = Expr::Bool(true);
-            for condition in &weight.when {
+            for condition in &weight.guard {
                 eligible = Expr::call("_boolean", vec![eligible])
                     .binary(BinOp::And, Expr::call("_boolean", vec![self.held(*condition, at)?]));
             }
@@ -3931,9 +3933,9 @@ impl Emitter<'_> {
         })
     }
 
-    // A loop: the body runs, and runs again while a round traverses a back edge. A value carried
-    // round the loop is one name, given what the entry edge carries before the loop and what a
-    // back edge carries when a round goes on. Going on past the bound of a back edge is an error.
+    // A loop: the body runs, and runs again while a iteration traverses a back edge. A value carried
+    // iteration the loop is one name, given what the entry edge carries before the loop and what a
+    // back edge carries when a iteration goes on. Going on past the bound of a back edge is an error.
     fn looped(&self, part: &Loop, frame: usize, at: &At, moved: &[(usize, Held)]) -> Result<Operation, String> {
         if !at.direct {
             return Err(ROUNDS_UNORDERED.into());

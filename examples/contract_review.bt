@@ -87,7 +87,7 @@
                 duration: range(0.5, 1.3),
             })
                 =|:inclusive|=>[
-                    -|:control{when: compare.output.deviates}|->(flag:tool{name: "flag_for_counsel"} {
+                    -|:control{guard: compare.output.deviates}|->(flag:tool{name: "flag_for_counsel"} {
                         input: {clause: compare.output.clause, position: compare.output.position},
                         output: {comment_id: format("c_{}", hex(6))},
                     }),

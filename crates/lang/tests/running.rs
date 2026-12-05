@@ -242,7 +242,7 @@ fn a_weighted_split_takes_the_branch_its_environment_draws() {
 (root:task {on: false});
 (root)-|:control|->(a:task {output: 5});
 (a) =|:exclusive|=>[
-    -|:control{weight: 1, when: root.on}|->(b:task),
+    -|:control{weight: 1, guard: root.on}|->(b:task),
     -|:control{weight: 0}|->(c:task),
     -|:control{weight: 2}|->(d:task),
     -|:control{weight: a.output}|->(e:task),
@@ -368,8 +368,8 @@ const LOOP: &str = r#"
 });
 (lookup)-|:control|->(check:task {input: ~|:data {self.output.next}|~>, output: {retry: lookup.output.attempt < 2, next: {attempt: lookup.output.attempt + 1}}});
 (check) =|:exclusive|=>[
-    -|:control{when: source.output.retry, max_traversals: 3}, :data{when: source.output.retry}|->(lookup),
-    -|:control{when: !source.output.retry}|->(finish:task {output: lookup.output.attempt}),
+    -|:control{guard: source.output.retry, max_traversals: 3}, :data{guard: source.output.retry}|->(lookup),
+    -|:control{guard: !source.output.retry}|->(finish:task {output: lookup.output.attempt}),
 ];
 (entry)-|:control|->(after:task {output: lookup.output.attempt, seen: check.output.retry});
 "#;
@@ -409,9 +409,9 @@ fn a_loop_goes_round_while_its_edge_loops_back_and_carries_a_value() {
 fn each_return_has_its_own_traversal_count() {
     let (model, outcome) = ran(r#"
 (root:task)-|:control|->(visit:task {output: len(context.history.visit)});
-(visit)-|first:control{when: source.output == 0, max_traversals: 1}|->(visit);
-(visit)-|second:control{when: source.output == 1, max_traversals: 1}|->(visit);
-(visit)-|:control{when: source.output == 2}|->(done:task {output: visit.output});
+(visit)-|first:control{guard: source.output == 0, max_traversals: 1}|->(visit);
+(visit)-|second:control{guard: source.output == 1, max_traversals: 1}|->(visit);
+(visit)-|:control{guard: source.output == 2}|->(done:task {output: visit.output});
 "#);
     assert_eq!(outcome.failures, []);
     assert_eq!(
@@ -454,7 +454,7 @@ const JOIN: &str = r#"
 (root:task {on: true});
 (root)-|:control|->(a:task);
 (a) =|:inclusive|=>[
-    -|x:calls{when: root.on}|->(b:task {output: 1}),
+    -|x:calls{guard: root.on}|->(b:task {output: 1}),
     -|y:calls|->(c:task {output: 2}),
 ]
     [|y|, |x|]=|:synchronize{observe: "result"}|=>(d:task {output: context.arrivals});
@@ -470,7 +470,7 @@ fn guarded_inline_arcs_and_named_edge_references_observe_the_same_arrival() {
     let source = r#"
         (root:task {on: true});
         (root)-|:control|->(a:task);
-        [(a)-|ticket:control{when: root.on}|->]=|gate:multimerge|=>(b:task {output: context.arrivals});
+        [(a)-|ticket:control{guard: root.on}|->]=|gate:multimerge|=>(b:task {output: context.arrivals});
         [|gate|.|ticket|]=|:multimerge|=>(c:task {output: context.arrivals});
     "#;
     let (model, outcome) = ran(source);
@@ -515,9 +515,9 @@ fn a_gate_goes_on_when_its_rule_says_and_hands_its_target_the_arrivals() {
         [("d", Datum::Array(vec![arrival("y", int(2))])), ("e", int(1))]
     );
     // a join that needs two of its inputs, with one
-    let quorum = JOIN.replace(":synchronize{", ":quorum{count: 2, ");
-    assert_eq!(names(&ran(&quorum).0, &ran(&quorum).1), ["a", "b", "c", "d", "e"]);
-    assert_eq!(failed(&quorum.replace("on: true", "on: false")), [FailureKind::QuorumUnmet]);
+    let partial = JOIN.replace(":synchronize{", ":partial{count: 2, ");
+    assert_eq!(names(&ran(&partial).0, &ran(&partial).1), ["a", "b", "c", "d", "e"]);
+    assert_eq!(failed(&partial.replace("on: true", "on: false")), [FailureKind::PartialUnmet]);
 }
 
 const ROUNDS: &str = r#"
@@ -571,7 +571,7 @@ fn a_join_after_instances_gathers_the_arrivals_of_every_round() {
         [arrival("x", int(1)), arrival("x", int(2)), arrival("x", int(3))]
     );
 
-    // a key groups the rounds, and each group folds by itself in the order its key first arrived
+    // a key groups the iterations, and each group folds by itself in the order its key first arrived
     let keyed = fold.replace("initial: 0", "initial: 0, correlate: context.index == 1");
     let (model, outcome) = rounds(&keyed, "context.accumulator");
     assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
@@ -716,7 +716,7 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
 (root:task {input: 1});
 (root)-|:control|->(a:task {input: 2, output: self.input + root.input});
 (a)-|:calls|->(b:task {output: a.input});
-(a)-|:control{when: a.input > 1}|->(c:task {output: 3});
+(a)-|:control{guard: a.input > 1}|->(c:task {output: 3});
 (c)-|:control|->(d:task {output: a.input});
 (a)-|:control|->(e:task {output: c.output});
 "#,
@@ -732,7 +732,7 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
         r#"
 (root:task);
 (root)-|:control|->(a:task {input: 2});
-(a)-|:control{when: a.input > 1}|->(c:task {output: 3});
+(a)-|:control{guard: a.input > 1}|->(c:task {output: 3});
 (a)-|:control|->(e:task {output: c.output});
 "#,
         "c",
@@ -746,8 +746,8 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
 (root:task);
 (root)-|:control|->(a:task {input: 2});
 (a) =|:exclusive|=>[
-    -|:control{when: a.input > 1}|->(c:task {output: 3}),
-    -|:control{when: a.input <= 1}|->(d:task {output: c.output}),
+    -|:control{guard: a.input > 1}|->(c:task {output: 3}),
+    -|:control{guard: a.input <= 1}|->(d:task {output: c.output}),
 ];
 "#,
         "c",
@@ -925,7 +925,7 @@ fn unrolling_preserves_occurrences_with_written_and_replaced_counts() {
 fn control_arriving_at_an_edge_obeys_its_guard() {
     let source = r#"
         (root:task {ready: true}) -|trigger:control|->|handoff|;
-        (draft:task)-|handoff:control{when: root.ready}|->(review:task {output: "done"});
+        (draft:task)-|handoff:control{guard: root.ready}|->(review:task {output: "done"});
     "#;
     let (model, outcome) = ran(source);
     assert_eq!(outcome.failures, []);
@@ -1010,8 +1010,8 @@ fn graph_scope_runs_its_entries_and_waits_for_an_exit() {
     let source = r#"
         (root:task {on: true});
         (root)-|:control|->(kitchen:graph {dish: (cook).output}
-            -|:entry|->(prep:task {output: 1})-|:exit{when: root.on}|->,
-            -|:entry|->(cook:task {output: 2})-|:exit{when: root.on}|->,
+            -|:entry|->(prep:task {output: 1})-|:exit{guard: root.on}|->,
+            -|:entry|->(cook:task {output: 2})-|:exit{guard: root.on}|->,
         )-|:control|->(serve:task {output: kitchen.dish});
     "#;
     for (on, wanted) in [
@@ -1054,9 +1054,9 @@ fn control_visits_each_graph_instances_own_steps() {
 }
 
 #[test]
-fn explicit_edge_order_is_preserved_in_each_split_instance() {
+fn explicit_edge_rank_is_preserved_in_each_split_instance() {
     let (model, outcome) =
-        ran("(root:task)=|:each{items: [0,1]}|=>[-|:control{order: 2}|->(late:task), -|:control{order: 0}|->(early:task)];");
+        ran("(root:task)=|:each{items: [0,1]}|=>[-|:control{rank: 2}|->(late:task), -|:control{rank: 0}|->(early:task)];");
     assert_eq!(outcome.failures, []);
     assert_eq!(names(&model, &outcome), ["early", "late", "early", "late"]);
 }
@@ -1064,7 +1064,7 @@ fn explicit_edge_order_is_preserved_in_each_split_instance() {
 #[test]
 fn ranked_siblings_interleave_with_parallel_branches() {
     let (model, outcome) = ran(
-        "(root:task)=|:parallel|=>[-|:control{order: 2}|->(last:task), -|:control{order: 0}|->(first:task)]; (root)-|:control{order: 1}|->(middle:task);",
+        "(root:task)=|:parallel|=>[-|:control{rank: 2}|->(last:task), -|:control{rank: 0}|->(first:task)]; (root)-|:control{rank: 1}|->(middle:task);",
     );
     assert_eq!(outcome.failures, []);
     assert_eq!(names(&model, &outcome), ["first", "middle", "last"]);
@@ -1122,7 +1122,7 @@ fn cancellation_preserves_completed_work_and_other_instances() {
     let (model, out) = ran(r#"(root:task)=|:each{items:[0,1]}|=>[-|:control|->(begin:task)];
         (begin)-|:control|->(done:task);
         (begin)-|slow:control{after:10}|->(work:task);
-        (begin)-|:control{after:2, when:context.index == 0}|->(stop:task)-|:cancels|->|slow|;
+        (begin)-|:control{after:2, guard:context.index == 0}|->(stop:task)-|:cancels|->|slow|;
     "#);
     assert_eq!(out.failures, []);
     assert_eq!(names(&model, &out), ["begin", "done", "stop", "begin", "done", "work"]);
@@ -1132,7 +1132,7 @@ fn cancellation_preserves_completed_work_and_other_instances() {
 fn cancelling_joins_stop_the_inputs_that_are_still_waiting() {
     for (kind, winners) in [
         ("discriminator{cancel_remaining:true}", vec!["one", "finish"]),
-        ("quorum{count:2,cancel_remaining:true}", vec!["one", "two", "finish"]),
+        ("partial{count:2,cancel_remaining:true}", vec!["one", "two", "finish"]),
     ] {
         let (model, out) = ran(&format!(
             r#"(root:task)=|:parallel|=>[
@@ -1666,7 +1666,7 @@ mod composition {
     fn a_condition_that_leaves_an_action_unaccepted_is_an_illegal_state_of_the_run() {
         let source = ORDER.replace(
             "-|:thank|->(closing:vertex)",
-            "-|:thank{when: found.status == \"lost\"}|->(closing:vertex)",
+            "-|:thank{guard: found.status == \"lost\"}|->(closing:vertex)",
         );
         let (_, outcome) = ran(&source, "conversation");
         let failures: Vec<_> = (outcome.failures.iter())

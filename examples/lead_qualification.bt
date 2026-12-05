@@ -172,12 +172,12 @@
     local: {tier: self.output.score >= 70 ? "meeting" : self.output.score >= 40 ? "nurture" : "archive"},
 })
     =|:exclusive|=>[
-        -|strong:control{when: grade.local.tier == "meeting"}|->(book:meeting),
-        -|possible:control{when: grade.local.tier == "nurture"}|->(sequence:tool{name: "add_to_sequence"} {
+        -|strong:control{guard: grade.local.tier == "meeting"}|->(book:meeting),
+        -|possible:control{guard: grade.local.tier == "nurture"}|->(sequence:tool{name: "add_to_sequence"} {
             input: {email: request.input.email, sequence: "operations-guide"},
             output: {status: "enrolled", next_touch_days: 30},
         }),
-        -|weak:control{when: grade.local.tier == "archive"}|->(archive:tool{name: "archive_lead"} {
+        -|weak:control{guard: grade.local.tier == "archive"}|->(archive:tool{name: "archive_lead"} {
             input: {email: request.input.email, reason: "outside target accounts"},
             output: {status: "archived"},
         }),

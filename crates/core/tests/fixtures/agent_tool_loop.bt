@@ -1,4 +1,4 @@
-# each round retains earlier assistant messages and chooses one diagnostic tool
+# each iteration retains earlier assistant messages and chooses one diagnostic tool
 (ops:agent {input: "Why is checkout-api throwing 502s?", output: closing.output.content});
 (ops)-|:control|->(request:task{name: "ops-agent"} {
     input: ops.input,
@@ -23,11 +23,11 @@
     ]
         ->(inspect)
             =|:exclusive|=>[
-                -|:control{when: inspect.local.route == 0}|->(pods:tool{name: "get_pod_status"} {
+                -|:control{guard: inspect.local.route == 0}|->(pods:tool{name: "get_pod_status"} {
                     input: {namespace: "prod", selector: "app=checkout-api"},
                     output: {ready: choice("1/3", "2/3", "3/3"), restarts: poisson(2)},
                 }),
-                -|:control{when: inspect.local.route == 1}|->(logs:tool{name: "get_recent_logs"} {
+                -|:control{guard: inspect.local.route == 1}|->(logs:tool{name: "get_recent_logs"} {
                     input: {service: "checkout-api", lines: 200},
                     output: {error_count: poisson(6), sample: "upstream connect error or disconnect before headers"},
                 }),

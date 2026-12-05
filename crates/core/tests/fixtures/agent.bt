@@ -28,11 +28,11 @@
 # only the selected route emits a span
 (lookup)
     =|:exclusive|=>[
-        -|:control{when: source.output.found}|->(schedule:task {
+        -|:control{guard: source.output.found}|->(schedule:task {
             input: {patient_id: lookup.output.patient_id, reason: request.input.reason},
             output: {department: "scheduling", next_step: "choose_appointment", slot: "Tuesday at 10:30"},
         }),
-        -|:control{when: !source.output.found}|->(register:task {
+        -|:control{guard: !source.output.found}|->(register:task {
             input: {patient_id: lookup.output.patient_id},
             output: {department: "registration", next_step: "verify_patient_details"},
         }),

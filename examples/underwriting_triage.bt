@@ -157,7 +157,7 @@
                 });
 (file)
     =|:exclusive|=>[
-        -|unwanted:control{when: file.output.fit == "out of appetite"}|->(decline:tool{
+        -|unwanted:control{guard: file.output.fit == "out of appetite"}|->(decline:tool{
             name: "decline_submission",
         } {
             input: {reference: submission.attributes.reference, reason: "class out of appetite"},
@@ -169,7 +169,7 @@
                 ),
             },
         }),
-        -|heavy:control{when: file.output.fit != "out of appetite" && submission.attributes.losses > 2}|->(refer:tool{
+        -|heavy:control{guard: file.output.fit != "out of appetite" && submission.attributes.losses > 2}|->(refer:tool{
             name: "refer_to_underwriter",
         } {
             input: {reference: submission.attributes.reference, losses: submission.attributes.losses},
@@ -181,7 +181,7 @@
                 ),
             },
         }),
-        -|wanted:control{when: file.output.fit != "out of appetite" && submission.attributes.losses <= 2}|->(rate:tool{
+        -|wanted:control{guard: file.output.fit != "out of appetite" && submission.attributes.losses <= 2}|->(rate:tool{
             name: "rate_account",
         } {
             input: {class: submission.attributes.class, insured_value: submission.attributes.insured_value},

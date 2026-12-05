@@ -132,11 +132,11 @@
 })
     -|:calls|->(assessment:prequalification)
         =|:exclusive|=>[
-            -|plain:control{when: income.attributes.employment == "salaried"}|->(letter:tool{name: "draft_prequalification_letter"} {
+            -|plain:control{guard: income.attributes.employment == "salaried"}|->(letter:tool{name: "draft_prequalification_letter"} {
                 input: {applicant: request.input.applicant, loan: (assessment).(size).output.loan},
                 output: {status: "drafted", valid_days: 90},
             }),
-            -|referred:control{when: income.attributes.employment != "salaried"}|->(referral:tool{name: "refer_to_loan_officer"} {
+            -|referred:control{guard: income.attributes.employment != "salaried"}|->(referral:tool{name: "refer_to_loan_officer"} {
                 input: {applicant: request.input.applicant, reason: "self-employed income"},
                 output: {status: "referred", needs: "two years of accounts"},
             }),

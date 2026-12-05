@@ -796,22 +796,7 @@ impl Modeler {
                 return;
             }
             "kind does not belong to this graph construct".to_owned()
-        } else if let Some(replacement) = match (construct, name) {
-            (Construct::Split, "weighted") => Some("use an exclusive split with branch weights"),
-            (Construct::Split, "repeat") => Some("use each over an integer interval"),
-            (Construct::Vertex, "node") => Some("use vertex"),
-            (Construct::Vertex, "network") => Some("use subgraph and list its members inside the parentheses"),
-            (Construct::Vertex, "relation") => Some("use hyperedge"),
-            (Construct::Edge, "next") => Some("use control"),
-            (Construct::Edge, "feeds") => Some("use data"),
-            (Construct::Split, "fork") => Some("use split"),
-            (Construct::Split, "conditional") => Some("use inclusive"),
-            (Construct::Join, "junction") => Some("use join"),
-            (Construct::Join, "accumulate") => Some("use synchronize"),
-            (Construct::Join, "merge") => Some("use multimerge"),
-            (Construct::Join, "first") => Some("use discriminator"),
-            _ => None,
-        } {
+        } else if let Some(replacement) = renamed_kind(construct, name) {
             format!("unknown {} kind `{name}`, {replacement}", construct.name())
         } else if self.defined.contains(name) {
             // the definition already reported its own failure
@@ -2004,7 +1989,7 @@ impl Modeler {
                     let source = self.raw_splits[split.0].source.clone();
                     self.source_read(ElementId::Split(split), &source, range)
                 }
-                "paths" => {
+                "branches" => {
                     self.resolve_split(split)?;
                     let mut paths = Vec::new();
                     for edges in self.model.splits[split.0].branches.clone() {
@@ -2019,6 +2004,7 @@ impl Modeler {
                         bindings: Vec::new(),
                     }))
                 }
+                "paths" => Err(error(range, "unknown split accessor `paths`, use `branches`")),
                 _ => Err(error(range, format!("unknown split accessor `{name}`"))),
             },
             Cursor::Slot(slot) => {
@@ -4273,6 +4259,37 @@ pub(crate) fn suggestion<'a>(name: &str, known: impl Iterator<Item = &'a str>) -
         .min()
         .map(|(_, candidate)| format!(", did you mean `{candidate}`?"))
         .unwrap_or_default()
+}
+
+// what to write in place of a kind the language no longer has
+fn renamed_kind(construct: Construct, name: &str) -> Option<&'static str> {
+    match (construct, name) {
+        (Construct::Split, "weighted") => Some("use an exclusive split with branch weights"),
+        (Construct::Split, "repeat") => Some("use each over an integer interval"),
+        (Construct::Vertex, "node") => Some("use vertex"),
+        (Construct::Vertex, "network") => Some("use subgraph and list its members inside the parentheses"),
+        (Construct::Vertex, "relation") => Some("use hyperedge"),
+        (Construct::Edge, "next") => Some("use control"),
+        (Construct::Edge, "feeds") => Some("use data"),
+        (Construct::Edge, "requires") => Some("use depends"),
+        (Construct::Split, "fork") => Some("use split"),
+        (Construct::Split, "conditional") => Some("use inclusive"),
+        (Construct::Join, "junction") => Some("use join"),
+        (Construct::Join, "accumulate") => Some("use synchronize"),
+        (Construct::Join, "merge") => Some("use multimerge"),
+        (Construct::Join, "first") => Some("use discriminator"),
+        (Construct::Join, "quorum") => Some("use partial"),
+        _ => None,
+    }
+}
+
+// what to write in place of a property the language no longer has
+fn renamed_property(construct: Construct, name: &str) -> Option<&'static str> {
+    match (construct, name) {
+        (Construct::Edge, "when") => Some("use `guard`"),
+        (Construct::Edge, "order") => Some("use `rank`"),
+        _ => None,
+    }
 }
 
 fn construct_named(name: &str) -> Option<Construct> {
@@ -6731,7 +6748,7 @@ impl<'a> Check<'a> {
         }
     }
 
-    /// Whether a property as written can be a condition, with an error at the property when it cannot.
+    /// Whether a property as written can be a guard, with an error at the property when it cannot.
     pub fn condition(&self, binding: &Binding) -> Result<()> {
         expr::boolean(self.reference(&binding.value), binding.range)
     }
@@ -6741,7 +6758,7 @@ impl<'a> Check<'a> {
         expr::schema_type(self.reference(&binding.value), ty, binding.range)
     }
 
-    /// Whether two conditions can be proven never to hold together.
+    /// Whether two guards can be proven never to hold together.
     pub fn disjoint(&self, a: &Value, b: &Value) -> bool {
         disjoint(a, b, &self.scope.predicates)
     }
@@ -7216,7 +7233,7 @@ const COMPOSITION_STATES: usize = 1 << 16;
 /// Checks a composition: its members compose, and from their start states they
 /// reach no illegal state and no state where they stop short of their exits.
 ///
-/// A condition on an edge is taken to hold. A member that is a composition is
+/// A guard on an edge is taken to hold. A member that is a composition is
 /// checked with the composition around it.
 fn check_composition(model: &Model, composition: VertexId) -> Result<()> {
     if model.composition_of(composition).is_some() {
@@ -7350,10 +7367,10 @@ pub mod kinds {
         Edge: Endpoint, Connector => EdgeKind,
         {
             let mut parts = KindParts::root(Construct::Edge);
-            parts.property("order", FieldType::Number);
+            parts.property("rank", FieldType::Number);
             parts.property("event", FieldType::String);
             parts.property("after", FieldType::Number);
-            parts.property("when", FieldType::Boolean);
+            parts.property("guard", FieldType::Boolean);
             parts.property("weight", FieldType::Number);
             parts.property("max_traversals", FieldType::Number);
             parts.rejects(Flow::Data);
@@ -7598,19 +7615,19 @@ pub mod kinds {
 
     built_in!(
         /// A join that waits for a number of its inputs.
-        Quorum: Endpoint, Connector => JoinKind,
+        Partial: Endpoint, Connector => JoinKind,
         settling(
-            join("quorum")
+            join("partial")
                 .extends(Join)
                 .property("cancel_remaining", FieldType::Boolean)
-                .summary("Emit one grouped arrival after count distinct listed inputs have arrived within a correlation group. Preserve the contributing input identities and data. count is a required constant integer from one through the number of listed inputs. Repeated arrivals from one input count once. Select once per group and ignore later arrivals. An unmet quorum fails at closure. context.arrivals lists contributing inputs in declared input order.")
+                .summary("Emit one grouped arrival after count distinct listed inputs have arrived within a correlation group. Preserve the contributing input identities and data. count is a required constant integer from one through the number of listed inputs. Repeated arrivals from one input count once. Select once per group and ignore later arrivals. An unmet partial fails at closure. context.arrivals lists contributing inputs in declared input order.")
                 .property("correlate", FieldType::Any)
                 .property("count", FieldType::Number)
                 .required()
                 .provides("arrivals", FieldType::Array)
         )
-        .element(Quorum)
-        .join(Quorum)
+        .element(Partial)
+        .join(Partial)
         .build()
     );
 
@@ -7674,8 +7691,8 @@ pub mod kinds {
 
     built_in!(
         /// An edge that makes its source depend on its target.
-        Requires: Element, Endpoint, Connector => EdgeKind,
-        edge("requires")
+        Depends: Element, Endpoint, Connector => EdgeKind,
+        edge("depends")
             .extends(Edge)
             .summary("The source depends on the target as a prerequisite. This direction expresses dependency rather than progression. The consumer defines how a prerequisite is satisfied.")
             .directed()
@@ -7716,20 +7733,20 @@ pub mod kinds {
     );
 
     built_in!(
-        /// A split that takes every branch whose condition holds.
+        /// A split that takes every branch whose guard holds.
         Inclusive: Element, Endpoint, Connector, Split => SplitKind,
         split("inclusive")
             .extends(Split)
-            .summary("Matching branches participate. Conditions are boolean, overlap is permitted, and no default is required.")
+            .summary("Matching branches participate. Guards are boolean, overlap is permitted, and no default is required.")
             .build()
     );
 
     built_in!(
-        /// A split that takes the one branch whose condition holds.
+        /// A split that takes the one branch whose guard holds.
         Exclusive: Endpoint, Connector => SplitKind,
         split("exclusive")
             .extends(Split)
-            .summary("At most one branch participates. Without weights, branch predicates must be provably disjoint. If any edge has a weight, every branch needs an explicit nonnegative weight on every edge. Bundled weights must agree. Select among eligible branches by relative weight on each activation.")
+            .summary("At most one branch participates. Without weights, branch guards must be provably disjoint. If any edge has a weight, every branch needs an explicit nonnegative weight on every edge. Bundled weights must agree. Select among eligible branches by relative weight on each activation.")
             .element(Exclusive)
             .split(Exclusive)
         .build()
@@ -7777,7 +7794,7 @@ pub mod kinds {
                 (site.model().splits[id.0].branches.iter())
                     .map(|branch| Weight {
                         weights: branch.iter().filter_map(|edge| property(edge, "weight")).collect(),
-                        when: branch.iter().filter_map(|edge| property(edge, "when")).collect(),
+                        guard: branch.iter().filter_map(|edge| property(edge, "guard")).collect(),
                     })
                     .collect(),
             )
@@ -7806,7 +7823,7 @@ pub mod kinds {
         }
     }
 
-    impl traits::Join for Quorum {
+    impl traits::Join for Partial {
         fn enabled(&self, site: &Site<'_>) -> Enabled {
             // the check of the kind requires a count
             match site.property("count") {
@@ -7842,8 +7859,8 @@ pub mod kinds {
 
     impl traits::Element for Edge {
         fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
-            let guard = match cx.binding("when") {
-                Some(when) => cx.condition(when),
+            let guard = match cx.binding("guard") {
+                Some(guard) => cx.condition(guard),
                 None => Ok(()),
             };
             let limit = match cx.property("max_traversals") {
@@ -7856,9 +7873,9 @@ pub mod kinds {
                 }),
                 None => Ok(()),
             };
-            let order = match cx.property("order") {
+            let rank = match cx.property("rank") {
                 None | Some(Value::Num(Number::Int(_))) => Ok(()),
-                Some(_) => cx.error("edge order requires a constant integer"),
+                Some(_) => cx.error("edge rank requires a constant integer"),
             };
             let delay = match cx.property("after") {
                 Some(_) if cx.kind().call().is_some() => {
@@ -7870,7 +7887,7 @@ pub mod kinds {
                 }
                 _ => Ok(()),
             };
-            every([guard, limit, order, delay])
+            every([guard, limit, rank, delay])
         }
     }
 
@@ -8065,11 +8082,11 @@ pub mod kinds {
         }
     }
 
-    // a split that takes every branch each time has no use for a condition on one
+    // a split that takes every branch each time has no use for a guard on one
     fn unguarded(cx: &Check<'_>) -> Result<(), Diags> {
         every(branches(cx).iter().flatten().map(|edge| {
             let branch = cx.at(ElementId::Edge(*edge));
-            if cx.passed(branch.element()) && branch.property("when").is_some() {
+            if cx.passed(branch.element()) && branch.property("guard").is_some() {
                 return branch.error("each and repeat run every listed branch and do not allow branch guards");
             }
             Ok(())
@@ -8082,8 +8099,8 @@ pub mod kinds {
                 branches(cx)
                     .iter()
                     .flatten()
-                    .map(|edge| match cx.at(ElementId::Edge(*edge)).binding("when") {
-                        Some(when) => cx.error_at(when.range, "parallel split branches cannot have guards"),
+                    .map(|edge| match cx.at(ElementId::Edge(*edge)).binding("guard") {
+                        Some(guard) => cx.error_at(guard.range, "parallel split branches cannot have guards"),
                         None => Ok(()),
                     }),
             )
@@ -8097,7 +8114,7 @@ pub mod kinds {
             }
             let branches = branches(cx);
             let guard = |edge: EdgeId| {
-                (cx.at(ElementId::Edge(edge)).binding("when"))
+                (cx.at(ElementId::Edge(edge)).binding("guard"))
                     .map(|binding| binding.value.clone())
                     .unwrap_or(Value::Bool(true))
             };
@@ -8216,7 +8233,7 @@ pub mod kinds {
         }
     }
 
-    impl traits::Element for Quorum {
+    impl traits::Element for Partial {
         fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
             let inputs = match cx.element() {
                 ElementId::Join(id) => cx.model().joins[id.0].inputs.len(),
@@ -8233,10 +8250,10 @@ pub mod kinds {
                     }
                     _ => cx.error_at(
                         binding.range,
-                        "quorum count must be a constant integer from one through the number of inputs",
+                        "partial join count must be a constant integer from one through the number of inputs",
                     ),
                 },
-                None => cx.error("quorum join requires a count property"),
+                None => cx.error("partial join requires a count property"),
             };
             every([settles(cx), count])
         }
@@ -8683,7 +8700,7 @@ pub mod kinds {
             Synchronize.into(),
             Multimerge.into(),
             Discriminator.into(),
-            Quorum.into(),
+            Partial.into(),
             Link.into(),
             Control.into(),
             Action.into(),
@@ -8701,7 +8718,7 @@ pub mod kinds {
         ]
     });
 
-    /// Every built-in kind: the four roots, then the rest in the order of the language reference.
+    /// Every built-in kind: the five roots, then the rest in the order of the language reference.
     pub fn all() -> Vec<KindDef> {
         ALL.clone()
     }
@@ -8817,7 +8834,7 @@ mod tests {
             .extends(kinds::Control)
             .property("severity", FieldType::Number)
             .required()
-            .property("when", FieldType::Any)
+            .property("guard", FieldType::Any)
             .build()
             .into();
         assert!(derived.derives(kinds::Control) && derived.derives(kinds::Edge));
@@ -8828,10 +8845,10 @@ mod tests {
         assert_eq!(
             entries(&derived.description().properties),
             [
-                ("order", FieldType::Number, false),
+                ("rank", FieldType::Number, false),
                 ("event", FieldType::String, false),
                 ("after", FieldType::Number, false),
-                ("when", FieldType::Any, false),
+                ("guard", FieldType::Any, false),
                 ("weight", FieldType::Number, false),
                 ("max_traversals", FieldType::Number, false),
                 ("severity", FieldType::Number, true),

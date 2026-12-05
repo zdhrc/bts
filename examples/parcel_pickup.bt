@@ -19,8 +19,8 @@
 +(opener:graph
     -|:entry|->(silent:vertex)
         =|:exclusive|=>[
-            -|:request{when: habit.value == "asks first"} {text: how.text, about: [parcel.attributes]}|->(asked:vertex),
-            -|:reason{when: habit.value == "explains first"} {text: card.text}|->(explained:vertex),
+            -|:request{guard: habit.value == "asks first"} {text: how.text, about: [parcel.attributes]}|->(asked:vertex),
+            -|:reason{guard: habit.value == "explains first"} {text: card.text}|->(explained:vertex),
         ],
     (asked)-|:reason {text: card.text}|->(told:vertex)
         -|:exit|->,
@@ -72,8 +72,8 @@
     (opening)-|:ask {content: words.text}|->(waiting:vertex)
         -|:answer|->(deciding:vertex)
             =|:exclusive|=>[
-                -|:accept{when: errand.value == "self"} {content: thanks.text}|->(settled:vertex),
-                -|:nominate{when: errand.value == "housemate"} {content: paragraph([away.text, proxy.text])}|->(asked:vertex),
+                -|:accept{guard: errand.value == "self"} {content: thanks.text}|->(settled:vertex),
+                -|:nominate{guard: errand.value == "housemate"} {content: paragraph([away.text, proxy.text])}|->(asked:vertex),
             ],
     (asked)-|:authorize|->(cleared:vertex)
         -|:accept {content: thanks.text}|->(settled),

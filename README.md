@@ -117,10 +117,10 @@ The Braintrust provider interprets the `agent` `vertex` and every step its entry
 
 (lookup)
     =|:exclusive|=>[
-        -|known:control{when: source.output.found}|->(schedule:task {
+        -|known:control{guard: source.output.found}|->(schedule:task {
             output: "Route to scheduling",
         }),
-        -|unknown:control{when: !source.output.found}|->(register:task {
+        -|unknown:control{guard: !source.output.found}|->(register:task {
             output: "Route to registration",
         }),
     ]
@@ -224,7 +224,7 @@ An `edge` kind that extends `action` is a message, and its body declares the fie
 
 The Braintrust provider emits a span for each state that is one, so the assistant's `lookup` and `reply` appear under the `conversation` task and the customer's states do not.
 
-Where something is written says who knows it. `order` sits in the composition, so both members read it and the lookup returns what the customer is asking about. `recalled` sits inside `customer`, so it is the customer's own, and the assistant cannot read it. One customer in four remembers the day the order ships, asks about that day, and is answered from the record. See [delivery date dispute](examples/delivery_date_dispute.bt), where that customer goes on to dispute the answer.
+Where something is written says who knows it. `order` sits in the composition, so both components read it and the lookup returns what the customer is asking about. `recalled` sits inside `customer`, so it is the customer's own, and the assistant cannot read it. One customer in four remembers the day the order ships, asks about that day, and is answered from the record. See [delivery date dispute](examples/delivery_date_dispute.bt), where that customer goes on to dispute the answer.
 
 ## Use the model
 

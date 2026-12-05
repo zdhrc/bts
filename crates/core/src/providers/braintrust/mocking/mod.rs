@@ -99,8 +99,8 @@ pub fn unsupported(model: &graph::Model) -> graph::Diags {
 /// Lowers provider behavior graphs into shared mocking execution plans.
 ///
 /// Membership is every step the entry leads to, and a calls edge makes its target a child span.
-/// An agent lowers to one nested plan. A split that iterates becomes a repeat of its rounds,
-/// a loop-back becomes a repeat that runs again while its guard holds, and a join target
+/// An agent lowers to one nested plan. A split that iterates becomes a repeat of its iterations,
+/// a back edge becomes a repeat that runs again while its guard holds, and a join target
 /// runs once for each emission of its join.
 /// Both consumers enforce traversal limits, and a loop-back without one stops at 10000 traversals.
 /// One trace has one entry span, so loop-back targets must be its descendants.
@@ -510,7 +510,7 @@ fn task(
 /// The spans a step runs inside below the entry of a plan, outermost first and ending with the step.
 ///
 /// It is empty for the entry. There is none when the agent does not arrive at the
-/// step once in every trace: a condition, a pick, a round or a join decides it, or
+/// step once in every trace: a guard, a pick, a iteration or a join decides it, or
 /// a composition holds it. A graph that is a step adds nothing to the path.
 pub(crate) fn fixed(
     graph: &graph::Model,
@@ -553,10 +553,10 @@ pub(crate) fn fixed(
                     found
                 }
                 Part::Scope(scope) => find(graph, plan, &scope.parts, vertex, path, emits),
-                // a branch with no condition is always taken
+                // a branch with no guard is always taken
                 Part::Split(choice) if !matches!(choice.routing, Routing::OneOf(_)) => choice.branches.iter().any(|branch| {
                     let conditional = (branch.edges.iter())
-                        .any(|edge| (graph.edges[edge.0].props.iter()).any(|id| graph.bindings[id.0].path == ["when"]));
+                        .any(|edge| (graph.edges[edge.0].props.iter()).any(|id| graph.bindings[id.0].path == ["guard"]));
                     !conditional && find(graph, plan, &branch.parts, vertex, path, emits)
                 }),
                 // a fold goes on once whatever arrives
@@ -1311,7 +1311,7 @@ struct Layout {
     parents: HashMap<graph::VertexId, graph::VertexId>,
     // for each step, the groups it runs in inside its parent, widest first
     groups: HashMap<graph::VertexId, Vec<Group>>,
-    // for each step, every condition on the way to it from the entry
+    // for each step, every guard on the way to it from the entry
     guards: HashMap<graph::VertexId, Vec<graph::BindingId>>,
     // for each step, every branch of a weighted split on the way to it
     picks: HashMap<graph::VertexId, Vec<(usize, usize)>>,
@@ -1371,7 +1371,7 @@ impl Layout {
                         let mut within = at.clone();
                         for edge in &branch.edges {
                             let conditions =
-                                (graph.edges[edge.0].props.iter().copied()).filter(|id| graph.bindings[id.0].path == ["when"]);
+                                (graph.edges[edge.0].props.iter().copied()).filter(|id| graph.bindings[id.0].path == ["guard"]);
                             within.guards.extend(conditions);
                         }
                         if let (Routing::OneOf(_), graph::ElementId::Split(split)) = (&choice.routing, choice.by) {
@@ -1465,7 +1465,7 @@ enum EmissionKind {
     Merge,
     First,
     Accumulate,
-    Quorum,
+    Partial,
     Reduce,
 }
 
@@ -1475,7 +1475,7 @@ fn emission_kind(graph: &graph::Model, join: &graph::Join) -> EmissionKind {
     match join.enabling(graph).rule {
         Enabling::Each => EmissionKind::Merge,
         Enabling::First => EmissionKind::First,
-        Enabling::Count(_) => EmissionKind::Quorum,
+        Enabling::Count(_) => EmissionKind::Partial,
         Enabling::Fold { .. } => EmissionKind::Reduce,
         _ => EmissionKind::Accumulate,
     }
@@ -1574,8 +1574,8 @@ impl<'a> AgentCheck<'a> {
                 let mut guards = Vec::new();
                 for id in &edge.props {
                     match graph.bindings[id.0].path[0].as_str() {
-                        "order" => {}
-                        "when" => guards.push(*id),
+                        "rank" => {}
+                        "guard" => guards.push(*id),
                         "max_traversals" if plan.is_back(graph, graph::EdgeId(index)) => {}
                         "weight" if weighted(edge) => {}
                         _ => {
@@ -1627,9 +1627,9 @@ impl<'a> AgentCheck<'a> {
                 for id in &edge.props {
                     let binding = &graph.bindings[id.0];
                     match binding.path.first().map(String::as_str) {
-                        // a loop-back carries its value whenever it is traversed
-                        Some("when") if plan.is_back(graph, graph::EdgeId(index)) => {}
-                        Some("weight" | "when") if weighted(edge) => {}
+                        // a back edge carries its value whenever it is traversed
+                        Some("guard") if plan.is_back(graph, graph::EdgeId(index)) => {}
+                        Some("weight" | "guard") if weighted(edge) => {}
                         _ => {
                             return Err(located(
                                 binding.range,
@@ -1703,7 +1703,7 @@ impl<'a> AgentCheck<'a> {
                 let supported = match binding.path[0].as_str() {
                     "observe" => text(&["arrival", "result"]),
                     "correlate" => true,
-                    "count" => emission_kind(graph, join) == EmissionKind::Quorum,
+                    "count" => emission_kind(graph, join) == EmissionKind::Partial,
                     "initial" | "combine" => emission_kind(graph, join) == EmissionKind::Reduce,
                     "order" => emission_kind(graph, join) == EmissionKind::Reduce && text(&["source", "arrival"]),
                     _ => false,
@@ -1962,7 +1962,7 @@ impl<'a> AgentCheck<'a> {
                     })
                     .flat_map(|split| split.branches.iter().flatten())
                     .flat_map(|edge| self.graph.edges[edge.0].props.iter().copied())
-                    .filter(|id| self.graph.bindings[id.0].path == ["when"]),
+                    .filter(|id| self.graph.bindings[id.0].path == ["guard"]),
             )
             .collect();
         for id in guard_ids {
@@ -2043,7 +2043,7 @@ impl<'a> AgentCheck<'a> {
         (join.props.iter().copied()).find(|id| self.graph.bindings[id.0].path == [name])
     }
 
-    // the rounds a join gathers arrivals from, when its split iterates
+    // the iterations a join gathers arrivals from, when its split iterates
     fn join_round(&self, join: &graph::Join) -> Option<Group> {
         let split = join.split?;
         self.iterates(&self.graph.splits[split.0]).then_some(Group::Round(split.0))
@@ -2242,7 +2242,7 @@ impl<'a> AgentCheck<'a> {
                 .flatten()
                 .flat_map(|edge| &self.graph.edges[edge.0].props)
             {
-                if self.graph.bindings[id.0].path == ["when"] {
+                if self.graph.bindings[id.0].path == ["guard"] {
                     self.binding_value(*id)?;
                 }
             }
@@ -2278,7 +2278,7 @@ impl<'a> AgentCheck<'a> {
                         && (self.graph.vertices[vertex.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
                 }
                 graph::ElementId::Edge(edge) => {
-                    binding.path == ["when"]
+                    binding.path == ["guard"]
                         && !self.weighted_guard(graph::BindingId(id))
                         && self.graph.edges[edge.0]
                             .source
@@ -2474,7 +2474,7 @@ impl<'a> AgentCheck<'a> {
             return Ok(Written::Computed);
         }
         let kind = self.join_kind(join);
-        if kind == EmissionKind::Quorum || (kind == EmissionKind::Reduce && self.join_round(join).is_some()) {
+        if kind == EmissionKind::Partial || (kind == EmissionKind::Reduce && self.join_round(join).is_some()) {
             self.emissions(index)?;
             return Ok(Written::Computed);
         }
@@ -2584,7 +2584,7 @@ impl<'a> AgentCheck<'a> {
             vertex = self.parents[&vertex];
         }
         for id in &edge.props {
-            if self.graph.bindings[id.0].path == ["when"] && !self.weighted_guard(*id) {
+            if self.graph.bindings[id.0].path == ["guard"] && !self.weighted_guard(*id) {
                 self.scoped(source)?;
             }
         }
@@ -2664,7 +2664,7 @@ impl<'a> AgentCheck<'a> {
             }
             if self.gated(vertex) {
                 for index in self.waits_for(vertex) {
-                    if self.join_kind(&self.graph.joins[index]) == EmissionKind::Quorum {
+                    if self.join_kind(&self.graph.joins[index]) == EmissionKind::Partial {
                         self.emissions(index)?;
                     }
                 }
@@ -2771,7 +2771,7 @@ impl<'a> AgentCheck<'a> {
         let graph::ElementId::Vertex(mut vertex) = binding.owner else {
             match binding.owner {
                 graph::ElementId::Split(_) if matches!(binding.path[0].as_str(), "items" | "count") => {}
-                graph::ElementId::Edge(edge) if matches!(binding.path.as_slice(),[key] if key == "when" || key == "value") => {
+                graph::ElementId::Edge(edge) if matches!(binding.path.as_slice(),[key] if key == "guard" || key == "value") => {
                     let edge = &self.graph.edges[edge.0];
                     return self.scoped(
                         edge.source

@@ -10,8 +10,8 @@
     next_attempt: ~|:data {self.output}|~>,
     output: self.attempt + 1,
 });
-(attempt)-|:control{when: source.output < request.input, max_traversals: 3}|->(attempt);
-(attempt)-|:control{when: source.output >= request.input}|->(route:task {output: "ready"});
+(attempt)-|:control{guard: source.output < request.input, max_traversals: 3}|->(attempt);
+(attempt)-|:control{guard: source.output >= request.input}|->(route:task {output: "ready"});
 
 (route)
     =|:exclusive|=>[

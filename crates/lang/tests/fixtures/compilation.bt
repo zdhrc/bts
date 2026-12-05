@@ -58,10 +58,10 @@
             },
         })
             =|:exclusive|=>[
-                -|:control{when: source.output.found}|->(route:task {
+                -|:control{guard: source.output.found}|->(route:task {
                     output: {department: settings.department},
                 }),
-                -|:control{when: !source.output.found}|->("register-patient":tool{
+                -|:control{guard: !source.output.found}|->("register-patient":tool{
                     name: "register_patient",
                 } {
                     input: collect.output,
@@ -69,12 +69,12 @@
             ]
                 ->(route)
                     =|:exclusive|=>[
-                        -|:control{when: lookup.output.needs_review}|->(manual_review:tool{
+                        -|:control{guard: lookup.output.needs_review}|->(manual_review:tool{
                             name: "request_manual_review",
                         } {
                             input: lookup.output,
                         }),
-                        -|:control{when: !lookup.output.needs_review}|->(prepare:task),
+                        -|:control{guard: !lookup.output.needs_review}|->(prepare:task),
                     ]
                         ->(prepare)
                             =|patient_checks:parallel|=>[
@@ -110,8 +110,8 @@
     input: {needs_coverage: true, needs_records: false},
 })
     =|selected_checks:inclusive|=>[
-        -|:control{when: optional_checks.input.needs_coverage}|->(coverage_note:function),
-        -|:control{when: optional_checks.input.needs_records}|->(records_note:function),
+        -|:control{guard: optional_checks.input.needs_coverage}|->(coverage_note:function),
+        -|:control{guard: optional_checks.input.needs_records}|->(records_note:function),
     ];
 # optional checks deliberately has no convergence dependency
 
@@ -128,11 +128,11 @@
     edge_scope: |coverage|.scope,
     split_props: |patient_checks|.props,
     split_source: |patient_checks|.source,
-    first_path: |patient_checks|.paths[0],
-    first_path_element: |patient_checks|.paths[0][0],
+    first_path: |patient_checks|.branches[0],
+    first_path_element: |patient_checks|.branches[0][0],
     one_element_array: [|coverage|],
     edge_array: [|coverage|, |records|],
-    stored_paths: |patient_checks|.paths,
+    stored_paths: |patient_checks|.branches,
     stored_target: self.stored_paths[0][0].target,
     selected_edge: |self.edge_array[0]|,
     node_array: [(lookup), (finish)],
@@ -289,14 +289,14 @@
     output: {ready: true, payload: "visit details"},
 })
     -|
-        advance:attempted{when: source.output.ready, max_attempts: settings.max_attempts},
+        advance:attempted{guard: source.output.ready, max_attempts: settings.max_attempts},
         supply:data,
     |->(validate_request:tool {
         input: <~|(review_request).payload|~,
         output: ~|:data {valid: chance(0.9)}|~>,
     })
         -|
-            retry:attempted{when: !source.output.valid, max_attempts: |review_interface.advance_edge|.props.max_attempts},
+            retry:attempted{guard: !source.output.valid, max_attempts: |review_interface.advance_edge|.props.max_attempts},
             feedback:data,
         |->(review_request);
 
@@ -309,8 +309,8 @@
     output: {ready: chance(0.8)},
 })
     =|:exclusive|=>[
-        -|:control{when: source.output.ready}|->(finish),
-        -|:control{when: !source.output.ready}|->(pending_visit:task),
+        -|:control{guard: source.output.ready}|->(finish),
+        -|:control{guard: !source.output.ready}|->(pending_visit:task),
     ];
 
 # path-pattern references select existing nodes or edges
@@ -364,20 +364,20 @@
 # distinct literal comparisons share the same sampled department binding
 (route)
     =|:exclusive|=>[
-        -|:control{when: source.output.department == "billing"}|->(billing:task),
-        -|:control{when: source.output.department == "appointments"}|->(appointments:task),
-        -|:control{when: source.output.department == "records"}|->(records_request:task),
+        -|:control{guard: source.output.department == "billing"}|->(billing:task),
+        -|:control{guard: source.output.department == "appointments"}|->(appointments:task),
+        -|:control{guard: source.output.department == "records"}|->(records_request:task),
     ];
 
 # containment, prerequisites, and plain adjacency have distinct contracts
 (intake)-|:contains|->(collect);
-(route)-|:requires|->(lookup);
+(route)-|:depends|->(lookup);
 (routing_correct)-|:link|->(routing_check);
 
 # each join kind specifies a different arrival operation
 [|appointment|, |patient_details|]=|:multimerge|=>(arrival_log:task);
 [|coverage|, |records|]=|:discriminator{correlate: settings.request_id}|=>(first_check:task);
-[|to_identity|, |to_insurance|, |to_schedule|]=|:quorum{count: 2, correlate: settings.request_id}|=>(enough_checks:task);
+[|to_identity|, |to_insurance|, |to_schedule|]=|:partial{count: 2, correlate: settings.request_id}|=>(enough_checks:task);
 
 
 # span and tool_span are supplied by the provider source in compilation.rs
@@ -498,7 +498,7 @@
         -|:control|->(attempt:tool {input: context.history.attempt, output: {index: context.index, count: context.count}}),
     ];
 
-# loop-back and exit are alternatives, with explicit data carried into the next visit
+# back edge and exit are alternatives, with explicit data carried into the next visit
 # a kind requires the context its own instances read, supplied by a consumer
 +(cycle_step:vertex{open: true})-|:requires{lookup_result: {type: "any"}, retry_decision: {type: "object"}}|->(context);
 (cycle_lookup:cycle_step {input: <~, output: context.lookup_result});
@@ -506,9 +506,9 @@
 (cycle_finish:vertex);
 (cycle_lookup)-|:control|->(cycle_check)
     =|:exclusive|=>[
-        -|:control{when: source.output.retry, max_traversals: 3},
-          :data{when: source.output.retry}|->(cycle_lookup),
-        -|:control{when: !source.output.retry}|->(cycle_finish),
+        -|:control{guard: source.output.retry, max_traversals: 3},
+          :data{guard: source.output.retry}|->(cycle_lookup),
+        -|:control{guard: !source.output.retry}|->(cycle_finish),
     ];
 
 # an edge kind provides context to its target, and the key continues along control edges
@@ -528,7 +528,7 @@
     ]
         [|arrival_a|, |arrival_b|]=|:multimerge|=>(merged:vertex {arrivals: context.arrivals})
         [|arrival_a|, |arrival_b|]=|:discriminator|=>(winner:vertex {arrivals: context.arrivals})
-        [|arrival_a|, |arrival_b|]=|:quorum{count: 2}|=>(quorum_result:vertex {arrivals: context.arrivals});
+        [|arrival_a|, |arrival_b|]=|:partial{count: 2}|=>(partial_result:vertex {arrivals: context.arrivals});
 
 # aligned continuation lines share an origin, deeper lines continue the chain
 (dispatch:task {output: "ready"})
@@ -617,7 +617,7 @@
 +(partition_place:vertex);
 +(partition_action:vertex);
 (partition_fixture:graph{class: ["tree", "simple", "bipartite"], partition: ["partition_place", "partition_action"]}
-    (source_place:partition_place)-|:calls{order: 1}|->(action_vertex:partition_action),
+    (source_place:partition_place)-|:calls{rank: 1}|->(action_vertex:partition_action),
 );
 (draft)-|:control{event: "published", after: 1.5}|->(audit);
 [(audit)-|:control|->,(review)-|:control|->]=|:transition|=>[-|:control|->(filed:vertex),-|:control|->(notified:vertex)];

@@ -445,8 +445,8 @@ fn guarded_splits_select_the_same_spans_in_data_and_code() {
     output: self.input.route == "lookup" ? lookup.output: self.input.route == "fallback" ? fallback.output: "none",
 })
     =|:exclusive|=>[
-        -|:calls{when: source.input.route == "lookup"}|->(lookup:tool {output: "found"}),
-        -|:calls{when: source.input.route == "fallback"}|->(fallback:tool {output: "deferred"}),
+        -|:calls{guard: source.input.route == "lookup"}|->(lookup:tool {output: "found"}),
+        -|:calls{guard: source.input.route == "fallback"}|->(fallback:tool {output: "deferred"}),
     ];
 "#;
     for (route, result, count) in [("lookup", "found", 2), ("fallback", "deferred", 2), ("other", "none", 1)] {
@@ -502,7 +502,7 @@ fn scorer_vertex_supports_span_and_callable_behaviors() {
     let source = r#"
 (checker:agent {input: "yes", output: root.output});
 (checker)-|:control|->(root:task {input: checker.input, output: self.input, expected: "yes"});
-(root)-|:calls{when: source.input != "skip"}|->(quality:scorer{file: "checks"} {
+(root)-|:calls{guard: source.input != "skip"}|->(quality:scorer{file: "checks"} {
     score: context.output == context.expected ? 1: 0,
     reason: "compared output to expected",
 });
@@ -595,7 +595,7 @@ fn accumulate_groups_results_and_rejects_missing_inputs() {
 (joined)-|:control|->(root:task {input: joined.input});
 (root)
     =|:inclusive|=>[
-        -|first:calls{when: source.input}|->(left_task:tool {output: "first"}),
+        -|first:calls{guard: source.input}|->(left_task:tool {output: "first"}),
         -|second:calls|->(right_task:tool {output: "second"}),
     ]
         [|second|, |first|]=|:synchronize{observe: "result"}|=>(finish:task {output: context.arrivals});
@@ -856,8 +856,8 @@ fn weighted_splits_select_once_and_allow_no_selection() {
 (router:agent {input: {enabled: true, weight: 8}, output: root.output});
 (router)-|:control|->(root:task {input: router.input, output: "done"});
 (root) =|:exclusive|=>[
-    -|:calls{weight: source.input.weight, when: source.input.enabled}|->(a:tool {output: "a"}),
-    -|:calls{weight: 2, when: source.input.enabled}|->(b:tool {output: "b"}),
+    -|:calls{weight: source.input.weight, guard: source.input.enabled}|->(a:tool {output: "a"}),
+    -|:calls{weight: 2, guard: source.input.enabled}|->(b:tool {output: "b"}),
 ];
 "#;
     let model = lower(source).unwrap();
@@ -991,8 +991,8 @@ const CYCLE_SOURCE: &str = r#"
 });
 (lookup)-|:control|->(check:task {input: ~|:data {self.output.next_input}|~>, output: {retry: lookup.output.attempt < 2, next_input: {attempt: lookup.output.attempt + 1}}});
 (check) =|:exclusive|=>[
-    -|:control{when: source.output.retry, max_traversals: 3}, :data{when: source.output.retry}|->(lookup),
-    -|:control{when: !source.output.retry}|->(finish:task {output: lookup.output}),
+    -|:control{guard: source.output.retry, max_traversals: 3}, :data{guard: source.output.retry}|->(lookup),
+    -|:control{guard: !source.output.retry}|->(finish:task {output: lookup.output}),
 ];
 "#;
 
@@ -1058,7 +1058,7 @@ fn cycles_create_fresh_occurrences_carry_inputs_and_preserve_history() {
             names
         );
     }
-    // the loop-back prints as an ordinary loop that stops when a round does not ask for another
+    // the back edge prints as an ordinary loop that stops when a iteration does not ask for another
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         let agent = (assembly.files.iter())
@@ -1094,8 +1094,8 @@ fn cycles_create_fresh_occurrences_carry_inputs_and_preserve_history() {
 fn drawing_the_return_in_either_direction_preserves_rounds_and_bounds() {
     let (prefix, _) = CYCLE_SOURCE.split_once("(check) =|:exclusive").unwrap();
     for back in [
-        "(check)-|retry:control{when: source.output.retry, max_traversals: 2}, :data|->(lookup);",
-        "(lookup)<-|retry:control{when: source.output.retry, max_traversals: 2}, :data|-(check);",
+        "(check)-|retry:control{guard: source.output.retry, max_traversals: 2}, :data|->(lookup);",
+        "(lookup)<-|retry:control{guard: source.output.retry, max_traversals: 2}, :data|-(check);",
     ] {
         let text = format!(
             "{prefix}{back} (check)-|:control{{when: !source.output.retry}}|->(finish:task {{output: lookup.output}});"
@@ -1271,7 +1271,7 @@ fn join_strategies_execute_in_native_python_and_typescript() {
         ),
         ("discriminator", "", "context.arrivals", json!([[{"edge":"a","value":2}]])),
         (
-            "quorum",
+            "partial",
             ", count: 2",
             "context.arrivals",
             json!([[{"edge":"b","value":3},{"edge":"a","value":2}]]),
@@ -1454,13 +1454,13 @@ fn cycles_and_joins_fail_explicitly_without_partial_success() {
         (
             QUEUED_SOURCE
                 .replace(":each{items: 0..2}", ":inclusive")
-                .replace("|a:calls|", "|a:calls{when: false}|")
+                .replace("|a:calls|", "|a:calls{guard: false}|")
                 .replace("context.index + 1", "1")
                 .replace("context.index + 10", "10")
-                .replace(":synchronize", ":quorum")
+                .replace(":synchronize", ":partial")
                 .replace("observe: \"result\"", "observe: \"result\", count: 2"),
             "joined",
-            "quorum group closed",
+            "partial join closed",
         ),
     ] {
         let model = lower(&source).unwrap();
@@ -1516,8 +1516,8 @@ fn cycle_groups_keep_limits_and_values_separate_inside_repetition() {
 #[test]
 fn weighted_cycles_preserve_named_history_and_budget_failures() {
     let source = CYCLE_SOURCE
-        .replace("when: source.output.retry", "weight: 1, when: source.output.retry")
-        .replace("when: !source.output.retry", "weight: 1, when: !source.output.retry")
+        .replace("guard: source.output.retry", "weight: 1, guard: source.output.retry")
+        .replace("guard: !source.output.retry", "weight: 1, guard: !source.output.retry")
         .replace("(lookup:tool ", "(lookup:tool{name: \"patient_lookup\"} ");
     let batch = one_trace(&source);
     assert_eq!(
@@ -1595,9 +1595,9 @@ fn consumer_rejections_point_at_the_offending_element() {
             "configured control edges are not supported by mocking yet",
         ),
         (
-            format!("{SOURCE}\n(request)-|:requires|->(lookup);"),
-            ":requires",
-            "edge kind `requires` is not supported by Braintrust mocking",
+            format!("{SOURCE}\n(request)-|:depends|->(lookup);"),
+            ":depends",
+            "edge kind `depends` is not supported by Braintrust mocking",
         ),
         (
             split.to_owned(),
@@ -1751,7 +1751,7 @@ fn calls_parents_each_occurrence_of_a_repeated_step() {
         assert!(spans.contains(&("probe".into(), json!(index), "inspect".into(), json!(index))));
     }
     assert!(spans.contains(&("closing".into(), json!([0, 1, 2]), "request".into(), json!("hi"))));
-    // data generation and generated code run the rounds in the same order
+    // data generation and generated code run the iterations in the same order
     let order: Vec<_> = spans
         .iter()
         .map(|(name, input, _, _)| (name.clone(), input.clone()))
@@ -2116,8 +2116,8 @@ fn loops_rounds_and_keyed_joins_agree_in_data_and_code() {
 (looping)-|:control|->(root:task {input: looping.input});
 (root)-|:calls|->(turn:task {output: len(context.history.turn)})
     =|:each{items: 0..1}|=>[-|:calls|->(work:tool {output: context.index + turn.output * 10})];
-(turn)-|:control{when: source.output < 2, max_traversals: 5}|->(turn);
-(turn)-|:control{when: source.output >= 2}|->(last:task {output: turn.output});
+(turn)-|:control{guard: source.output < 2, max_traversals: 5}|->(turn);
+(turn)-|:control{guard: source.output >= 2}|->(last:task {output: turn.output});
 "#;
     // a correlated reduce closes one group for each key, in the order the keys first arrive
     let keyed_reduce = r#"
@@ -3114,7 +3114,7 @@ fn a_step_that_reads_a_later_step_runs_in_the_deferred_form() {
     let rounds = r#"(a:agent {input: "hi", output: t.output});
 (a)-|:control|->(t:task {input: a.input, output: "ok"});
 (t)=|:each{items: [0,1,2]}|=>[-|:calls|->(first:tool {input: [second.output, second.output], output: context.index})];
-(first)-|:control{when: context.index != 1}|->(second:tool {output: context.index + 7});
+(first)-|:control{guard: context.index != 1}|->(second:tool {output: context.index + 7});
 "#;
     for (items, expected) in [
         ("[0,1,2]", vec![json!([7, 7]), json!([null, null]), json!([9, 9])]),
@@ -3167,8 +3167,8 @@ fn a_duration_reaches_the_step_that_logs_it() {
 (t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: "go"});
 (plan)
     =|:exclusive|=>[
-        -|:control{when: !t.local.slow}|->(quick:tool{name: "lookup"} {input: t.input, output: {found: true}, duration: range(0.1, 0.2)}),
-        -|:control{when: t.local.slow}|->(slow:tool{name: "lookup"} {input: t.input, output: {found: false}, duration: 3.0}),
+        -|:control{guard: !t.local.slow}|->(quick:tool{name: "lookup"} {input: t.input, output: {found: true}, duration: range(0.1, 0.2)}),
+        -|:control{guard: t.local.slow}|->(slow:tool{name: "lookup"} {input: t.input, output: {found: false}, duration: 3.0}),
     ];
 "#;
     for (written, seconds) in [("3.0", 3.0), ("t.local.slow ? 1.5 : 2", 1.5)] {
@@ -3396,8 +3396,8 @@ fn a_duration_is_drawn_by_the_step_it_belongs_to() {
 (t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: "go"});
 (plan)
     =|:exclusive|=>[
-        -|:control{when: !t.local.known}|->(greet:tool{name: "greet"} {input: t.input, output: "hello", duration: range(0.5, 0.6)}),
-        -|:control{when: t.local.known}|->(screen:task{name: "screen"} {input: t.input, output: assess.output}),
+        -|:control{guard: !t.local.known}|->(greet:tool{name: "greet"} {input: t.input, output: "hello", duration: range(0.5, 0.6)}),
+        -|:control{guard: t.local.known}|->(screen:task{name: "screen"} {input: t.input, output: assess.output}),
     ];
 (screen)-|:calls|->(history:tool{name: "history"} {input: t.input, output: {prior: 0}, duration: range(0.1, 0.2)})
     -|:control|->(assess:tool{name: "assess"} {input: history.output, output: "low", duration: range(0.3, 0.4)});
@@ -3438,8 +3438,8 @@ fn a_draw_that_cannot_fail_is_a_plain_value() {
 (t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: {id: t.local.call_id}});
 (plan)
     =|:exclusive|=>[
-        -|:control{when: !t.local.known}|->(greet:tool{name: "greet"} {input: t.input, output: "hello"}),
-        -|:control{when: t.local.known}|->(screen:task{name: "screen"} {input: {id: t.local.call_id}, output: assess.output}),
+        -|:control{guard: !t.local.known}|->(greet:tool{name: "greet"} {input: t.input, output: "hello"}),
+        -|:control{guard: t.local.known}|->(screen:task{name: "screen"} {input: {id: t.local.call_id}, output: assess.output}),
     ];
 (screen)-|:calls|->(history:tool{name: "history"} {input: t.input, output: {prior: 0}, duration: range(0.1, 0.2)})
     -|:control|->(assess:llm{name: "assess"} {input: history.output, output: "low", duration: clamp(lognormal(0.6, 0.3), 0.3, 2.5)});
@@ -3477,8 +3477,8 @@ fn a_step_reads_the_steps_inside_an_earlier_turn() {
 });
 (conv)
     =|:exclusive|=>[
-        -|:calls{when: conv.local.kind == "a"}|->(a1:task{name: "turn"} {input: "first a", output: a1_reply.output}),
-        -|:calls{when: conv.local.kind == "b"}|->(b1:task{name: "turn"} {input: "first b", output: "ok"}),
+        -|:calls{guard: conv.local.kind == "a"}|->(a1:task{name: "turn"} {input: "first a", output: a1_reply.output}),
+        -|:calls{guard: conv.local.kind == "b"}|->(b1:task{name: "turn"} {input: "first b", output: "ok"}),
     ];
 (a1)-|:calls|->(a1_reply:llm{name: "chat"} {
         input: [{role: "user", content: a1.input}],
@@ -3848,8 +3848,8 @@ fn a_value_that_can_fail_is_computed_on_the_branch_that_reads_it() {
 (t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: "go"});
 (plan)
     =|:exclusive|=>[
-        -|:control{when: t.local.known}|->(greet:tool{name: "greet"} {input: t.input, output: "hello"}),
-        -|:control{when: !t.local.known}|->(recall:tool{name: "recall"} {input: t.local.history, output: "none"}),
+        -|:control{guard: t.local.known}|->(greet:tool{name: "greet"} {input: t.input, output: "hello"}),
+        -|:control{guard: !t.local.known}|->(recall:tool{name: "recall"} {input: t.local.history, output: "none"}),
     ];
 "#;
     let model = lower(source).unwrap();
@@ -3986,10 +3986,10 @@ fn a_value_that_can_fail_on_two_branches_is_computed_on_each() {
 (t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: "go"});
 (plan)
     =|:exclusive|=>[
-        -|:control{when: t.input == "hi"}|->(greet:tool{name: "greet"} {input: t.input, output: "hello"}),
-        -|:control{when: t.input == "a"}|->(recall:tool{name: "recall"} {input: {history: t.local.history, ticket: t.local.ticket}, output: "none"}),
-        -|:control{when: t.input == "b"}|->(review:tool{name: "review"} {input: {note: t.local.note, ticket: t.local.ticket}, output: "some"}),
-        -|:control{when: t.input == "c"}|->(revise:tool{name: "revise"} {input: {note: t.local.note, ticket: t.local.ticket}, output: "more"}),
+        -|:control{guard: t.input == "hi"}|->(greet:tool{name: "greet"} {input: t.input, output: "hello"}),
+        -|:control{guard: t.input == "a"}|->(recall:tool{name: "recall"} {input: {history: t.local.history, ticket: t.local.ticket}, output: "none"}),
+        -|:control{guard: t.input == "b"}|->(review:tool{name: "review"} {input: {note: t.local.note, ticket: t.local.ticket}, output: "some"}),
+        -|:control{guard: t.input == "c"}|->(revise:tool{name: "revise"} {input: {note: t.local.note, ticket: t.local.ticket}, output: "more"}),
     ];
 "#;
     let model = lower(source).unwrap();
@@ -4092,8 +4092,8 @@ fn a_step_after_a_join_target_runs_only_when_the_join_went_on() {
 (waiting:agent {input: true, output: "done"});
 (waiting)-|:control|->(root:task {input: waiting.input, local: {on: true}});
 (root) =|:inclusive|=>[
-    -|a:calls{when: source.local.on}|->(west:tool {output: 1}),
-    -|b:calls{when: source.local.on}|->(east:tool {output: 2}),
+    -|a:calls{guard: source.local.on}|->(west:tool {output: 1}),
+    -|b:calls{guard: source.local.on}|->(east:tool {output: 2}),
 ]
     [|a|, |b|]=|:discriminator|=>(finish:task {output: "joined"});
 (finish)-|:control|->(after:task {output: "after"});
@@ -4171,20 +4171,20 @@ fn structural_edge_sources_can_share_a_module_with_an_agent() {
 }
 
 #[test]
-fn edge_order_interleaves_a_split_and_its_sibling() {
+fn edge_rank_interleaves_a_split_and_its_sibling() {
     let source = r#"
 (ordering:agent {input: true, output: "done"});
 (ordering)-|:control|->(root:task {input: ordering.input});
 (root)=|:parallel|=>[
-    -|:calls{order: 2}|->(last:tool {output: 2}),
-    -|:calls{order: 0}|->(first:tool {output: 0}),
+    -|:calls{rank: 2}|->(last:tool {output: 2}),
+    -|:calls{rank: 0}|->(first:tool {output: 0}),
 ];
-(root)-|:calls{order: 1}|->(middle:tool {output: 1});
+(root)-|:calls{rank: 1}|->(middle:tool {output: 1});
 "#;
     let weighted = source
         .replace(":parallel", ":exclusive")
-        .replace("order: 2", "order: 2, weight: 1")
-        .replace("order: 0", "order: 0, weight: 0");
+        .replace("rank: 2", "rank: 2, weight: 1")
+        .replace("rank: 0", "rank: 0, weight: 0");
     for (source, expected) in [
         (source, vec!["root", "first", "middle", "last"]),
         (&weighted, vec!["root", "middle", "last"]),
@@ -4297,8 +4297,8 @@ const CONVERSED: &str = r#"
                 -|:clarify {content: "It's order 4417."}|->(awaiting),
     (awaiting)-|:answer|->(deciding:vertex)
         =|:exclusive|=>[
-            -|:accept{when: user.attributes.patience >= 5} {content: "Thursday works."}|->(thanked:vertex),
-            -|:escalate{when: user.attributes.patience < 5} {content: "Get me a person."}|->(wants_human:vertex),
+            -|:accept{guard: user.attributes.patience >= 5} {content: "Thursday works."}|->(thanked:vertex),
+            -|:escalate{guard: user.attributes.patience < 5} {content: "Get me a person."}|->(wants_human:vertex),
         ],
     (thanked)-|:wrap_up|->(done:vertex)
         -|:exit|->,
@@ -4312,10 +4312,10 @@ const CONVERSED: &str = r#"
     -|:entry|->(idle:vertex)
         -|:ask|->(triage:vertex)
             =|:exclusive|=>[
-                -|:control{when: !user.attributes.gave_order}|->(asking:reply {
+                -|:control{guard: !user.attributes.gave_order}|->(asking:reply {
                     output: {role: "assistant", content: "What's the order number?"},
                 }),
-                -|:control{when: user.attributes.gave_order}|->(lookup:tool{name: "lookup_order"} {
+                -|:control{guard: user.attributes.gave_order}|->(lookup:tool{name: "lookup_order"} {
                     input: {order: "4417"},
                     output: {status: "delayed", eta: "Thursday"},
                 }),
@@ -4558,8 +4558,8 @@ const SPOKEN: &str = r#"
 +(rider:graph
     -|:entry|->(silent:vertex)
         =|:exclusive|=>[
-            -|:request{when: visit.value.leads == "request"} {text: wish.text}|->(asked:vertex),
-            -|:reason{when: visit.value.leads == "reason"} {text: visit.value.symptom, about: [bike.value]}|->(explained:vertex),
+            -|:request{guard: visit.value.leads == "request"} {text: wish.text}|->(asked:vertex),
+            -|:reason{guard: visit.value.leads == "reason"} {text: visit.value.symptom, about: [bike.value]}|->(explained:vertex),
         ],
     (asked)-|:reason {text: visit.value.symptom, about: [bike.value]}|->(told:vertex)
         -|:detail {
@@ -4734,11 +4734,11 @@ const NESTED: &str = r#"
                 -|:control|->(verdict:graph
                     -|:entry|->(weigh:vertex)
                         =|:exclusive|=>[
-                            -|hard:control{when: (first).(fetch).output.n > 4}|->(strict:tool{name: "strict"} {
+                            -|hard:control{guard: (first).(fetch).output.n > 4}|->(strict:tool{name: "strict"} {
                                 input: (first).(fetch).output.n,
                                 output: "strict",
                             }),
-                            -|soft:control{when: (first).(fetch).output.n <= 4}|->(lenient:tool{name: "lenient"} {
+                            -|soft:control{guard: (first).(fetch).output.n <= 4}|->(lenient:tool{name: "lenient"} {
                                 input: (first).(fetch).output.n,
                                 output: "lenient",
                             }),
@@ -5160,8 +5160,8 @@ fn steps_follow_a_task_that_holds_rounds_and_a_fold() {
         });
 (summary)
     =|:exclusive|=>[
-        -|:control{when: summary.output > 2}|->(many:tool{name: "many"} {input: summary.output, output: "many"}),
-        -|:control{when: summary.output <= 2}|->(few:tool{name: "few"} {input: summary.output, output: "few"}),
+        -|:control{guard: summary.output > 2}|->(many:tool{name: "many"} {input: summary.output, output: "many"}),
+        -|:control{guard: summary.output <= 2}|->(few:tool{name: "few"} {input: summary.output, output: "few"}),
     ];
 "#;
     let (traces, _) = agrees(source, "bot", 1, None);

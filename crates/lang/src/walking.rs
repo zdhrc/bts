@@ -134,15 +134,15 @@ pub enum Traversal {
     Forward {
         /// The endpoint arrived at.
         to: ElementId,
-        /// The condition the traversal needs, when it has one.
-        when: Option<BindingId>,
+        /// The guard the traversal needs, when it has one.
+        guard: Option<BindingId>,
     },
     /// Control returns to an endpoint that led here, which starts another round of a loop.
     Back {
         /// The endpoint returned to, the header of the loop.
         to: ElementId,
-        /// The condition the traversal needs, when it has one.
-        when: Option<BindingId>,
+        /// The guard the traversal needs, when it has one.
+        guard: Option<BindingId>,
         /// The most times the edge may be traversed, when it says.
         bound: Option<BindingId>,
     },
@@ -164,14 +164,14 @@ pub enum Routing {
     Exited,
     /// Every branch.
     All,
-    /// Every branch whose conditions all hold. A branch with none is always taken.
+    /// Every branch whose guards all hold. A branch with none is always taken.
     Where {
-        /// The conditions of each branch.
+        /// The guards of each branch.
         conditions: Vec<Vec<BindingId>>,
         /// Whether at most one branch can be taken.
         disjoint: bool,
     },
-    /// One branch, drawn by weight among those whose conditions hold.
+    /// One branch, drawn by weight among those whose guards hold.
     OneOf(Vec<Weight>),
 }
 
@@ -180,8 +180,8 @@ pub enum Routing {
 pub struct Weight {
     /// The weight each edge of the branch states. They agree.
     pub weights: Vec<BindingId>,
-    /// The conditions the branch needs to be eligible.
-    pub when: Vec<BindingId>,
+    /// The guards the branch needs to be eligible.
+    pub guard: Vec<BindingId>,
 }
 
 /// How many instances a split starts for one arrival: the multiple instances pattern.
@@ -322,11 +322,11 @@ pub(crate) fn traverse(site: &Site<'_>) -> Traversal {
         unreachable!("only an edge is traversed")
     };
     let edge = &site.model().edges[id.0];
-    let when = site.property("when");
-    Traversal::Forward { to: edge.target, when }
+    let guard = site.property("guard");
+    Traversal::Forward { to: edge.target, guard }
 }
 
-// the conditions each branch of a split states
+// the guards each branch of a split states
 pub(crate) fn conditions(site: &Site<'_>) -> Vec<Vec<BindingId>> {
     let ElementId::Split(id) = site.element() else {
         return Vec::new();
@@ -334,13 +334,13 @@ pub(crate) fn conditions(site: &Site<'_>) -> Vec<Vec<BindingId>> {
     (site.model().splits[id.0].branches.iter())
         .map(|branch| {
             (branch.iter())
-                .filter_map(|edge| site.at(ElementId::Edge(*edge)).property("when"))
+                .filter_map(|edge| site.at(ElementId::Edge(*edge)).property("guard"))
                 .collect()
         })
         .collect()
 }
 
-// the language's answer for a split: every branch whose conditions hold
+// the language's answer for a split: every branch whose guards hold
 pub(crate) fn route(site: &Site<'_>) -> Routing {
     Routing::Where {
         conditions: conditions(site),
@@ -972,7 +972,7 @@ fn control_returns(model: &Model, root: VertexId, boundary: &dyn Fn(VertexId) ->
             .collect::<Vec<_>>()
             .join(", ");
         let message = format!(
-            "Control can enter this cycle at {names}. Loop rounds require a single entry vertex. Incoming control edges: {routes}"
+            "Control can enter this cycle at {names}. A loop requires a single loop header. Incoming control edges: {routes}"
         );
         for (_, _, edge) in entries {
             diagnostics.extend(fail(
@@ -1210,9 +1210,9 @@ impl Unfolder<'_> {
         }
         let site = self.site(element);
         match kind.control()?.traverse(&site) {
-            Traversal::Forward { to, when } if self.returns.contains(&edge) => Some(Traversal::Back {
+            Traversal::Forward { to, guard } if self.returns.contains(&edge) => Some(Traversal::Back {
                 to,
-                when,
+                guard,
                 bound: site.property("max_traversals"),
             }),
             traversal => Some(traversal),
@@ -1284,8 +1284,8 @@ impl Unfolder<'_> {
             for &edge in &edges {
                 let site = self.site(ElementId::Edge(edge));
                 match self.traversal(edge).unwrap_or_else(|| traverse(&site)) {
-                    Traversal::Forward { to, when } => {
-                        conditions.extend(when);
+                    Traversal::Forward { to, guard } => {
+                        conditions.extend(guard);
                         if !targets.contains(&to) {
                             targets.push(to);
                             let (arrived, seen) = self.arrive(to, Some(edge))?;
@@ -1293,8 +1293,8 @@ impl Unfolder<'_> {
                             reached.extend(seen);
                         }
                     }
-                    Traversal::Back { to, when, bound } => {
-                        conditions.extend(when);
+                    Traversal::Back { to, guard, bound } => {
+                        conditions.extend(guard);
                         self.back(edge, to, bound)?;
                     }
                 }
@@ -1423,7 +1423,7 @@ impl Unfolder<'_> {
     }
 
     fn edge_rank(&self, edge: EdgeId) -> (bool, i64) {
-        match self.site(ElementId::Edge(edge)).value("order") {
+        match self.site(ElementId::Edge(edge)).value("rank") {
             Some(Value::Num(Number::Int(rank))) => (false, *rank),
             _ => (true, 0),
         }
@@ -1595,14 +1595,14 @@ impl Unfolder<'_> {
     }
 
     fn follow(&mut self, from: ElementId, edge: EdgeId, traversal: Traversal, left: &mut Left) -> Result<(), Diags> {
-        let guarded = |when: Option<BindingId>, parts: Vec<Part>| {
+        let guarded = |guard: Option<BindingId>, parts: Vec<Part>| {
             Part::Split(Split {
                 segment: None,
                 address: Address::root(),
                 by: from,
-                routing: match when {
-                    Some(when) => Routing::Where {
-                        conditions: vec![vec![when]],
+                routing: match guard {
+                    Some(guard) => Routing::Where {
+                        conditions: vec![vec![guard]],
                         disjoint: false,
                     },
                     None => Routing::All,
@@ -1615,34 +1615,34 @@ impl Unfolder<'_> {
             })
         };
         match traversal {
-            Traversal::Forward { when, .. } if self.model.edges[edge.0].def.cancel().is_some() => {
-                left.after.push(guarded(when, Vec::new()));
+            Traversal::Forward { guard, .. } if self.model.edges[edge.0].def.cancel().is_some() => {
+                left.after.push(guarded(guard, Vec::new()));
             }
-            Traversal::Forward { to, when }
+            Traversal::Forward { to, guard }
                 if self
                     .model
                     .kind_of(to)
                     .container()
                     .is_some_and(|c| c.exits(&self.site(to)).contains(&edge)) =>
             {
-                left.after.push(guarded(when, Vec::new()));
+                left.after.push(guarded(guard, Vec::new()));
             }
             Traversal::Forward {
                 to: ElementId::Join(_),
-                when,
+                guard,
             } => {
-                left.after.push(guarded(when, Vec::new()));
+                left.after.push(guarded(guard, Vec::new()));
             }
-            Traversal::Forward { to, when } => {
+            Traversal::Forward { to, guard } => {
                 let (parts, reached) = self.arrive(to, Some(edge))?;
                 left.reached.extend(reached);
                 let site = self.site(ElementId::Edge(edge));
-                let parts = if when.is_some()
+                let parts = if guard.is_some()
                     || site.property("event").is_some()
                     || site.property("after").is_some()
                     || matches!(to, ElementId::Edge(_) | ElementId::Connection(_, _))
                 {
-                    vec![guarded(when, parts)]
+                    vec![guarded(guard, parts)]
                 } else {
                     parts
                 };
@@ -1652,9 +1652,9 @@ impl Unfolder<'_> {
                     left.after.extend(parts);
                 }
             }
-            Traversal::Back { to, when, bound } => {
+            Traversal::Back { to, guard, bound } => {
                 self.back(edge, to, bound)?;
-                left.after.push(guarded(when, Vec::new()));
+                left.after.push(guarded(guard, Vec::new()));
             }
         }
         Ok(())
@@ -2029,8 +2029,8 @@ impl Plan {
     ///
     /// The reader, or a step or scope it sits inside, is the same occurrence. Any other
     /// step is found by going down from the deepest part that holds both: in the
-    /// reader's own round of every loop and instances around both, in the last round of a loop the
-    /// reader comes after, and not at all when the way down enters rounds the reader
+    /// reader's own iteration of every loop and instances around both, in the last iteration of a loop the
+    /// reader comes after, and not at all when the way down enters iterations the reader
     /// is outside of. An element that is a step at several places is read at the one
     /// nearest the reader.
     pub fn reach(&self, reader: &Address, element: ElementId) -> Reach {
@@ -2158,7 +2158,7 @@ fn shared(left: &Address, right: &Address) -> usize {
 /// Says where every read of a plan resolves, before anything runs.
 ///
 /// A read is a value one part of the plan computes from another value: a field that
-/// names another field, a condition, a number of rounds, a value an edge carries. The
+/// names another field, a guard, a number of iterations, a value an edge carries. The
 /// pass follows each from the part that reads it. [`run`] resolves every read the
 /// same way, so a read this pass calls ambiguous fails in every run that makes it.
 pub fn resolve(model: &Model, plan: &Plan) -> Vec<Read> {
@@ -2778,7 +2778,7 @@ pub enum FailureKind {
     /// A join that needs every input closed without one.
     MissingArrival,
     /// A join that needs a number of inputs closed without them.
-    QuorumUnmet,
+    PartialUnmet,
     /// A loop went round more times than its limit.
     LoopLimit,
     /// A loop that states no limit went round ten thousand times.
@@ -2840,9 +2840,9 @@ impl std::fmt::Display for FailureKind {
         f.write_str(match self {
             Self::InvalidWeight => "the weights of a branch must agree and be finite numbers from zero up",
             Self::MissingArrival => "a join closed without an arrival on every input",
-            Self::QuorumUnmet => "a join closed without enough distinct inputs",
-            Self::LoopLimit => "a loop went round more times than its limit",
-            Self::LoopBudget => "a loop with no limit went round 10000 times",
+            Self::PartialUnmet => "a join closed without enough distinct inputs",
+            Self::LoopLimit => "a loop ran more iterations than its limit",
+            Self::LoopBudget => "a loop with no limit ran 10000 iterations",
             Self::TypeMismatch => "a value fed to a field is not of the field's type",
             Self::Unfed => "a field that takes a fed value has no edge that feeds it",
             Self::DivisionByZero => "expression divides by zero",
@@ -3034,11 +3034,11 @@ fn written(value: &Value) -> Option<SrcRange> {
 ///
 /// The plan is one [`unfold`] made of the same model. The result is a tree of
 /// occurrences: which steps were arrived at and what each yielded, which branches
-/// were taken, how many rounds each loop and instances went, and when each join went on. The same
+/// were taken, how many iterations each loop and instances went, and when each join went on. The same
 /// model, plan, environment and index always give the same result. Running many
 /// times is the caller's loop.
 ///
-/// A split, a number of rounds and a loop's condition are computed when control
+/// A split, a number of iterations and a loop's guard are computed when control
 /// reaches them. What a step yields is computed once every occurrence exists, so a
 /// field may read a step that comes later. A value is computed once where it is and
 /// kept. A failure is recorded and stops the part it happened in. A run in which a
@@ -3606,7 +3606,7 @@ impl<'a> Runner<'a> {
         arrived
     }
 
-    // the steps among some whose conditions hold where a member is, each with its weight
+    // the steps among some whose guards hold where a member is, each with its weight
     fn eligible<'m>(&mut self, site: usize, steps: &[&'m Move], unweighted: f64) -> Computed<Vec<(&'m Move, f64)>> {
         let weighted =
             (steps.iter()).any(|step| Site::new(self.model, ElementId::Edge(step.edge)).property("weight").is_some());
@@ -3614,8 +3614,8 @@ impl<'a> Runner<'a> {
         for step in steps {
             let edge = Site::new(self.model, ElementId::Edge(step.edge));
             let at = self.model.edges[step.edge.0].range;
-            if let Some(when) = edge.property("when") {
-                match self.force(site, when)? {
+            if let Some(guard) = edge.property("guard") {
+                match self.force(site, guard)? {
                     Datum::Bool(true) => {}
                     Datum::Bool(false) => continue,
                     _ => return Err(self.at(site, at, |this| this.failure(FailureKind::Shape, at))),
@@ -4025,7 +4025,7 @@ impl<'a> Runner<'a> {
                 let invalid = self.failure(FailureKind::InvalidWeight, self.cx.range);
                 let mut weights = Vec::new();
                 for branch in branches {
-                    let eligible = holds(self, &branch.when)?;
+                    let eligible = holds(self, &branch.guard)?;
                     let mut weight: Option<f64> = None;
                     for binding in &branch.weights {
                         let stated = self.read(site, *binding)?.number().ok_or_else(|| invalid.clone())?;
@@ -4403,7 +4403,7 @@ impl<'a> Runner<'a> {
                     self.record(failure);
                 }
                 Enabling::Count(_) if !group.emitted => {
-                    let failure = self.failure(FailureKind::QuorumUnmet, at);
+                    let failure = self.failure(FailureKind::PartialUnmet, at);
                     self.record(failure);
                 }
                 Enabling::Fold { arrival, .. } => {

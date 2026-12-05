@@ -22,8 +22,8 @@
 +(opener:graph
     -|:entry|->(silent:vertex)
         =|:exclusive|=>[
-            -|:reason{when: habit.value == "explains first"} {text: delay.text}|->(explained:vertex),
-            -|:request{when: habit.value == "asks first"} {text: check_in.text, about: [stay.attributes]}|->(asked:vertex),
+            -|:reason{guard: habit.value == "explains first"} {text: delay.text}|->(explained:vertex),
+            -|:request{guard: habit.value == "asks first"} {text: check_in.text, about: [stay.attributes]}|->(asked:vertex),
         ],
     (explained)-|:request {text: check_in.text, about: [stay.attributes]}|->(both:vertex)
         -|:detail {text: landing.text}|->(told:vertex)
@@ -82,8 +82,8 @@
     (opening)-|:ask {content: words.text}|->(waiting:vertex)
         -|:answer|->(deciding:vertex)
             =|:exclusive|=>[
-                -|:accept{when: stay.attributes.desk == "overnight"} {content: relieved.text}|->(settled:vertex),
-                -|:press{when: stay.attributes.desk != "overnight"} {content: locked_out.text}|->(pressing:vertex),
+                -|:accept{guard: stay.attributes.desk == "overnight"} {content: relieved.text}|->(settled:vertex),
+                -|:press{guard: stay.attributes.desk != "overnight"} {content: locked_out.text}|->(pressing:vertex),
             ],
     (pressing)-|:arrange|->(arranged:vertex)
         -|:accept {content: noted.text}|->(settled),
@@ -137,12 +137,12 @@
     # what the assistant says first, which follows the reservation
     (hours:sentence)
         =|:exclusive|=>[
-            -|:control{when: stay.attributes.desk == "overnight"}|->(:part{
+            -|:control{guard: stay.attributes.desk == "overnight"}|->(:part{
                 subject: "our front desk",
                 verb: "be",
                 complement: "staffed all night so you can check in whenever you arrive",
             }),
-            -|:control{when: stay.attributes.desk != "overnight"}|->(:part{
+            -|:control{guard: stay.attributes.desk != "overnight"}|->(:part{
                 subject: "our front desk",
                 verb: "close",
                 complement: format("at {} tonight", stay.attributes.closes),

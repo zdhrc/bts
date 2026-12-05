@@ -56,8 +56,8 @@
     (opening)-|:ask {content: words.text}|->(waiting:vertex)
         -|:propose|->(weighing:vertex)
             =|:exclusive|=>[
-                -|:accept{when: fit.value == "suits"} {content: agreed.text}|->(booked:vertex),
-                -|:constrain{when: fit.value != "suits"} {content: paragraph([limit.text, earlier.text])}|->(hoping:vertex),
+                -|:accept{guard: fit.value == "suits"} {content: agreed.text}|->(booked:vertex),
+                -|:constrain{guard: fit.value != "suits"} {content: paragraph([limit.text, earlier.text])}|->(hoping:vertex),
             ],
     (hoping)-|:propose|->(relieved:vertex)
         -|:accept {content: agreed.text}|->(booked),

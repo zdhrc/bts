@@ -53,8 +53,8 @@
             ]
         -|:control|->(day:sentence)
             =|:exclusive|=>[
-                -|:control{when: wish.value == "today"}|->(:part{subject: "anything later today", verb: "work"}),
-                -|:control{when: wish.value != "today"}|->(:part{subject: "tomorrow morning", verb: "suit", complement: "me better"}),
+                -|:control{guard: wish.value == "today"}|->(:part{subject: "anything later today", verb: "work"}),
+                -|:control{guard: wish.value != "today"}|->(:part{subject: "tomorrow morning", verb: "suit", complement: "me better"}),
             ]
         -|:control|->(yes:statement{subject: "you", person: "second", form: "command", polite: true, verb: "book", complement: "it"})
         -|:control|->(no:statement{subject: "that", verb: "be", complement: "more than I can spend"})
@@ -68,8 +68,8 @@
     (opening)-|:ask {content: words.text, day: wish.value}|->(waiting:vertex)
         -|:offer|->(deciding:vertex)
             =|:exclusive|=>[
-                -|:accept{when: schedule.attributes.fare_difference <= limit.value} {content: yes.text}|->(paying:vertex),
-                -|:decline{when: schedule.attributes.fare_difference > limit.value} {content: paragraph([no.text, stay.text])}|->(leaving:vertex),
+                -|:accept{guard: schedule.attributes.fare_difference <= limit.value} {content: yes.text}|->(paying:vertex),
+                -|:decline{guard: schedule.attributes.fare_difference > limit.value} {content: paragraph([no.text, stay.text])}|->(leaving:vertex),
             ],
     (waiting)-|:refuse|->(resigned:vertex)
         -|:decline {content: stay.text}|->(leaving),
@@ -182,11 +182,11 @@
                 output: booking.attributes,
             })
                 =|:exclusive|=>[
-                    -|:control{when: lookup.output.window == "open"}|->(quoting:task{name: "rebooking_agent"} {
+                    -|:control{guard: lookup.output.window == "open"}|->(quoting:task{name: "rebooking_agent"} {
                         input: intent.output,
                         output: (change).(pitch).output.content,
                     }),
-                    -|:control{when: lookup.output.window != "open"}|->(refusing:reply {
+                    -|:control{guard: lookup.output.window != "open"}|->(refusing:reply {
                         input: [{role: "system", content: compose(["Follow the change policies.", policies.text])}, ...context.actions],
                         output: {
                             role: "assistant",

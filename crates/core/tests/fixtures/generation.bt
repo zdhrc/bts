@@ -11,17 +11,17 @@
     tags: ["support", "orders"],
 })
     =|:inclusive|=>[
-        -|:calls{when: source.local.turns > 0}|->(turn0),
-        -|:calls{when: source.local.turns > 1}|->(turn1),
-        -|:calls{when: source.local.turns > 2}|->(turn2),
-        -|:calls{when: source.local.turns > 3}|->(turn3),
+        -|:calls{guard: source.local.turns > 0}|->(turn0),
+        -|:calls{guard: source.local.turns > 1}|->(turn1),
+        -|:calls{guard: source.local.turns > 2}|->(turn2),
+        -|:calls{guard: source.local.turns > 3}|->(turn3),
     ];
 (session)
     =|:exclusive|=>[
-        -|:calls{when: source.local.route == "lookup"}|->(lookup:tool {input: session.input, output: {status: "found"}}),
-        -|:calls{when: source.local.route == "fallback"}|->(fallback:function {input: session.input, output: {status: "deferred"}}),
+        -|:calls{guard: source.local.route == "lookup"}|->(lookup:tool {input: session.input, output: {status: "found"}}),
+        -|:calls{guard: source.local.route == "fallback"}|->(fallback:function {input: session.input, output: {status: "deferred"}}),
     ];
-(session)-|:calls{when: source.local.escalated}|->(handoff:task {input: session.input, output: "queued"});
+(session)-|:calls{guard: source.local.escalated}|->(handoff:task {input: session.input, output: "queued"});
 (support:agent {input: {request: "Where is my order?", customer: "acct-42"}, output: session.output});
 (support)-|:control|->(session);
 (turn0:task{name: "turn"} {

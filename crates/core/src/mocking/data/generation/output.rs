@@ -431,7 +431,7 @@ fn failed(graph: &bts_lang::Model, plan: &Walk, failure: &Failure) -> Error {
     let kind = match failure.kind {
         FailureKind::InvalidWeight => ErrorKind::InvalidSplitWeight,
         FailureKind::MissingArrival => ErrorKind::MissingArrival,
-        FailureKind::QuorumUnmet => ErrorKind::QuorumUnmet,
+        FailureKind::PartialUnmet => ErrorKind::PartialUnmet,
         FailureKind::LoopLimit => ErrorKind::LoopLimit,
         FailureKind::LoopBudget => ErrorKind::LoopBudget,
         FailureKind::TypeMismatch => ErrorKind::SchemaTypeMismatch,
@@ -773,7 +773,7 @@ impl Error {
 pub enum ErrorKind {
     InvalidSplitWeight,
     MissingArrival,
-    QuorumUnmet,
+    PartialUnmet,
     LoopLimit,
     LoopBudget,
     SchemaTypeMismatch,
@@ -811,7 +811,7 @@ impl fmt::Display for ErrorKind {
         formatter.write_str(match self {
             Self::InvalidSplitWeight => "weighted branch weights must agree and be finite nonnegative numbers",
             Self::MissingArrival => "synchronize group closed with a missing listed input",
-            Self::QuorumUnmet => "quorum group closed without enough distinct inputs",
+            Self::PartialUnmet => "partial join closed without enough distinct inputs",
             Self::LoopLimit => "cycle max_traversals exceeded",
             Self::LoopBudget => "graph execution budget exceeded (10000 traversals)",
             Self::SchemaTypeMismatch => "upstream value does not satisfy its field schema",
@@ -2171,7 +2171,7 @@ mod tests {
 (b:function{name: "b"} {});
 (t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection == 0}|->(a), -|:calls{when: t_root.local.branch_0_selection == 1}|->(b)];
+(t_root)=|:inclusive|=>[-|:calls{guard: t_root.local.branch_0_selection == 0}|->(a), -|:calls{guard: t_root.local.branch_0_selection == 1}|->(b)];
 (t)-|:control|->(t_root);"#;
         let plan = plan(compile(source).unwrap(), 20, 7).unwrap();
 
@@ -2190,7 +2190,7 @@ mod tests {
 (extra:task{name: "extra"} {});
 (t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection}|->(extra)];
+(t_root)=|:inclusive|=>[-|:calls{guard: t_root.local.branch_0_selection}|->(extra)];
 (t)-|:control|->(t_root);"#;
         let plan_a = plan(compile(source).unwrap(), 40, 7).unwrap();
 
@@ -2207,7 +2207,7 @@ mod tests {
 (extra:task{name: "extra"} {});
 (t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection}|->(extra)];
+(t_root)=|:inclusive|=>[-|:calls{guard: t_root.local.branch_0_selection}|->(extra)];
 (t)-|:control|->(t_root);"#,
             )
             .unwrap(),
@@ -2222,7 +2222,7 @@ mod tests {
 (extra:task{name: "extra"} {});
 (t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection}|->(extra)];
+(t_root)=|:inclusive|=>[-|:calls{guard: t_root.local.branch_0_selection}|->(extra)];
 (t)-|:control|->(t_root);"#,
             )
             .unwrap(),
@@ -2238,10 +2238,10 @@ mod tests {
         let source = r#"
 (t:agent {input: null, output: null});
 (t)-|:control|->(root:task {input: t.input});
-(root)=|:each{items: 0..7}|=>[-|:calls|->(iteration:vertex {pick: range(0, 1)})];
-(iteration)=|:exclusive|=>[
-    -|:calls{when: iteration.pick == 0}|->(a:tool),
-    -|:calls{when: iteration.pick == 1}|->(b:function),
+(root)=|:each{items: 0..7}|=>[-|:calls|->(round:vertex {pick: range(0, 1)})];
+(round)=|:exclusive|=>[
+    -|:calls{guard: round.pick == 0}|->(a:tool),
+    -|:calls{guard: round.pick == 1}|->(b:function),
 ];
 "#;
         let plan = plan(compile(source).unwrap(), 5, 7).unwrap();
@@ -2297,8 +2297,8 @@ mod tests {
 (session:agent {input: null, output: null});
 
 (session_root)=|"turns":each{items: 0..range (1 , 4) - 1}|=>[-|:calls|->(turn)];
-(session_root)=|:inclusive|=>[-|:calls{when: session_root.local.branch_1_selection == 0}|->(get_order_status), -|:calls{when: session_root.local.branch_1_selection == 1}|->(summarize_session)];
-(session_root)=|:inclusive|=>[-|:calls{when: session_root.local.branch_2_selection}|->(escalation)];
+(session_root)=|:inclusive|=>[-|:calls{guard: session_root.local.branch_1_selection == 0}|->(get_order_status), -|:calls{guard: session_root.local.branch_1_selection == 1}|->(summarize_session)];
+(session_root)=|:inclusive|=>[-|:calls{guard: session_root.local.branch_2_selection}|->(escalation)];
 (session)-|:control|->(session_root);
 (turn)-|:calls|->(draft);"#;
         let model = compile(source).unwrap();
@@ -2412,7 +2412,7 @@ mod tests {
 (b:task{name: "b"} {input: a.local.c, output: a.local.c});
 (t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection == 0}|->(a), -|:calls{when: t_root.local.branch_0_selection == 1}|->(b)];
+(t_root)=|:inclusive|=>[-|:calls{guard: t_root.local.branch_0_selection == 0}|->(a), -|:calls{guard: t_root.local.branch_0_selection == 1}|->(b)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2439,7 +2439,7 @@ mod tests {
 (escalation:task{name: "escalation"} {input: escalation.local.e, local: {e: range (0 , 1000000)}});
 (t:agent {input: null, output: null});
 
-(t_root)=|:inclusive|=>[-|:calls{when: t_root.local.branch_0_selection}|->(escalation)];
+(t_root)=|:inclusive|=>[-|:calls{guard: t_root.local.branch_0_selection}|->(escalation)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
@@ -2631,8 +2631,8 @@ mod tests {
 (again:task{name: "again"} {output: 1});
 (t:agent {input: null, output: null});
 
-(t_root)=|"outcome":inclusive|=>[-|:calls{when: t_root.local.branch_0_selection == 0}|->(resolved), -|:calls{when: t_root.local.branch_0_selection == 1}|->(escalated)];
-(t_root)=|"retry":inclusive|=>[-|:calls{when: t_root.local.branch_1_selection}|->(again)];
+(t_root)=|"outcome":inclusive|=>[-|:calls{guard: t_root.local.branch_0_selection == 0}|->(resolved), -|:calls{guard: t_root.local.branch_0_selection == 1}|->(escalated)];
+(t_root)=|"retry":inclusive|=>[-|:calls{guard: t_root.local.branch_1_selection}|->(again)];
 (t)-|:control|->(t_root);"#,
         )
         .unwrap();
