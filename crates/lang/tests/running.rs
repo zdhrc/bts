@@ -221,10 +221,10 @@ fn a_choice_takes_the_branches_its_routing_describes() {
 (root:task);
 (root)-|:control|->(a:task {{output: {n}}});
 (a) =|:{kind}|=>[
-    -|:control{{when: a.output > 0}}|->(b:task),
-    -|:control{{when: a.output > 1}}|->(c:task {{output: 1}}),
+    -|:control{{guard: a.output > 0}}|->(b:task),
+    -|:control{{guard: a.output > 1}}|->(c:task {{output: 1}}),
 ];
-(a)-|:control{{when: a.output == 0}}|->(d:task);
+(a)-|:control{{guard: a.output == 0}}|->(d:task);
 "#
         )
     };
@@ -651,6 +651,11 @@ fn expressions_follow_the_rules_of_the_language() {
     assert_eq!(
         value(r#"format("{} and {}", root.input.list[0], 1.5)"#),
         Ok(text("1 and 1.5"))
+    );
+    // doubled braces are literal, so a template can spell out an object or an empty pair
+    assert_eq!(
+        value(r#"format("{{\"n\": {}}} {{}} {x}", root.input.list[0])"#),
+        Ok(text(r#"{"n": 1} {} {x}"#))
     );
     assert_eq!(
         value(r#"render("{who} is {n}", {who: root.input.word, n: 2})"#),

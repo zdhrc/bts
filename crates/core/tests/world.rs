@@ -1114,12 +1114,12 @@ fn a_world_graph_rejects_what_a_walk_cannot_take() {
             "this step gives nothing to `w`, its kind needs a `gives` field",
         ),
         (
-            format!("(w:list)-|:control{{when: true}}|->{policy};"),
+            format!("(w:list)-|:control{{guard: true}}|->{policy};"),
             "w.text",
             "a step outside a split is always taken, so its edge takes no properties",
         ),
         (
-            format!("(w:list)\n    =|:exclusive|=>[\n        -|:control{{weight: 1, when: true}}|->{policy},\n    ];"),
+            format!("(w:list)\n    =|:exclusive|=>[\n        -|:control{{weight: 1, guard: true}}|->{policy},\n    ];"),
             "w.text",
             "a weighted split in a walk chooses by weight alone",
         ),

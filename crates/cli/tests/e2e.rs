@@ -2880,8 +2880,8 @@ fn agent_branches_preserve_selection_nulls_and_lazy_execution() {
     },
 });
 (root) =|:exclusive|=>[
-    -|:calls{when: source.local.route == 0}|->(left_route:tool {output: {side: "left", other: null}}),
-    -|:calls{when: source.local.route == 1}|->(right_route:tool {output: {side: "right", other: null}}),
+    -|:calls{guard: source.local.route == 0}|->(left_route:tool {output: {side: "left", other: null}}),
+    -|:calls{guard: source.local.route == 1}|->(right_route:tool {output: {side: "right", other: null}}),
 ];
 (root) =|:inclusive|=>[
     -|:calls{guard: false}|->(bad:tool {output: root.input.missing}),

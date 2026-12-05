@@ -182,6 +182,8 @@ impl<'src> Lexer<'src> {
             '*' => tokens.push(Token::new(TokenKind::Star, idx, idx + ch.len_utf8())),
             '/' => {
                 if matches!(self.peek(), Some((_, '/'))) {
+                    // the rest of the line is skipped, so one old comment is one error
+                    errors.push(Error::new(ErrorKind::OldComment, SrcRange::new(idx, idx + 2)));
                     self.skip_comment();
                 } else {
                     tokens.push(Token::new(TokenKind::Slash, idx, idx + ch.len_utf8()));
@@ -842,6 +844,7 @@ pub(super) enum ErrorKind {
     UnderindentedMultilineLine,
     UnterminatedInterpolation,
     OldPattern,
+    OldComment,
     InvalidNumber,
     UnpairedOperator(char),
 }
@@ -867,6 +870,7 @@ impl fmt::Display for ErrorKind {
             Self::OldPattern => {
                 formatter.write_str("write a pattern between slashes and select a named vertex or edge after the closing slash")
             }
+            Self::OldComment => formatter.write_str("`//` does not start a comment, write `#`"),
             Self::InvalidNumber => formatter.write_str("invalid number"),
             Self::UnpairedOperator(op) => write!(formatter, "stray `{op}`; did you mean `{op}{op}`?"),
         }
@@ -1390,9 +1394,7 @@ mod tests {
 
     #[test]
     fn skips_comments_to_the_end_of_the_line() {
-        let tokens = Lexer::new("a = 1 # trailing\n// a full line\nb = 2 // another")
-            .lex()
-            .unwrap();
+        let tokens = Lexer::new("a = 1 # trailing\n# a full line\nb = 2 # another").lex().unwrap();
         let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
 
         assert_eq!(
@@ -1416,11 +1418,19 @@ mod tests {
 
         let tokens = Lexer::new(r##""a # b // c""##).lex().unwrap();
         assert_eq!(tokens[0].kind, TokenKind::String("a # b // c".to_owned()));
+
+        // a double slash is no comment, and the line it starts is reported once
+        let errors = Lexer::new("a = 1 // old\nb = 2 // older").lex().unwrap_err();
+        assert_eq!(errors.len(), 2);
+        assert!(
+            errors.iter().all(|error| error.to_string().contains("write `#`")),
+            "{errors:?}"
+        );
     }
 
     #[test]
     fn breaks_idents_at_comment_markers() {
-        let tokens = Lexer::new("foo# comment\nbar//comment").lex().unwrap();
+        let tokens = Lexer::new("foo# comment\nbar#comment").lex().unwrap();
         let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
 
         assert_eq!(

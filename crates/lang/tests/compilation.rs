@@ -1317,7 +1317,8 @@ fn requires_single_steps_and_typed_splits_and_exact_join_inputs() {
 #[test]
 fn preserves_split_contracts_without_enforcing_runtime_policies() {
     for kind in ["parallel", "inclusive", "exclusive", "custom"] {
-        let source = format!("(a)=|choice:{kind}{{policy: true}}|=>[-|one:control{{when: ready}}|->(b), -|two:control|->(c)];");
+        let source =
+            format!("(a)=|choice:{kind}{{policy: true}}|=>[-|one:control{{guard: ready}}|->(b), -|two:control|->(c)];");
         let graph = parse(&source).unwrap();
         let split = split(&graph.paths[0].steps[0]);
         assert_eq!(split.header.kind, kind);
@@ -1941,6 +1942,7 @@ fn preserves_function_result_types_and_argument_checks() {
         "beta(0, 1)",
         "poisson(-1)",
         r#"format("{} {}", 1)"#,
+        r#"format("{{}}", 1)"#,
         "uuid(1)",
     ] {
         assert!(compile(&format!("(v:vars {{value: {value}}});")).is_err(), "{value}");
@@ -1957,7 +1959,7 @@ fn resolves_pattern_endpoints_without_unrelated_dependency_cycles() {
 #[test]
 fn proves_complementary_comparisons_without_conflating_calls() {
     compiled(
-        "(a:vertex {n: range(1, 9)}) =|:exclusive|=>[-|:control{when: source.n > 5}|->(:vertex), -|:control{when: !${source.n > 5}}|->(:vertex)];",
+        "(a:vertex {n: range(1, 9)}) =|:exclusive|=>[-|:control{guard: source.n > 5}|->(:vertex), -|:control{guard: !${source.n > 5}}|->(:vertex)];",
     );
 }
 
@@ -2192,7 +2194,7 @@ fn proves_common_exclusive_conditions_and_preserves_independent_draws() {
     ] {
         let source = format!(
             r#"(a:supplied {{flag: chance(0.5), alias: self.flag, route: context.route, n: range(0, 10), draw: range(1, 2), other_draw: range(1, 2)}})
-            =|:exclusive|=>[-|:control{{when: {left}}}|->(:vertex), -|:control{{when: {right}}}|->(:vertex)];
+            =|:exclusive|=>[-|:control{{guard: {left}}}|->(:vertex), -|:control{{guard: {right}}}|->(:vertex)];
             {SUPPLIED}"#
         );
         assert_eq!(compile(&source).is_ok(), valid, "{source}\n{:?}", compile(&source));
@@ -2263,7 +2265,7 @@ fn validates_builtin_join_configuration() {
         );
     }
     compiled(&format!(
-        "{definitions} (config:vars {{count: 1 + 1}}); [|input_left|, |input_right|]=|:quorum{{count: config.count}}|=>(d:vertex);"
+        "{definitions} (config:vars {{count: 1 + 1}}); [|input_left|, |input_right|]=|:partial{{count: config.count}}|=>(d:vertex);"
     ));
 }
 
@@ -2538,7 +2540,7 @@ fn checks_every_possible_conditional_type() {
     }
     for guard in ["context.flag ? true : 1", "source.guard"] {
         let source = format!(
-            "(a:supplied {{guard: context.flag ? true : 1}}) =|:inclusive|=>[-|:control{{when: {guard}}}|->(b:vertex)]; {SUPPLIED}"
+            "(a:supplied {{guard: context.flag ? true : 1}}) =|:inclusive|=>[-|:control{{guard: {guard}}}|->(b:vertex)]; {SUPPLIED}"
         );
         assert!(
             compile(&source)
@@ -3372,8 +3374,8 @@ fn locates_definition_relationship_errors() {
             "-|:has|->(m)",
         ),
         (
-            "+(m:schema{when: {type: \"boolean\"}})-|:on|->(edge); +(k:edge)-|:has|->(m);".to_owned(),
-            "schema `m` declares property `when`",
+            "+(m:schema{guard: {type: \"boolean\"}})-|:on|->(edge); +(k:edge)-|:has|->(m);".to_owned(),
+            "schema `m` declares property `guard`",
             "-|:has|->(m)",
         ),
         (
@@ -3483,9 +3485,67 @@ fn closed_roots_unknown_kinds_and_strict_properties_are_located_errors() {
             "synchonize",
         ),
         (
-            "(a:vertex)-|:control{whne: true}|->(b:vertex);".to_owned(),
-            "unknown property `whne` for built-in kind `control`, did you mean `when`?",
-            "whne",
+            "(a:vertex)-|:control{gaurd: true}|->(b:vertex);".to_owned(),
+            "unknown property `gaurd` for built-in kind `control`, did you mean `guard`?",
+            "gaurd",
+        ),
+        // a base kind, a pattern kind and a schema type are suggested the same way
+        (
+            "+(k:vertex)-|:extends|->(vertx);".to_owned(),
+            "unknown base kind `vertx`, did you mean `vertex`?",
+            "-|:extends|->(vertx)",
+        ),
+        (
+            "+(k:edge)-|:extends|->(next);".to_owned(),
+            "unknown base kind `next`, use control",
+            "-|:extends|->(next)",
+        ),
+        (
+            "(a:vertex)-|:control|->(b:vertex); (v:vars {n: len(/:all (a)-|:contrl|->(x:vertex)/.(x))});".to_owned(),
+            "unknown pattern kind `contrl` for this boundary, did you mean `control`?",
+            "contrl",
+        ),
+        (
+            "+(k:vertex {n: {type: \"integer\"}});".to_owned(),
+            "unknown schema value type `integer`, did you mean `number`?",
+            "\"integer\"",
+        ),
+        // a name that is right in the wrong place says where it belongs
+        (
+            "(a:vertex{label: \"x\"}); (b:vertex {y: a.label});".to_owned(),
+            "unknown field `label`, `label` is a property, read it as `props.label`",
+            "a.label",
+        ),
+        (
+            "(g:graph -|:entry|->(a:vertex {v: 1})-|:exit|->); (q:vertex {x: g.a.v});".to_owned(),
+            "unknown field `a`, `a` is inside the graph, read it as `.(a)`",
+            "g.a.v",
+        ),
+        (
+            "(a:vertex {x: (1 + 2) * 3});".to_owned(),
+            "parentheses name a vertex, group an expression with `${ }`",
+            "(1 + 2)",
+        ),
+        // a property the language renamed names what took its place
+        (
+            "(a:vertex)-|:control{when: true}|->(b:vertex);".to_owned(),
+            "unknown property `when` for built-in kind `control`, use `guard`",
+            "when",
+        ),
+        (
+            "+(k:edge)-|:extends|->(control); (a:vertex)-|:k{when: true}|->(b:vertex);".to_owned(),
+            "unknown property `when` for kind `k`, use `guard`",
+            "when",
+        ),
+        (
+            "(a:vertex)-|:control{order: 1}|->(b:vertex);".to_owned(),
+            "unknown property `order` for built-in kind `control`, use `rank`",
+            "order",
+        ),
+        (
+            "(a:vertex)-|:requires|->(b:vertex);".to_owned(),
+            "unknown edge kind `requires`, use depends",
+            "requires",
         ),
         (
             "(a:vertex)-|:link{label: 1}|->(b:vertex);".to_owned(),
@@ -4506,7 +4566,7 @@ fn rules_over_sets_match_each_unordered_pair_once() {
     let cities = r#"+(city:vertex{region: {type:"string"}})-|:extends|->(vertex);
         (oslo:city{region:"north"}); (bergen:city{region:"north"}); (rome:city{region:"south"});"#;
     let model = compiled(&format!(
-        "{cities} /:all (:set (a:city), (b:city))/ => (a)-|:link{{when: a.props.region == b.props.region}}|-(b);"
+        "{cities} /:all (:set (a:city), (b:city))/ => (a)-|:link{{guard: a.props.region == b.props.region}}|-(b);"
     ));
     assert_eq!(model.edges.len(), 3);
     let mut pairs = std::collections::BTreeSet::new();
@@ -5723,7 +5783,7 @@ fn coloring_checks_each_component_and_backtracks_when_three_colors_suffice() {
             (r#"{kind:"multipartite",k:2}"#, two),
             (r#"{kind:"multipartite",k:3}"#, three),
         ] {
-            let source = format!("(net:graph{{class:[{class}]}} {nodes}{edges});");
+            let source = format!("(net:graph{{class:[{class}]}} {vertices}{edges});");
             assert_eq!(compile(&source).is_ok(), valid, "{source}");
         }
     }

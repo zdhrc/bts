@@ -1098,7 +1098,7 @@ fn drawing_the_return_in_either_direction_preserves_rounds_and_bounds() {
         "(lookup)<-|retry:control{guard: source.output.retry, max_traversals: 2}, :data|-(check);",
     ] {
         let text = format!(
-            "{prefix}{back} (check)-|:control{{when: !source.output.retry}}|->(finish:task {{output: lookup.output}});"
+            "{prefix}{back} (check)-|:control{{guard: !source.output.retry}}|->(finish:task {{output: lookup.output}});"
         );
         let batch = one_trace(&text);
         let expected: Vec<_> = batch
@@ -1615,9 +1615,9 @@ fn consumer_rejections_point_at_the_offending_element() {
     // the probe misspellings from the graph contracts plan never reach the consumer
     for (source, located, message) in [
         (
-            format!("{SOURCE}\n(lookup)-|:control{{whne: true}}|->(finish:tool {{output: 1}});"),
-            "whne",
-            "unknown property `whne` for built-in kind `control`, did you mean `when`?",
+            format!("{SOURCE}\n(lookup)-|:control{{gaurd: true}}|->(finish:tool {{output: 1}});"),
+            "gaurd",
+            "unknown property `gaurd` for built-in kind `control`, did you mean `guard`?",
         ),
         (
             format!("{SOURCE}\n(lookup)-|:contorl|->(finish:tool {{output: 1}});"),
@@ -2195,18 +2195,18 @@ fn shapes_without_a_nested_form_are_refused_with_a_location() {
 "#;
     for (source, located, message) in [
         (
-            format!("{base}(root)-|:calls|->(other:tool {{output: 3}});\n(other)-|:control{{when: false}}|->(first);"),
+            format!("{base}(root)-|:calls|->(other:tool {{output: 3}});\n(other)-|:control{{guard: false}}|->(first);"),
             "(first:tool {output: 1})",
             "repeated arrivals require a join or an occurrence policy",
         ),
         (
-            format!("{base}(second)-|:control{{when: false}}|->(first);\n(second)-|retry:control{{when: false}}|->(first);"),
-            "retry:control{when: false}",
-            "more than one loop-back to one step is not supported by mocking yet",
+            format!("{base}(second)-|:control{{guard: false}}|->(first);\n(second)-|retry:control{{guard: false}}|->(first);"),
+            "retry:control{guard: false}",
+            "more than one back edge to one step is not supported by mocking yet",
         ),
         (
-            format!("{base}(second)-|:control{{when: false}}|->(root);"),
-            ":control{when: false}",
+            format!("{base}(second)-|:control{{guard: false}}|->(root);"),
+            ":control{guard: false}",
             "cycle edges cannot target the trace entry span",
         ),
         (
@@ -3354,8 +3354,8 @@ fn a_step_that_returns_nothing_has_no_result_type() {
 (t)-|:calls|->(plan:llm{name: "plan"} {input: t.input, output: "go"});
 (plan)
     =|:exclusive|=>[
-        -|:control{when: !t.local.down}|->(found:tool{name: "lookup"} {input: t.input, output: {found: true}}),
-        -|:control{when: t.local.down}|->(failed:tool{name: "lookup"} {input: t.input, output: null, error: "upstream did not respond"}),
+        -|:control{guard: !t.local.down}|->(found:tool{name: "lookup"} {input: t.input, output: {found: true}}),
+        -|:control{guard: t.local.down}|->(failed:tool{name: "lookup"} {input: t.input, output: null, error: "upstream did not respond"}),
     ];
 "#;
     let model = lower(source).unwrap();

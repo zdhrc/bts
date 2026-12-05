@@ -2012,7 +2012,25 @@ impl<'a> ExpressionModeler<'a> {
         };
 
         let rest: Vec<_> = args.collect();
-        let pieces: Vec<String> = template.split("{}").map(str::to_owned).collect();
+        // `{}` is a placeholder, `{{` and `}}` are literal braces, and any other brace stands for itself
+        let mut pieces = vec![String::new()];
+        let mut rest_of = template.as_str();
+        while let Some(at) = rest_of.find(['{', '}']) {
+            let piece = pieces.last_mut().expect("a template has a piece");
+            piece.push_str(&rest_of[..at]);
+            let tail = &rest_of[at..];
+            if tail.starts_with("{{") || tail.starts_with("}}") {
+                piece.push_str(&tail[..1]);
+            } else if tail.starts_with("{}") {
+                pieces.push(String::new());
+            } else {
+                piece.push_str(&tail[..1]);
+                rest_of = &tail[1..];
+                continue;
+            }
+            rest_of = &tail[2..];
+        }
+        pieces.last_mut().expect("a template has a piece").push_str(rest_of);
         let placeholders = pieces.len() - 1;
         if placeholders != rest.len() {
             self.errors.push(Error::new(
@@ -2930,16 +2948,10 @@ impl fmt::Display for ErrorKind {
                 let rule = rule_desc(*rule);
                 write!(formatter, "weighted options have no positive weight; {}", rule.summary)
             }
-            Self::FormatPlaceholders {
-                rule,
-                placeholders,
-                args,
-            } => {
-                let rule = rule_desc(*rule);
+            Self::FormatPlaceholders { placeholders, args, .. } => {
                 write!(
                     formatter,
-                    "format template has {placeholders} `{{}}` placeholders but {args} arguments; {}",
-                    rule.summary
+                    "format template has {placeholders} `{{}}` placeholders but {args} arguments"
                 )
             }
             Self::EmptySplitSeparator { rule } => {

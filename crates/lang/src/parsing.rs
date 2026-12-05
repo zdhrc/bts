@@ -409,7 +409,10 @@ impl<'src> Parser<'src> {
                     }
                     self.expect(token!(Pipe), ErrorKind::UnexpectedToken)?;
                     self.expect(token!(Arrow), ErrorKind::UnexpectedToken)?;
-                    crate::ast::GraphJoinInput::Arc { source, edges }
+                    crate::ast::GraphJoinInput::Arc {
+                        source: Box::new(source),
+                        edges,
+                    }
                 }
             } else {
                 crate::ast::GraphJoinInput::Reference(self.parse_qualified_edge_reference()?)
@@ -1591,7 +1594,11 @@ impl<'src> Parser<'src> {
                         items.push(ObjectItem::Spread(self.parse_expr()?));
                     } else {
                         let range = self.peek().range;
-                        let key = self.expect(token!(Ident(value)), ErrorKind::UnexpectedToken)?;
+                        // a key that is no identifier, such as "content-type", is written as a string
+                        let key = match self.consume(token!(String(value))) {
+                            Some(key) => key,
+                            None => self.expect(token!(Ident(value)), ErrorKind::UnexpectedToken)?,
+                        };
 
                         items.push(ObjectItem::Attr(self.parse_attr(key, range)?));
                     }
@@ -1826,7 +1833,7 @@ impl fmt::Display for ErrorKind {
             Self::ExpectedGraphVertex => "expected a vertex declaration or reference",
             Self::ExpectedGraphName => "expected an identifier or plain quoted graph name",
             Self::ExpectedGraphKind => "expected a required graph kind after `:`",
-            Self::ExpectedDefinitionHead => "expected a definition head such as `(name:vertex)` after `+`",
+            Self::ExpectedDefinitionHead => "expected a definition header such as `(name:vertex)` after `+`",
             Self::ExpectedStatementEnd => "expected `;` after a graph statement",
             Self::ExpectedMemberComma => "expected a comma between subgraph members or a closing parenthesis",
             Self::ExpectedFieldComma => "expected `,` between fields",
