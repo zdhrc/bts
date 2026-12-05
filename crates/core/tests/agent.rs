@@ -1140,7 +1140,7 @@ fn an_agent_reports_the_shared_multiple_entry_diagnostic() {
 "#;
     let error = lower(text).unwrap_err();
     assert!(
-        error.contains("single entry vertex") && error.contains("entry_a") && error.contains("entry_b"),
+        error.contains("single loop header") && error.contains("entry_a") && error.contains("entry_b"),
         "{error}"
     );
 }
@@ -1875,7 +1875,7 @@ fn agents_share_a_step_under_their_own_parents() {
 
 #[test]
 fn a_step_after_a_rounds_step_runs_in_every_round() {
-    // act follows think on its level, so each round runs both and act can read the round
+    // act follows think on its level, so each iteration runs both and act can read the iteration
     let source = r#"(loop:agent {input: "x", output: request.output});
 (loop)-|:control|->(request:task {input: loop.input, output: "done"});
 (request)
@@ -2110,7 +2110,7 @@ fn outputs(batch: &data::EventBatch) -> Vec<Value> {
 
 #[test]
 fn loops_rounds_and_keyed_joins_agree_in_data_and_code() {
-    // a loop holds a split that repeats, and each round of the loop runs every round of the split
+    // a loop holds a split that repeats, and each iteration of the loop runs every iteration of the split
     let rounds_in_a_loop = r#"
 (looping:agent {input: 0, output: last.output});
 (looping)-|:control|->(root:task {input: looping.input});
@@ -2215,7 +2215,7 @@ fn shapes_without_a_nested_form_are_refused_with_a_location() {
                 "(root) =|:each{items: 0..1}|=>[-|:calls|->(second:tool {output: 2})];\n(root)-|:calls|->(reader:tool {output: second.output});",
             ),
             "(second:tool {output: 2})",
-            "`second` runs once for each round of its split, read it from a step in the round or through a join",
+            "`second` runs once for each iteration of its split, read it from a step in the iteration or through a join",
         ),
     ] {
         let errors = Bundle.compile_module(&source, false).unwrap_err();
@@ -4434,7 +4434,7 @@ fn a_composition_agrees_in_data_and_code() {
         assert!(typescript.contains(line), "{line}\n{typescript}");
     }
     for agent in [&python, &typescript] {
-        // a state is read from the name that keeps it, not from the span or from a result of the round
+        // a state is read from the name that keeps it, not from the span or from a result of the iteration
         assert!(
             !agent.contains("_child(") && !agent.contains("lookup_order_result"),
             "{agent}"

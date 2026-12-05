@@ -353,9 +353,9 @@ mod tests {
             assert!(skill.contains(function.syntax));
             assert!(skill.contains(function.summary));
         }
-        for primitive in DSL_SPEC.primitives {
-            assert!(skill.contains(primitive.name));
-            assert!(skill.contains(primitive.summary));
+        for builtin in DSL_SPEC.kinds {
+            assert!(skill.contains(builtin.name));
+            assert!(skill.contains(builtin.summary));
         }
         assert!(skill.contains(crate::providers::braintrust::skill::WORKFLOW));
         assert!(skill.contains(crate::providers::braintrust::skill::PRESENTATION));

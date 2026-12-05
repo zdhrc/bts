@@ -564,7 +564,7 @@ fn the_conformance_check_reports_each_inconsistency() {
         conformance::check(&Inconsistent),
         [
             "schema id `other` is not the bundle id `inconsistent`",
-            "vertex kind `gadget` is neither a primitive nor defined by the provider",
+            "vertex kind `gadget` is neither a built-in kind nor defined by the provider",
             "`control` is listed under vertex kinds and belongs to edge kinds",
             "function `measure` is declared twice",
             "function `upper` is a built-in function",

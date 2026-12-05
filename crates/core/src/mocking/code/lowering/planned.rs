@@ -18,7 +18,7 @@ use graph::{BindingId, ElementId, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 // Statements that have no single order are printed deferred, each computed when it is first read.
-// What runs in rounds has no deferred form: a loop, instances, a join that goes on several times.
+// What runs in iterations has no deferred form: a loop, instances, a join that goes on several times.
 const ROUNDS_UNORDERED: &str =
     "a step reads a step that runs after it, and steps that run in iterations cannot be generated in that order";
 
@@ -64,7 +64,7 @@ struct Frame<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Place {
     Frame(usize),
-    // inside a part that holds parts of its own: one branch of a split, one round of instances, or
+    // inside a part that holds parts of its own: one branch of a split, one iteration of instances, or
     // what a join leads to, by the address of the branch, the instances or the join
     Branch(Address),
 }
@@ -106,13 +106,13 @@ struct Log {
     bare: bool,
 }
 
-// The records of a step in the rounds that have run, kept in a list for the rounds after to read.
+// The records of a step in the iterations that have run, kept in a list for the iterations after to read.
 struct History {
-    // the loop, instances or join whose rounds they are, and the step
+    // the loop, instances or join whose iterations they are, and the step
     rounds: Address,
     step: Address,
     name: String,
-    // whether the step may not run in a round, which leaves null for that round
+    // whether the step may not run in a iteration, which leaves null for that iteration
     optional: bool,
 }
 
@@ -160,7 +160,7 @@ struct Composed {
     moving: String,
     choice: String,
     // What the span of a state carries is kept under a name when the state runs, since a state is
-    // read in a later round of the loop than the one it ran in: the state, the field and the name.
+    // read in a later iteration of the loop than the one it ran in: the state, the field and the name.
     kept: Vec<(Address, String, String)>,
     // The steps whose earlier times are read with `context.history`, each with the list its records
     // are kept in. A record is added each time the step has run.
@@ -181,18 +181,18 @@ struct Emitter<'a> {
     aliases: Vec<(Held, Held)>,
     // where each held value is declared
     places: Vec<(Held, Place)>,
-    // the instances of the plan, each with the name its rounds are counted under
+    // the instances of the plan, each with the name its iterations are counted under
     rounds: Vec<(&'a Instances, String)>,
     // the joins that go on several times, each with the name its firings are counted under
     firings: Vec<(Address, String)>,
     // the joins that keep their arrivals as they happen
     logs: Vec<Log>,
-    // the steps whose earlier rounds are read
+    // the steps whose earlier iterations are read
     histories: Vec<History>,
-    // the loops of the plan, each with the name its rounds are counted under
+    // the loops of the plan, each with the name its iterations are counted under
     cycles: Vec<Cycle>,
     forward: Vec<graph::walking::Read>,
-    // the values carried round a loop
+    // the values carried iteration a loop
     carried: Vec<Carried>,
     // the compositions of the plan
     composed: Vec<Composed>,
@@ -348,7 +348,7 @@ pub(super) fn body(
             told,
         });
     }
-    // the rounds of instances are counted under the name of their split, or of the first step they run
+    // the iterations of instances are counted under the name of their split, or of the first step they run
     let mut rounds = Vec::new();
     for part in instances(&plan.root.parts) {
         let split = match part.by {
@@ -371,7 +371,7 @@ pub(super) fn body(
             firings.push((join.address.clone(), allocate(&target, "arrival", lang, &mut used)));
         }
     }
-    // a join whose inputs sit in rounds keeps its arrivals under the name of the step it leads to
+    // a join whose inputs sit in iterations keeps its arrivals under the name of the step it leads to
     let mut logs = Vec::new();
     for join in joins(&plan.root.parts) {
         if !join.rounds(plan).is_empty() {
@@ -387,7 +387,7 @@ pub(super) fn body(
             });
         }
     }
-    // the rounds of a loop are counted under the name of the step every back edge returns to
+    // the iterations of a loop are counted under the name of the step every back edge returns to
     let mut cycles = Vec::new();
     let mut carried: Vec<Carried> = Vec::new();
     for part in loops(&plan.root.parts) {
@@ -417,7 +417,7 @@ pub(super) fn body(
                 })
                 .collect(),
         });
-        // what a back edge feeds a field of the header is carried round the loop
+        // what a back edge feeds a field of the header is carried iteration the loop
         for (index, edge) in graph.edges.iter().enumerate() {
             if !plan.is_back(graph, graph::EdgeId(index)) || edge.target != part.header || !edge.def.data().is_some() {
                 continue;
@@ -433,7 +433,7 @@ pub(super) fn body(
                     .extend(plan.wire_returns(graph, graph::EdgeId(index)).map(|edge| (edge, value)));
                 continue;
             }
-            // the first round takes what an edge that is not a back edge feeds the field
+            // the first iteration takes what an edge that is not a back edge feeds the field
             let entry = graph
                 .edges
                 .iter()
@@ -443,7 +443,7 @@ pub(super) fn body(
                 .find(|wire| wire.take == into)
                 .map(|wire| wire.give);
             let Some(entry) = entry else {
-                return Err("the first round of a loop needs a data edge for this field".into());
+                return Err("the first iteration of a loop needs a data edge for this field".into());
             };
             let field = graph.bindings[into.0].path.join("_");
             carried.push(Carried {
@@ -512,7 +512,7 @@ pub(super) fn body(
             histories: Vec::new(),
         });
     }
-    // a step whose earlier rounds are read keeps a record of each round under its name
+    // a step whose earlier iterations are read keeps a record of each iteration under its name
     let mut histories: Vec<History> = Vec::new();
     for binding in &graph.bindings {
         let mut read = Vec::new();
@@ -839,7 +839,7 @@ fn unread<'n>(body: &mut Vec<Statement>, names: impl Iterator<Item = &'n str>) {
     }
 }
 
-// the reads of the earlier rounds of a step that a value makes: the vertex that reads, and the step's name
+// the reads of the earlier iterations of a step that a value makes: the vertex that reads, and the step's name
 fn history_reads<'v>(value: &'v Value, found: &mut Vec<(graph::VertexId, &'v str)>) {
     if let Value::Context {
         owner: ElementId::Vertex(vertex),
@@ -991,7 +991,7 @@ fn label(walked: &Walked, held: Held, logged: bool) -> Option<String> {
                     .unwrap_or_else(|| format!("runs_{}", vertex(edge.target.vertex().unwrap_or(edge.source.vertex_end())))),
             )
         }
-        // how many rounds a split starts is known by the split, or by the step it leaves
+        // how many iterations a split starts is known by the split, or by the step it leaves
         ElementId::Split(split) => {
             let split = &graph.splits[split.0];
             let stem = split.name.clone().unwrap_or_else(|| vertex(split.source.vertex_end()));
@@ -1444,14 +1444,14 @@ impl Emitter<'_> {
                 }
                 _ => None,
             };
-            // a value of one round is never declared outside the round
+            // a value of one iteration is never declared outside the iteration
             let mut chain: Vec<Place> = own.map(Place::Frame).into_iter().collect();
             let mut bounded = false;
             for (container, round) in around(&home) {
                 if container.within(&self.frames[frame].address) {
                     chain.push(Place::Branch(container));
                 } else if !chain.contains(&Place::Frame(frame)) {
-                    // the frame itself lies in this branch or round
+                    // the frame itself lies in this branch or iteration
                     chain.push(Place::Frame(frame));
                 }
                 if round {
@@ -1507,7 +1507,7 @@ impl Emitter<'_> {
                         .and_then(|vertex| self.graph.vertices[vertex.0].name.as_deref())
                         .unwrap_or("producer");
                     return Err(format!(
-                        "reading `{name}.{}` in this round would require an effect before control reaches the producer",
+                        "reading `{name}.{}` in this iteration would require an effect before control reaches the producer",
                         binding.path.join(".")
                     ));
                 }
@@ -1652,12 +1652,12 @@ impl Emitter<'_> {
                 break;
             }
         }
-        // what is left unheld is a value of one round read from outside the round
+        // what is left unheld is a value of one iteration read from outside the iteration
         for (held, reader) in &parts {
             if let Some(index) = at(*held)
                 && !holds(&chains[index][chosen[index]], reader)
             {
-                return Err("a value of one round is read from outside the round".into());
+                return Err("a value of one iteration is read from outside the iteration".into());
             }
         }
         Ok((named.iter().zip(chains).zip(chosen))
@@ -1863,7 +1863,7 @@ impl Emitter<'_> {
         } else {
             let reach = self.plan.reach(&at.reader, ElementId::Vertex(vertex));
             match (reach.how, reach.target) {
-                // after a loop a step is read as its last round left it
+                // after a loop a step is read as its last iteration left it
                 // inside a composition a state is read as it last ran, which its span is kept as
                 (Resolved::Same | Resolved::Round | Resolved::Last | Resolved::Latest, Some(target)) => target,
                 // a step on another branch of a split that takes one did not run
@@ -2157,7 +2157,7 @@ impl Emitter<'_> {
             Value::BindingRef(id, _) if self.part_of(*id, building) => self.binding(*id, at, building)?,
             Value::BindingRef(id, _) => self.read(*id, at, building)?,
             Value::Input { binding, ty } => {
-                // a field fed round a loop reads the one name that holds what the round was given
+                // a field fed iteration a loop reads the one name that holds what the iteration was given
                 let value = match self.carried.iter().find(|carried| carried.into == *binding) {
                     Some(carried) => Expr::Name(carried.name.clone()),
                     None => self.received(*binding, at, building)?,
@@ -2202,7 +2202,7 @@ impl Emitter<'_> {
                 owner: ElementId::Vertex(_) | ElementId::Edge(_),
                 path,
             } if matches!(path.first().map(String::as_str), Some("item" | "index" | "count")) => {
-                // the round the reader runs in, of the innermost instances around it
+                // the iteration the reader runs in, of the innermost instances around it
                 let (part, round) = self.round(&at.reader).ok_or("item and index require an each occurrence")?;
                 let value = match (path[0].as_str(), &part.how) {
                     ("index", _) => Expr::Name(round.to_owned()),
@@ -2246,7 +2246,7 @@ impl Emitter<'_> {
             } if matches!(path.first().map(String::as_str), Some("accumulator" | "arrival")) => {
                 index(Expr::Name(path[0].clone()), &path[1..])
             }
-            // a join reads the round its input arrives in
+            // a join reads the iteration its input arrives in
             Value::Context {
                 owner: ElementId::Join(_),
                 path,
@@ -2286,7 +2286,7 @@ impl Emitter<'_> {
                 owner: owner @ ElementId::Vertex(_),
                 path,
             } if path.first().is_some_and(|key| key == "history") => {
-                // the rounds before the reader's, kept in a list as each round ends
+                // the iterations before the reader's, kept in a list as each iteration ends
                 let name = path.get(1).ok_or("history needs a vertex name")?;
                 // the earlier times a state of a composition ran, kept in a list as each time ends
                 let state = (self.graph.lookup(name, Some(*owner))).map(|element| self.site_of(element));
@@ -2373,7 +2373,7 @@ impl Emitter<'_> {
                 }
                 Expr::call(helper.name, args)
             }
-            // how many rounds came before is the length of the list they are kept in, with no copy made
+            // how many iterations came before is the length of the list they are kept in, with no copy made
             Func::Len { target } if matches!(&**target, Value::Context { owner: ElementId::Vertex(_), path } if path.len() == 2 && path[0] == "history") => {
                 match self.value(target, at, building)? {
                     Expr::Array(items) => match items.as_slice() {
@@ -2982,7 +2982,7 @@ impl Emitter<'_> {
             let mut run = before;
             run.extend(ran);
             run.extend(after);
-            // what the span carries is kept for the rounds after
+            // what the span carries is kept for the iterations after
             // the frame the state's steps are found from: the state's own, or the one around the composition
             let base = (self.frames.iter().position(|found| found.address == state.address)).unwrap_or(frame);
             // the steps to go down through, from the base to a step that ran in the state
@@ -3274,13 +3274,13 @@ impl Emitter<'_> {
             .unwrap_or(0)
     }
 
-    // Where the list of a join's arrivals is declared: in the branch, round or frame the join is in,
-    // so that an outer round starts it again.
+    // Where the list of a join's arrivals is declared: in the branch, iteration or frame the join is in,
+    // so that an outer iteration starts it again.
     fn log_place(&self, join: &Join) -> Place {
         self.list_place(&join.address)
     }
 
-    // the branch, round or frame a part of the plan is in
+    // the branch, iteration or frame a part of the plan is in
     fn list_place(&self, part: &Address) -> Place {
         let frame = self.holder(part);
         let mut around: Vec<Address> = Vec::new();
@@ -3296,7 +3296,7 @@ impl Emitter<'_> {
             .map_or(Place::Frame(frame), Place::Branch)
     }
 
-    // the lists declared in one place, each empty before anything arrives or any round has run
+    // the lists declared in one place, each empty before anything arrives or any iteration has run
     fn logs_at(&self, place: &Place) -> Vec<Operation> {
         let arrivals = (joins(&self.plan.root.parts).into_iter())
             .filter_map(|join| Some((join, self.log(join)?)))
@@ -3813,7 +3813,7 @@ impl Emitter<'_> {
             for part in parts {
                 let split = match part {
                     Part::Split(split) => split,
-                    // how many rounds there are is decided where the instances start
+                    // how many iterations there are is decided where the instances start
                     Part::Instances(part) => {
                         let (Instancing::Cardinality(id) | Instancing::Collection(id)) = &part.how else {
                             return Err("these instances are not printed yet".into());
@@ -4054,7 +4054,7 @@ impl Emitter<'_> {
         })
     }
 
-    // the instances whose round a part of the plan runs in, innermost, with the name its rounds are counted under
+    // the instances whose iteration a part of the plan runs in, innermost, with the name its iterations are counted under
     fn round(&self, reader: &Address) -> Option<(&Instances, &str)> {
         (self.rounds.iter())
             .filter(|(part, _)| reader.within(&part.address))
@@ -4062,7 +4062,7 @@ impl Emitter<'_> {
             .map(|(part, index)| (*part, index.as_str()))
     }
 
-    // how many rounds instances have
+    // how many iterations instances have
     fn count(&self, part: &Instances, at: &At) -> Result<Expr, String> {
         match &part.how {
             Instancing::Cardinality(id) => Ok(Expr::call("_count", vec![self.held(*id, at)?])),
@@ -4071,8 +4071,8 @@ impl Emitter<'_> {
         }
     }
 
-    // Instances: a loop over the rounds, with what one round does inside it. What belongs to a
-    // round alone is declared in the round.
+    // Instances: a loop over the iterations, with what one iteration does inside it. What belongs to a
+    // iteration alone is declared in the iteration.
     fn instances(&self, part: &Instances, frame: usize, at: &At, moved: &[(usize, Held)]) -> Result<Operation, String> {
         if !at.direct {
             return Err(ROUNDS_UNORDERED.into());

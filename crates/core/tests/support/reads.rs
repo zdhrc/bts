@@ -63,7 +63,7 @@ enum Found {
 }
 
 // The occurrence of an element one occurrence sees, by following what happened: its
-// own round of each loop and instances it sits in, the last round of a loop it comes after, the
+// own iteration of each loop and instances it sits in, the last iteration of a loop it comes after, the
 // one time a join went on.
 fn seen(plan: &Plan, outcome: &Outcome, reader: usize, element: ElementId) -> Found {
     let occurrences = &outcome.occurrences;
@@ -145,7 +145,7 @@ pub fn agree(name: &str, model: &Model) -> usize {
             .collect();
         for index in 0..3 {
             let outcome = run(model, &plan, &Plain, index);
-            // a loop with no limit goes round ten thousand times under these draws, which shows nothing more
+            // a loop with no limit goes iteration ten thousand times under these draws, which shows nothing more
             if outcome.occurrences.len() > 2000 {
                 continue;
             }

@@ -528,7 +528,7 @@ struct Walker<'a> {
     per: Option<Graph>,
     // each split's place in the walk, so a split reached along two paths draws once
     splits: Vec<SplitId>,
-    // the round of each repeat split being walked, outermost first
+    // the iteration of each repeat split being walked, outermost first
     rounds: Vec<usize>,
     // the walks that are steps of this one
     inner: Vec<VertexId>,
@@ -587,7 +587,7 @@ impl Walker<'_> {
                         if !self.rounds.is_empty() {
                             return Err(fail(
                                 self.model.vertices[target.0].range,
-                                "a walk inside an each split is built once for all rounds. Put an `either` with a split under it in the each branch",
+                                "a walk inside an each split is built once for all iterations. Put an `either` with a split under it in the each branch",
                             ));
                         }
                         self.inner.push(target);
@@ -630,7 +630,7 @@ impl Walker<'_> {
         Ok(steps)
     }
 
-    // the rounds a split sits in, so each round draws for itself
+    // the iterations a split sits in, so each iteration draws for itself
     fn round(&self) -> String {
         self.rounds.iter().map(|round| format!("#{round}")).collect()
     }

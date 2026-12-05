@@ -13,7 +13,7 @@ use bts_lang::{Construct, spec::SPEC};
 ///
 /// - Its schema id is its bundle id, and both the id and the name are present.
 /// - Its definition sources have distinct names and compile with no user source.
-/// - Every kind its schema lists is a language primitive, a construct root or a kind
+/// - Every kind its schema lists is a built-in kind, a construct root or a kind
 ///   it defines, and belongs to the construct it is listed under.
 /// - Its guidance mentions every kind it defines, as a whole word.
 /// - Every function its schema declares is named once, is not a built-in function,
@@ -79,18 +79,18 @@ pub fn check<P: Contributor>(provider: &P) -> Vec<String> {
     for (construct, kinds) in listed {
         for kind in kinds {
             let defined = (model.kind_names.get(*kind)).map(|id| model.kinds[id.0].construct);
-            let primitive = (SPEC.primitives.iter())
-                .find(|primitive| primitive.name == *kind)
-                .map(|primitive| primitive.construct);
-            let found = match (defined, primitive) {
+            let builtin = (SPEC.kinds.iter())
+                .find(|builtin| builtin.name == *kind)
+                .map(|builtin| builtin.construct);
+            let found = match (defined, builtin) {
                 (Some(defined), _) => Some(defined.name()),
-                (None, Some(primitive)) => Some(primitive),
+                (None, Some(builtin)) => Some(builtin),
                 (None, None) if *kind == bts_lang::kinds::root(construct).name() => Some(construct.name()),
                 (None, None) => None,
             };
             match found {
                 None => problems.push(format!(
-                    "{} kind `{kind}` is neither a primitive nor defined by the provider",
+                    "{} kind `{kind}` is neither a built-in kind nor defined by the provider",
                     construct.name()
                 )),
                 Some(found) if found != construct.name() => {

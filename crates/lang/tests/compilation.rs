@@ -489,7 +489,7 @@ fn unknown_and_ambiguous_function_names_are_located_at_the_call() {
     let errors = compile("(values:vars {value: uper(\"a\")});").unwrap_err();
     assert!(errors[0].what.starts_with("unknown function `uper`, did you mean `upper`?"));
     let errors = compile("(values:vars {value: unrelated_name(1)});").unwrap_err();
-    assert!(errors[0].what.starts_with("unknown function `unrelated_name`;"));
+    assert_eq!(errors[0].what, "unknown function `unrelated_name`");
     // a parameter that takes null says so, and the others still reject it
     assert!(provided("tokens(null)").is_ok());
     assert!(provided("tokens(1)").unwrap_err().contains("string, array, object, or null"));
@@ -1358,11 +1358,24 @@ fn public_expressions_use_the_same_syntax_as_vertex_fields() {
     }
     assert!(bts_lang::syntax::parse_expression("[1 2]").is_err());
     assert!(bts_lang::syntax::parse_expression("{key = 1}").is_err());
+    // a key that is no identifier is a quoted string, in an object and not in a field list
+    let quoted = bts_lang::syntax::parse_expression(r#"{"content-type": "application/json", accept: "*/*"}"#).unwrap();
+    let ExprKind::Object(items) = &quoted.kind else {
+        panic!("expected an object")
+    };
+    let keys: Vec<_> = (items.iter())
+        .map(|item| match item {
+            ObjectItem::Attr(attr) => attr.key.as_str(),
+            ObjectItem::Spread(_) => "...",
+        })
+        .collect();
+    assert_eq!(keys, ["content-type", "accept"]);
+    assert!(parse(r#"(a:vertex {"content-type": 1});"#).is_err());
 }
 
 #[test]
 fn accepts_comments_blank_lines_and_crlf_between_sibling_selectors() {
-    let source = "(a)\r\n  =|:parallel|=>[-|:control|->(b), -|:control|->(c)]\r\n    ->(b)-|:control|->(d)\r\n\r\n // comment\r\n    ->(c)-|:control|->(e);";
+    let source = "(a)\r\n  =|:parallel|=>[-|:control|->(b), -|:control|->(c)]\r\n    ->(b)-|:control|->(d)\r\n\r\n # comment\r\n    ->(c)-|:control|->(e);";
     let graph = parse(source).unwrap();
     assert_eq!(split(&graph.paths[0].steps[0]).continuations.len(), 2);
 }
@@ -2226,7 +2239,7 @@ fn registers_edge_primitives_and_requires_defined_consumer_kinds() {
         let model = compiled(&format!("(a:vertex)-|:{kind}|->(b:vertex);"));
         assert_eq!(model.edges[0].kind, kind);
     }
-    assert!(bts_lang::spec::SPEC.primitive("edge", "parallel").is_none());
+    assert!(bts_lang::spec::SPEC.kind("edge", "parallel").is_none());
     let consumer = "(a:vertex)-|:consumer_kind{custom: 1}|->(b:vertex);";
     assert!(compile(consumer).is_err());
     compiled(&format!("+(consumer_kind:edge{{custom: {{type: \"number\"}}}}); {consumer}"));
@@ -3390,20 +3403,20 @@ fn locates_definition_relationship_errors() {
         ),
         ("+(m:schema)-|:on|->(vertex); +(k:vertex)-|:extends|->(m);".to_owned(), "a kind cannot extend a schema", "-|:extends|->(m)"),
         ("+(k:vertex)-|:on|->(vertex);".to_owned(), "`on` belongs to a schema definition", "-|:on|->(vertex)"),
-        ("+(tool:span);".to_owned(), "a definition head names its construct", "tool:span"),
+        ("+(tool:span);".to_owned(), "a definition header names its construct", "tool:span"),
         ("+(k:vertex)-|:calls|->(vertex);".to_owned(), "unknown relationship `calls`", ":calls"),
-        ("+(b:vertex); +(k:vertex)-|:extends, :has|->(b);".to_owned(), "holds one relationship", "-|:extends, :has|->(b)"),
+        ("+(b:vertex); +(k:vertex)-|:extends, :has|->(b);".to_owned(), "states one relationship", "-|:extends, :has|->(b)"),
         ("+(k:vertex)-|:extends|->(b:vertex);".to_owned(), "references a definition by name", "-|:extends|->(b:vertex)"),
         ("+(b:vertex); +(k:vertex)-|e:extends|->(b);".to_owned(), "no name and no properties", "e:extends"),
         ("+(b:vertex); +(k:vertex)-|:extends|-(b);".to_owned(), "is written -|:kind|->", "-|:extends|-(b)"),
         (
             "+(m:schema)-|:on|->(vertex); +(b:vertex); +(k:vertex)-|:extends|->(b)-|:has|->(m);".to_owned(),
-            "starts at the definition head",
+            "starts at the definition header",
             "-|:has|->(m)",
         ),
         (
             "+(m:schema)-|:on|->(vertex); +(b:vertex); +(k:vertex)-|:extends|->(b)\n -|:has|->(m);".to_owned(),
-            "starts at the definition head",
+            "starts at the definition header",
             "-|:has|->(m)",
         ),
         (
@@ -3777,8 +3790,8 @@ fn context_reads_name_declared_keys_that_reach_them() {
         ),
         (
             "+(a:vertex)-|:provides{tenant: {type: \"text\"}}|->(context);",
-            "unknown schema value type",
-            "type: \"text\"",
+            "unknown schema value type `text`, write any, string, number, boolean, array or object",
+            "\"text\"",
         ),
         (
             "+(a:vertex)-|:provides{tenant: {}, tenant: {}}|->(context);",
@@ -4316,7 +4329,7 @@ fn primitives_match_the_language_reference() {
     assert!(bts_lang::spec::SPEC.kind("transition", "transition").is_some());
     for kind in descriptions {
         let construct = kind.description().construct;
-        assert!(bts_lang::spec::SPEC.primitive(construct.name(), kind.name()).is_some());
+        assert!(bts_lang::spec::SPEC.kind(construct.name(), kind.name()).is_some());
     }
 }
 
@@ -5070,7 +5083,7 @@ fn graph_classes_constrain_the_selected_members_together() {
     for (change, failure) in [
         ("(c:vertex),", "complete graph"),
         ("(b)-|:control|->(a),", "cycle"),
-        ("(a)-|:control|->(a),", "self-connections"),
+        ("(a)-|:control|->(a),", "self-loops"),
         ("(a)-|:control|->(b),", "max_parallel"),
     ] {
         let invalid = source.replace("(b:vertex),", &format!("(b:vertex), {change}"));

@@ -137,7 +137,7 @@ pub enum Traversal {
         /// The guard the traversal needs, when it has one.
         guard: Option<BindingId>,
     },
-    /// Control returns to an endpoint that led here, which starts another round of a loop.
+    /// Control returns to an endpoint that led here, which starts another iteration of a loop.
     Back {
         /// The endpoint returned to, the header of the loop.
         to: ElementId,
@@ -268,7 +268,7 @@ pub struct Carry {
     pub value: Option<BindingId>,
     /// The field of the target that takes the value, when the edge names one.
     pub into: Option<BindingId>,
-    /// Whether the edge loops back, so that it carries a value into the next round of a loop.
+    /// Whether the edge loops back, so that it carries a value into the next iteration of a loop.
     pub back: bool,
 }
 
@@ -543,7 +543,7 @@ pub struct Instances {
     pub how: Instancing,
     /// The body used for a dynamic count.
     pub parts: Vec<Part>,
-    /// Fixed rounds laid out by unroll. Each keeps its position in the instance group.
+    /// Fixed iterations laid out by unroll. Each keeps its position in the instance group.
     pub expanded: Option<Vec<Round>>,
 }
 
@@ -583,7 +583,7 @@ pub struct Input {
 impl Join {
     /// The loops and instances that an input sits in and the join does not, outermost first, by address.
     ///
-    /// A join with one gathers arrivals from every round.
+    /// A join with one gathers arrivals from every iteration.
     pub fn rounds<'p>(&self, plan: &'p Plan) -> Vec<&'p Address> {
         let mut found: Vec<&Address> = Vec::new();
         for input in &self.inputs {
@@ -625,7 +625,7 @@ impl Join {
     /// Whether the join can go on more than once where it sits.
     ///
     /// It can when each arrival goes on by itself, and when it gathers arrivals from
-    /// several rounds and does not fold them all into one value.
+    /// several iterations and does not fold them all into one value.
     pub fn repeats(&self, plan: &Plan) -> bool {
         match self.enabled.rule {
             Enabling::Each => true,
@@ -641,7 +641,7 @@ impl Plan {
         self.returns.contains(&id) || self.wire_returns(model, id).next().is_some()
     }
 
-    /// The control returns that can carry this wire's value into the next round.
+    /// The control returns that can carry this wire's value into the next iteration.
     pub fn wire_returns<'a>(&'a self, model: &'a Model, id: EdgeId) -> impl Iterator<Item = EdgeId> + 'a {
         let edge = &model.edges[id.0];
         self.returns.iter().copied().filter(move |id| {
@@ -1047,7 +1047,7 @@ pub fn unfold_until(model: &Model, root: ElementId, boundary: impl Fn(VertexId) 
 
 /// Lays out fixed instance counts up to the limit chosen by the caller.
 ///
-/// Addresses inside a round retain their position in the template. The round index
+/// Addresses inside a iteration retain their position in the template. The iteration index
 /// distinguishes its occurrences. Runs evaluate the count and use the template when
 /// an environment supplies a different value.
 pub fn unroll(model: &Model, mut plan: Plan, limit: usize) -> Plan {
@@ -1415,7 +1415,7 @@ impl Unfolder<'_> {
         let Some(head) = head else {
             return Err(fail(
                 self.model.edges[edge.0].range,
-                "a loop-back returns to a step that leads to it",
+                "a back edge returns to a vertex that leads to it",
             ));
         };
         head.backs.push(Back { edge, bound });
@@ -1888,13 +1888,13 @@ fn place(model: &Model, parts: &mut [Part]) -> Result<(), Diags> {
 pub enum Resolved {
     /// The reader itself, or something it sits inside: the same occurrence.
     Same,
-    /// A step in the reader's own round of every loop and instances around both.
+    /// A step in the reader's own iteration of every loop and instances around both.
     Round,
-    /// The round before the reader's, for a value carried round a loop.
+    /// The iteration before the reader's, for a value carried iteration a loop.
     Previous,
-    /// The last round of a loop the reader comes after.
+    /// The last iteration of a loop the reader comes after.
     Last,
-    /// Every round before the reader's.
+    /// Every iteration before the reader's.
     History,
     /// Nothing: the step is on another branch of a split that takes one.
     Nothing,
@@ -1915,7 +1915,7 @@ pub struct Reach {
     /// The step or scope read, when the plan has it.
     pub target: Option<Address>,
     /// The part the search goes down from: the deepest part that holds the reader and the target.
-    /// For a round before or every earlier round, the loop, instances or join whose rounds they are.
+    /// For a iteration before or every earlier iteration, the loop, instances or join whose iterations they are.
     pub from: Address,
     /// Whether the target may not have occurred, because a branch or a join lies on the way down.
     pub optional: bool,
@@ -2000,7 +2000,7 @@ impl Plan {
     }
 
     // How the way down to a target reads, from a part that holds it and is a prefix of
-    // its address of some length: the reader's own round, the last round of a loop, or
+    // its address of some length: the reader's own iteration, the last iteration of a loop, or
     // ambiguous, and whether the target may not be there.
     fn below(&self, depth: usize, target: &Address) -> (Resolved, bool) {
         let stops = self.trail(target);
@@ -2090,7 +2090,7 @@ impl Plan {
     }
 
     /// Where a step at the head of a loop reads a value an edge carries back to it:
-    /// the source of the edge, in the round before the reader's.
+    /// the source of the edge, in the iteration before the reader's.
     ///
     /// Nothing when the reader is not the head of a loop.
     pub fn carried(&self, reader: &Address, source: ElementId) -> Option<Reach> {
@@ -2105,7 +2105,7 @@ impl Plan {
         Some(self.rounds_before(reader, depth, source, Resolved::Previous))
     }
 
-    /// Where a read of the history of an element resolves: the step in every round
+    /// Where a read of the history of an element resolves: the step in every iteration
     /// before the reader's, of the innermost loop, instances or join that holds both.
     ///
     /// Nothing when the plan does not reach the element or no loop, instances or join holds both.
@@ -2123,7 +2123,7 @@ impl Plan {
         Some(self.rounds_before(reader, depth, element, Resolved::History))
     }
 
-    // a read of an element in other rounds of the loop, instances or join at a prefix of the reader's address
+    // a read of an element in other iterations of the loop, instances or join at a prefix of the reader's address
     fn rounds_before(&self, reader: &Address, depth: usize, element: ElementId, how: Resolved) -> Reach {
         let from = Address(reader.0[..depth].to_vec());
         let Some(target) = self.nearest(reader, element) else {
@@ -2135,7 +2135,7 @@ impl Plan {
             };
         };
         if !target.within(&from) {
-            // the element is outside the rounds, so every round reads it the way the reader does
+            // the element is outside the iterations, so every iteration reads it the way the reader does
             return self.reach(reader, element);
         }
         let (below, optional) = self.below(depth, &target);
@@ -2364,7 +2364,7 @@ fn earlier(occurrences: &[Occurrence], reader: usize, reach: &Reach) -> Result<V
 }
 
 // Follows an address down the occurrences from one of them that holds it. Nothing
-// means the target did not occur, as on a branch not taken. Of the rounds of a
+// means the target did not occur, as on a branch not taken. Of the iterations of a
 // loop or of instances it takes the last, and of a join the one time it went on.
 fn down(occurrences: &[Occurrence], from: usize, target: &Address) -> Result<Option<usize>, Ambiguous> {
     let indexes = target.indexes();
@@ -2412,7 +2412,7 @@ fn around(occurrences: &[Occurrence], from: usize, address: &Address) -> Option<
     None
 }
 
-// the rounds of a loop or of instances, or the firings of a join, before the one an occurrence sits in
+// the iterations of a loop or of instances, or the firings of a join, before the one an occurrence sits in
 fn before(occurrences: &[Occurrence], from: usize, rounds: &Address) -> Vec<usize> {
     let mut at = Some(from);
     while let Some(index) = at {
@@ -2605,7 +2605,7 @@ impl Datum {
     }
 }
 
-/// Where in a run something is computed: a place in the plan, in one round of each loop and instances around it.
+/// Where in a run something is computed: a place in the plan, in one iteration of each loop and instances around it.
 ///
 /// The same position names the same computation in every run, which is what makes a
 /// draw repeatable.
@@ -2615,7 +2615,7 @@ pub struct Position {
     pub run: usize,
     /// The part of the plan.
     pub address: Address,
-    /// The round of each loop and instances and the firing of each join around the part, outermost first.
+    /// The iteration of each loop and instances and the firing of each join around the part, outermost first.
     pub rounds: Vec<usize>,
     /// The field or property being computed, or nothing for a split among branches.
     pub binding: Option<BindingId>,
@@ -2801,9 +2801,9 @@ pub enum FailureKind {
     NonIntegerSliceBound,
     /// A negative slice bound.
     NegativeSliceBound,
-    /// A negative number of rounds.
+    /// A negative number of iterations.
     NegativeCount,
-    /// A number of rounds that is not an integer.
+    /// A number of iterations that is not an integer.
     NonIntegerCount,
     /// Clamp bounds out of order.
     ClampBounds,
@@ -2821,7 +2821,7 @@ pub enum FailureKind {
     Circular,
     /// A value of the wrong shape for where it is used.
     Shape,
-    /// A read of a step that ran several times, from outside the rounds it ran in.
+    /// A read of a step that ran several times, from outside the iterations it ran in.
     Ambiguous,
     /// A context key nothing supplies.
     Unsupplied,
@@ -2852,8 +2852,8 @@ impl std::fmt::Display for FailureKind {
             Self::MissingKey => "object key is not present",
             Self::NonIntegerSliceBound => "slice bound is not an integer",
             Self::NegativeSliceBound => "slice bound is negative",
-            Self::NegativeCount => "the number of rounds is negative",
-            Self::NonIntegerCount => "the number of rounds is not an integer",
+            Self::NegativeCount => "the number of iterations is negative",
+            Self::NonIntegerCount => "the number of iterations is not an integer",
             Self::ClampBounds => "clamp bounds are out of order",
             Self::EmptySeparator => "split separator is empty",
             Self::JoinElement => "join element is not a string, number, or boolean",
@@ -2862,7 +2862,7 @@ impl std::fmt::Display for FailureKind {
             Self::InvalidSample => "sample count must be an integer between zero and the array length",
             Self::Circular => "values read each other in a circle",
             Self::Shape => "a value has the wrong shape for where it is used",
-            Self::Ambiguous => "a step that runs several times is read from outside the rounds it runs in",
+            Self::Ambiguous => "a vertex that runs several times is read from outside the iterations it runs in",
             Self::Unsupplied => "nothing supplies this context key",
             Self::IllegalState => "a member emitted an action its partner could not accept",
             Self::Deadlock => "the members of a composition stopped short of their exits",
@@ -2898,7 +2898,7 @@ pub struct Outcome {
 /// One thing that happened in a run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Occurrence {
-    /// The part of the plan that occurred. A round has the address of its loop or instances and
+    /// The part of the plan that occurred. A iteration has the address of its loop or instances and
     /// a firing that of its join.
     pub address: Address,
     /// The occurrence this one sits inside, or nothing for the root.
@@ -2938,15 +2938,15 @@ pub enum Occurred {
         /// The position of the branch in its split.
         index: usize,
     },
-    /// A loop was reached. Each iteration is a round, and a child.
+    /// A loop was reached. Each iteration is a iteration, and a child.
     Loop,
-    /// Instances were started. Each instance is a round, and a child.
+    /// Instances were started. Each instance is a iteration, and a child.
     Instances,
-    /// One round: an iteration of a loop, or one instance.
+    /// One iteration: an iteration of a loop, or one instance.
     Round {
-        /// The position of the round, from zero.
+        /// The position of the iteration, from zero.
         index: usize,
-        /// The number of rounds, or for a loop the number so far.
+        /// The number of iterations, or for a loop the number so far.
         count: usize,
     },
     /// One move of a member of a composition. The state it arrives at is a child.
@@ -2993,13 +2993,13 @@ impl Outcome {
     /// The occurrence a read resolves to, as seen from the occurrence that reads.
     ///
     /// Nothing means what is read did not occur, as on a branch not taken. A read of
-    /// the round before finds nothing in the first round, and a read of every earlier
-    /// round finds the latest of them. [`Outcome::earlier`] gives them all.
+    /// the iteration before finds nothing in the first iteration, and a read of every earlier
+    /// iteration finds the latest of them. [`Outcome::earlier`] gives them all.
     pub fn find(&self, reader: usize, reach: &Reach) -> Result<Option<usize>, Ambiguous> {
         find(&self.occurrences, reader, reach)
     }
 
-    /// The occurrence a read of every earlier round resolves to in each of them, oldest first.
+    /// The occurrence a read of every earlier iteration resolves to in each of them, oldest first.
     pub fn earlier(&self, reader: usize, reach: &Reach) -> Result<Vec<Option<usize>>, Ambiguous> {
         earlier(&self.occurrences, reader, reach)
     }
@@ -3160,7 +3160,7 @@ struct Runner<'a> {
     values: HashMap<(usize, BindingId), Slot>,
     // the collection of each instances part that has one, by its occurrence
     items: HashMap<usize, Vec<Datum>>,
-    // the loop-back edges traversed in each round of a loop
+    // the back edges traversed in each iteration of a loop
     exited: BTreeSet<usize>,
     continuations: Vec<(usize, usize, &'a Split)>,
     again: HashMap<usize, Vec<EdgeId>>,
@@ -3243,7 +3243,7 @@ impl<'a> Runner<'a> {
         computed
     }
 
-    // the round of each loop and instances and the firing of each join around an occurrence, outermost first
+    // the iteration of each loop and instances and the firing of each join around an occurrence, outermost first
     fn rounds(&self, site: usize) -> Vec<usize> {
         let mut rounds = Vec::new();
         let mut at = Some(site);
@@ -3923,7 +3923,7 @@ impl<'a> Runner<'a> {
 
     fn take_branch(&mut self, split: usize, index: usize, branch: &'a Branch) {
         let inside = self.add(Some(split), branch.address.clone(), Occurred::Branch { index }, Held::Nothing);
-        // a branch that loops back tells the loop it is in to go round again
+        // a branch that loops back tells the loop it is in to go iteration again
         for edge in &branch.edges {
             let target = self.model.edges[edge.0].target;
             if self.model.edges[edge.0].def.cancel().is_some() {
@@ -4059,7 +4059,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    // the round of the loop an edge loops back to, as seen from an occurrence inside it
+    // the iteration of the loop an edge loops back to, as seen from an occurrence inside it
     fn loop_round(&self, from: usize, edge: EdgeId) -> Option<usize> {
         let mut at = Some(from);
         while let Some(index) = at {
@@ -4133,7 +4133,7 @@ impl<'a> Runner<'a> {
             let Some(traversed) = self.again.get(&ran).cloned() else {
                 break;
             };
-            // going round again past a bound is a failure, and so is going round with none for too long
+            // going iteration again past a bound is a failure, and so is going iteration with none for too long
             let mut over = None;
             for back in part.back.iter().filter(|back| traversed.contains(&back.edge)) {
                 let at = self.model.edges[back.edge.0].range;
@@ -4520,7 +4520,7 @@ impl<'a> Runner<'a> {
 
     // what every step yielded, computed once every occurrence exists
     fn yields(&mut self) {
-        // a loop that ran out of budget leaves ten thousand rounds that nothing will read
+        // a loop that ran out of budget leaves ten thousand iterations that nothing will read
         if self.failures.iter().any(|failure| failure.kind == FailureKind::LoopBudget) {
             return;
         }
@@ -4721,7 +4721,7 @@ impl<'a> Runner<'a> {
                 _ => {}
             }
         }
-        // the first round of a loop takes what leads into it, a later one what the round before sent back
+        // the first iteration of a loop takes what leads into it, a later one what the iteration before sent back
         let carried = back.and_then(|(edge, value)| {
             let reach = self.plan.carried(&step.address, self.model.edges[edge.0].source)?;
             let later = reach.how != Resolved::Previous || !before(&self.occurrences, site, &reach.from).is_empty();
@@ -4822,7 +4822,7 @@ impl<'a> Runner<'a> {
                         return Err(self.failure(FailureKind::Unsupplied, at));
                     };
                     let Occurred::Round { index, count } = self.occurrences[round].what else {
-                        unreachable!("a round was found")
+                        unreachable!("an iteration was found")
                     };
                     match key.as_str() {
                         "index" => Datum::Int(index as i64),
@@ -4920,8 +4920,8 @@ impl<'a> Runner<'a> {
         self.plan.history(&self.occurrences[site].address, element)
     }
 
-    // The records of a named step in the rounds before the reader's, of the innermost
-    // loop, instances or join they share. A round the step did not occur in gives null.
+    // The records of a named step in the iterations before the reader's, of the innermost
+    // loop, instances or join they share. A iteration the step did not occur in gives null.
     fn history(&mut self, site: usize, owner: ElementId, name: &str) -> Computed {
         let at = self.cx.range;
         let Some(element) = self.model.lookup(name, Some(owner)) else {
@@ -5481,7 +5481,7 @@ impl<'a> Runner<'a> {
                 let (text, suffix) = (self.text(text)?, self.text(suffix)?);
                 Datum::Bool(text.ends_with(&suffix))
             }
-            // the length of a history is the number of earlier rounds, with no need for their records
+            // the length of a history is the number of earlier iterations, with no need for their records
             Func::Len { target } if self.rounds_of_history(target).is_some() => {
                 let reach = self
                     .rounds_of_history(target)

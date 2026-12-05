@@ -58,7 +58,7 @@ The walks the provider ships:
 
 ### Entities that belong together
 
-A `hyperedge` joins the walks it has `incidence` edges to, written `(holds:hyperedge); (holds)-|:incidence|-(traveler); (holds)-|:incidence|-(booking);`. Each entity in it reads the others through `related`, an object with one key for each relation the entity is part of, holding what the other walks give: `traveler.related.holds` is a list with the booking's attributes. Name relations of one entity apart. A relation with a direction is read from the other side: with `{role: "input"}` on the traveler's edge and `{role: "output"}` on the booking's, the traveler reads the outputs and the booking reads the inputs.
+A `hyperedge` joins the walks it has `incidence` edges to, written `(holds:hyperedge); (holds)-|:incidence|-(traveler); (holds)-|:incidence|-(booking);`. Each entity in it reads the others through `related`, an object with one key for each hyperedge the entity is part of, holding what the other walks give: `traveler.related.holds` is a list with the booking's attributes. Name hyperedges of one entity apart. A hyperedge with a direction is read from the other side: with `{role: "input"}` on the traveler's edge and `{role: "output"}` on the booking's, the traveler reads the outputs and the booking reads the inputs.
 
 A `setting` gathers walks under one name. List the walks inside the subgraph: `(trip:setting (traveler), (booking))`. `trip.members` holds what each of them gives, by name, which is a way to hand a step the whole situation at once.
 
@@ -158,7 +158,7 @@ Where a walk is written says who can read it.
 
 A belief is about something, so it reads the record it is about. A `fact` whose split gives the record's value on one branch and another value on the other is a belief that is right most of the time. Guard the component's choice on the belief and the record, with `==` on one branch and `!=` on the other. The turn where the two part ways is then drawn with the world, so it is the same turn in data and in a generated agent for one seed.
 
-What a member says is worded beside its belief, as the steps of a `persona` or as a `sentence` the member holds. A `statement` held on its own is on no path, so make it a step of one of those.
+What a component says is worded beside its belief, as the steps of a `persona` or as a `sentence` declared in the component. A `statement` declared on its own is on no path, so make it a step of one of those.
 
 From outside the composition, read a state variable through the graphs that declare it: `(talk).(order).attributes.id` for the record, and `(talk).(shopper).(recalled).value` for what the customer remembers.
 

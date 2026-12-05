@@ -323,7 +323,7 @@ fn each_join_kind_describes_when_it_goes_on() {
     assert_eq!((enabled.rule, repeats), (Enabling::Every, true));
     let (enabled, _, _) = join("partial{count: 1}");
     assert!(matches!(enabled.rule, Enabling::Count(_)));
-    // a fold takes every round into one value, unless a key groups the rounds
+    // a fold takes every iteration into one value, unless a key groups the iterations
     let (enabled, _, repeats) = join("reduce{initial: 0, combine: context.accumulator + 1}");
     assert!(matches!(enabled.rule, Enabling::Fold { arrival: false, .. }));
     assert!(!repeats);
@@ -398,7 +398,7 @@ fn several() -> KindDef {
     SEVERAL.clone()
 }
 
-// a split that changes the routing of the one above and keeps its rounds
+// a split that changes the routing of the one above and keeps its iterations
 fn all() -> KindDef {
     static ALL: LazyLock<KindDef> = LazyLock::new(|| {
         let several = bts_lang::SplitKind::try_from(several()).unwrap();
@@ -453,13 +453,13 @@ fn a_method_a_kind_leaves_out_is_answered_by_the_kind_above_it() {
             other => panic!("{other:#?}"),
         }
     };
-    // the kind that states its rounds draws one branch as the kind above it does
+    // the kind that states its iterations draws one branch as the kind above it does
     for kind in ["several", "renamed"] {
         let (route, rounds) = unfolded(kind);
         assert!(matches!(route, Routing::OneOf(_)), "{kind}");
         assert!(matches!(rounds, Some(Instancing::Cardinality(_))), "{kind}");
     }
-    // the kind that states its routing keeps the rounds of the kind above it
+    // the kind that states its routing keeps the iterations of the kind above it
     let (route, rounds) = unfolded("all");
     assert_eq!(route, Routing::All);
     assert!(matches!(rounds, Some(Instancing::Cardinality(_))));
@@ -579,7 +579,7 @@ fn multiple_entry_regions_are_diagnosed_from_the_selected_root() {
             assert_eq!(errors.len(), 2);
             for diag in &errors {
                 assert!(
-                    diag.what.contains("single entry vertex") && diag.what.contains("via_a") && diag.what.contains("via_b"),
+                    diag.what.contains("single loop header") && diag.what.contains("via_a") && diag.what.contains("via_b"),
                     "{diag:?}"
                 );
             }

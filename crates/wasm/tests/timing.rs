@@ -36,7 +36,7 @@ impl Environment for Clock {
                 assert_eq!(earliest, Duration::from_secs(102));
                 None
             }
-            other => panic!("unexpected rounds {other:?}"),
+            other => panic!("unexpected iterations {other:?}"),
         }
     }
 

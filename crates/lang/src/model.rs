@@ -907,7 +907,7 @@ impl KindDef {
         &self.0.description.name
     }
 
-    /// The kind this one extends, or nothing for one of the four roots.
+    /// The kind this one extends, or nothing for one of the five roots.
     pub fn base(&self) -> Option<&KindDef> {
         self.0.base.as_ref()
     }
@@ -1201,7 +1201,7 @@ pub struct Split {
     pub def: KindDef,
     /// Optional authored name.
     pub name: Option<String>,
-    /// Authored kind, including the built-in graph primitives.
+    /// Authored kind, including the built-in kinds.
     pub kind: String,
     /// Source endpoint.
     pub source: ElementId,

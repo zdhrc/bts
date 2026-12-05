@@ -286,7 +286,7 @@ fn the_same_run_gives_the_same_result_and_a_draw_is_fixed_by_its_position() {
     -|:calls|->(b:task {output: [choice("x", "y", "z"), range(1, 9), choice("p", "q")], again: self.output}),
 ];
 "#;
-    // a draw that is a function of the run, the round and its place among the draws of the field
+    // a draw that is a function of the run, the iteration and its place among the draws of the field
     let by_position = Fixed(|at: &Position, draw: Draw<'_>| match draw {
         Draw::Choice(count) => Datum::Int(((at.run + at.rounds[0] + at.draw) % count) as i64),
         Draw::Range(_) => Datum::Int((at.rounds[0] * 10 + at.draw) as i64),
@@ -329,7 +329,7 @@ fn instances_go_their_rounds_and_each_round_knows_where_it_is() {
             ("c", text("y 1")),
         ]
     );
-    // no rounds, and a count that is not one
+    // no iterations, and a count that is not one
     let counted = |count: &str| {
         format!(
             r#"
@@ -393,10 +393,10 @@ fn a_loop_goes_round_while_its_edge_loops_back_and_carries_a_value() {
         names(&model, &outcome).join(" "),
         "entry lookup check lookup check lookup check finish after"
     );
-    // a step after the loop reads the round the loop ended on
+    // a step after the loop reads the iteration the loop ended on
     assert_eq!(found.last().unwrap(), &("after".to_owned(), int(2)));
     assert_eq!(yields(&model, &outcome, "seen").last().unwrap().1, Datum::Bool(false));
-    // three rounds, each numbered
+    // three iterations, each numbered
     let rounds: Vec<_> = (outcome.occurrences.iter())
         .filter_map(|occurrence| match occurrence.what {
             Occurred::Round { index, count } => Some((index, count)),
@@ -426,7 +426,7 @@ fn a_loop_stops_at_its_limit_with_a_failure_that_does_not_abort() {
     let (model, outcome) = ran(&LOOP.replace("max_traversals: 3", "max_traversals: 1"));
     assert_eq!(outcome.failures.len(), 1);
     assert_eq!(outcome.failures[0].kind, FailureKind::LoopLimit);
-    // the loop stopped after the round that went over, and what follows it still ran
+    // the loop stopped after the iteration that went over, and what follows it still ran
     assert_eq!(names(&model, &outcome).join(" "), "entry lookup check lookup check after");
     assert_eq!(yields(&model, &outcome, "output").last().unwrap().1, int(1));
 }
@@ -761,7 +761,7 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
     );
     assert_eq!(named(&found, "d"), (Resolved::Nothing, true));
 
-    // a round reads its own round, and a step after the rounds cannot say which it means
+    // a iteration reads its own iteration, and a step after the iterations cannot say which it means
     let found = how(
         r#"
 (root:task);
@@ -778,7 +778,7 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
     assert_eq!(named(&found, "same"), (Resolved::Round, false));
     assert_eq!(named(&found, "after"), (Resolved::Ambiguous, true));
 
-    // a loop: its own round inside, the round before for a carried value, the last round after
+    // a loop: its own iteration inside, the iteration before for a carried value, the last iteration after
     let found = how(LOOP, "lookup", "output");
     assert_eq!(named(&found, "check"), (Resolved::Round, false));
     assert_eq!(named(&found, "after"), (Resolved::Last, false));
@@ -787,7 +787,7 @@ fn the_plan_says_where_every_read_resolves_before_anything_runs() {
             .iter()
             .any(|(reader, how, _)| reader == "lookup" && *how == Resolved::History)
     );
-    // the value the loop-back edge carries is read in the round before, where the loop's head is
+    // the value the back edge carries is read in the iteration before, where the loop's head is
     let model = compile(LOOP);
     let plan = unfold(&model, model.names["root"]).unwrap();
     let lookup = (plan.steps().into_iter())
@@ -982,7 +982,7 @@ fn an_edge_sourced_data_connection_has_no_port_value() {
         false,
     )
     .unwrap_err();
-    assert!(errors.iter().any(|error| error.what.contains("different connection")));
+    assert!(errors.iter().any(|error| error.what.contains("different pair of endpoints")));
 }
 
 #[test]

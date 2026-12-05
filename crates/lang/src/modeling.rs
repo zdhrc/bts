@@ -198,6 +198,8 @@ struct Modeler {
     remaining_iterations: usize,
     graph_templates: HashMap<String, Rc<[ast::GraphPath]>>,
     expanding: Vec<String>,
+    // graph definitions that some instance has expanded
+    expanded: HashSet<String>,
     families: HashMap<FamilyKey, Family>,
     indices: IndexValues,
     element_indices: HashMap<ElementId, IndexValues>,
@@ -251,6 +253,7 @@ impl Modeler {
             remaining_iterations: 100_000,
             graph_templates: HashMap::new(),
             expanding: Vec::new(),
+            expanded: HashSet::new(),
             families: HashMap::new(),
             indices: Vec::new(),
             element_indices: HashMap::new(),
@@ -392,10 +395,7 @@ impl Modeler {
                 continue;
             }
             let header = &definition.head.header;
-            let defined = match [Construct::Vertex, Construct::Edge, Construct::Split, Construct::Join]
-                .into_iter()
-                .find(|c| c.name() == header.kind)
-            {
+            let defined = match construct_named(&header.kind) {
                 Some(construct) => Defined::Kind(construct),
                 None if matches!(header.kind.as_str(), "graph" | "subgraph") => Defined::Kind(Construct::Vertex),
                 None if header.kind == "schema" => Defined::Schema,
@@ -1061,6 +1061,7 @@ impl Modeler {
                             ));
                             break;
                         }
+                        self.expanded.insert(name.clone());
                         self.expanding.push(name);
                         // index variables in the calling statement are local to that statement
                         let outer_indices = std::mem::take(&mut self.indices);
@@ -1177,8 +1178,8 @@ impl Modeler {
                     }
                 };
                 let mut output = (**branches).clone();
-                kind = "synchronize".into();
-                output.header.kind = "parallel".into();
+                kind = stated("join").unwrap_or_else(|| "synchronize".into());
+                output.header.kind = stated("split").unwrap_or_else(|| "parallel".into());
                 output.header.name = None;
                 let mut seen = BTreeSet::new();
                 props.retain(|attr| {
@@ -1779,7 +1780,7 @@ impl Modeler {
                     };
                     error(
                         range,
-                        format!("unknown {} `{first}`", if slot.property { "property" } else { "field" }),
+                        format!("unknown {} `{first}`{hint}", if slot.property { "property" } else { "field" }),
                     )
                 })?;
             (field.value.clone(), 1)
@@ -1819,8 +1820,7 @@ impl Modeler {
             return Ok(*id);
         }
         let expr = self.raw_slot(&slot, range)?;
-        let id = BindingId(self.model.bindings.len());
-        self.model.bindings.push(Binding {
+        let binding = Binding {
             owner: slot.owner,
             property: slot.property,
             path: slot.path.clone(),
@@ -2105,7 +2105,9 @@ impl Modeler {
                     Ok(Cursor::Value(expr::index(value, Value::Str(name.to_owned()), range)?))
                 }
             }
-            Cursor::Element(ElementId::Connection(_, _)) => Err(error(range, "select a named facet to read its properties")),
+            Cursor::Element(ElementId::Connection(_, _)) => {
+                Err(error(range, "select one named parallel edge to read its properties"))
+            }
             Cursor::Element(ElementId::Join(_)) => Err(error(range, "joins have no value accessors")),
         }
     }
@@ -2411,10 +2413,7 @@ impl Modeler {
         match endpoint {
             GraphPatternVertex::Constraint(c) => {
                 if let Some(count) = c.count {
-                    return Err(error(
-                        count.range,
-                        "repeat the connection or the group that leads to this vertex",
-                    ));
+                    return Err(error(count.range, "repeat the edge or the group that leads to this vertex"));
                 }
                 let constructs: &[Construct] = match c.wrapper {
                     ast::GraphReferenceKind::Vertex => &[Construct::Vertex],
@@ -2918,7 +2917,7 @@ impl Modeler {
         let mut trails = Vec::new();
         if let Some(GraphPatternVertex::Set(members, range)) = &path.start {
             if !path.parts.is_empty() {
-                return Err(error(*range, "a matched vertex set has no single end for a connection"));
+                return Err(error(*range, "a matched vertex set has no single end for an edge"));
             }
             let mut assignments = vec![(seed, BTreeSet::new())];
             for member in members {
@@ -3206,13 +3205,13 @@ impl Modeler {
     }
 
     fn resolve_set(&mut self, id: VertexId) -> Result<Vec<VertexId>> {
-        let Some(vertices) = self.sets.remove(&id) else {
+        let Some(anchors) = self.sets.remove(&id) else {
             return Ok(self.model.vertices[id.0].members.vertices.clone());
         };
         let mut vertices = Vec::new();
         let mut seen = HashSet::new();
-        for vertex in vertices {
-            let elements = if let Anchor::Reference(expr, owner, variables) = &vertex {
+        for anchor in anchors {
+            let elements = if let Anchor::Reference(expr, owner, variables) = &anchor {
                 let cursor = self.cursor_in(expr, *owner, variables)?;
                 match cursor {
                     Cursor::Family(key, prefix) => self.families[&key].elements(&prefix),
@@ -3511,8 +3510,10 @@ impl Modeler {
                 match element {
                     ElementId::Edge(id) if created == Some(id) || candidates.contains(&id) => Some(id),
                     _ => {
-                        self.errors
-                            .extend(error(range, "this wire name already belongs to a different connection"));
+                        self.errors.extend(error(
+                            range,
+                            "this wire name already belongs to a different pair of endpoints",
+                        ));
                         continue;
                     }
                 }
@@ -5168,7 +5169,7 @@ fn relationships(steps: &[ast::GraphStep]) -> (Vec<Relationship>, Diags) {
         if let Some(next) = rest.first() {
             errors.extend(error(
                 step_range(next),
-                "a relationship starts at the definition head, write each one on its own aligned line",
+                "a relationship starts at the definition header, write each one on its own aligned line",
             ));
         }
     }
@@ -5177,7 +5178,7 @@ fn relationships(steps: &[ast::GraphStep]) -> (Vec<Relationship>, Diags) {
 
 fn relationship(step: &ast::GraphEdgeStep) -> Result<Relationship> {
     let [header] = step.edges.as_slice() else {
-        return Err(error(step.range, "a relationship edge holds one relationship"));
+        return Err(error(step.range, "a relationship edge states one relationship"));
     };
     let relation = Relation::named(&header.kind).ok_or_else(|| {
         error(
@@ -6653,7 +6654,10 @@ fn model_once(
     modeler.definitions(&ast.definitions, built, renamed, user_count, user_count + definition_count);
     let paths: Vec<_> = ast.paths.iter().flat_map(|path| modeler.paths(path, None)).collect();
     if ast.rules.is_empty() && ast.paths.is_empty() && ast.definitions.is_empty() && built.is_empty() {
-        return Err(error(SrcRange::new(0, 0), "expected at least one graph statement"));
+        return (
+            Err(error(SrcRange::new(0, 0), "expected at least one graph statement")),
+            HashSet::new(),
+        );
     }
     let mut resolved = Vec::new();
     for path in paths {
@@ -6693,10 +6697,11 @@ fn model_once(
     if let Err(diags) = check_kinds(&mut modeler.model, &modeler.unchecked, &unresolved) {
         modeler.errors.extend(diags);
     }
+    let expanded = std::mem::take(&mut modeler.expanded);
     if modeler.errors.is_empty() {
-        Ok(modeler.model)
+        (Ok(modeler.model), expanded)
     } else {
-        Err(dedup(modeler.errors))
+        (Err(dedup(modeler.errors)), expanded)
     }
 }
 
@@ -7736,7 +7741,7 @@ pub mod kinds {
         Each: Endpoint, Connector => SplitKind,
         split("each")
             .extends(Split)
-            .summary("For each array item, instantiate every listed branch with a distinct destination occurrence. Preserve definition identity separately from occurrence identity and group ancestry. The group closes after every contributing occurrence settles.")
+            .summary("For each array item, instantiate every listed branch with a distinct target occurrence. Preserve definition identity separately from occurrence identity and group ancestry. The group closes after every contributing occurrence settles.")
             .property("items", FieldType::Array)
             .required()
             .property("concurrency", FieldType::Number)
@@ -7855,7 +7860,7 @@ pub mod kinds {
         Link: Element, Endpoint, Connector => EdgeKind,
         edge("link")
             .extends(Edge)
-            .summary("Directed or undirected adjacency between vertices. Establishes a relationship without prescribing activation or data transfer.")
+            .summary("Directed or undirected adjacency between vertices. Establishes a relationship without prescribing control or data transfer.")
             .build()
     );
 
@@ -8166,7 +8171,7 @@ pub mod kinds {
             let inputs = entries.iter().filter(|(_, role)| *role == "input").count();
             let outputs = entries.iter().filter(|(_, role)| *role == "output").count();
             let directed = if inputs + outputs > 0 && (inputs == 0 || outputs == 0 || inputs + outputs != entries.len()) {
-                cx.error("directed relations require input and output incidences without member roles")
+                cx.error("directed hyperedges require input and output incidences without member roles")
             } else {
                 Ok(())
             };
@@ -8784,7 +8789,7 @@ pub mod kinds {
                 return cx.error_at(edge.range, "a partition edge must connect different groups");
             }
             if (!subgraph.self_loops || simple) && a == b {
-                return cx.error("subgraph prohibits self-connections");
+                return cx.error("subgraph prohibits self-loops");
             }
             let pair = if edge.direction == Direction::Undirected && a > b {
                 (b, a)
@@ -8928,7 +8933,7 @@ pub mod kinds {
             Cancels.into(),
             Entry.into(),
             Exit.into(),
-            Requires.into(),
+            Depends.into(),
             Contains.into(),
             Data.into(),
             Parallel.into(),

@@ -103,8 +103,8 @@ pub fn unsupported(model: &graph::Model) -> graph::Diags {
 /// An agent lowers to one nested plan. A split that iterates becomes a repeat of its iterations,
 /// a back edge becomes a repeat that runs again while its guard holds, and a join target
 /// runs once for each emission of its join.
-/// Both consumers enforce traversal limits, and a loop-back without one stops at 10000 traversals.
-/// One trace has one entry span, so loop-back targets must be its descendants.
+/// Both consumers enforce traversal limits, and a back edge without one stops at 10000 traversals.
+/// One trace has one entry span, so back edge targets must be its descendants.
 /// Authored error payloads are trace data, not failed runtime operations.
 /// Expression errors abort generation. Mocking does not dispatch cancellable operations.
 ///
@@ -1274,9 +1274,9 @@ fn structure(graph: &graph::Model, agent: graph::VertexId) -> Result<Structure, 
 // steps that run more than once inside their parent span
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Group {
-    // the rounds of an each split
+    // the iterations of an each split
     Round(usize),
-    // the rounds of a loop-back, named by the step it returns to
+    // the iterations of a back edge, named by the step it returns to
     Loop(graph::VertexId),
     // the emissions of a join, named by its index
     Emit(usize),
@@ -1297,7 +1297,7 @@ enum End {
     Iteration(Group),
 }
 
-// a loop-back edge and the step it leaves
+// a back edge and the step it leaves
 struct LoopBack {
     edge: graph::EdgeId,
     source: graph::VertexId,
@@ -1446,9 +1446,9 @@ struct AgentCheck<'a> {
     guards: HashMap<graph::VertexId, Vec<graph::BindingId>>,
     parents: HashMap<graph::VertexId, graph::VertexId>,
     inputs: HashMap<graph::BindingId, graph::BindingId>,
-    // values fed along a loop-back, by the field they supply
+    // values fed along a back edge, by the field they supply
     carried: HashMap<graph::BindingId, graph::BindingId>,
-    // loop-backs by the step they return to
+    // back edges by the step they return to
     loops: HashMap<graph::VertexId, LoopBack>,
     building: Vec<graph::BindingId>,
     across: Vec<Group>,
@@ -1588,9 +1588,9 @@ impl<'a> AgentCheck<'a> {
                     }
                 }
                 if plan.is_back(graph, graph::EdgeId(index)) {
-                    // a loop-back is not walked, it repeats the steps its target leads to
+                    // a back edge is not walked, it repeats the steps its target leads to
                     if edge.split.is_some_and(|split| iterates(&graph.splits[split.0])) {
-                        return Err(located(edge.range, "a loop-back cannot be a branch of an each split"));
+                        return Err(located(edge.range, "a back edge cannot be a branch of an each split"));
                     }
                     let back = LoopBack {
                         edge: graph::EdgeId(index),
@@ -1599,7 +1599,7 @@ impl<'a> AgentCheck<'a> {
                     if loops.insert(edge.target.vertex_end(), back).is_some() {
                         return Err(located(
                             edge.range,
-                            "more than one loop-back to one step is not supported by mocking yet",
+                            "more than one back edge to one step is not supported by mocking yet",
                         ));
                     }
                     continue;
@@ -1797,7 +1797,7 @@ impl<'a> AgentCheck<'a> {
         if nested != order {
             return Err("progression reenters a completed parent span".into());
         }
-        // a loop-back repeats its target and every step the target leads to
+        // a back edge repeats its target and every step the target leads to
         for (target, back) in &loops {
             let edge = &graph.edges[back.edge.0];
             if *target == root {
@@ -1807,7 +1807,7 @@ impl<'a> AgentCheck<'a> {
             if !order[start..end].contains(&back.source) {
                 return Err(located(
                     edge.range,
-                    "a loop-back must return to a step that leads to its source",
+                    "a back edge must return to a step that leads to its source",
                 ));
             }
             let level = parents[target];
@@ -1817,7 +1817,7 @@ impl<'a> AgentCheck<'a> {
                     cursor = *parents.get(&cursor).ok_or_else(|| {
                         located(
                             graph.vertices[vertex.0].range,
-                            "a step repeated by a loop-back must stay under the span that holds the loop",
+                            "a step repeated by a back edge must stay under the span that holds the loop",
                         )
                     })?;
                 }
@@ -1830,13 +1830,13 @@ impl<'a> AgentCheck<'a> {
             if !loops.contains_key(&target) {
                 return Err(located(
                     graph.bindings[value.0].range,
-                    "a data loop-back needs a control loop-back to the same step",
+                    "a data back edge needs a control back edge to the same step",
                 ));
             }
             if !inputs.contains_key(into) {
                 return Err(located(
                     graph.bindings[into.0].range,
-                    "the first round of a loop needs a data edge for this field",
+                    "the first iteration of a loop needs a data edge for this field",
                 ));
             }
         }
@@ -1847,7 +1847,7 @@ impl<'a> AgentCheck<'a> {
                 return Err(located(
                     graph.edges[back.edge.0].range,
                     format!(
-                        "this loop-back must feed `{}`, a new round does not keep the earlier value",
+                        "this back edge must feed `{}`, a new iteration does not keep the earlier value",
                         graph.bindings[into.0].path.join(".")
                     ),
                 ));
@@ -2021,7 +2021,7 @@ impl<'a> AgentCheck<'a> {
         split.instances(self.graph).is_some()
     }
 
-    // the each split whose round a step runs in, inside its parent
+    // the each split whose iteration a step runs in, inside its parent
     fn round(&self, vertex: graph::VertexId) -> Option<(usize, &graph::Split)> {
         self.level_groups(vertex).into_iter().find_map(|group| match group {
             Group::Round(index) => Some((index, &self.graph.splits[index])),
@@ -2115,7 +2115,7 @@ impl<'a> AgentCheck<'a> {
         }
     }
 
-    // the number of rounds of an each split, read where the split starts
+    // the number of iterations of an each split, read where the split starts
     fn round_count(&self, index: usize) -> Result<(), Error> {
         let split = &self.graph.splits[index];
         let repeated = matches!(split.instances(self.graph), Some(graph::walking::Instancing::Cardinality(_)));
@@ -2294,7 +2294,7 @@ impl<'a> AgentCheck<'a> {
         }
         self.check_weights(Scope::Group(group))?;
         if let Group::Round(split) = group {
-            // a correlation key is read in the round whose arrivals it groups
+            // a correlation key is read in the iteration whose arrivals it groups
             for index in 0..self.graph.joins.len() {
                 let join = &self.graph.joins[index];
                 if !join.target.vertex().is_some_and(|vertex| self.order.contains(&vertex))
@@ -2373,7 +2373,7 @@ impl<'a> AgentCheck<'a> {
                         return Err(located(
                             range,
                             format!(
-                                "{named} runs once for each round of its split, read it from a step in the round or through a join"
+                                "{named} runs once for each iteration of its split, read it from a step in the iteration or through a join"
                             ),
                         ));
                     }
@@ -2551,7 +2551,7 @@ impl<'a> AgentCheck<'a> {
                 .and_then(|vertex| self.binding(vertex, "output")),
             _ => None,
         };
-        // one step observed across the rounds of its split folds its results directly
+        // one step observed across the iterations of its split folds its results directly
         let round = self.join_round(&join).filter(|_| !self.emits(index));
         if let (Some(group), Some(output)) = (round, output) {
             self.across.push(group);
@@ -2981,7 +2981,7 @@ impl<'a> AgentCheck<'a> {
                     .position(|vertex| vertex.name.as_ref() == Some(name))
                     .map(graph::VertexId)
                     .ok_or("history vertex does not exist")?;
-                // the earlier rounds of the innermost group the reader and the step share
+                // the earlier iterations of the innermost group the reader and the step share
                 let (group, _) = self.enclosing(target).ok_or("history requires a repetition group")?;
                 if !self.all_groups(*vertex).contains(&group) {
                     return Err("history must stay within the current repetition group".into());
@@ -3036,7 +3036,7 @@ impl<'a> AgentCheck<'a> {
                 .first()
                 .is_some_and(|key| key == "item" || key == "index" || key == "count") =>
             {
-                // a join reads the round of its own split
+                // a join reads the iteration of its own split
                 let join = &self.graph.joins[join.0];
                 let Some(Group::Round(split)) = self.join_round(join) else {
                     return Err("item, index and count require a join on an each split".into());

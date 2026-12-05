@@ -35,7 +35,7 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     // a subgraph gathers walks under one name
     vertices: &["walk", "series", "hyperedge", "subgraph"],
     edges: &["control", "incidence"],
-    // a walk takes one branch at a split, or every branch of a repeat split once for each round
+    // a walk takes one branch at a split, or every branch of a repeat split once for each iteration
     splits: &["exclusive", "each"],
     joins: &[],
     transitions: &[],

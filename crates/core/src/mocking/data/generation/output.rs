@@ -839,7 +839,7 @@ impl fmt::Display for ErrorKind {
             Self::JoinElementNotScalar => "join element is not a string, number, or boolean",
             Self::CircularReference => "references form a cycle",
             Self::RefShapeMismatch => "referenced value has the wrong shape for this position",
-            Self::AmbiguousRead => "a step that runs several times is read from outside the rounds it runs in",
+            Self::AmbiguousRead => "a step that runs several times is read from outside the iterations it runs in",
             Self::Unsupplied => "nothing supplies this context key",
             Self::Unsupported => "mocking gives no meaning to this",
         })
@@ -2516,7 +2516,7 @@ mod tests {
             for pair in plan.events[range.start + 1..range.end].chunks(2) {
                 let output = pair[0].fields.output.as_ref().unwrap();
                 let input = pair[1].fields.input.as_ref().unwrap();
-                assert_eq!(input, output, "each round's tool reads its own llm");
+                assert_eq!(input, output, "each iteration's tool reads its own llm");
                 distinct.insert(output.as_str().unwrap().to_owned());
             }
         }
@@ -2554,7 +2554,7 @@ mod tests {
         .unwrap();
         let plan = plan(model, 1, 7).unwrap();
 
-        // round i replays the user turn plus i earlier assistant turns
+        // iteration i replays the user turn plus i earlier assistant turns
         for (round, event) in plan.events[1..].iter().enumerate() {
             let input = event.fields.input.as_ref().unwrap().as_array().unwrap();
             assert_eq!(input.len(), 1 + round);

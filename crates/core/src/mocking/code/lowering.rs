@@ -950,7 +950,7 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String,
             _ => return None,
         })
     };
-    // merging the functions of an inner step makes the functions of the step around it alike, so go round again
+    // merging the functions of an inner step makes the functions of the step around it alike, so go iteration again
     loop {
         let mut changed = false;
         for group in twins {
@@ -5284,7 +5284,7 @@ mod native {
                     let count = expression(count, env, lang).0;
                     let mut inside = env.clone();
                     let mut body = block(body, &mut inside, lang, return_frame);
-                    // a loop that can stop is read afterwards for what ran in its last round
+                    // a loop that can stop is read afterwards for what ran in its last iteration
                     if index.is_none() {
                         // only what something after the loop reads is kept past it
                         let later: Vec<Statement> = pending.iter().cloned().collect();
@@ -5301,7 +5301,7 @@ mod native {
                         }
                         env.steps.extend(inside.steps.clone());
                         keep_results(env, &inside, &mut body, &mut output, &before, true, lang);
-                        // a name assigned in the loop holds what any round gave it
+                        // a name assigned in the loop holds what any iteration gave it
                         for (name, kind) in &mut env.names {
                             if let Some(given) = inside.names.get(name) {
                                 *kind = join(kind.clone(), given.clone());
@@ -5342,7 +5342,7 @@ mod native {
     // A step that ran inside a branch, or inside a loop that can stop, is there to read afterwards,
     // and is null where it did not run. Its result is declared null before the branch or the loop
     // and assigned where the step runs. In a loop a step that may not run is null again at the start
-    // of each round, so a round it did not run in does not read as the round before.
+    // of each iteration, so a iteration it did not run in does not read as the iteration before.
     fn keep_results(
         env: &mut Environment,
         inside: &Environment,

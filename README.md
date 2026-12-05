@@ -18,7 +18,7 @@ Use the CLI for authoring and generation workflows, embed the Rust libraries in 
 | [CLI](crates/cli/) | Commands to validate shapes, preview data, build code, synchronize resources, and generate authoring skills. |
 | [WebAssembly API](#browser-wasm) | Validation, generation, code builds, and trace delivery for applications that supply their own UI, storage, and transport. |
 
-Providers bundle the definitions and capabilities needed for a particular use. Their kind definitions participate in compilation, and their integration code interprets the resulting graph for supported workflows. The Braintrust provider supplies kinds such as `agent`, `span`, `tool`, `llm`, and `scorer`, along with trace formatting, generated-code integration, and workflows for datasets, experiments, and automations. These build on the language's graph primitives, keeping domain-specific contracts and behavior in the provider.
+Providers bundle the definitions and capabilities needed for a particular use. Their kind definitions participate in compilation, and their integration code interprets the resulting graph for supported workflows. The Braintrust provider supplies kinds such as `agent`, `span`, `tool`, `llm`, and `scorer`, along with trace formatting, generated-code integration, and workflows for datasets, experiments, and automations. These build on the language's constructs, keeping domain-specific contracts and behavior in the provider.
 
 With the Braintrust provider, an agent's behavior model can produce synthetic traces or callable mock code. Dataset and scorer definitions can stand on their own or join an agent in an evaluation workflow. You can validate the graph, preview generated data locally, build code, or deliver results as separate operations. The examples below use this provider to show how these pieces fit together.
 
@@ -98,7 +98,7 @@ This graph models a support agent that looks up an article and uses it in a resp
 
 The Braintrust provider interprets the `agent` `vertex` and every step its entry leads to as a behavior model. During trace generation, the agent does not emit a span itself. Its entry task becomes the trace root. Here `search` is a child of `request` because a `calls` edge reaches it, and `reply` follows `search` along `control`, so it is a child of `request` too.
 
-`tool`, `llm`, and `task` are Braintrust kinds built on the language's `vertex` primitive. In mock generation they describe data and spans, not real tool or model calls. The `reply` reads the lookup's actual article, keeping the response consistent with the evidence in the trace.
+`tool`, `llm`, and `task` are Braintrust kinds built on the language's `vertex` construct. In mock generation they describe data and spans, not real tool or model calls. The `reply` reads the lookup's actual article, keeping the response consistent with the evidence in the trace.
 
 ### Branch and reconcile
 
@@ -137,7 +137,7 @@ A graph is a step wherever a vertex is, so a subagent or a retrieval pipeline is
 
 ### Extend a kind
 
-A definition starts with `+` and is written like a `vertex`: its header holds property descriptors, its body holds field descriptors, and an `extends` `edge` names its base. Kinds can add schemas to existing primitives or provider definitions. For example, append this to `support.bt`:
+A definition starts with `+` and is written like a `vertex`: its header holds property descriptors, its body holds field descriptors, and an `extends` `edge` names its base. Kinds can add schemas to built-in kinds or provider definitions. For example, append this to `support.bt`:
 
 ```bts
 +(billing_lookup:vertex{service: {type: "string", required: true}})-|:extends|->(tool);
@@ -220,7 +220,7 @@ Two graphs can be walked together as one component. Each is written on its own a
     );
 ```
 
-An `edge` kind that extends `action` is a message, and its body declares the fields the message carries. A graph kind states which actions it `emits` and which it `accepts`. A `composition` holds one instance of each graph. When one member emits an action the other accepts, both move at once, and `context.actions` lists the messages so far. Compilation walks the two together and rejects a state where one member says something the other cannot take, or where both stop short of their exits.
+An `edge` kind that extends `action` is a message, and its body declares the fields the message carries. A graph kind states which actions it `emits` and which it `accepts`. A `composition` holds one instance of each graph. When one component emits an action the other accepts, both move at once, and `context.actions` lists the messages so far. Compilation walks the two together and rejects a state where one component says something the other cannot take, or where both stop short of their exits.
 
 The Braintrust provider emits a span for each state that is one, so the assistant's `lookup` and `reply` appear under the `conversation` task and the customer's states do not.
 

@@ -18,8 +18,8 @@ pub struct Spec {
     pub expressions: &'static [ExprDesc],
     /// Built-in function contracts.
     pub functions: &'static [FuncDesc],
-    /// Default graph primitive contracts.
-    pub primitives: &'static [PrimitiveDesc],
+    /// Built-in kind contracts.
+    pub kinds: &'static [KindDesc],
     /// Language-wide validation rules.
     pub rules: &'static [RuleDesc],
     /// Compilation examples and expected outcomes.
@@ -27,10 +27,10 @@ pub struct Spec {
 }
 impl Spec {
     /// Looks up a built-in kind within its graph construct.
-    pub fn primitive(&self, construct: &str, name: &str) -> Option<&PrimitiveDesc> {
-        self.primitives
+    pub fn kind(&self, construct: &str, name: &str) -> Option<&KindDesc> {
+        self.kinds
             .iter()
-            .find(|primitive| primitive.construct == construct && primitive.name == name)
+            .find(|kind| kind.construct == construct && kind.name == name)
     }
     /// Looks up a built-in function.
     pub fn function(&self, name: &str) -> Option<&FuncDesc> {
@@ -47,16 +47,16 @@ impl Spec {
 }
 /// A default behavior associated with a graph construct.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
-pub struct PrimitiveDesc {
+pub struct KindDesc {
     /// Kind name.
     pub name: &'static str,
-    /// Graph construct that recognizes the primitive.
+    /// Graph construct that recognizes the kind.
     pub construct: &'static str,
     /// Structural and behavioral contract.
     pub summary: &'static str,
-    /// Context keys the primitive supplies to what it leads to.
+    /// Context keys the kind supplies to what it leads to.
     pub provides: &'static [ContextDesc],
-    /// Context keys the primitive reads in its own properties.
+    /// Context keys the kind reads in its own properties.
     pub requires: &'static [ContextDesc],
 }
 /// A context key declared by a built-in kind.
@@ -783,7 +783,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("kind.schema-attachments"),
-        summary: "A schema declares property and field descriptors and context keys that kinds attach with has. It carries no primitive behavior and cannot be instantiated. A schema lists the constructs it applies to with on, and a kind may only have schemas that are on its construct. Only vertices have content fields, so a schema with fields is on vertex alone. A schema may extend one schema: it inherits that schema's entries under the kind inheritance rules and its on list, and may list on only to narrow it. A schema cannot use has. A kind's schemas are those of its base, those it attaches and every schema they extend, and attaching one it already has changes nothing. Schema entries are merged after the base and before the kind's own descriptors, which may restrict them like inherited entries. An entry or context key declared by two unrelated schemas, or by a schema and the kind's base, is an error at the has relationship. Models retain each kind's schemas.",
+        summary: "A schema declares property and field descriptors and context keys that kinds attach with has. It carries no behavior of a built-in kind and cannot be instantiated. A schema lists the constructs it applies to with on, and a kind may only have schemas that are on its construct. Only vertices have content fields, so a schema with fields is on vertex alone. A schema may extend one schema: it inherits that schema's entries under the kind inheritance rules and its on list, and may list on only to narrow it. A schema cannot use has. A kind's schemas are those of its base, those it attaches and every schema they extend, and attaching one it already has changes nothing. Schema entries are merged after the base and before the kind's own descriptors, which may restrict them like inherited entries. An entry or context key declared by two unrelated schemas, or by a schema and the kind's base, is an error at the has relationship. Models retain each kind's schemas.",
     },
     RuleDesc {
         tags: &[],
@@ -803,12 +803,12 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.subgraph"),
-        summary: "A subgraph definition declares selection properties, fields and context. Each instance selects its own existing vertices and edges by reference. Write the members inside the parentheses after the header and the optional body, separated by commas. A trailing comma is allowed. In bts a subgraph is also a vertex so it can be an edge endpoint. Membership is explicit and unique. Every selected edge must have both endpoints in the vertex selection. Isolated vertices are allowed. A subgraph creates no containment, copies, activation or implicit membership for itself. Overlapping selections are allowed. Constraints apply only to selected relationships, so a containment DAG and cyclic behavior may coexist.",
+        summary: "A subgraph definition declares selection properties, fields and context. Each instance selects its own existing vertices and edges by reference. Write the members inside the parentheses after the header and the optional body, separated by commas. A trailing comma is allowed. In bts a subgraph is also a vertex so it can be an edge endpoint. Membership is explicit and unique. Every selected edge must have both endpoints in the vertex selection. Isolated vertices are allowed. A subgraph creates no containment, copies, occurrence or implicit membership for itself. Overlapping selections are allowed. Constraints apply only to selected relationships, so a containment DAG and cyclic behavior may coexist.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.subgraph-policy"),
-        summary: "Graphs and subgraphs accept validate, partition, class, acyclic, connected, self_loops, max_parallel, indegree, outdegree and degree. validate is definition by default, materialized or both. Compilation always checks configuration and membership. Definition and both enforce structural constraints during compilation. Materialized and both require enforcement within each materialization group by a consumer, which must reject unsupported enforcement rather than silently skip it. Materialized membership expands selected definitions to their occurrences and connections within the same group.",
+        summary: "Graphs and subgraphs accept validate, partition, class, acyclic, connected, self_loops, max_parallel, indegree, outdegree and degree. validate is definition by default, materialized or both. Compilation always checks configuration and membership. Definition and both enforce structural constraints during compilation. Materialized and both require enforcement within each materialization group by a consumer, which must reject unsupported enforcement rather than silently skip it. Materialized membership expands selected definitions to their occurrences and edges within the same group.",
     },
     RuleDesc {
         tags: &[],
@@ -818,12 +818,12 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.subgraph-counts"),
-        summary: "self_loops defaults to true. False rejects selected connections from a vertex to itself, including loop-back edges. max_parallel is an optional nonnegative integer bound. Directed connections count by ordered endpoint pair and undirected connections by unordered pair, in separate categories. Kinds do not divide these counts. indegree and outdegree contain optional nonnegative integer min and max bounds for every selected vertex, counting directed edges only. degree has the same shape and counts all incident ends. Parallel edges count separately. A directed loop contributes one to indegree and one to outdegree. Every loop contributes two to degree. Bounds are inclusive and min cannot exceed max. Omitted bounds are unrestricted.",
+        summary: "self_loops defaults to true. False rejects selected self-loops, including back edges to their own source. max_parallel is an optional nonnegative integer bound. Directed edges count by ordered endpoint pair and undirected edges by unordered pair, in separate categories. Kinds do not divide these counts. indegree and outdegree contain optional nonnegative integer min and max bounds for every selected vertex, counting directed edges only. degree has the same shape and counts all incident ends. Parallel edges count separately. A directed loop contributes one to indegree and one to outdegree. Every loop contributes two to degree. Bounds are inclusive and min cannot exceed max. Omitted bounds are unrestricted.",
     },
     RuleDesc {
         tags: &[],
-        id: Id::new("graph.relations"),
-        summary: "hyperedges and incidence edges encode multi-party relationships without a new primitive. Each undirected incidence connects exactly one hyperedge or a vertex derived from hyperedge to one participant. The role property is member by default, input or output. Member-only relationships are undirected. Directed relationships require at least one input and output and cannot mix member roles. Roles express relationship direction without initiating execution. Relation participants, inputs and outputs accept inclusive min and max incidence-count bounds. unique defaults to true and prohibits repeated participant identity within the same role, while allowing one participant to be both input and output. Separate hyperedges preserve distinct identities even with identical participants.",
+        id: Id::new("graph.hyperedges"),
+        summary: "Multi-party relationships follow a hypergraph, written as its incidence graph: a hyperedge is a vertex, and an incidence edge joins it to each vertex it is incident to. Hyperedges and incidence edges need no new construct. Each undirected incidence connects exactly one hyperedge or a vertex derived from hyperedge to one participant. The role property is member by default, input or output. Member-only relationships are undirected. Directed relationships require at least one input and output and cannot mix member roles. Roles express relationship direction without initiating execution. Hyperedge participants, inputs and outputs accept inclusive min and max incidence-count bounds. unique defaults to true and prohibits repeated participant identity within the same role, while allowing one participant to be both input and output. Separate hyperedges preserve distinct identities even with identical participants.",
     },
     RuleDesc {
         tags: &[],
@@ -838,7 +838,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.observation"),
-        summary: "Built-in joins accept observe: arrival by default or result. Arrival observes data delivered along a listed edge. Result observes the emitted payload of the destination occurrence reached through that edge, not every occurrence of its vertex definition. Consumers define payload production through authored values or registered operations. An undirected arrival records which endpoint it reached. Split context identifies the branch destination. A standalone undirected arrival must carry its destination explicitly.",
+        summary: "Built-in joins accept observe: arrival by default or result. Arrival observes data delivered along a listed edge. Result observes the emitted payload of the target occurrence reached through that edge, not every occurrence of its vertex definition. Consumers define payload production through authored values or registered operations. An undirected arrival records which endpoint it reached. Split context identifies the branch target. A standalone undirected arrival must carry its target explicitly.",
     },
     RuleDesc {
         tags: &[],
@@ -904,7 +904,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.bindings"),
-        summary: "Constant values fold during compilation. Dynamic fields retain binding identities through aliases, collection access and interpolation. Explicit nested object keys have independent bindings, permitting sibling dependencies without duplicate sampling. The model prescribes no activation lifetime, evaluation scheduler or automatic scope merge.",
+        summary: "Constant values fold during compilation. Dynamic fields retain binding identities through aliases, collection access and interpolation. Explicit nested object keys have independent bindings, permitting sibling dependencies without duplicate sampling. The model prescribes no occurrence lifetime, evaluation scheduler or automatic scope merge.",
     },
     RuleDesc {
         tags: &[],
@@ -964,12 +964,12 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.definitions"),
-        summary: "A graph definition carries local statements. Each instance creates fresh vertices and edges for those statements and uses the same entry, exit and member access rules as an inline graph. Definitions and instances can refer across files. Recursive instantiation is an error.",
+        summary: "A graph definition carries local statements. Its body is checked whether or not anything instantiates it. Each instance creates fresh vertices and edges for those statements and uses the same entry, exit and member access rules as an inline graph. Definitions and instances can refer across files. Recursive instantiation is an error.",
     },
     RuleDesc {
         tags: &[],
         id: Id::new("graph.families"),
-        summary: "A count after a pattern kind records exact or inclusive repetition bounds, including open bounds. A counted edge tests its vertex constraint at the last hop. A nested counted group repeats all its constraints. Separate consecutive closing slashes with whitespace because // starts a line comment. A trail may revisit a vertex and uses each edge at most once. A repeated name captures each matching element. A bound name generates one member per integer in its inclusive interval. Each end of the interval is an expression that works out to an integer during compilation. It may use arithmetic, the functions len, min, max, abs and clamp over constants, and the variables of earlier brackets in the same header, so [i in 0..3][j in 0..i] generates a triangle. It cannot sample or read a field, a pattern or context. Group a conditional with ${ }. Bindings are in scope for its properties, body and remaining connections. An indexed header without a kind visits existing members. Families follow graph and module scope. Descending intervals generate no members. Compilation permits up to 100000 index iterations per module. Consecutive brackets add dimensions, with the first index varying slowest. A bare family and its members accessor give the ordered array of references.",
+        summary: "A count after a pattern kind records exact or inclusive repetition bounds, including open bounds. A counted edge tests its vertex constraint at the last hop. A nested counted group repeats all its constraints. Separate consecutive closing slashes with whitespace because // starts a line comment. A trail may revisit a vertex and uses each edge at most once. A repeated name captures each matching element. A bound name generates one member per integer in its inclusive interval. Each end of the interval is an expression that works out to an integer during compilation. It may use arithmetic, the functions len, min, max, abs and clamp over constants, and the variables of earlier brackets in the same header, so [i in 0..3][j in 0..i] generates a triangle. It cannot sample or read a field, a pattern or context. Group a conditional with ${ }. Bindings are in scope for its properties, body and remaining edges. An indexed header without a kind selects existing members. Families follow graph and module scope. Descending intervals generate no members. Compilation permits up to 100000 index iterations per module. Consecutive brackets add dimensions, with the first index varying slowest. A bare family and its members accessor give the ordered array of references.",
     },
     RuleDesc {
         tags: &[],
@@ -984,7 +984,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.dependencies"),
-        summary: "Circular field dependencies are errors, independently of control-flow cycles.",
+        summary: "Field reads form a dependency graph, which must be acyclic. Circular field dependencies are errors, independently of control-flow cycles.",
     },
     RuleDesc {
         tags: &[],
@@ -1173,7 +1173,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     },
 ];
 // the table of built-in kinds, read from the kinds themselves so a kind is described in one place
-fn primitives() -> &'static [PrimitiveDesc] {
+fn kinds() -> &'static [KindDesc] {
     fn keys(schemas: &[crate::FieldSchema]) -> &'static [ContextDesc] {
         (schemas.iter())
             .map(|schema| ContextDesc {
@@ -1188,7 +1188,7 @@ fn primitives() -> &'static [PrimitiveDesc] {
         .filter(|kind| kind.base().is_some() || !kind.description().summary.is_empty())
         .map(|kind| {
             let description = kind.description();
-            PrimitiveDesc {
+            KindDesc {
                 name: description.name.clone().leak(),
                 construct: description.construct.name(),
                 summary: description.summary.clone().leak(),
@@ -1251,13 +1251,13 @@ const CONCEPTS: &[Concept] = &[
         constraint: "Definition names are unquoted and share a namespace separate from instances.",
     },
     Concept {
-        name: "Directed arc",
+        name: "Directed edge",
         spelling: "(a)-|r:link|->(b)",
         result: "One edge from a to b",
         constraint: "(b)<-|r:link|-(a) declares the same orientation.",
     },
     Concept {
-        name: "Undirected connection",
+        name: "Undirected edge",
         spelling: "(a)-|r:link|-(b)",
         result: "One edge with two incident ends",
         constraint: "The authored ends remain left and right.",
@@ -1266,13 +1266,13 @@ const CONCEPTS: &[Concept] = &[
         name: "Parallel edges",
         spelling: "(a)-|north:link, south:link|->(b)",
         result: "Two edge identities",
-        constraint: "A bundle shares endpoints. Each header can carry properties.",
+        constraint: "Parallel edges share endpoints. Each header can carry properties.",
     },
     Concept {
         name: "Split and join",
         spelling: "=|fan:parallel|=>[-|r:control|->(b)]",
-        result: "A junction and branch edge",
-        constraint: "Join inputs precede the header, as in [|r|]=|j:synchronize|=>(c). Reference a named junction with pipes.",
+        result: "A split or join and branch edge",
+        constraint: "Join inputs precede the header, as in [|r|]=|j:synchronize|=>(c). Reference a named split or join with pipes.",
     },
     Concept {
         name: "Transition",
@@ -1489,7 +1489,8 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.cancellation"),
         summary: "Cancel a pending delivery",
         note: "The timeout cancels the delivery if it is still waiting for approval.",
-        source: r#"(start:vertex)-|delivery:control{event:"approved"}|->(sent:vertex); (start)-|:control{after:60}|->(timeout:vertex)-|:cancels|->|delivery|;"#,
+        source: r#"(start:vertex)-|delivery:control{event:"approved"}|->(sent:vertex);
+(start)-|:control{after:60}|->(timeout:vertex)-|:cancels|->|delivery|;"#,
         valid: true,
     },
     Example {
@@ -1517,7 +1518,10 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.pairs"),
         summary: "Connect each unordered pair",
         note: "Three distinct vertices produce three links.",
-        source: "(a:vertex); (b:vertex); (c:vertex); /:all (:set (u:vertex), (v:vertex))/ => (u)-|:link|-(v);",
+        source: "(a:vertex);
+(b:vertex);
+(c:vertex);
+/:all (:set (u:vertex), (v:vertex))/ => (u)-|:link|-(v);",
         valid: true,
     },
     Example {
@@ -1525,7 +1529,8 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.remove-link"),
         summary: "Remove obsolete links",
         note: "Both endpoints remain available after the link is removed.",
-        source: "(a:vertex)-|:link|->(b:vertex); /:all (a)-|e:link|->(b)/ => !|e|;",
+        source: "(a:vertex)-|:link|->(b:vertex);
+/:all (a)-|e:link|->(b)/ => !|e|;",
         valid: true,
     },
     Example {
@@ -1533,15 +1538,18 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.rewrite-property"),
         summary: "Mark every matching vertex",
         note: "The rule applies once to each vertex in the path.",
-        source: "(a:vertex)-|:link|->(b:vertex); /:all (n:vertex)/ => (n{marked: true});",
+        source: "(a:vertex)-|:link|->(b:vertex);
+/:all (n:vertex)/ => (n{marked: true});",
         valid: true,
     },
     Example {
         tags: &[],
         id: Id::new("example.shortest-trail"),
         summary: "Select every edge on a shortest trail",
-        note: "The direct connection takes one hop.",
-        source: "(a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex); (a)-|direct:link|->(c); (v:vars {edge: /:all{shortest: true} (a)-|e:link[1..]|->(c)/.|e|});",
+        note: "The direct edge takes one hop.",
+        source: "(a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex);
+(a)-|direct:link|->(c);
+(v:vars {edge: /:all{shortest: true} (a)-|e:link[1..]|->(c)/.|e|});",
         valid: true,
     },
     Example {
@@ -1549,7 +1557,9 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.backward-step"),
         summary: "Declare and follow a left-directed edge",
         note: "The selected edge retains its declared orientation.",
-        source: "(a:vertex)-|:link|->(b:vertex); (b)<-|:control|-(c:vertex); (v:vars {source_node: /:all (a)-|:link|->(b)<-|:control|-(n:vertex)/.(n)});",
+        source: "(a:vertex)-|:link|->(b:vertex);
+(b)<-|:control|-(c:vertex);
+(v:vars {source_node: /:all (a)-|:link|->(b)<-|:control|-(n:vertex)/.(n)});",
         valid: true,
     },
     Example {
@@ -1557,15 +1567,17 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.terminal-vertices"),
         summary: "Select vertices with no outgoing control edge",
         note: "The inner pattern checks the vertex bound by the outer path.",
-        source: "(a:vertex)-|:control|->(b:vertex); (ends:subgraph /:all (n:vertex), /:none (n)-|:control|->(:vertex)/ /.(n));",
+        source: "(a:vertex)-|:control|->(b:vertex);
+(ends:subgraph /:all (n:vertex), /:none (n)-|:control|->(:vertex)/ /.(n));",
         valid: true,
     },
     Example {
         tags: &[],
         id: Id::new("example.counted-trail"),
         summary: "Select the two edges on a route",
-        note: "The destination constraint applies after both hops.",
-        source: "(a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex); (route:subgraph (a), (b), (c), /:all (a)-|e:link[2]|->(c)/.|e|);",
+        note: "The target constraint applies after both hops.",
+        source: "(a:vertex)-|:link|->(b:vertex)-|:link|->(c:vertex);
+(route:subgraph (a), (b), (c), /:all (a)-|e:link[2]|->(c)/.|e|);",
         valid: true,
     },
     Example {
@@ -1581,7 +1593,9 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.edge-endpoint-pattern"),
         summary: "Capture the edge governed by a policy",
         note: "The row binds r to road. A pipe reference retrieves the captured edge.",
-        source: "(a:vertex)-|road:link|->(b:vertex); (policy:vertex)-|governs:link|->|road|; (q:vars {rows: /:all (policy)-|:link|->|r:link|/, road: /:all (policy)-|:link|->|r:link|/.|r|});",
+        source: "(a:vertex)-|road:link|->(b:vertex);
+(policy:vertex)-|governs:link|->|road|;
+(q:vars {rows: /:all (policy)-|:link|->|r:link|/, road: /:all (policy)-|:link|->|r:link|/.|r|});",
         valid: true,
     },
     Example {
@@ -1589,7 +1603,9 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.definition-pattern"),
         summary: "Find the definitions that extend road",
         note: "The result contains the toll_road definition even before any roads are declared.",
-        source: "+(road:edge); +(toll_road:edge)-|:extends|->(road); (q:vars {derived: /:all{from: \"definitions\"} {select: k} (k:edge)-|:extends|->(road)/});",
+        source: "+(road:edge);
++(toll_road:edge)-|:extends|->(road);
+(q:vars {derived: /:all{from: \"definitions\"} {select: k} (k:edge)-|:extends|->(road)/});",
         valid: true,
     },
     Example {
@@ -1605,7 +1621,8 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.graph-members"),
         summary: "A graph exposes a result from a local vertex",
         note: "The graph body reads its own cook. A crossing edge selects cook through kitchen.",
-        source: "(kitchen:graph {plated: (cook).dish} (cook:vertex {dish: \"soup\"})); (kitchen).(cook)-|:link|->(audit:vertex);",
+        source: "(kitchen:graph {plated: (cook).dish} (cook:vertex {dish: \"soup\"}));
+(kitchen).(cook)-|:link|->(audit:vertex);",
         valid: true,
     },
     Example {
@@ -1619,8 +1636,8 @@ const EXAMPLES: &[Example] = &[
     Example {
         tags: &[],
         id: Id::new("example.inline-series"),
-        summary: "A link selects a whole connection",
-        note: "Both facets connect draft to review.",
+        summary: "A link selects every parallel edge",
+        note: "Both parallel edges connect draft to review.",
         source: "(draft:vertex)-|:link|->|advance:control, record:data|->(review:vertex);",
         valid: true,
     },
@@ -1629,7 +1646,8 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.edge-endpoint"),
         summary: "A policy applies to a particular handoff",
         note: "The link targets the handoff itself.",
-        source: "(draft:vertex)-|handoff:control|->(review:vertex); (policy:vertex)-|:link|->|handoff|;",
+        source: "(draft:vertex)-|handoff:control|->(review:vertex);
+(policy:vertex)-|:link|->|handoff|;",
         valid: true,
     },
     Example {
@@ -1680,7 +1698,9 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.kind-join"),
         summary: "A join kind retains its base operation",
         note: "The head names the join construct, and extends names the base whose operation the kind keeps.",
-        source: "+(joined:join)-|:extends|->(synchronize); (:vertex)-|e:link|->(:vertex); [|e|]=|:joined|=>(:vertex);",
+        source: "+(joined:join)-|:extends|->(synchronize);
+(:vertex)-|e:link|->(:vertex);
+[|e|]=|:joined|=>(:vertex);",
         valid: true,
     },
     Example {
@@ -1728,7 +1748,8 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.open-kind"),
         summary: "An open kind takes any field",
         note: "The open header key keeps the free content of the root vertex kind.",
-        source: "+(notes:vertex{open: true}); (a:notes {anything: 1});",
+        source: "+(notes:vertex{open: true});
+(a:notes {anything: 1});",
         valid: true,
     },
     Example {
@@ -1861,7 +1882,8 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.graph"),
         summary: "A graph with a forward reference",
         note: "The root vertex kind takes any property and field.",
-        source: "(a:vertex)-|:control|->(b); (b:vertex);",
+        source: "(a:vertex)-|:control|->(b);
+(b:vertex);",
         valid: true,
     },
     Example {
@@ -1900,8 +1922,9 @@ const EXAMPLES: &[Example] = &[
         tags: &[],
         id: Id::new("example.duplicate"),
         summary: "Names are unique in their graph scope",
-        note: "Both declarations use the name a at the document root.",
-        source: "(a:vertex); (a:vars);",
+        note: "Both declarations use the name a at the file root.",
+        source: "(a:vertex);
+(a:vars);",
         valid: false,
     },
     Example {
@@ -1909,7 +1932,11 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.subgraph-definition"),
         summary: "Define a reusable selection",
         note: "Each instance supplies its own members.",
-        source: "+(review:subgraph); (draft:vertex); (approved:vertex); (legal:review (draft)); (finance:review (approved));",
+        source: "+(review:subgraph);
+(draft:vertex);
+(approved:vertex);
+(legal:review (draft));
+(finance:review (approved));",
         valid: true,
     },
     Example {
@@ -1917,7 +1944,10 @@ const EXAMPLES: &[Example] = &[
         id: Id::new("example.graph-instances"),
         summary: "Two independent review flows",
         note: "A crossing edge names a member in each instance.",
-        source: "+(review:graph (draft:vertex)-|:link|->(approved:vertex)); (legal:review); (finance:review); (legal).(approved)-|:link|->(finance).(draft);",
+        source: "+(review:graph (draft:vertex)-|:link|->(approved:vertex));
+(legal:review);
+(finance:review);
+(legal).(approved)-|:link|->(finance).(draft);",
         valid: true,
     },
     Example {
@@ -2027,7 +2057,7 @@ pub static SPEC: std::sync::LazyLock<Spec> = std::sync::LazyLock::new(|| Spec {
     summary: "A language for defining graphs, references and expressions without domain-specific vertex schemas.",
     surface: SurfaceDesc {
         notation: "EBNF uses quoted tokens, brackets for optional parts, braces for repetition and a vertical bar for alternatives. Layout and construct-specific checks follow the productions.",
-        grammar: r#"document = { (root_path | definition | rewrite_rule), ";" }
+        grammar: r#"file = { (root_path | definition | rewrite_rule), ";" }
 rewrite_rule = pattern_group, "=>", ("!", ("(", name, ")" | "|", name, "|" | "/", name, "/") | root_path | "(", name, [properties], [body], ")")
 definition = "+(", identifier, ":", construct, [properties], [body], [graph_path, {",", graph_path}, [","]], ")", {relationship}
 construct = "vertex" | "edge" | "split" | "join" | "transition" | "graph" | "subgraph" | "schema"
@@ -2055,11 +2085,11 @@ body = fields  (* spaced: whitespace before its opening brace *)
 index_binding = "[", identifier, "in", index_bound, "..", index_bound, "]"
 index_bound = expression  (* arithmetic that works out to an integer during compilation *)
 headers = header, [body], {",", header, [body]}, [","]
-edge = ("-|", headers, ("|->" | "|-") | "<-|", headers, "|-"), {inline_connection}, endpoint
-inline_connection = "|", headers, ("|->" | "|-")
+edge = ("-|", headers, ("|->" | "|-") | "<-|", headers, "|-"), {inline_edge}, endpoint
+inline_edge = "|", headers, ("|->" | "|-")
 split = "=|", plain_header, [body], "|=>", outputs
 outputs = "[", branch, {",", branch}, [","], "]", {attached_path}
-branch = "-|", headers, ("|->" | "|-"), {inline_connection}, endpoint
+branch = "-|", headers, ("|->" | "|-"), {inline_edge}, endpoint
 selector = "->", vertex_reference
 join = "[", join_input, {",", join_input}, [","], "]=|", plain_header, [body], "|=>", [inline_edge], endpoint
 transition = "[", join_input, {",", join_input}, [","], "]=|", plain_header, [body], "|=>", outputs  (* the kind is transition or extends it *)
@@ -2075,7 +2105,7 @@ port_inputs = "inputs", ":", "[", port_input, {",", port_input}, [","], "]"
 port_input = "{", ("from", ":", port_source, [",", "wire", ":", edge_reference] | "wire", ":", edge_reference, ",", "from", ":", port_source), [","], "}"
 port_source = identifier | "(", reference_expression, ")", ".", identifier
 name = identifier | plain_string
-kind = identifier
+kind = identifier, [".", identifier]
 edge_reference = graph_reference  (* resolution checks the wrapper and the required role *)
 graph_reference = vertex_reference | "|", reference_expression, "|", {".", member}
 vertex_reference = "(", reference_expression, ")", {".", member}
@@ -2095,7 +2125,7 @@ pattern_header = [name], ":", ["="], kind, [count], [properties]
 array = "[", [array_item, {",", array_item}, [","]], "]"
 array_item = ["..."], expression
 object = "{", [object_item, {",", object_item}, [","]], "}"
-object_item = identifier, ":", expression | "...", expression
+object_item = (identifier | string), ":", expression | "...", expression
 group = "${", expression, "}"
 array_for = "[for", bindings, "in", expression, ":", expression, ["if", expression], "]"
 object_for = "{for", bindings, "in", expression, ":", expression, "=>", expression, ["if", expression], "}"
@@ -2119,7 +2149,6 @@ identifier = ascii_letter, {ascii_letter | digit | "_"}
 ascii_letter = "A" … "Z" | "a" … "z"
 digit = "0" … "9"
 unsigned_integer = digit, {digit}
-integer = ["-"], unsigned_integer
 scalar = "true" | "false" | "null" | unsigned_integer, [".", unsigned_integer] | plain_string
 plain_string = string_literal  (* no interpolation holes *)
 template = string_literal  (* at least one interpolation hole *)
@@ -2145,7 +2174,7 @@ interpolation = "${", expression, "}"
    backslashes as written. Delimiters of multiline
    strings occupy their own lines. A heredoc closes on its opening identifier.
    << preserves content indentation and <<- strips shared indentation.
-   Outside strings, # and // start comments through the end of the line. *)
+   Outside strings, # starts a comment through the end of the line. *)
 "#,
         concepts: CONCEPTS,
         notes: &[
@@ -2155,7 +2184,7 @@ interpolation = "${", expression, "}"
             "A definition's relationships follow the arm rules: one may sit on the head's line, and two or more each begin an aligned continuation line.",
             "One selector or join may continue a split on the same line. Another sibling requires a new aligned line. Its attachment is to the enclosing split, never the preceding sibling's final vertex. Edge lines do not align with a split's selectors and joins.",
             "A port is legal only as the entire value of a direct instance vertex content field. It is not an expression and is forbidden in properties, nested objects, arrays and schema descriptors.",
-            "Vertex bodies contain only fields. Vertex declarations are legal at path origins and connection targets. No declarations occur in expression values or properties. Empty vertex parentheses are invalid.",
+            "Vertex bodies contain only fields. Vertex declarations are legal at path origins and edge targets. No declarations occur in expression values or properties. Empty vertex parentheses are invalid.",
             "Split entries contain exactly one ordinary directed or undirected edge step. Edge lists share their endpoints but retain separate names, properties and identities. Split lists and join lists are nonempty.",
             "Root paths require semicolons. Internal entries require commas between entries on one line or multiple lines. A trailing comma is optional, including for a single entry. Array and object spreads use ...expression in an entry position.",
             "Vertex references use parentheses and edge references use pipes. Arrays use [ ], and expression grouping uses ${ }.",
@@ -2164,7 +2193,7 @@ interpolation = "${", expression, "}"
     },
     expressions: EXPRESSIONS,
     functions: FUNCS,
-    primitives: primitives(),
+    kinds: kinds(),
     rules: LANGUAGE_RULES,
     examples: EXAMPLES,
 });

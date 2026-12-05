@@ -703,10 +703,10 @@ fn an_each_split_walks_its_branches_once_per_item() {
         assert_eq!(items[0], "The desk opens.");
         mixed |= items[1] != items[2] || items[2] != items[3];
     }
-    // each round draws for itself, so the three are not always the same
+    // each iteration draws for itself, so the three are not always the same
     assert!(mixed);
     assert_eq!(said, outputs(&shape(world, "reasons.items"), 0..24));
-    // no rounds give nothing
+    // no iterations give nothing
     let none = world.replace("items: 0..2", "items: 0..-1");
     assert_eq!(outputs(&shape(&none, "reasons.items"), 1..2), [json!(["The desk opens."])]);
 }
@@ -1127,7 +1127,7 @@ fn a_world_graph_rejects_what_a_walk_cannot_take() {
         (
             "(w:list)\n    =|:each{items: 0..1}|=>[\n        -|:control|->(s:sentence),\n    ];\n(s)-|:control|->(:part{subject: \"a\", verb: \"be\"});".to_owned(),
             "w.text",
-            "a walk inside an each split is built once for all rounds. Put an `either` with a split under it in the each branch",
+            "a walk inside an each split is built once for all iterations. Put an `either` with a split under it in the each branch",
         ),
         (
             "(w:entity)-|:control|->(:given{value: {a: 1}});\n(all:setting (w), (p));\n(p:vars {x: 1});".to_owned(),

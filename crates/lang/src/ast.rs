@@ -157,7 +157,7 @@ pub enum GraphJoinInput {
     /// A source and the edges connecting it to the join.
     Arc {
         /// The vertex where the input originates.
-        source: GraphVertex,
+        source: Box<GraphVertex>,
         /// The edge headers in source order.
         edges: Vec<GraphHeader>,
     },
