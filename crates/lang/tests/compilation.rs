@@ -3189,7 +3189,7 @@ fn reports_every_broken_kind_declaration_without_checking_its_instances() {
         reported,
         [
             "unknown base kind `nothing`",
-            "unknown schema value type",
+            "unknown schema value type `strin`, did you mean `string`?",
             "required must be a literal boolean",
         ]
     );
@@ -3869,7 +3869,7 @@ fn edge_kinds_provide_context_and_models_record_suppliers() {
     assert_eq!(suppliers("a", "owner"), []);
     assert_eq!(suppliers("b", "owner"), named(&["e1"]));
     assert_eq!(suppliers("c", "owner"), named(&["e1"]));
-    // the nearest provider on a path supplies the key, also around a loop-back
+    // the nearest provider on a path supplies the key, also around a back edge
     assert_eq!(suppliers("d", "owner"), named(&["e2"]));
     // an edge kind provides its own keys whatever its primitive, and carries nothing else across
     assert_eq!(suppliers("g", "owner"), named(&["e3"]));

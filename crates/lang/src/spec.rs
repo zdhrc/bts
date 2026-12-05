@@ -879,7 +879,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.fields"),
-        summary: "Every instance kind is a built-in or a declared kind. An unknown kind is an error at the kind name. Properties are strict for every kind except the root vertex kind. A built-in accepts its fixed configuration properties, edge kinds also accept when, weight and max_traversals, and a declared kind accepts those of its base plus its own. Content fields are strict for a closed vertex kind and free for an open one. The built-in vertex kinds are open. A declared vertex kind is closed unless it sets open. A closed kind still holds free-form content under a declared field of type any or object. Duplicate properties or body keys are errors. The body keys props and kind are reserved. A missing authored field is an error, while a context read names a declared key. An unknown name reports the nearest declared name when one is close.",
+        summary: "Every instance kind is a built-in or a declared kind. An unknown kind is an error at the kind name. Properties are strict for every kind except the root vertex kind. A built-in accepts its fixed configuration properties, edge kinds also accept guard, weight and max_traversals, and a declared kind accepts those of its base plus its own. Content fields are strict for a closed vertex kind and free for an open one. The built-in vertex kinds are open. A declared vertex kind is closed unless it sets open. A closed kind still holds free-form content under a declared field of type any or object. Duplicate properties or body keys are errors. The body keys props and kind are reserved. A missing authored field is an error, while a context read names a declared key. An unknown name reports the nearest declared name when one is close.",
     },
     RuleDesc {
         tags: &[],
@@ -979,7 +979,7 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     RuleDesc {
         tags: &[],
         id: Id::new("graph.attachment"),
-        summary: "Indentation attaches continuation lines. Aligned edge and split lines share an origin, the last vertex of the nearest shallower line. A line indented deeper continues from the last vertex of the line it sits under. Indentation also attaches selectors and joins to splits. Selectors must select the opposite endpoints of branches in their attached split. Split origin determines the branch destination even for undirected edges.",
+        summary: "Indentation attaches continuation lines. Aligned edge and split lines share an origin, the last vertex of the nearest shallower line. A line indented deeper continues from the last vertex of the line it sits under. Indentation also attaches selectors and joins to splits. Selectors must select the opposite endpoints of branches in their attached split. Split origin determines the branch target even for undirected edges.",
     },
     RuleDesc {
         tags: &[],

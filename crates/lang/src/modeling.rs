@@ -900,7 +900,10 @@ impl Modeler {
                 .unwrap_or_default();
             for field in &fields {
                 if !known.iter().any(|entry| entry.name == field.key) {
-                    let hint = suggestion(&field.key, known.iter().map(|entry| entry.name.as_str()));
+                    let hint = match renamed_property(construct, &field.key) {
+                        Some(replacement) => format!(", {replacement}"),
+                        None => suggestion(&field.key, known.iter().map(|entry| entry.name.as_str())),
+                    };
                     self.errors.extend(error(
                         key_range(field),
                         format!("unknown property `{}` for built-in kind `{name}`{hint}", field.key),
@@ -914,7 +917,10 @@ impl Modeler {
                 let what = if property { "property" } else { "field" };
                 for field in &fields {
                     if !entries.iter().any(|entry| entry.name == field.key) {
-                        let hint = suggestion(&field.key, entries.iter().map(|entry| entry.name.as_str()));
+                        let hint = match renamed_property(construct, &field.key) {
+                            Some(replacement) if property => format!(", {replacement}"),
+                            _ => suggestion(&field.key, entries.iter().map(|entry| entry.name.as_str())),
+                        };
                         self.errors.extend(error(
                             key_range(field),
                             format!("unknown {what} `{}` for kind `{}`{hint}", field.key, kind.name),
@@ -1757,6 +1763,20 @@ impl Modeler {
                 .get(&(slot.owner, slot.property))
                 .and_then(|fields| fields.iter().find(|field| &field.key == first))
                 .ok_or_else(|| {
+                    // the name may be right and the place wrong
+                    let property = !slot.property
+                        && (self.fields.get(&(slot.owner, true)))
+                            .is_some_and(|fields| fields.iter().any(|field| &field.key == first));
+                    let member = (slot.owner.vertex())
+                        .and_then(|vertex| self.model.graphs.get(&vertex))
+                        .is_some_and(|graph| graph.names.contains_key(first));
+                    let hint = if property {
+                        format!(", `{first}` is a property, read it as `props.{first}`")
+                    } else if member {
+                        format!(", `{first}` is inside the graph, read it as `.({first})`")
+                    } else {
+                        String::new()
+                    };
                     error(
                         range,
                         format!("unknown {} `{first}`", if slot.property { "property" } else { "field" }),
@@ -2233,6 +2253,15 @@ impl Modeler {
             ast::ExprKind::GraphRef { kind, target } => {
                 let cursor = match &target.kind {
                     ast::ExprKind::PatternRef(pattern) => self.singular_pattern(pattern, owner)?,
+                    // parentheses name a vertex, so arithmetic inside them was meant as grouping
+                    ast::ExprKind::Unary { .. } | ast::ExprKind::Binary { .. } | ast::ExprKind::Num(_)
+                        if *kind == ast::GraphReferenceKind::Vertex =>
+                    {
+                        return Err(error(
+                            expr.range,
+                            "parentheses name a vertex, group an expression with `${ }`",
+                        ));
+                    }
                     _ => self.cursor_in(target, owner, variables)?,
                 };
                 self.graph_boundary(cursor, *kind, expr.range)
@@ -2425,7 +2454,22 @@ impl Modeler {
             .map(|id| self.model.kinds[id.0].def.clone())
             .or_else(|| constructs.iter().find_map(|&category| kinds::named(category, &c.kind)))
             .filter(|kind| constructs.contains(&kind.description().construct))
-            .ok_or_else(|| error(c.kind_range, format!("unknown pattern kind `{}` for this boundary", c.kind)))?;
+            .ok_or_else(|| {
+                let built_in = kinds::all();
+                let known = (built_in.iter())
+                    .filter(|kind| constructs.contains(&kind.description().construct))
+                    .map(|kind| kind.name())
+                    .chain(
+                        (self.model.kinds.iter())
+                            .filter(|kind| constructs.contains(&kind.construct))
+                            .map(|kind| kind.name.as_str()),
+                    );
+                let hint = suggestion(&c.kind, known);
+                error(
+                    c.kind_range,
+                    format!("unknown pattern kind `{}` for this boundary{hint}", c.kind),
+                )
+            })?;
         self.pattern_kinds.insert((c.kind_range.source, c.kind_range.start), kind);
         Ok(())
     }
@@ -4045,7 +4089,26 @@ fn type_named(name: &str) -> Option<FieldType> {
 }
 
 fn schema_type(descriptor: &ast::Attr) -> Result<FieldType> {
-    type_named(&schema_string(&descriptor.value)?).ok_or_else(|| error(descriptor.range, "unknown schema value type"))
+    let name = schema_string(&descriptor.value)?;
+    type_named(&name).ok_or_else(|| {
+        let known = ["any", "string", "number", "boolean", "array", "object"];
+        let hint = match name.as_str() {
+            "integer" | "int" | "float" => ", did you mean `number`?".to_owned(),
+            "bool" => ", did you mean `boolean`?".to_owned(),
+            "list" => ", did you mean `array`?".to_owned(),
+            "dict" | "map" => ", did you mean `object`?".to_owned(),
+            _ => suggestion(&name, known.into_iter()),
+        };
+        let listed = if hint.is_empty() {
+            ", write any, string, number, boolean, array or object"
+        } else {
+            ""
+        };
+        error(
+            descriptor.value.range,
+            format!("unknown schema value type `{name}`{hint}{listed}"),
+        )
+    })
 }
 
 // the keys listed on one provides or requires relationship
@@ -4853,8 +4916,17 @@ impl<'a> Definitions<'a> {
                         inherited
                     }
                     None => {
-                        let found = builtin_construct(target)
-                            .ok_or_else(|| error(relationship.range, format!("unknown base kind `{target}`")))?;
+                        let found = builtin_construct(target).ok_or_else(|| {
+                            let built_in = kinds::all();
+                            let known = (built_in.iter().map(|kind| kind.name()))
+                                .chain(self.names.keys().copied())
+                                .chain(self.registered.keys().map(String::as_str));
+                            let hint = match renamed_kind(construct, target) {
+                                Some(replacement) => format!(", {replacement}"),
+                                None => suggestion(target, known),
+                            };
+                            error(relationship.range, format!("unknown base kind `{target}`{hint}"))
+                        })?;
                         if found != construct && kinds::named(construct, target).is_none() {
                             return Err(crosses(relationship.range));
                         }

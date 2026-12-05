@@ -4757,7 +4757,7 @@ impl<'a> Runner<'a> {
         Ok(value)
     }
 
-    // the round of a split that takes its branches several times, nearest around an occurrence
+    // the iteration of a split that takes its branches several times, nearest around an occurrence
     fn split_round(&self, from: usize) -> Option<usize> {
         let mut at = Some(from);
         while let Some(index) = at {
