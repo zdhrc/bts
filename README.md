@@ -255,7 +255,7 @@ bts write traces --from support.bt --count 500 --over 14d \
 
 The expression reads `hour` (0 up to 24, with a fraction), `weekday` (0 for Monday to 6 for Sunday), `day` (days since the window started) and `t` (0 to 1 across the window), in UTC. It may use `pi`, arithmetic, comparisons, `? :` and the functions `sin`, `cos`, `abs`, `floor`, `ceil`, `round`, `min`, `max` and `clamp`. Only its shape matters, since the number of traces is given: `weekday < 5 ? 1 : 0.2` makes weekends quiet, and `t` ramps traffic up across the window.
 
-Row and span ids follow from the seed, so writing a shape again with the same `--seed` replaces the rows of the earlier run and adds none.
+Row and span ids follow from the seed, so writing a shape again with the same `--seed` replaces the rows of the earlier run and adds none. A write that fails part way says how many rows were written, and running it again with the same seed completes it.
 
 ### Build a mock agent
 
