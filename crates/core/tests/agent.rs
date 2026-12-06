@@ -2081,7 +2081,11 @@ fn generated_agents_count_the_tokens_of_their_llm_steps() {
 (chat)-|:control|->(request:task {input: chat.input, output: cached.output});
 (request)-|:calls|->(bare:llm)
     -|:control|->(timed:llm {input: request.input, output: "four five", metrics: {time_to_first_token: 0.25}})
-        -|:control|->(cached:llm {input: request.input, output: "four five", metrics: {prompt_tokens: 0}});
+        -|:control|->(cached:llm {input: request.input, output: "four five", metrics: {prompt_tokens: 0}})
+            -|:control|->(chatty:llm {
+                input: [{role: "system", content: "be brief"}, {role: "user", content: request.input}],
+                output: {role: "assistant", content: "four five"},
+            });
 "#;
     let model = lower(source).unwrap();
     for details in generated_runs(&model, "chat") {
@@ -2096,6 +2100,8 @@ fn generated_agents_count_the_tokens_of_their_llm_steps() {
                 json!({"prompt_tokens": 3, "completion_tokens": 2, "tokens": 5, "time_to_first_token": 0.25}),
             ),
             ("cached", json!({"prompt_tokens": 0, "completion_tokens": 2, "tokens": 2})),
+            // a chat message counts its content, each message of a prompt 3 more, and the reply 3
+            ("chatty", json!({"prompt_tokens": 14, "completion_tokens": 2, "tokens": 16})),
         ]
         .map(|(name, metrics)| (name.to_owned(), metrics));
         assert_eq!(metrics, expected);

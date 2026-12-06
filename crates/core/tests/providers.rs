@@ -773,7 +773,15 @@ fn an_llm_span_counts_its_own_tokens() {
 (request)-|:calls|->(bare:llm{name: "bare"})
     -|:control|->(full:llm{name: "full"} {input: request.input, output: "Under Settings."})
         -|:control|->(timed:llm{name: "timed"} {input: request.input, output: "Under Settings.", metrics: {time_to_first_token: 0.25}})
-            -|:control|->(cached:llm{name: "cached"} {input: request.input, output: "Under Settings.", metrics: {prompt_tokens: 0}});
+            -|:control|->(cached:llm{name: "cached"} {input: request.input, output: "Under Settings.", metrics: {prompt_tokens: 0}})
+                -|:control|->(chatty:llm{name: "chatty"} {
+                    input: [{role: "system", content: "Answer briefly."}, {role: "user", content: request.input}],
+                    output: {
+                        role: "assistant",
+                        content: null,
+                        tool_calls: [{id: "call_1", type: "function", function: {name: "rotate_key", arguments: "{\"key\":\"primary\"}"}}],
+                    },
+                });
 "#;
     let model = compile(source).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -804,6 +812,12 @@ fn an_llm_span_counts_its_own_tokens() {
         );
         assert_eq!(metric(span, "tokens"), Some(data::Value::from(prompt + completion)), "{span}");
     }
+    // chat messages count what the model reads of them: the content of each and 3 more, and 3 for the reply,
+    // and a reply that calls a tool counts the name and the arguments of the call
+    let messages = (count_tokens("Answer briefly.") + 3 + count_tokens("How do I rotate API keys?") + 3 + 3) as i64;
+    let call = (count_tokens("rotate_key") + count_tokens(r#"{"key":"primary"}"#)) as i64;
+    assert_eq!(metric("chatty", "prompt_tokens"), Some(data::Value::from(messages)));
+    assert_eq!(metric("chatty", "completion_tokens"), Some(data::Value::from(call)));
     // what a step adds sits beside the counts, and what it replaces feeds the total
     assert_eq!(metric("timed", "time_to_first_token"), Some(data::Value::from(0.25)));
     assert_eq!(metric("full", "time_to_first_token"), None);

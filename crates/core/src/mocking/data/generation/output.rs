@@ -1142,10 +1142,13 @@ mod tests {
                     .unwrap(),
                 projection,
             );
-            assert_eq!(
-                fields.metrics.as_ref().unwrap()["count"].as_u64(),
-                Some(count_tokens(&projection.to_string()) as u64),
-            );
+            // text counts as text, nothing counts 0, and anything else counts its compact json serialization
+            let counted = match &projection {
+                InputValue::Null => 0,
+                InputValue::String(text) => count_tokens(text),
+                other => count_tokens(&other.to_string()),
+            };
+            assert_eq!(fields.metrics.as_ref().unwrap()["count"].as_u64(), Some(counted as u64));
         }
     }
 
@@ -1476,9 +1479,8 @@ mod tests {
         let metrics = plan.events[0].fields.metrics.as_ref().unwrap();
         assert_eq!(metrics["text"], JsonValue::from(7));
         assert_eq!(metrics["empty"], JsonValue::from(0));
-        // containers count their compact json serialization
-        let serialized = r#"[{"content":"hi","role":"user"}]"#;
-        assert_eq!(metrics["messages"], JsonValue::from(count_tokens(serialized)));
+        // a list of chat messages counts the content of each and 3 more, and 3 for the reply
+        assert_eq!(metrics["messages"], JsonValue::from(count_tokens("hi") + 3 + 3));
     }
 
     #[test]

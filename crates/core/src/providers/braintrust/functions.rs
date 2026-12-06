@@ -38,7 +38,7 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
             id: Id::new("func.tokens"),
             name: "tokens",
             syntax: "tokens(value)",
-            summary: "The exact number of tokens in a string, or in the JSON serialization of an array or object, as an integer, on evaluation. Null has no tokens and counts 0. Counts with the o200k_base encoding used by current OpenAI models.",
+            summary: "The number of tokens in a value, as an integer, on evaluation. A string counts its text. A chat message, which is an object with a string role, counts its content and the name and arguments of each tool call, and not the JSON around them. A list of chat messages counts each message, 3 more for each and 3 for the reply, as a model's prompt is counted. Any other array or object counts its JSON serialization. Null has no tokens and counts 0. Counts with the o200k_base encoding used by current OpenAI models.",
             examples: &["tokens(\"What is the weather in Tokyo?\")", "tokens(settings.prompt)"],
             rules: CALL_RULES,
         },
@@ -393,17 +393,56 @@ pub fn count_tokens(text: &str) -> usize {
 
 fn tokens(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
     let [value] = args else { return Err(EvaluateError::Shape) };
-    // containers count their compact json serialization
     let count = match value {
         // nothing was said, so nothing is counted
         Value::Null => 0,
         Value::String(text) => count_tokens(text),
         value => {
             let projected = (evaluation.project(value)).map_err(|_| EvaluateError::UnsupportedAttachment)?;
-            count_tokens(&projected.to_string())
+            counted_tokens(&projected)
         }
     };
     Ok(Value::from(count as i64))
+}
+
+// A chat message counts what the model reads of it, and a list of them counts as a prompt does.
+// Anything else that is not text counts its compact json serialization.
+fn counted_tokens(value: &serde_json::Value) -> usize {
+    use serde_json::Value as Json;
+    let is_message = |item: &Json| item.get("role").is_some_and(Json::is_string);
+    let text = |item: &Json| match item {
+        Json::Null => 0,
+        Json::String(text) => count_tokens(text),
+        other => count_tokens(&other.to_string()),
+    };
+    let message = |item: &Json| {
+        let content = match item.get("content") {
+            // a part with text counts the text, and any other part counts as it is written
+            Some(Json::Array(parts)) => (parts.iter())
+                .map(|part| match part.get("text") {
+                    Some(Json::String(text)) => count_tokens(text),
+                    _ => count_tokens(&part.to_string()),
+                })
+                .sum(),
+            Some(content) => text(content),
+            None => 0,
+        };
+        let calls = item.get("tool_calls").and_then(Json::as_array).into_iter().flatten();
+        let called = calls.filter_map(|call| call.get("function")).map(|function| {
+            (["name", "arguments"].iter())
+                .filter_map(|key| function.get(key))
+                .map(text)
+                .sum::<usize>()
+        });
+        content + called.sum::<usize>()
+    };
+    match value {
+        Json::Array(items) if !items.is_empty() && items.iter().all(is_message) => {
+            items.iter().map(|item| message(item) + 3).sum::<usize>() + 3
+        }
+        item if is_message(item) => message(item),
+        other => text(other),
+    }
 }
 
 // the same text the token count is taken from: compact, with keys in order
@@ -482,20 +521,63 @@ fn noise(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<Value, Evalu
 const PY_TOKENS: &str = r#"
 def _tokens(value):
     import tiktoken
+    encoding = tiktoken.get_encoding("o200k_base")
+
+    def written(item):
+        return len(encoding.encode_ordinary(_json.dumps(item, ensure_ascii=False, separators=(",", ":"), sort_keys=True)))
+
+    def text(item):
+        if item is None: return 0
+        return len(encoding.encode_ordinary(item)) if isinstance(item, str) else written(item)
+
+    def is_message(item):
+        return isinstance(item, dict) and isinstance(item.get("role"), str)
+
+    # a chat message counts what the model reads of it, and not the JSON around it
+    def message(item):
+        content = item.get("content")
+        if isinstance(content, list):
+            count = sum(text(part["text"]) if isinstance(part, dict) and isinstance(part.get("text"), str) else written(part) for part in content)
+        else:
+            count = text(content)
+        calls = item.get("tool_calls")
+        for call in calls if isinstance(calls, list) else []:
+            function = call.get("function") if isinstance(call, dict) else None
+            if isinstance(function, dict):
+                count += text(function.get("name")) + text(function.get("arguments"))
+        return count
+
     value = _value(value)
-    if value is None: return 0
-    text = value if isinstance(value, str) else _json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    return len(tiktoken.get_encoding("o200k_base").encode_ordinary(text))
+    if isinstance(value, list) and value and all(is_message(item) for item in value):
+        return sum(message(item) + 3 for item in value) + 3
+    return message(value) if is_message(value) else text(value)
 "#;
 
 const TS_TOKENS: &str = r#"
 import { getEncoding as _getEncoding } from "js-tiktoken";
 const _encoding = _getEncoding("o200k_base");
 function _tokens(value: unknown): number {
-    value = _serialize(value);
-    if (value === null || value === undefined) return 0;
     const sorted = (item: any): any => Array.isArray(item) ? item.map(sorted) : item !== null && typeof item === "object" ? Object.fromEntries(Object.keys(item).sort().map(key => [key, sorted(item[key])])) : item;
-    return _encoding.encode(typeof value === "string" ? value : JSON.stringify(sorted(value)), [], []).length;
+    const encoded = (text: string): number => _encoding.encode(text, [], []).length;
+    const written = (item: unknown): number => encoded(JSON.stringify(sorted(item)));
+    const text = (item: unknown): number => item === null || item === undefined ? 0 : typeof item === "string" ? encoded(item) : written(item);
+    const isObject = (item: any): boolean => item !== null && typeof item === "object" && !Array.isArray(item);
+    const isMessage = (item: any): boolean => isObject(item) && typeof item.role === "string";
+    // a chat message counts what the model reads of it, and not the JSON around it
+    const message = (item: any): number => {
+        let count = Array.isArray(item.content)
+            ? item.content.reduce((sum: number, part: any) => sum + (isObject(part) && typeof part.text === "string" ? encoded(part.text) : written(part)), 0)
+            : text(item.content);
+        for (const call of Array.isArray(item.tool_calls) ? item.tool_calls : []) {
+            if (isObject(call) && isObject(call.function)) count += text(call.function.name) + text(call.function.arguments);
+        }
+        return count;
+    };
+    const given: any = _serialize(value);
+    if (Array.isArray(given) && given.length > 0 && given.every(isMessage)) {
+        return given.reduce((sum: number, item: any) => sum + message(item) + 3, 3);
+    }
+    return isMessage(given) ? message(given) : text(given);
 }
 "#;
 

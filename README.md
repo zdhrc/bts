@@ -154,7 +154,7 @@ A field descriptor can also carry `value`, an expression that computes the field
 
 The expression reads `self` and `context` only, so the kind works in any shape. An instance that writes the field replaces the computed value. When both are objects they are merged by key, and the instance's keys win.
 
-The provider's `llm` kind uses this to count tokens. Every `llm` step gets `prompt_tokens`, `completion_tokens` and `tokens` in its `metrics` without writing them, and `metrics: {time_to_first_token: 0.2}` adds to those counts. See [mortgage prequalification](examples/mortgage_prequalification.bt).
+The provider's `llm` kind uses this to count tokens. Every `llm` step gets `prompt_tokens`, `completion_tokens` and `tokens` in its `metrics` without writing them, and `metrics: {time_to_first_token: 0.2}` adds to those counts. Chat messages are counted the way a model counts them: the content of each message and the name and arguments of any tool call, and not the JSON around them. See [mortgage prequalification](examples/mortgage_prequalification.bt).
 
 The world provider builds the setting an agent works in. A `walk` stands beside the agent, and the steps under it say how one instance is put together. A `sentence` is a walk whose parts add up to one clause, with a split wherever there is more than one way to say it. A `list` has one item for each step, such as the policies an agent works under. The agent reads them by name, a walk emits no spans, and the same seed builds the same world in generated data and in a generated agent. See [subscription billing support](examples/subscription_billing_support.bt).
 
