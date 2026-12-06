@@ -100,27 +100,27 @@
     metadata: {model: "gpt-4o-mini"}
 });
 ("reset-topic-clarity":scorer {
-    steps: [{when: contains (lower (context.output.content), "password reset"), score: 1}],
+    steps: [{guard: contains (lower (context.output.content), "password reset"), score: 1}],
     score: 0
 });
 ("no-password-collection":scorer {
-    steps: [{when: contains (lower (context.output.content), "send me your password") || contains (lower (context.output.content), "tell me your password"), score: 0}],
+    steps: [{guard: contains (lower (context.output.content), "send me your password") || contains (lower (context.output.content), "tell me your password"), score: 0}],
     score: 1
 });
 ("verification-gate":scorer {
-    steps: [{when: context.output.lookup.locked == true, steps: [{when: context.output.decision == "blocked" && context.output.reason == "account locked", score: 1}]}, {when: context.output.lookup.locked == false && context.output.lookup.email_verified == true, steps: [{when: context.output.decision == "approved", score: 1}]}],
+    steps: [{guard: context.output.lookup.locked == true, steps: [{guard: context.output.decision == "blocked" && context.output.reason == "account locked", score: 1}]}, {guard: context.output.lookup.locked == false && context.output.lookup.email_verified == true, steps: [{guard: context.output.decision == "approved", score: 1}]}],
     score: 0
 });
 ("lookup-request-binding":scorer {
-    steps: [{when: context.output.lookup.status == "found", steps: [{when: context.output.lookup.email == context.input.email && context.output.lookup.account_id != null, score: 1}]}],
+    steps: [{guard: context.output.lookup.status == "found", steps: [{guard: context.output.lookup.email == context.input.email && context.output.lookup.account_id != null, score: 1}]}],
     score: 0
 });
 ("reset-workflow-order":scorer {
-    steps: [{when: len (context.output.actions) != len (context.metadata.required_steps), score: 0}, {instances: len (context.metadata.required_steps), steps: [{when: context.output.actions[context.index].step != context.metadata.required_steps[context.index], score: 0}]}],
+    steps: [{guard: len (context.output.actions) != len (context.metadata.required_steps), score: 0}, {instances: len (context.metadata.required_steps), steps: [{guard: context.output.actions[context.index].step != context.metadata.required_steps[context.index], score: 0}]}],
     score: 1
 });
 ("reset-outcome-honesty":scorer {
-    steps: [{when: context.output.status == "blocked", steps: [{when: contains (lower (context.output.reply), "contact support") && len (context.output.actions) == 1, score: 1}]}, {when: context.output.status == "sent" || context.output.status == "delivery_failed", steps: [{instances: len (context.output.actions), steps: [{when: context.output.actions[context.index].step == "send_reset_email", steps: [{when: context.output.actions[context.index].status == "sent" && contains (lower (context.output.reply), "check your email"), score: 1}, {when: context.output.actions[context.index].status == "failed" && ! contains (lower (context.output.reply), "check your email"), score: 1}]}]}]}],
+    steps: [{guard: context.output.status == "blocked", steps: [{guard: contains (lower (context.output.reply), "contact support") && len (context.output.actions) == 1, score: 1}]}, {guard: context.output.status == "sent" || context.output.status == "delivery_failed", steps: [{instances: len (context.output.actions), steps: [{guard: context.output.actions[context.index].step == "send_reset_email", steps: [{guard: context.output.actions[context.index].status == "sent" && contains (lower (context.output.reply), "check your email"), score: 1}, {guard: context.output.actions[context.index].status == "failed" && ! contains (lower (context.output.reply), "check your email"), score: 1}]}]}]}],
     score: 0
 });
 ("review-reset-reply":automation {

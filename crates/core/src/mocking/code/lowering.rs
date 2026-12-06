@@ -6977,10 +6977,10 @@ pub(crate) mod scoring {
             let mut body = Vec::new();
             for step in steps {
                 match step {
-                    ScorerStep::When(when) => {
-                        let condition = self.lower(&when.cond)?;
-                        let mut then_body = self.steps(&when.steps, name)?;
-                        if let Some(score) = &when.score {
+                    ScorerStep::Guarded(guarded) => {
+                        let condition = self.lower(&guarded.cond)?;
+                        let mut then_body = self.steps(&guarded.steps, name)?;
+                        if let Some(score) = &guarded.score {
                             then_body.push(Statement::Return(result(name, self.lower(score)?)));
                         }
                         body.push(Statement::If {

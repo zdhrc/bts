@@ -155,7 +155,7 @@ pub enum ScorerKind {
 
 /// A conditional scorer branch. Nested steps run before its own score.
 #[derive(Debug, Clone)]
-pub struct When {
+pub struct Guarded {
     /// The condition controlling this expression or branch.
     pub cond: Value,
     /// The score expression to evaluate.
@@ -168,7 +168,7 @@ pub struct When {
 #[derive(Debug, Clone)]
 pub enum ScorerStep {
     /// A conditional scorer branch.
-    When(When),
+    Guarded(Guarded),
     /// A repeated sequence.
     Instances {
         /// The number of iterations to evaluate.

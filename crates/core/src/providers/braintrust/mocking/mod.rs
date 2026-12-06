@@ -919,6 +919,9 @@ fn scorer_steps(graph: &graph::Model, value: Option<&graph::Value>) -> Result<Ve
             if fields.contains_key("repeat") {
                 return Err("use instances for a counted scorer step".into());
             }
+            if fields.contains_key("when") {
+                return Err("use guard for a conditional scorer step".into());
+            }
             if let Some(count) = fields.remove("instances") {
                 if !fields.is_empty() {
                     return Err("counted scorer steps accept only instances and steps".into());
@@ -928,12 +931,12 @@ fn scorer_steps(graph: &graph::Model, value: Option<&graph::Value>) -> Result<Ve
                     steps,
                 })
             } else {
-                let cond = fields.remove("when").ok_or("scorer step needs when or instances")?.clone();
+                let cond = fields.remove("guard").ok_or("scorer step needs guard or instances")?.clone();
                 let score = fields.remove("score").cloned();
                 if !fields.is_empty() {
-                    return Err("conditional steps accept only when, score and steps".into());
+                    return Err("conditional steps accept only guard, score and steps".into());
                 }
-                Ok(execution::ScorerStep::When(execution::When { cond, score, steps }))
+                Ok(execution::ScorerStep::Guarded(execution::Guarded { cond, score, steps }))
             }
         })
         .collect()
