@@ -3626,21 +3626,23 @@ fn every_example_agent_type_checks() {
         );
         checked.push(name);
     }
-    assert_eq!(without_agents, ["code_scorer", "judge_scorer"]);
+    // every example declares an agent
+    assert_eq!(without_agents, Vec::<String>::new());
     assert!(
         checked.len() >= 14 && checked.contains(&"skill_world".to_owned()),
         "{checked:?}"
     );
 
-    // the check has teeth: an agent that reads no walk takes no seed, and tsc says so where Vertex would not
-    let agent = root.join("agent_tool_loop");
+    // the check has teeth: an agent takes an input, a random source, a seed and a trace, and tsc says so
+    // of a call that hands it more, where Vertex would not
+    let agent = root.join("card_dispute");
     fs::write(
         agent.join("src/agents/seeded.mts"),
-        "import { runDetails } from \"./ops_agent.mts\";\nconsole.log(runDetails(undefined, Math.random, 7, 3));\n",
+        "import { runDetails } from \"./disputes_agent.mts\";\nconsole.log(runDetails(undefined, Math.random, 7, 3, 1));\n",
     )
     .unwrap();
     let (compiled, said) = npm(&agent, &["run", "build"]);
-    assert!(!compiled && said.contains("Expected 0-2 arguments, but got 4"), "{said}");
+    assert!(!compiled && said.contains("Expected 0-4 arguments, but got 5"), "{said}");
     fs::remove_dir_all(root).unwrap();
 }
 
