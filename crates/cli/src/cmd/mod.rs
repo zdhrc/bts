@@ -8,20 +8,15 @@ mod write;
 
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, clap::ValueEnum)]
-enum Distribution {
-    #[default]
-    Linear,
-    Sine,
-}
-
-impl From<Distribution> for crate::data::Distribution {
-    fn from(value: Distribution) -> Self {
-        match value {
-            Distribution::Linear => Self::Linear,
-            Distribution::Sine => Self::Sine,
-        }
-    }
+// a preset name or an expression over the clock
+fn parse_distribution(value: &str) -> Result<crate::data::Distribution, String> {
+    value.parse().map_err(|error: crate::data::RateError| {
+        let presets: Vec<&str> = crate::data::RATE_PRESETS.iter().map(|(name, _)| *name).collect();
+        format!(
+            "{error}\nwrite one of {} or an expression such as `1 + 0.8 * sin(2 * pi * hour / 24)`",
+            presets.join(", ")
+        )
+    })
 }
 
 #[derive(Debug, clap::Parser)]

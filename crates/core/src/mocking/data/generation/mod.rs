@@ -1,7 +1,9 @@
 mod materialization;
 mod output;
 
-pub use materialization::{Distribution, Error as MaterializationError, ErrorKind as MaterializationErrorKind};
+pub use materialization::{
+    Distribution, Error as MaterializationError, ErrorKind as MaterializationErrorKind, RATE_PRESETS, Rate, RateError,
+};
 pub use output::{Error as EvaluationError, ErrorKind as EvaluationErrorKind};
 
 use super::{AttachmentFormat, EventBatch, Request};
@@ -77,8 +79,9 @@ pub fn generate(
 /// Generates events from selected blocks while preserving their reference scopes.
 ///
 /// Native and WebAssembly builds use the same seeded random generator. Floating-point
-/// calculations can still differ slightly between platforms. Event IDs remain fresh
-/// unless the caller applies [`EventBatch::assign_stable_ids`].
+/// calculations can still differ slightly between platforms. Row and span IDs follow
+/// from the seed, the name of each trace's root span and the trace's place in the run,
+/// so the same run writes the same rows again.
 ///
 /// Excluding a block also excludes its descendants. Returns an error when the
 /// model has no traces, the filter excludes every trace, evaluation fails, or
@@ -110,7 +113,7 @@ pub fn generate_filtered(
         .in_scope(|| output::plan_with_filter(&model, count, seed, filter, format))
         .map_err(Error::Plan)?;
     tracing::info_span!("materialize")
-        .in_scope(|| materialization::materialize(plan, over, distribution, now))
+        .in_scope(|| materialization::materialize(plan, over, &distribution, now, Some(seed)))
         .map_err(Error::Materialize)
 }
 
@@ -131,7 +134,7 @@ pub fn experiment_result(
 ) -> Result<EventBatch, Error> {
     let plan = output::plan_experiment(model, task, row, index, seed, format).map_err(Error::Plan)?;
     // one trace is placed so that it ends now, whatever the window, and the window only has to hold it
-    materialization::materialize(plan, Duration::from_secs(86_400), Distribution::Linear, now).map_err(Error::Materialize)
+    materialization::materialize(plan, Duration::from_secs(86_400), &Distribution::Even, now, None).map_err(Error::Materialize)
 }
 
 #[derive(Debug)]
@@ -175,7 +178,7 @@ pub fn case_data(
     format: &dyn AttachmentFormat,
 ) -> Result<EventBatch, Error> {
     let plan = output::plan_case_data(model, case, seed, format).map_err(Error::Plan)?;
-    materialization::materialize(plan, Duration::from_secs(3600), Distribution::Linear, SystemTime::now())
+    materialization::materialize(plan, Duration::from_secs(3600), &Distribution::Even, SystemTime::now(), None)
         .map_err(Error::Materialize)
 }
 

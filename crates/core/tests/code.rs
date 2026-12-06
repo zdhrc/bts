@@ -631,7 +631,7 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
             compile(source).unwrap(),
             1,
             Duration::from_secs(1),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(1000),
             42,
             &(),

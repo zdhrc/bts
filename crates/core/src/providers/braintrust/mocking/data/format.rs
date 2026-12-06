@@ -182,7 +182,7 @@ mod tests {
             compile(source).unwrap(),
             1,
             Duration::from_secs(3600),
-            data::Distribution::Linear,
+            data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             42,
             &Format,

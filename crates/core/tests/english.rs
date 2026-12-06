@@ -546,7 +546,7 @@ fn toolkit_materializes_through_the_dsl_with_explicit_conversation_scope() {
             compile(source).unwrap(),
             16,
             Duration::from_secs(600),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(1_000),
             seed,
             &(),

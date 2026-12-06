@@ -1,4 +1,3 @@
-use crate::cmd::Distribution;
 use crate::config::parse_duration;
 use crate::data;
 use crate::diag::SourceDiags;
@@ -31,9 +30,10 @@ pub struct Args {
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     over: Duration,
 
-    /// How to distribute traces over the time window.
-    #[arg(long, value_name = "SHAPE", value_enum, default_value_t)]
-    dist: Distribution,
+    /// How busy each moment of the window is: `uniform`, `daily`, `weekly`, `business`, or an expression
+    /// over `hour`, `weekday`, `day` and `t`, such as `1 + 0.8 * sin(2 * pi * hour / 24)`. The clock is UTC.
+    #[arg(long, value_name = "RATE", value_parser = crate::cmd::parse_distribution, default_value = "uniform")]
+    dist: data::Distribution,
 
     /// The seed for random values. If omitted, a random seed is chosen and printed.
     #[arg(long, value_name = "SEED")]
@@ -84,7 +84,7 @@ impl Args {
                     model,
                     self.count.get(),
                     self.over,
-                    self.dist.into(),
+                    self.dist.clone(),
                     SystemTime::now(),
                     seed,
                     &crate::providers::SELECTED.format(),

@@ -682,7 +682,7 @@ fn generation_matches_shared_core_with_filtering_tokens_and_maximum_seed() {
             "over_ms": 60000,
             "until_ms": 1735689600000_u64,
             "seed": "18446744073709551615",
-            "distribution": "sine",
+            "distribution": "daily",
             "filter": filter,
             "id_prefix": "browser-parity"
         }),
@@ -699,7 +699,7 @@ fn generation_matches_shared_core_with_filtering_tokens_and_maximum_seed() {
         bts_core::providers::Provider::compile(&bts_core::providers::braintrust::Bundle, source).unwrap(),
         3,
         Duration::from_secs(60),
-        data::Distribution::Sine,
+        "daily".parse().unwrap(),
         UNIX_EPOCH + Duration::from_millis(1735689600000),
         u64::MAX,
         &filter.parse::<WriteFilter>().unwrap(),

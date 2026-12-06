@@ -1,4 +1,3 @@
-use crate::cmd::Distribution;
 use crate::config::{Settings, parse_duration};
 use crate::data;
 use crate::diag::SourceDiags;
@@ -47,9 +46,10 @@ pub struct Args {
     #[arg(long, value_name = "TIMESTAMP", value_parser = parse_timestamp, requires = "start", conflicts_with = "over")]
     end: Option<SystemTime>,
 
-    /// How to distribute traces over the time window.
-    #[arg(long, value_name = "SHAPE", value_enum, default_value_t)]
-    dist: Distribution,
+    /// How busy each moment of the window is: `uniform`, `daily`, `weekly`, `business`, or an expression
+    /// over `hour`, `weekday`, `day` and `t`, such as `1 + 0.8 * sin(2 * pi * hour / 24)`. The clock is UTC.
+    #[arg(long, value_name = "RATE", value_parser = crate::cmd::parse_distribution, default_value = "uniform")]
+    dist: data::Distribution,
 
     /// The seed for random values. If omitted, a random seed is chosen and printed.
     #[arg(long, value_name = "SEED")]
@@ -150,7 +150,7 @@ impl Args {
             model,
             count,
             over,
-            distribution: self.dist.into(),
+            distribution: self.dist,
             until,
             seed,
             filter: self.filter.as_ref().unwrap_or(&default_filter),
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(args.from, PathBuf::from("simple.bt"));
         assert_eq!(args.count.unwrap().get(), 25);
         assert_eq!(args.over, Some(Duration::from_secs(3_600)));
-        assert_eq!(args.dist, Distribution::Linear);
+        assert!(matches!(args.dist, data::Distribution::Rate(_)));
         assert_eq!(args.seed, None);
         assert!(!args.dry_run);
         assert!(!args.json);
@@ -555,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_sine_distribution() {
+    fn parses_a_rate_preset_and_a_rate_expression() {
         let args = parse_write(&[
             "bts",
             "write",
@@ -567,11 +567,26 @@ mod tests {
             "--over",
             "1h",
             "--dist",
-            "sine",
+            "business",
         ])
         .unwrap();
+        assert!(matches!(args.dist, data::Distribution::Rate(_)));
 
-        assert_eq!(args.dist, Distribution::Sine);
+        let args = parse_write(&[
+            "bts",
+            "write",
+            "traces",
+            "--from",
+            "simple.bt",
+            "--count",
+            "25",
+            "--over",
+            "14d",
+            "--dist",
+            "1 + 0.8 * sin(2 * pi * hour / 24)",
+        ])
+        .unwrap();
+        assert!(matches!(args.dist, data::Distribution::Rate(_)));
     }
 
     #[test]
@@ -616,7 +631,7 @@ mod tests {
                 "--over",
                 "1h",
                 "--dist",
-                "cosine",
+                "sine",
             ])
             .is_err()
         );

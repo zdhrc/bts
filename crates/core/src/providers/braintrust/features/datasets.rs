@@ -199,7 +199,7 @@ fn prepare_for_project(
                     model.clone(),
                     1,
                     Duration::from_secs(3600),
-                    data::Distribution::Linear,
+                    data::Distribution::Even,
                     now,
                     source_seed,
                     &filter,

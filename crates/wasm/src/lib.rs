@@ -32,7 +32,7 @@ export interface GenerateOptions {
   start_ms?: number;
   until_ms?: number;
   seed: string;
-  distribution?: "linear" | "sine";
+  distribution?: string;
   filter?: string;
   id_prefix?: string;
 }
@@ -329,11 +329,9 @@ fn generate_batch(source: &Module, options: GenerateOptions) -> Result<Generated
     };
     let (count, over, until) =
         data::request::resolve(window, volume, until).map_err(|error| OperationError::new("options", error))?;
-    let distribution = match options.distribution.as_deref().unwrap_or("linear") {
-        "linear" => data::Distribution::Linear,
-        "sine" => data::Distribution::Sine,
-        _ => return Err(OperationError::new("options", "distribution must be linear or sine")),
-    };
+    let distribution = (options.distribution.as_deref().unwrap_or("uniform"))
+        .parse::<data::Distribution>()
+        .map_err(|error| OperationError::new("options", error))?;
     let filter = match options.filter.as_deref() {
         Some(expression) => expression
             .parse::<bts_core::selection::filter::WriteFilter>()

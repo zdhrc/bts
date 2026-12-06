@@ -1303,7 +1303,7 @@ mod tests {
             model,
             1,
             Duration::from_secs(1),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(10),
             42,
             &(),

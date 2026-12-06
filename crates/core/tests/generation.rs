@@ -24,7 +24,7 @@ const SOURCE: &str = include_str!("fixtures/generation.bt");
 fn generates_correlated_session_events() {
     let model = compile(SOURCE).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(86_400);
-    let batch = data::generate(model, 20, Duration::from_secs(3_600), Distribution::Linear, now, 42, &()).unwrap();
+    let batch = data::generate(model, 20, Duration::from_secs(3_600), Distribution::Even, now, 42, &()).unwrap();
 
     assert_eq!(batch.trace_count, 20);
     let roots: Vec<_> = batch.events.iter().filter(|event| event.span_parents.is_empty()).collect();
@@ -86,7 +86,7 @@ fn reproduces_the_same_events_with_a_fixed_seed() {
             compile(SOURCE).unwrap(),
             3,
             Duration::from_secs(600),
-            Distribution::Sine,
+            "daily".parse().unwrap(),
             now,
             42,
             &(),
@@ -194,7 +194,7 @@ fn preserves_native_seeded_samples() {
             compile(source).unwrap(),
             2,
             Duration::from_secs(60),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(1_735_689_660),
             seed,
             &(),
@@ -236,7 +236,7 @@ fn language_composition_is_seeded_and_preserves_structure() {
             compile(source).unwrap(),
             32,
             Duration::from_secs(3600),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(86400),
             42,
             &(),
@@ -298,7 +298,7 @@ fn language_composition_rejects_invalid_values() {
                 model,
                 1,
                 Duration::from_secs(3600),
-                Distribution::Linear,
+                Distribution::Even,
                 UNIX_EPOCH + Duration::from_secs(86400),
                 42,
                 &()

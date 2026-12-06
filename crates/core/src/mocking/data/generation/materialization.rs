@@ -1,34 +1,284 @@
 use super::super::{Event, EventBatch, EventKind};
 use super::output::{EventFields, EventPlan, EventRef, Plan};
+use bts_lang::syntax::{BinOp, Expr, ExprKind, UnaryOp, parse_expression};
+use rand::{Rng, RngCore, SeedableRng};
+use rand_xoshiro::Xoshiro256PlusPlus;
 use std::fmt;
+use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const EVENT_SLOT: Duration = Duration::from_millis(100);
 
-// how trace volume spreads across the window; each variant maps an even 0..=1
-// ratio through its inverse cdf so placement stays deterministic
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+/// How traces arrive across the window.
+#[derive(Debug, Clone)]
 pub enum Distribution {
-    #[default]
-    Linear,
-    Sine,
+    /// Evenly spaced, with the last trace ending as the window does.
+    Even,
+    /// Drawn in proportion to a rate over the clock, so busy stretches get more traces and quiet ones get gaps.
+    Rate(Rate),
 }
 
-impl Distribution {
-    fn position(self, ratio: f64) -> f64 {
-        match self {
-            Self::Linear => ratio,
-            // density is a half sine wave peaking mid-window: f(t) = (pi/2)sin(pi t),
-            // cdf F(t) = (1 - cos(pi t))/2, inverted here
-            Self::Sine => (1.0 - 2.0 * ratio).clamp(-1.0, 1.0).acos() / std::f64::consts::PI,
+impl FromStr for Distribution {
+    type Err = RateError;
+
+    fn from_str(source: &str) -> Result<Self, Self::Err> {
+        source.parse().map(Self::Rate)
+    }
+}
+
+/// How busy things are at a moment: an expression over the clock, or the name of a preset.
+///
+/// The expression reads `hour` (0 up to 24, with a fraction), `weekday` (0 for Monday to 6 for Sunday),
+/// `day` (days since the window started, with a fraction), `t` (0 to 1 across the window) and `pi`.
+/// The clock is UTC. Only the shape of the rate matters, since the number of traces is given.
+#[derive(Debug, Clone)]
+pub struct Rate(RateExpr);
+
+/// The names a rate may be given in place of an expression, each with the expression it stands for.
+pub const RATE_PRESETS: [(&str, &str); 4] = [
+    ("uniform", "1"),
+    ("daily", "1 + 0.8 * cos(2 * pi * hour / 24 - 7 * pi / 6)"),
+    ("weekly", "weekday < 5 ? 1 : 0.3"),
+    ("business", "weekday < 5 ? hour >= 9 && hour < 17 ? 1 : 0.15 : 0.05"),
+];
+
+#[derive(Debug, Clone)]
+enum RateExpr {
+    Num(f64),
+    Hour,
+    Weekday,
+    Day,
+    T,
+    Neg(Box<RateExpr>),
+    Not(Box<RateExpr>),
+    Binary(BinOp, Box<RateExpr>, Box<RateExpr>),
+    Cond(Box<RateExpr>, Box<RateExpr>, Box<RateExpr>),
+    Call(RateCall, Vec<RateExpr>),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RateCall {
+    Sin,
+    Cos,
+    Abs,
+    Floor,
+    Ceil,
+    Round,
+    Min,
+    Max,
+    Clamp,
+}
+
+// the clock at one moment of the window
+struct Clock {
+    hour: f64,
+    weekday: f64,
+    day: f64,
+    t: f64,
+}
+
+/// A rate that is not a preset and could not be read as an expression over the clock.
+#[derive(Debug, Clone)]
+pub struct RateError {
+    what: String,
+}
+
+impl fmt::Display for RateError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.what)
+    }
+}
+
+impl std::error::Error for RateError {}
+
+impl FromStr for Rate {
+    type Err = RateError;
+
+    fn from_str(source: &str) -> Result<Self, Self::Err> {
+        let source = match RATE_PRESETS.iter().find(|(name, _)| *name == source.trim()) {
+            Some((_, expression)) => expression,
+            None => source,
+        };
+        let expr = parse_expression(source).map_err(|diags| RateError {
+            what: diags.iter().map(|diag| diag.what.as_str()).collect::<Vec<_>>().join("\n"),
+        })?;
+        RateExpr::compile(expr).map(Self).map_err(|what| RateError { what })
+    }
+}
+
+impl RateExpr {
+    fn compile(expr: Expr) -> Result<Self, String> {
+        let boxed = |expr: Expr| Self::compile(expr).map(Box::new);
+        match expr.kind {
+            ExprKind::Num(number) => (number.parse().map(Self::Num)).map_err(|_| format!("`{number}` is not a number")),
+            ExprKind::Bool(value) => Ok(Self::Num(f64::from(u8::from(value)))),
+            ExprKind::Ref { path } => match path.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                ["hour"] => Ok(Self::Hour),
+                ["weekday"] => Ok(Self::Weekday),
+                ["day"] => Ok(Self::Day),
+                ["t"] => Ok(Self::T),
+                ["pi"] => Ok(Self::Num(std::f64::consts::PI)),
+                _ => Err(format!(
+                    "unknown name `{}`, a rate reads hour, weekday, day, t and pi",
+                    path.join(".")
+                )),
+            },
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => boxed(*operand).map(Self::Neg),
+            ExprKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } => boxed(*operand).map(Self::Not),
+            ExprKind::Binary { op: BinOp::Interval, .. } => Err("a rate is a number, not an interval".to_owned()),
+            ExprKind::Binary { op, lhs, rhs } => Ok(Self::Binary(op, boxed(*lhs)?, boxed(*rhs)?)),
+            ExprKind::Cond { cond, then, otherwise } => Ok(Self::Cond(boxed(*cond)?, boxed(*then)?, boxed(*otherwise)?)),
+            ExprKind::Func { name, args } => {
+                let (call, arity) = match name.as_str() {
+                    "sin" => (RateCall::Sin, 1),
+                    "cos" => (RateCall::Cos, 1),
+                    "abs" => (RateCall::Abs, 1),
+                    "floor" => (RateCall::Floor, 1),
+                    "ceil" => (RateCall::Ceil, 1),
+                    "round" => (RateCall::Round, 1),
+                    "min" => (RateCall::Min, 2),
+                    "max" => (RateCall::Max, 2),
+                    "clamp" => (RateCall::Clamp, 3),
+                    _ => {
+                        return Err(format!(
+                            "unknown function `{name}`, a rate calls sin, cos, abs, floor, ceil, round, min, max and clamp"
+                        ));
+                    }
+                };
+                if args.len() != arity {
+                    return Err(format!(
+                        "`{name}` takes {arity} argument{}",
+                        if arity == 1 { "" } else { "s" }
+                    ));
+                }
+                Ok(Self::Call(
+                    call,
+                    args.into_iter().map(Self::compile).collect::<Result<_, _>>()?,
+                ))
+            }
+            ExprKind::GraphRef { .. } => Err("parentheses name a vertex, group an expression with `${ }`".to_owned()),
+            _ => Err("a rate is a number worked out from hour, weekday, day, t and pi".to_owned()),
         }
+    }
+
+    // a comparison is 1 when it holds and 0 when it does not, so it can be a rate by itself
+    fn at(&self, clock: &Clock) -> f64 {
+        let truth = |value: bool| f64::from(u8::from(value));
+        match self {
+            Self::Num(value) => *value,
+            Self::Hour => clock.hour,
+            Self::Weekday => clock.weekday,
+            Self::Day => clock.day,
+            Self::T => clock.t,
+            Self::Neg(operand) => -operand.at(clock),
+            Self::Not(operand) => truth(operand.at(clock) == 0.0),
+            Self::Binary(op, lhs, rhs) => {
+                let (left, right) = (lhs.at(clock), || rhs.at(clock));
+                match op {
+                    BinOp::Add => left + right(),
+                    BinOp::Sub => left - right(),
+                    BinOp::Mul => left * right(),
+                    BinOp::Div => left / right(),
+                    BinOp::Rem => left % right(),
+                    BinOp::Eq => truth(left == right()),
+                    BinOp::Ne => truth(left != right()),
+                    BinOp::Lt => truth(left < right()),
+                    BinOp::Le => truth(left <= right()),
+                    BinOp::Gt => truth(left > right()),
+                    BinOp::Ge => truth(left >= right()),
+                    BinOp::And => truth(left != 0.0 && right() != 0.0),
+                    BinOp::Or => truth(left != 0.0 || right() != 0.0),
+                    BinOp::Interval => unreachable!("an interval is refused when the rate is read"),
+                }
+            }
+            Self::Cond(cond, then, otherwise) => match cond.at(clock) != 0.0 {
+                true => then.at(clock),
+                false => otherwise.at(clock),
+            },
+            Self::Call(call, args) => {
+                let arg = |index: usize| args[index].at(clock);
+                match call {
+                    RateCall::Sin => arg(0).sin(),
+                    RateCall::Cos => arg(0).cos(),
+                    RateCall::Abs => arg(0).abs(),
+                    RateCall::Floor => arg(0).floor(),
+                    RateCall::Ceil => arg(0).ceil(),
+                    RateCall::Round => arg(0).round(),
+                    RateCall::Min => arg(0).min(arg(1)),
+                    RateCall::Max => arg(0).max(arg(1)),
+                    RateCall::Clamp => arg(0).max(arg(1)).min(arg(2)),
+                }
+            }
+        }
+    }
+}
+
+impl Rate {
+    // Where each of `count` traces starts, as a share of `available`, in time order.
+    // The arrivals are those of a Poisson process with this rate, given how many there are:
+    // each is drawn on its own with a density in proportion to the rate, and then they are put in order.
+    fn positions(
+        &self,
+        count: usize,
+        window_start: SystemTime,
+        over: Duration,
+        available: Duration,
+        seed: u64,
+    ) -> Option<Vec<f64>> {
+        let opened = window_start.duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
+        let (over, available) = (over.as_secs_f64(), available.as_secs_f64());
+        // the rate is read once for every five minutes or less, and is taken to be level in between
+        let cells = ((available / 300.0).ceil() as usize).clamp(256, 200_000);
+        let mut cumulative = Vec::with_capacity(cells);
+        let mut total = 0.0;
+        for cell in 0..cells {
+            let elapsed = available * (cell as f64 + 0.5) / cells as f64;
+            let seconds = opened + elapsed;
+            let rate = self.0.at(&Clock {
+                hour: seconds.rem_euclid(86_400.0) / 3_600.0,
+                // the first day of 1970 was a Thursday
+                weekday: ((seconds / 86_400.0).floor() + 3.0).rem_euclid(7.0),
+                day: elapsed / 86_400.0,
+                t: if over > 0.0 { elapsed / over } else { 0.0 },
+            });
+            if !rate.is_finite() {
+                return None;
+            }
+            total += rate.max(0.0);
+            cumulative.push(total);
+        }
+        if total <= 0.0 || !total.is_finite() {
+            return None;
+        }
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed ^ 0x6172_7269_7661_6c73);
+        let mut positions: Vec<f64> = (0..count)
+            .map(|_| {
+                let drawn = rng.random::<f64>() * total;
+                let cell = cumulative.partition_point(|&reached| reached <= drawn).min(cells - 1);
+                let before = if cell == 0 { 0.0 } else { cumulative[cell - 1] };
+                let within = match cumulative[cell] - before {
+                    width if width > 0.0 => (drawn - before) / width,
+                    _ => 0.5,
+                };
+                ((cell as f64 + within) / cells as f64).clamp(0.0, 1.0)
+            })
+            .collect();
+        positions.sort_by(f64::total_cmp);
+        Some(positions)
     }
 }
 
 struct Materializer {
     plan: Plan,
     span_ids: Box<[String]>,
+    row_ids: Box<[String]>,
     // per-event offsets from the trace anchor, from the duration layout
     starts: Box<[Duration]>,
     ends: Box<[Duration]>,
@@ -37,8 +287,33 @@ struct Materializer {
 
 impl Materializer {
     // anchors spread traces across the past window, leaving room for the longest trace to finish by now
-    fn new(plan: Plan, over: Duration, distribution: Distribution, now: SystemTime) -> Result<Self, Error> {
-        let span_ids = (0..plan.events.len()).map(|_| Uuid::new_v4().to_string()).collect();
+    // with a seed, the ids of a trace follow from the seed, the name of its root span and where the trace
+    // comes in the run, so the same run writes the same rows again and no other run does
+    fn new(plan: Plan, over: Duration, distribution: &Distribution, now: SystemTime, seed: Option<u64>) -> Result<Self, Error> {
+        let mut span_ids = Vec::with_capacity(plan.events.len());
+        let mut row_ids = Vec::with_capacity(plan.events.len());
+        for (index, trace) in plan.traces.iter().enumerate() {
+            let mut rng = seed.map(|seed| {
+                let name = plan.events[trace.start].name.bytes();
+                let named = name.fold(seed ^ 0xcbf2_9ce4_8422_2325, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+                });
+                Xoshiro256PlusPlus::seed_from_u64(named ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            });
+            let mut id = || match &mut rng {
+                Some(rng) => {
+                    let mut bytes = [0u8; 16];
+                    rng.fill_bytes(&mut bytes);
+                    uuid::Builder::from_random_bytes(bytes).into_uuid().to_string()
+                }
+                None => Uuid::new_v4().to_string(),
+            };
+            for _ in trace.clone() {
+                span_ids.push(id());
+                row_ids.push(id());
+            }
+        }
+        let span_ids: Box<[String]> = span_ids.into();
         let last_descendants = last_descendants(&plan.events);
         let mut starts = vec![Duration::ZERO; plan.events.len()];
         let mut ends = vec![Duration::ZERO; plan.events.len()];
@@ -72,15 +347,22 @@ impl Materializer {
             .ok_or_else(|| Error::new(ErrorKind::TimestampOutOfRange, EventRef(0)))?;
         let last_index = plan.traces.len().saturating_sub(1);
         let mut anchors = Vec::with_capacity(plan.events.len());
+        let positions = match distribution {
+            Distribution::Even => None,
+            Distribution::Rate(rate) => Some(
+                rate.positions(plan.traces.len(), window_start, over, available, seed.unwrap_or_default())
+                    .ok_or_else(|| Error::new(ErrorKind::EmptyRate, EventRef(0)))?,
+            ),
+        };
 
         for (index, trace) in plan.traces.iter().enumerate() {
-            let ratio = if last_index == 0 {
-                1.0
-            } else {
-                index as f64 / last_index as f64
+            let position = match &positions {
+                Some(positions) => positions[index],
+                None if last_index == 0 => 1.0,
+                None => index as f64 / last_index as f64,
             };
             let anchor = window_start
-                .checked_add(available.mul_f64(distribution.position(ratio)))
+                .checked_add(available.mul_f64(position))
                 .ok_or_else(|| Error::new(ErrorKind::TimestampOutOfRange, EventRef(trace.start)))?;
 
             anchors.extend(std::iter::repeat_n(anchor, trace.len()));
@@ -89,6 +371,7 @@ impl Materializer {
         Ok(Self {
             plan,
             span_ids,
+            row_ids: row_ids.into(),
             starts: starts.into_boxed_slice(),
             ends: ends.into_boxed_slice(),
             anchors: anchors.into_boxed_slice(),
@@ -97,6 +380,7 @@ impl Materializer {
 
     fn materialize(mut self) -> Result<EventBatch, Error> {
         let event_plans = std::mem::take(&mut self.plan.events);
+        let mut row_ids = std::mem::take(&mut self.row_ids).into_vec();
         let events = event_plans
             .into_vec()
             .into_iter()
@@ -123,7 +407,7 @@ impl Materializer {
                 }
 
                 Ok(Event {
-                    id: Uuid::new_v4().to_string(),
+                    id: std::mem::take(&mut row_ids[index]),
                     span_id: self.resolve(event_ref).to_owned(),
                     root_span_id: self.resolve(event.root).to_owned(),
                     span_parents: event
@@ -259,10 +543,11 @@ fn pause(place: u64, part: u64, least: u64, most: u64) -> Duration {
 pub(super) fn materialize(
     plan: Plan,
     over: Duration,
-    distribution: Distribution,
+    distribution: &Distribution,
     now: SystemTime,
+    seed: Option<u64>,
 ) -> Result<EventBatch, Error> {
-    Materializer::new(plan, over, distribution, now)?.materialize()
+    Materializer::new(plan, over, distribution, now, seed)?.materialize()
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -276,6 +561,7 @@ pub enum ErrorKind {
     ReservedMetric(&'static str),
     WindowTooShort,
     TimestampOutOfRange,
+    EmptyRate,
 }
 
 impl fmt::Display for ErrorKind {
@@ -284,6 +570,9 @@ impl fmt::Display for ErrorKind {
             Self::ReservedMetric(name) => write!(formatter, "metric `{name}` is reserved"),
             Self::WindowTooShort => formatter.write_str("generation window is shorter than the longest trace"),
             Self::TimestampOutOfRange => formatter.write_str("timestamp is out of range"),
+            Self::EmptyRate => {
+                formatter.write_str("the rate must be a finite number everywhere and above zero somewhere in the window")
+            }
         }
     }
 }
@@ -325,6 +614,11 @@ mod tests {
     use crate::providers::braintrust::mocking::compile;
     use std::collections::BTreeMap;
 
+    // most tests place traces evenly and take fresh ids
+    fn materialize(plan: Plan, over: Duration, distribution: Distribution, now: SystemTime) -> Result<EventBatch, Error> {
+        super::materialize(plan, over, &distribution, now, None)
+    }
+
     #[test]
     fn materializes_nested_spans_and_fields() {
         let model = compile(
@@ -345,7 +639,7 @@ mod tests {
         let events = materialize(
             plan(model, 1, 0).unwrap(),
             Duration::from_secs(3_600),
-            Distribution::Linear,
+            Distribution::Even,
             now,
         )
         .unwrap();
@@ -412,7 +706,7 @@ mod tests {
         let events = materialize(
             plan(model, 1, 0).unwrap(),
             Duration::from_secs(3_600),
-            Distribution::Linear,
+            Distribution::Even,
             SystemTime::now(),
         )
         .unwrap();
@@ -452,7 +746,7 @@ mod tests {
             traces: Box::new([0..1]),
             scorer_postlude: false,
         };
-        let error = materialize(plan, Duration::from_secs(3_600), Distribution::Linear, SystemTime::now()).unwrap_err();
+        let error = materialize(plan, Duration::from_secs(3_600), Distribution::Even, SystemTime::now()).unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::ReservedMetric("start"));
         assert_eq!(error.event(), EventRef(0));
@@ -470,7 +764,7 @@ mod tests {
         let events = materialize(
             plan(compile(source).unwrap(), 1, 0).unwrap(),
             Duration::from_secs(3_600),
-            Distribution::Linear,
+            Distribution::Even,
             now,
         )
         .unwrap();
@@ -518,7 +812,7 @@ mod tests {
         let events = materialize(
             plan(compile(source).unwrap(), 1, 0).unwrap(),
             Duration::from_secs(3_600),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7_200),
         )
         .unwrap();
@@ -553,7 +847,7 @@ mod tests {
         let error = materialize(
             plan(compile(source).unwrap(), 1, 0).unwrap(),
             Duration::from_secs(3_600),
-            Distribution::Linear,
+            Distribution::Even,
             SystemTime::now(),
         )
         .unwrap_err();
@@ -573,7 +867,7 @@ mod tests {
         let events = materialize(
             plan(model, 3, 0).unwrap(),
             Duration::from_secs(3_600),
-            Distribution::Linear,
+            Distribution::Even,
             now,
         )
         .unwrap();
@@ -586,34 +880,117 @@ mod tests {
         assert_eq!(events.events[2].end, now);
     }
 
-    #[test]
-    fn sine_distribution_clusters_traces_mid_window() {
-        let model = compile(
-            r#"(example_root:task{name: "example"} {input: example.input});
+    const ONE_SPAN: &str = r#"(example_root:task{name: "example"} {input: example.input});
 (example:agent {input: null, output: null});
-(example)-|:control|->(example_root);"#,
-        )
-        .unwrap();
-        let now = UNIX_EPOCH + Duration::from_secs(7_200);
-        let events = materialize(
-            plan(model, 5, 0).unwrap(),
-            Duration::from_secs(3_600),
-            Distribution::Sine,
-            now,
-        )
-        .unwrap();
-        let starts = events.events.iter().map(|event| event.start).collect::<Vec<_>>();
-        let gaps = starts
-            .windows(2)
-            .map(|pair| pair[1].duration_since(pair[0]).unwrap().as_secs_f64())
-            .collect::<Vec<_>>();
+(example)-|:control|->(example_root);"#;
 
-        // endpoints match the linear spread, density peaks mid-window
-        assert_eq!(starts[0], UNIX_EPOCH + Duration::from_secs(3_600));
-        assert_eq!(events.events[4].end, now);
-        assert!(gaps[0] > gaps[1]);
-        assert!(gaps[3] > gaps[2]);
-        assert!((gaps[0] - gaps[3]).abs() < 1e-3);
-        assert!((gaps[1] - gaps[2]).abs() < 1e-3);
+    // when each trace starts, in seconds after 1970, for a run that ends at the start of Monday 15 January 2024
+    fn arrivals(rate: &str, count: usize, days: u64, seed: u64) -> Vec<f64> {
+        let now = UNIX_EPOCH + Duration::from_secs(1_705_276_800);
+        let events = super::materialize(
+            plan(compile(ONE_SPAN).unwrap(), count, 0).unwrap(),
+            Duration::from_secs(days * 86_400),
+            &rate.parse().unwrap(),
+            now,
+            Some(seed),
+        )
+        .unwrap();
+        (events.events.iter())
+            .map(|event| event.start.duration_since(UNIX_EPOCH).unwrap().as_secs_f64())
+            .collect()
+    }
+
+    #[test]
+    fn a_uniform_rate_places_traces_in_order_with_no_gap_twice() {
+        let starts = arrivals("uniform", 200, 1, 7);
+        assert!(starts.windows(2).all(|pair| pair[0] <= pair[1]));
+        let mut gaps: Vec<u64> = starts.windows(2).map(|pair| ((pair[1] - pair[0]) * 1e6) as u64).collect();
+        gaps.sort_unstable();
+        gaps.dedup();
+        assert_eq!(gaps.len(), 199);
+        // the same seed places them the same way, and another seed does not
+        assert_eq!(starts, arrivals("uniform", 200, 1, 7));
+        assert_ne!(starts, arrivals("uniform", 200, 1, 8));
+    }
+
+    #[test]
+    fn a_rate_follows_the_hour_and_the_weekday() {
+        let hour = |start: &f64| start.rem_euclid(86_400.0) / 3_600.0;
+        let starts = arrivals("hour >= 9 && hour < 17", 500, 14, 3);
+        assert!(starts.iter().all(|start| (9.0..17.0).contains(&hour(start))));
+
+        // the window is the two weeks before a Monday, so its days run Monday to Sunday twice
+        let weekday = |start: &f64| ((start / 86_400.0).floor() as i64 + 3).rem_euclid(7);
+        let starts = arrivals("weekday >= 5", 300, 14, 3);
+        assert!(starts.iter().all(|start| weekday(start) >= 5));
+
+        let afternoon = |starts: &[f64]| starts.iter().filter(|start| (8.0..20.0).contains(&hour(start))).count();
+        let daily = arrivals("daily", 2000, 14, 3);
+        assert!(afternoon(&daily) > 1400, "{}", afternoon(&daily));
+
+        // t runs from 0 to 1 across the window, so a ramp puts more traces late than early
+        let starts = arrivals("t", 1000, 10, 3);
+        let middle = 1_705_276_800.0 - 5.0 * 86_400.0;
+        assert!(starts.iter().filter(|start| **start > middle).count() > 650);
+    }
+
+    #[test]
+    fn a_rate_that_cannot_be_read_says_why() {
+        let said = |rate: &str| rate.parse::<Rate>().unwrap_err().to_string();
+        assert_eq!(said("sine"), "unknown name `sine`, a rate reads hour, weekday, day, t and pi");
+        assert_eq!(
+            said("tan(hour)"),
+            "unknown function `tan`, a rate calls sin, cos, abs, floor, ceil, round, min, max and clamp"
+        );
+        assert_eq!(said("min(hour)"), "`min` takes 2 arguments");
+        assert_eq!(
+            said("(hour - 8) * 2"),
+            "parentheses name a vertex, group an expression with `${ }`"
+        );
+        assert!("${hour - 8} * 2".parse::<Rate>().is_ok());
+        for (name, _) in RATE_PRESETS {
+            assert!(name.parse::<Rate>().is_ok(), "{name}");
+        }
+        // a rate of nothing anywhere leaves nowhere to put a trace
+        let error = super::materialize(
+            plan(compile(ONE_SPAN).unwrap(), 3, 0).unwrap(),
+            Duration::from_secs(3_600),
+            &"0".parse().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(7_200),
+            Some(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::EmptyRate);
+    }
+
+    #[test]
+    fn ids_follow_from_the_seed_and_the_place_of_the_trace() {
+        let ids = |count: usize, seed: Option<u64>| {
+            let events = super::materialize(
+                plan(compile(ONE_SPAN).unwrap(), count, 0).unwrap(),
+                Duration::from_secs(3_600),
+                &Distribution::Even,
+                UNIX_EPOCH + Duration::from_secs(7_200),
+                seed,
+            )
+            .unwrap();
+            (events.events.iter())
+                .map(|event| (event.id.clone(), event.span_id.clone()))
+                .collect::<Vec<_>>()
+        };
+        let first = ids(3, Some(11));
+        assert_eq!(first, ids(3, Some(11)));
+        // a longer run of the same seed starts with the same traces
+        assert_eq!(first[..], ids(5, Some(11))[..3]);
+        assert!(
+            first
+                .iter()
+                .all(|(row, span)| ids(3, Some(12)).iter().all(|other| other.0 != *row && other.1 != *span))
+        );
+        assert_ne!(ids(3, None), ids(3, None));
+        // they read as the random ids a tracing library makes
+        let (row, span) = &first[0];
+        assert_ne!(row, span);
+        assert_eq!(Uuid::parse_str(span).unwrap().get_version_num(), 4);
     }
 }

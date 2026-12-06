@@ -165,7 +165,7 @@ fn request<'a>(source: &str, filter: &'a WriteFilter) -> Request<'a> {
             .unwrap(),
         count: 1,
         over: Duration::from_secs(60),
-        distribution: Distribution::Linear,
+        distribution: Distribution::Even,
         until: UNIX_EPOCH + Duration::from_secs(86_400),
         seed: 4,
         filter,
