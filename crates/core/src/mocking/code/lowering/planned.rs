@@ -3117,7 +3117,7 @@ impl Emitter<'_> {
                         // the action is computed where the member is, and then both members go on
                         let mut entry = vec![
                             ("kind".to_owned(), Expr::string(&edge.kind)),
-                            ("member".to_owned(), Expr::string(label(member.graph))),
+                            ("component".to_owned(), Expr::string(label(member.graph))),
                         ];
                         for field in &edge.fields {
                             let [name] = graph.bindings[field.0].path.as_slice() else {

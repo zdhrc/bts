@@ -3561,6 +3561,11 @@ fn closed_roots_unknown_kinds_and_strict_properties_are_located_errors() {
             "requires",
         ),
         (
+            "+(say:edge {message: {type: \"string\"}})-|:extends|->(action); +(talker:graph -|:entry|->(a:vertex)-|:say {message: \"hi\"}|->(b:vertex)-|:exit|->,)-|:emits|->(say); +(hearer:graph -|:entry|->(c:vertex)-|:say|->(d:vertex {from: context.actions[0].member})-|:exit|->,)-|:accepts|->(say); (talk:composition (t:talker), (h:hearer));".to_owned(),
+            "an action has no `member`, use `component`",
+            "context.actions[0].member",
+        ),
+        (
             "(a:vertex)-|:link{label: 1}|->(b:vertex);".to_owned(),
             "unknown property `label` for built-in kind `link`",
             "label",

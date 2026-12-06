@@ -1406,7 +1406,7 @@ mod composition {
                 Some(Datum::Str(text)) => text.clone(),
                 _ => String::new(),
             };
-            lines.push(format!("{} {}: {}", text("member"), text("kind"), text("message")));
+            lines.push(format!("{} {}: {}", text("component"), text("kind"), text("message")));
         }
         lines
     }
@@ -1712,7 +1712,7 @@ mod composition {
     -|:accepts|->(ping);
 +(listener:graph
     -|:entry|->(open:vertex)
-        -|:report|->(informed:vertex {{seen: len(context.actions), from: context.actions[0].member}})
+        -|:report|->(informed:vertex {{seen: len(context.actions), from: context.actions[0].component}})
             -|:exit|->,
 )
     -|:accepts|->(report);

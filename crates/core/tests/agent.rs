@@ -4253,7 +4253,7 @@ fn a_composition_gives_a_span_for_each_state_of_a_member_that_emits_one() {
         json!({"turns": 4, "last": "Goodbye.", "heard": "Yes, until six."})
     );
     // each reply sees the actions as they stood when its state was reached
-    let said = |kind: &str, member: &str, role: &str, content: &str| json!({"kind": kind, "member": member, "role": role, "content": content});
+    let said = |kind: &str, member: &str, role: &str, content: &str| json!({"kind": kind, "component": member, "role": role, "content": content});
     assert_eq!(
         json(&batch.events[2].input),
         json!([said("caller_says", "visitor", "user", "Is the shop open?")])

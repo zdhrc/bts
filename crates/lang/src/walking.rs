@@ -3520,7 +3520,7 @@ impl<'a> Runner<'a> {
             let entry = |emitter: VertexId| {
                 let mut entry = vec![
                     ("kind".to_owned(), Datum::Str(edge.kind.clone())),
-                    ("member".to_owned(), Datum::Str(name(emitter))),
+                    ("component".to_owned(), Datum::Str(name(emitter))),
                 ];
                 entry.extend(fields.iter().cloned());
                 Datum::Object(entry)

@@ -2010,6 +2010,14 @@ impl Modeler {
     }
 
     fn member(&mut self, cursor: Cursor, name: &str, range: SrcRange) -> Result<Cursor> {
+        // an action record names who emitted it under `component`
+        if name == "member"
+            && let Cursor::Value(read) = &cursor
+            && let Value::Index { target, .. } = &read.value
+            && matches!(&**target, Value::Context { path, .. } if path.first().is_some_and(|key| key == "actions"))
+        {
+            return Err(error(range, "an action has no `member`, use `component`"));
+        }
         match cursor {
             Cursor::Family(_, _) if name == "members" => self.finish(cursor, range).map(Cursor::Value),
             Cursor::Family(_, _) => Err(error(range, "a family has a members array")),
