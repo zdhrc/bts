@@ -305,24 +305,31 @@ fn world_conforms_to_the_provider_contract() {
         schema.context,
         ["steps", "trace_index", "place", "identity", "draws", "related", "members"]
     );
-    // the three functions its kinds word a sentence with, the three that format, merge, conversation, paragraph, mentioned and reference
-    // are declared, and what a split and a series lower to is internal
-    assert_eq!(schema.functions.len(), 11);
-    assert_eq!(world::Bundle.functions().len(), 15);
+    // the three functions its kinds word a sentence with, the three that format, merge, conversation, paragraph, mentioned, reference,
+    // person and company are declared, and what a split, a series, a population and a draw in a walk lower to is internal
+    assert_eq!(schema.functions.len(), 13);
+    assert_eq!(world::Bundle.functions().len(), 19);
     // a shape calls none of the three its kinds compute with
     let private: Vec<_> = (schema.functions.iter())
         .filter(|function| function.doc.tags.contains(&"private"))
         .map(|function| function.doc.name)
         .collect();
     assert_eq!(private, ["realize", "vary", "combine"]);
-    let internal = ["world.pick", "world.turn", "world.id", "world.draws"];
+    let internal = [
+        "world.pick",
+        "world.turn",
+        "world.id",
+        "world.draws",
+        "world.member",
+        "world.sample",
+    ];
     assert_eq!(world::Bundle.internal(), internal);
     for function in world::Bundle.functions() {
         assert!(function.runs(Consumer::Data), "{}", function.name);
         assert!(function.runs(Consumer::Agent(ScorerLang::Python)), "{}", function.name);
         assert!(function.runs(Consumer::Agent(ScorerLang::Typescript)), "{}", function.name);
-        // the English functions and merge run in scorers too, which read a sentence written out, and what else serves a walk does not
-        let walks = ["conversation", "paragraph", "mentioned", "reference"].contains(&function.name)
+        // the English functions and merge run in scorers too, which read a sentence written out, and what else serves a walk or makes someone up does not
+        let walks = ["conversation", "paragraph", "mentioned", "reference", "person", "company"].contains(&function.name)
             || internal.contains(&function.name);
         assert_eq!(function.runs(Consumer::Scorer), !walks, "{}", function.name);
     }
@@ -337,9 +344,9 @@ fn a_provider_joined_by_a_contributor_has_the_kinds_and_functions_of_both() {
     assert_eq!((schema.id, schema.name), ("braintrust", "Braintrust mocking"));
     let sources: Vec<_> = schema.definitions.iter().map(|source| source.name).collect();
     assert_eq!(sources, ["world.bt", "saying.bt"]);
-    assert_eq!(schema.functions.len(), 16);
-    assert_eq!(joined.functions().len(), 20);
-    assert_eq!(joined.internal().len(), 4);
+    assert_eq!(schema.functions.len(), 18);
+    assert_eq!(joined.functions().len(), 24);
+    assert_eq!(joined.internal().len(), 6);
     let parts: Vec<_> = joined.parts().iter().map(|part| part.schema.id).collect();
     assert_eq!(parts, ["braintrust", "world"]);
 

@@ -238,6 +238,34 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
     FunctionDesc {
         doc: FuncDesc {
             tags: &[],
+            id: Id::new("func.person"),
+            name: "person",
+            syntax: "person()",
+            summary: "Makes someone up: an object with `name`, `first`, `last` and an `email` that agrees with the name, at a domain that ends in `example`. In a step of a walk drawn `per` something it is the same person whenever the walk is the same, so a member of a population keeps a name. Anywhere else it is another person on every call.",
+            examples: &["person()"],
+            rules: CALL_RULES,
+        },
+        params: &[],
+        returns: FieldType::Object,
+        shape: Some(super::walk::PERSON_SHAPE),
+    },
+    FunctionDesc {
+        doc: FuncDesc {
+            tags: &[],
+            id: Id::new("func.company"),
+            name: "company",
+            syntax: "company()",
+            summary: "Makes a company up: an object with `name` and a `domain` that agrees with it and ends in `example`. In a step of a walk drawn `per` something it is the same company whenever the walk is the same. Anywhere else it is another company on every call.",
+            examples: &["company()"],
+            rules: CALL_RULES,
+        },
+        params: &[],
+        returns: FieldType::Object,
+        shape: Some(super::walk::COMPANY_SHAPE),
+    },
+    FunctionDesc {
+        doc: FuncDesc {
+            tags: &[],
             id: Id::new("func.merge"),
             name: "merge",
             syntax: "merge(base, objects)",
@@ -485,6 +513,36 @@ pub static FUNCTIONS: &[Function] = &[
         python: Some(seeded("_world_draws", "draws_for").known(super::walk::draws_fit, super::walk::draws_given)),
         typescript: Some(seeded("_world_draws", "drawsFor").known(super::walk::draws_fit, super::walk::draws_given)),
     },
+    // what the member a population draws lowers to
+    Function {
+        name: super::walk::MEMBER,
+        check: None,
+        data: Some(super::walk::member),
+        python: Some(seeded("_world_member", "member_drawn").known(super::walk::member_fits, super::walk::member_given)),
+        typescript: Some(seeded("_world_member", "memberDrawn").known(super::walk::member_fits, super::walk::member_given)),
+    },
+    // what a function that samples lowers to in a walk drawn `per` something
+    Function {
+        name: super::walk::SAMPLE,
+        check: None,
+        data: Some(super::walk::sample),
+        python: Some(seeded("_world_sample", "drawn_for").known(super::walk::sample_fits, super::walk::sample_given)),
+        typescript: Some(seeded("_world_sample", "drawnFor").known(super::walk::sample_fits, super::walk::sample_given)),
+    },
+    Function {
+        name: "person",
+        check: None,
+        data: Some(super::walk::person),
+        python: Some(made_up("_world_any_person", "any_person")),
+        typescript: Some(made_up("_world_any_person", "anyPerson")),
+    },
+    Function {
+        name: "company",
+        check: None,
+        data: Some(super::walk::company),
+        python: Some(made_up("_world_any_company", "any_company")),
+        typescript: Some(made_up("_world_any_company", "anyCompany")),
+    },
     // what the identifier of a series lowers to
     Function {
         name: super::walk::ID,
@@ -553,6 +611,13 @@ const fn seeded(name: &'static str, reads_as: &'static str) -> Helper {
         }),
         scorer: None,
     }
+}
+
+// a helper that makes someone or something up from the random stream of the run, another on every call
+const fn made_up(name: &'static str, reads_as: &'static str) -> Helper {
+    let mut helper = seeded(name, reads_as);
+    helper.draws = None;
+    helper
 }
 
 // a helper a walk uses, defined by its own text

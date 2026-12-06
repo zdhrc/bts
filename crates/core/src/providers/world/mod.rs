@@ -66,7 +66,7 @@ impl super::Contributor for Bundle {
     }
 
     fn internal(&self) -> &'static [&'static str] {
-        &[walk::PICK, walk::TURN, walk::ID, walk::DRAWS]
+        &[walk::PICK, walk::TURN, walk::ID, walk::DRAWS, walk::MEMBER, walk::SAMPLE]
     }
 
     fn elements(&self, model: &bts_lang::Model) -> Vec<bts_lang::ElementId> {

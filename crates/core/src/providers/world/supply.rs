@@ -64,6 +64,14 @@ pub const ID: &str = "world.id";
 pub const PLACE: &str = "place";
 /// The internal function a series' place lowers to.
 pub const TURN: &str = "world.turn";
+/// The context key a population reads its member through.
+pub const MEMBER_KEY: &str = "member";
+/// The internal function a population's member lowers to.
+pub const MEMBER: &str = "world.member";
+/// The most members a population holds.
+pub const MOST: u64 = 100_000;
+/// The internal function a function that samples lowers to in a walk drawn `per` something.
+pub const SAMPLE: &str = "world.sample";
 /// How many traces a series of varying length counts back through to find its place.
 ///
 /// The last series of each block ends where the block does.
@@ -95,13 +103,32 @@ fn qualified(model: &Model, walk: VertexId, name: String) -> String {
     names.join(".")
 }
 
-// the `per` a walk states, when it states one
-fn stated(model: &Model, walk: VertexId) -> Option<Graph> {
+// the `per` a walk is written with, when it is written with one
+fn written_per(model: &Model, walk: VertexId) -> Option<Graph> {
     (model.vertices[walk.0].props.iter())
         .map(|id| &model.bindings[id.0])
         .find(|binding| binding.path == [PER])
         .map(|binding| binding.value.clone())
         .filter(|value| !matches!(value, Graph::Null))
+}
+
+// the field that holds the member a population drew, when the walk is a population
+fn member_of(model: &Model, walk: VertexId) -> Option<BindingId> {
+    let kind = model.kind_names.get(&model.vertices[walk.0].kind)?;
+    if !model.kinds[kind.0].requires.iter().any(|key| key.name == MEMBER_KEY) {
+        return None;
+    }
+    (model.bindings.iter())
+        .position(|binding| binding.owner == ElementId::Vertex(walk) && !binding.property && binding.path == ["number"])
+        .map(BindingId)
+}
+
+// What a walk states it is drawn for. A population is drawn for its member, and its `per` says what the member is drawn for.
+fn stated(model: &Model, walk: VertexId) -> Option<Graph> {
+    match member_of(model, walk) {
+        Some(number) => Some(Graph::BindingRef(number, model.vertices[walk.0].range)),
+        None => written_per(model, walk),
+    }
 }
 
 // the walks a walk leads to as steps, up to each of them
@@ -334,15 +361,23 @@ pub fn samples(model: &Model) -> Diags {
             }
             let mut found = Vec::new();
             sampled(&binding.value, &mut found);
+            // a step samples by what the walk is drawn for, with the functions that can
+            let step = matches!(binding.owner, ElementId::Vertex(vertex)
+                if vertex != root && model.vertices[vertex.0].def.detail::<Build>() != Some(&Build::Steps));
             for (function, range) in found {
                 // a kind the provider ships samples by its draws, and a call that is not allowed is reported for itself
-                if range.source >= model.user_sources || PRIVATE.contains(&function) {
+                if range.source >= model.user_sources || PRIVATE.contains(&function) || (step && KEYED.contains(&function)) {
                     continue;
                 }
+                let instead = if step {
+                    "In a step, `range`, `chance`, `choice`, `weighted`, `hex`, `alphanum`, `uuid`, `person` and `company` are drawn for what the walk is drawn for. Use one of them or a split of `given` steps"
+                } else {
+                    "Draw the value in a step of the walk, or compute it from `context.draws` in a kind of your own"
+                };
                 diags.push(fail(
                     range,
                     format!(
-                        "`{function}` samples again on every trace, and this walk is drawn `{PER}` something that outlasts one. Draw the value with a split of `given` steps, or compute it from `context.draws` in a kind of your own"
+                        "`{function}` samples again on every trace, and this walk is drawn `{PER}` something that outlasts one. {instead}"
                     ),
                 ));
             }
@@ -353,6 +388,9 @@ pub fn samples(model: &Model) -> Diags {
 
 // the functions the provider's kinds compute with
 const PRIVATE: [&str; 3] = ["realize", "vary", "combine"];
+
+// the functions that make someone or something up
+const MADE_UP: [&str; 2] = ["person", "company"];
 
 /// Reports each call a shape makes to a function that belongs to the provider's kinds.
 ///
@@ -385,11 +423,47 @@ pub fn private(model: &Model) -> Diags {
     diags
 }
 
+// the name a function that samples, or one that belongs to the provider's kinds, is written with
+fn sampler(func: &Func) -> Option<&'static str> {
+    match func {
+        // what the provider's own kinds compute with, which a kind hands its draws, and what the provider makes up
+        Func::Call { function, .. } => PRIVATE.iter().chain(&MADE_UP).copied().find(|name| *name == function),
+        Func::Choice(_) => Some("choice"),
+        Func::Range(_) => Some("range"),
+        Func::Weighted(_) => Some("weighted"),
+        Func::Normal { .. } => Some("normal"),
+        Func::Lognormal { .. } => Some("lognormal"),
+        Func::Exponential { .. } => Some("exponential"),
+        Func::Pareto { .. } => Some("pareto"),
+        Func::Beta { .. } => Some("beta"),
+        Func::Poisson { .. } => Some("poisson"),
+        Func::Chance { .. } => Some("chance"),
+        Func::Sample { .. } => Some("sample"),
+        Func::Uuid => Some("uuid"),
+        Func::Hex { .. } => Some("hex"),
+        Func::Alphanum { .. } => Some("alphanum"),
+        _ => None,
+    }
+}
+
 // the functions in a value that sample or belong to the provider's kinds, each with where it is written
 fn sampled(value: &Graph, found: &mut Vec<(&'static str, SrcRange)>) {
-    fn each(values: &[&Graph], found: &mut Vec<(&'static str, SrcRange)>) {
-        values.iter().for_each(|value| sampled(value, found));
+    let mut read = value.clone();
+    visit(&mut read, &mut |value| {
+        if let Graph::Func { func, range } = value
+            && let Some(name) = sampler(func)
+        {
+            found.push((name, *range));
+        }
+    });
+}
+
+// calls `on` with a value and then with every value written inside it, so `on` may write another in its place
+fn visit(value: &mut Graph, on: &mut impl FnMut(&mut Graph)) {
+    fn each<const N: usize>(values: [&mut Graph; N], on: &mut impl FnMut(&mut Graph)) {
+        values.into_iter().for_each(|value| visit(value, on));
     }
+    on(value);
     match value {
         Graph::Input { .. }
         | Graph::FieldRef(_)
@@ -402,115 +476,160 @@ fn sampled(value: &Graph, found: &mut Vec<(&'static str, SrcRange)>) {
         | Graph::DefinitionRef { .. }
         | Graph::GraphRef { .. } => {}
         Graph::Template(template) => {
-            for part in &template.parts {
+            for part in &mut template.parts {
                 if let bts_lang::Part::Dynamic(value) = part {
-                    each(&[value], found);
+                    each([value], on);
                 }
             }
         }
         Graph::Array(array) => {
-            for ArrayElem::Item(value) | ArrayElem::Spread(value) in &array.elem {
-                each(&[value], found);
+            for ArrayElem::Item(value) | ArrayElem::Spread(value) in &mut array.elem {
+                each([value], on);
             }
         }
-        Graph::Object(object) => object.elem.iter().for_each(|field| each(&[&field.value], found)),
-        Graph::Unary { operand, .. } => each(&[operand], found),
-        Graph::Binary { lhs, rhs, .. } => each(&[lhs, rhs], found),
-        Graph::Cond { cond, then, otherwise } => each(&[cond, then, otherwise], found),
-        Graph::Index { target, index, .. } => each(&[target, index], found),
+        Graph::Object(object) => object.elem.iter_mut().for_each(|field| each([&mut field.value], on)),
+        Graph::Unary { operand, .. } => each([operand], on),
+        Graph::Binary { lhs, rhs, .. } => each([lhs, rhs], on),
+        Graph::Cond { cond, then, otherwise } => each([cond, then, otherwise], on),
+        Graph::Index { target, index, .. } => each([target, index], on),
         Graph::Slice { target, start, end, .. } => {
-            each(&[target], found);
-            for bound in start.iter().chain(end) {
-                each(&[bound], found);
+            each([target], on);
+            for bound in start.iter_mut().chain(end) {
+                each([bound], on);
             }
         }
-        Graph::Func { func, range } => {
-            let name = match func {
-                // what the provider's own kinds compute with, which a kind hands its draws
-                Func::Call { function, .. } => PRIVATE.iter().copied().find(|name| *name == function),
-                Func::Choice(_) => Some("choice"),
-                Func::Range(_) => Some("range"),
-                Func::Weighted(_) => Some("weighted"),
-                Func::Normal { .. } => Some("normal"),
-                Func::Lognormal { .. } => Some("lognormal"),
-                Func::Exponential { .. } => Some("exponential"),
-                Func::Pareto { .. } => Some("pareto"),
-                Func::Beta { .. } => Some("beta"),
-                Func::Poisson { .. } => Some("poisson"),
-                Func::Chance { .. } => Some("chance"),
-                Func::Sample { .. } => Some("sample"),
-                Func::Uuid => Some("uuid"),
-                Func::Hex { .. } => Some("hex"),
-                Func::Alphanum { .. } => Some("alphanum"),
-                _ => None,
-            };
-            if let Some(name) = name {
-                found.push((name, *range));
+        Graph::Func { func, .. } => match func {
+            Func::Call { args, .. } | Func::Format { args, .. } => args.iter_mut().for_each(|value| each([value], on)),
+            Func::Choice(values) | Func::Min(values) | Func::Max(values) => {
+                values.iter_mut().for_each(|value| each([value], on))
             }
-            match func {
-                Func::Call { args, .. } | Func::Format { args, .. } => args.iter().for_each(|value| each(&[value], found)),
-                Func::Choice(values) | Func::Min(values) | Func::Max(values) => {
-                    values.iter().for_each(|value| each(&[value], found))
-                }
-                Func::Weighted(options) => options.iter().for_each(|option| each(&[&option.value], found)),
-                Func::Range(_)
-                | Func::Normal { .. }
-                | Func::Lognormal { .. }
-                | Func::Exponential { .. }
-                | Func::Pareto { .. }
-                | Func::Beta { .. }
-                | Func::Poisson { .. }
-                | Func::Chance { .. }
-                | Func::Uuid
-                | Func::Hex { .. }
-                | Func::Alphanum { .. } => {}
-                Func::Upper { text } | Func::Lower { text } | Func::Trim { text } => each(&[text], found),
-                Func::Len { target: value }
-                | Func::Round { value }
-                | Func::Floor { value }
-                | Func::Ceil { value }
-                | Func::Abs { value } => each(&[value], found),
-                Func::Replace { text, from, to } => each(&[text, from, to], found),
-                Func::Clamp { value, min, max } => each(&[value, min, max], found),
-                Func::Split {
-                    text: first,
-                    separator: second,
-                }
-                | Func::Join {
-                    array: first,
-                    separator: second,
-                }
-                | Func::Compose {
-                    array: first,
-                    separator: second,
-                }
-                | Func::Render {
-                    template: first,
-                    values: second,
-                }
-                | Func::Sample {
-                    array: first,
-                    count: second,
-                }
-                | Func::Sequence {
-                    start: first,
-                    end: second,
-                }
-                | Func::Contains {
-                    target: first,
-                    needle: second,
-                }
-                | Func::StartsWith {
-                    text: first,
-                    prefix: second,
-                }
-                | Func::EndsWith {
-                    text: first,
-                    suffix: second,
-                } => each(&[first, second], found),
+            Func::Weighted(options) => options.iter_mut().for_each(|option| each([&mut option.value], on)),
+            Func::Range(_)
+            | Func::Normal { .. }
+            | Func::Lognormal { .. }
+            | Func::Exponential { .. }
+            | Func::Pareto { .. }
+            | Func::Beta { .. }
+            | Func::Poisson { .. }
+            | Func::Chance { .. }
+            | Func::Uuid
+            | Func::Hex { .. }
+            | Func::Alphanum { .. } => {}
+            Func::Upper { text } | Func::Lower { text } | Func::Trim { text } => each([text], on),
+            Func::Len { target: value }
+            | Func::Round { value }
+            | Func::Floor { value }
+            | Func::Ceil { value }
+            | Func::Abs { value } => each([value], on),
+            Func::Replace { text, from, to } => each([text, from, to], on),
+            Func::Clamp { value, min, max } => each([value, min, max], on),
+            Func::Split {
+                text: first,
+                separator: second,
             }
-        }
+            | Func::Join {
+                array: first,
+                separator: second,
+            }
+            | Func::Compose {
+                array: first,
+                separator: second,
+            }
+            | Func::Render {
+                template: first,
+                values: second,
+            }
+            | Func::Sample {
+                array: first,
+                count: second,
+            }
+            | Func::Sequence {
+                start: first,
+                end: second,
+            }
+            | Func::Contains {
+                target: first,
+                needle: second,
+            }
+            | Func::StartsWith {
+                text: first,
+                prefix: second,
+            }
+            | Func::EndsWith {
+                text: first,
+                suffix: second,
+            } => each([first, second], on),
+        },
     }
+}
+
+// whether a value samples, read through what its step wrote elsewhere
+fn samples_in(model: &Model, value: &Graph, step: VertexId) -> bool {
+    let mut found = false;
+    visit(&mut value.clone(), &mut |value| match value {
+        Graph::Func { func, .. } => found |= sampler(func).is_some_and(|name| !PRIVATE.contains(&name)),
+        Graph::BindingRef(id, _) if model.bindings[id.0].owner == ElementId::Vertex(step) => {
+            found |= samples_in(model, &model.bindings[id.0].value, step);
+        }
+        _ => {}
+    });
+    found
+}
+
+// the functions a step of a walk drawn `per` something may sample with
+const KEYED: [&str; 9] = [
+    "range", "chance", "choice", "weighted", "hex", "alphanum", "uuid", "person", "company",
+];
+
+// what someone made up holds, so reads into it are typed
+pub(super) const PERSON_SHAPE: bts_lang::ResultShape = bts_lang::ResultShape::Object(&[
+    ("name", bts_lang::ResultShape::Scalar(FieldType::String)),
+    ("first", bts_lang::ResultShape::Scalar(FieldType::String)),
+    ("last", bts_lang::ResultShape::Scalar(FieldType::String)),
+    ("email", bts_lang::ResultShape::Scalar(FieldType::String)),
+]);
+pub(super) const COMPANY_SHAPE: bts_lang::ResultShape = bts_lang::ResultShape::Object(&[
+    ("name", bts_lang::ResultShape::Scalar(FieldType::String)),
+    ("domain", bts_lang::ResultShape::Scalar(FieldType::String)),
+]);
+
+// A function that samples as the draw it becomes in a walk drawn `per` something:
+// the way it draws, what it draws from, and what it gives.
+type KeyedDraw = (&'static str, Vec<Graph>, FieldType, Option<bts_lang::ResultShape>);
+
+fn keyed_draw(func: &Func) -> Option<KeyedDraw> {
+    let whole = |value: i64| Graph::Num(bts_lang::Number::Int(value));
+    let float = |value: f64| Graph::Num(bts_lang::Number::Float(value));
+    let list = |elem: Vec<Graph>| {
+        Graph::Array(Array {
+            elem: elem.into_iter().map(ArrayElem::Item).collect(),
+        })
+    };
+    Some(match func {
+        Func::Hex { length } => ("hex", vec![whole(*length as i64)], FieldType::String, None),
+        Func::Alphanum { length } => ("alphanum", vec![whole(*length as i64)], FieldType::String, None),
+        Func::Uuid => ("uuid", vec![], FieldType::String, None),
+        Func::Range(bts_lang::Range::Int { min, max }) => ("integer", vec![whole(*min), whole(*max)], FieldType::Number, None),
+        Func::Range(bts_lang::Range::Float { min, max }) => ("float", vec![float(*min), float(*max)], FieldType::Number, None),
+        Func::Chance { probability } => ("chance", vec![float(*probability)], FieldType::Boolean, None),
+        Func::Choice(values) => ("choice", vec![list(values.clone())], FieldType::Any, None),
+        Func::Weighted(options) => (
+            "weighted",
+            vec![
+                list(options.iter().map(|option| float(option.weight)).collect()),
+                list(options.iter().map(|option| option.value.clone()).collect()),
+            ],
+            FieldType::Any,
+            None,
+        ),
+        Func::Call { function, args, .. } if args.is_empty() && function == "person" => {
+            ("person", vec![], FieldType::Object, Some(PERSON_SHAPE))
+        }
+        Func::Call { function, args, .. } if args.is_empty() && function == "company" => {
+            ("company", vec![], FieldType::Object, Some(COMPANY_SHAPE))
+        }
+        _ => return None,
+    })
 }
 
 fn fail(range: SrcRange, what: impl Into<String>) -> Diag {
@@ -532,6 +651,8 @@ struct Walker<'a> {
     rounds: Vec<usize>,
     // the walks that are steps of this one
     inner: Vec<VertexId>,
+    // how many functions that sample the walk has drawn for what it is drawn for
+    drawn: usize,
     // the field of a step the walk takes: what it gives, or its grammar for a walk that joins sentences
     takes: &'static str,
 }
@@ -545,8 +666,46 @@ impl Walker<'_> {
         value
     }
 
+    // What a step of a walk drawn `per` something gives, where each function that samples is a draw
+    // addressed like a split's. The step is then the same whenever the walk is, in data and in a generated agent.
+    fn keyed(&mut self, mut value: Graph, step: VertexId, per: &Graph) -> Graph {
+        let (model, round) = (self.model, self.round());
+        let mut drawn = self.drawn;
+        visit(&mut value, &mut |value| {
+            // a draw the step wrote in a property is read where the step gives it
+            while let Graph::BindingRef(id, _) = value
+                && model.bindings[id.0].owner == ElementId::Vertex(step)
+                && samples_in(model, &model.bindings[id.0].value, step)
+            {
+                *value = model.bindings[id.0].value.clone();
+            }
+            let Graph::Func { func, range } = value else { return };
+            let Some((kind, args, returns, shape)) = keyed_draw(func) else {
+                return;
+            };
+            drawn += 1;
+            let mut call = vec![
+                Graph::Str(format!("{}:{drawn}{round}", self.name)),
+                per.clone(),
+                Graph::Str(kind.to_owned()),
+            ];
+            call.extend(args);
+            *value = Graph::Func {
+                func: Func::Call {
+                    function: SAMPLE.to_owned(),
+                    args: call,
+                    returns,
+                    shape,
+                },
+                range: *range,
+            };
+        });
+        self.drawn = drawn;
+        value
+    }
+
     // what a step gives, without the keys it was not written with
-    fn gives(&self, step: VertexId) -> Result<Graph, Diag> {
+    fn gives(&mut self, step: VertexId) -> Result<Graph, Diag> {
         let vertex = &self.model.vertices[step.0];
         let binding = (vertex.fields.iter())
             .map(|id| &self.model.bindings[id.0])
@@ -561,7 +720,7 @@ impl Walker<'_> {
                     },
                 )
             })?;
-        Ok(match &binding.value {
+        let gives = match &binding.value {
             // a part states only the properties it was given, and a `given` states what its author wrote
             Graph::Object(object) if vertex.def.detail::<Stated>().is_none() => Graph::Object(Object {
                 elem: (object.elem.iter())
@@ -570,6 +729,11 @@ impl Walker<'_> {
                     .collect(),
             }),
             value => value.clone(),
+        };
+        // a walk that is a step draws for itself
+        Ok(match self.per.clone() {
+            Some(per) if vertex.def.detail::<Build>() != Some(&Build::Steps) => self.keyed(gives, step, &per),
+            _ => gives,
         })
     }
 
@@ -939,6 +1103,34 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         let vertex = &model.vertices[root.0];
         let name = qualified(model, root, vertex.name.clone().unwrap_or_else(|| format!("walk{}", root.0)));
         let per = drawn.remove(&root).flatten();
+        // a population draws one of its members, for the trace or for what its `per` says
+        if member_of(model, root).is_some() {
+            let prop = |key: &str| {
+                (vertex.props.iter())
+                    .map(|id| &model.bindings[id.0])
+                    .find(|binding| binding.path == [key])
+                    .map(|binding| binding.value.clone())
+            };
+            let mut args = vec![
+                Graph::Str(name.clone()),
+                prop("size").ok_or_else(|| fail(vertex.range, "a population needs a `size`"))?,
+                prop("skew").unwrap_or(Graph::Num(bts_lang::Number::Int(1))),
+            ];
+            args.extend(written_per(model, root));
+            supplied.context.push(Supply {
+                vertex: root,
+                key: MEMBER_KEY.to_owned(),
+                value: Graph::Func {
+                    func: Func::Call {
+                        function: MEMBER.to_owned(),
+                        args,
+                        returns: FieldType::Number,
+                        shape: None,
+                    },
+                    range: vertex.range,
+                },
+            });
+        }
         let mut walker = Walker {
             model,
             name: name.clone(),
@@ -946,6 +1138,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             splits: Vec::new(),
             rounds: Vec::new(),
             inner: Vec::new(),
+            drawn: 0,
             takes: match vertex.def.detail::<Takes>() {
                 Some(Takes::Clauses) => CLAUSE,
                 None => GIVES,
@@ -1003,7 +1196,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             .flat_map(|kind| &model.kinds[kind.0].requires)
             .map(|key| key.name.as_str());
         for key in required {
-            let known = [STEPS, RELATED, DRAWS_KEY, "trace_index", "history"].contains(&key)
+            let known = [STEPS, RELATED, DRAWS_KEY, MEMBER_KEY, "trace_index", "history"].contains(&key)
                 || supplied
                     .context
                     .iter()
@@ -1273,7 +1466,8 @@ fn written(value: &Graph) -> Option<Value> {
     }
 }
 
-/// Reports a series whose written lengths cannot hold, where the series is written.
+/// Reports a series whose written lengths cannot hold, where the series is written, and a population
+/// whose written size or skew cannot.
 ///
 /// A trace would fail on them the first time it asked where it sits. Lengths that are
 /// computed are left to that trace.
@@ -1300,6 +1494,26 @@ pub fn bounds(model: &Model) -> Diags {
         if let Err(EvaluateError::Invalid(what)) = lengths(&turns, &up_to, &weights) {
             let at = if what == WEIGHTS_SHAPE { prop("weights") } else { None };
             diags.push(fail(at.map_or(vertex.range, |binding| binding.range), what));
+        }
+    }
+    // a population states how many members it has and how unevenly they are drawn
+    for walk in roots(model).filter(|walk| member_of(model, *walk).is_some()) {
+        let written = |key: &str| {
+            (model.vertices[walk.0].props.iter())
+                .map(|id| &model.bindings[id.0])
+                .find(|binding| binding.path == [key])
+                .and_then(|binding| Some((binding.range, written(&binding.value)?)))
+        };
+        let one = Value::Number(1.into());
+        for (key, size, skew) in [("size", written("size"), None), ("skew", None, written("skew"))] {
+            let Some((range, _)) = size.as_ref().or(skew.as_ref()) else {
+                continue;
+            };
+            let size = size.as_ref().map_or(&one, |(_, size)| size);
+            let skew = skew.as_ref().map_or(&one, |(_, skew)| skew);
+            if let Err(EvaluateError::Invalid(what)) = crowd(size, skew) {
+                diags.push(fail(*range, format!("{what}, and this `{key}` is not")));
+            }
         }
     }
     diags
@@ -1351,6 +1565,194 @@ pub(super) fn drawn(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<V
     Ok(Value::Array(numbers.collect::<Result<_, _>>()?))
 }
 
+const SIZE_SHAPE: &str = "a population has a whole number of members from 1 to 100000";
+const SKEW_SHAPE: &str = "the skew of a population is a number from 0 up";
+
+// how many members a population has and how unevenly they are drawn, as its properties state them
+fn crowd(size: &Value, skew: &Value) -> Result<(u64, f64), EvaluateError> {
+    let number = |value: &Value| match value {
+        Value::Number(number) => number.as_f64(),
+        _ => None,
+    };
+    let size = number(size)
+        .filter(|size| size.fract() == 0.0 && (1.0..=MOST as f64).contains(size))
+        .ok_or_else(|| invalid(SIZE_SHAPE))?;
+    let skew = number(skew)
+        .filter(|skew| skew.is_finite() && *skew >= 0.0)
+        .ok_or_else(|| invalid(SKEW_SHAPE))?;
+    Ok((size as u64, skew))
+}
+
+/// The member of a population a draw comes to, counted from zero.
+///
+/// Members are drawn by rank, the way customers come back: the first twice as often as the second
+/// and three times as often as the third when `skew` is 1. A greater skew leaves more to the first
+/// few, and a skew of 0 draws every member alike.
+pub fn member_at(drawn: f64, size: u64, skew: f64) -> u64 {
+    let weight = |rank: u64| (rank as f64).powf(-skew);
+    let mut total = 0.0;
+    for rank in 1..=size {
+        total += weight(rank);
+    }
+    let (target, mut reached) = (drawn * total, 0.0);
+    for rank in 1..=size {
+        reached += weight(rank);
+        if target < reached {
+            return rank - 1;
+        }
+    }
+    size - 1
+}
+
+/// Evaluates the member a population draws: one for the trace, or one for what its `per` says.
+pub(super) fn member(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
+    let (label, size, skew, per) = match args {
+        [Value::String(label), size, skew] => (label, size, skew, None),
+        [Value::String(label), size, skew, per] => (label, size, skew, Some(per)),
+        _ => return Err(EvaluateError::Shape),
+    };
+    let (size, skew) = crowd(size, skew)?;
+    let (seed, trace_index) = evaluation.address();
+    let per = match per {
+        Some(per) => drawn_for(per)?,
+        None => trace_index.to_string(),
+    };
+    let drawn = draw(&address(seed, &per, &format!("{label}@")));
+    Ok(Value::Number(member_at(drawn, size, skew).into()))
+}
+
+const HEX: &str = "0123456789abcdef";
+const ALPHANUM: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+// text of a length from a set of characters, each drawn for its place at an address
+fn text_at(at: &str, charset: &str, length: usize) -> String {
+    let charset = charset.as_bytes();
+    (0..length)
+        .map(|place| charset[hash(&format!("{at}~{place}")) as usize % charset.len()] as char)
+        .collect()
+}
+
+// a version 4 identifier drawn at an address
+fn uuid_at(at: &str) -> String {
+    let mut digits = text_at(at, HEX, 32).into_bytes();
+    digits[12] = b'4';
+    digits[16] = b"89ab"[hash(&format!("{at}~16")) as usize % 4];
+    let text = String::from_utf8(digits).expect("hex digits are ascii");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &text[..8],
+        &text[8..12],
+        &text[12..16],
+        &text[16..20],
+        &text[20..]
+    )
+}
+
+// The names the provider makes people and companies up from, each list one word after another.
+// The mail domains and the company domains end in `example`, which no one can register.
+const FIRST: &str = "Ada Aisha Alejandro Amara Andre Anika Arjun Beatriz Ben Camila Chen Chloe Daniel Dara Diego Elena Elias Emma Fatima Felix Grace Hana Hassan Imani Isaac Ivy Jamal Jia Jonas Julia Kai Karim Kenji Layla Leo Lina Lucas Maya Mei Miguel Mila Nadia Naomi Nikhil Noah Nora Omar Owen Priya Rafael Rosa Ryan Sana Sofia Tariq Tessa Theo Uma Victor Wei Yara Yusuf Zara Zoe";
+const LAST: &str = "Adeyemi Ahmed Alvarez Andersson Banerjee Bauer Bennett Brooks Castillo Chen Choi Clarke Costa Diaz Dubois Edwards Farouk Fischer Garcia Gupta Haddad Hansen Hughes Ito Ivanov Jensen Kim Kowalski Kumar Lambert Lee Lopez Martin Mbeki Mendoza Moreau Murphy Nakamura Nguyen Novak Okafor Olsen Ortiz Park Patel Pereira Quinn Reyes Rossi Santos Sato Schmidt Silva Singh Suzuki Tanaka Torres Vargas Walker Wang Weber Wright Yilmaz Zhang";
+const MAIL: &str = "mailbox.example inbox.example postbox.example letterbox.example mailroom.example postmark.example";
+const STEM: &str = "Alder Beacon Bluebird Brightline Clearwater Cobalt Driftwood Ember Evergreen Fairmont Foxglove Granite Harborview Hollis Ironwood Juniper Kestrel Keystone Lakeshore Lantern Maple Meridian Nimbus Northwind Oakhaven Orchard Pinecrest Pioneer Quarry Redwood Ridgeway Riverbend Saffron Silverline Sterling Stonebridge Summit Thornfield Tidewater Umber Upland Vantage Verity Westbrook Willow Wren Zephyr";
+const TRADE: &str = "Logistics Health Labs Partners Systems Foods Financial Supply Studio Energy";
+
+// one word of a list, drawn for a part of what is made up at an address
+fn one<'a>(pool: &'a str, at: &str, part: &str) -> &'a str {
+    let words: Vec<&str> = pool.split(' ').collect();
+    words[hash(&format!("{at}#{part}")) as usize % words.len()]
+}
+
+// someone made up at an address: a name, and an email address that agrees with it
+fn person_at(at: &str) -> Value {
+    let (first, last) = (one(FIRST, at, "first"), one(LAST, at, "last"));
+    let email = format!("{first}.{last}@{}", one(MAIL, at, "mail")).to_lowercase();
+    Value::Object(BTreeMap::from([
+        ("name".to_owned(), Value::String(format!("{first} {last}"))),
+        ("first".to_owned(), Value::String(first.to_owned())),
+        ("last".to_owned(), Value::String(last.to_owned())),
+        ("email".to_owned(), Value::String(email)),
+    ]))
+}
+
+// a company made up at an address: a name, and a domain that agrees with it
+fn company_at(at: &str) -> Value {
+    let stem = one(STEM, at, "stem");
+    Value::Object(BTreeMap::from([
+        (
+            "name".to_owned(),
+            Value::String(format!("{stem} {}", one(TRADE, at, "trade"))),
+        ),
+        ("domain".to_owned(), Value::String(format!("{}.example", stem.to_lowercase()))),
+    ]))
+}
+
+// an address of its own for something made up outside a walk, from the random stream of the trace
+fn anywhere(evaluation: &mut Evaluation<'_>) -> String {
+    let mut bytes = [0; 4];
+    evaluation.fill(&mut bytes);
+    u32::from_le_bytes(bytes).to_string()
+}
+
+/// Evaluates `person`: someone made up, another on every call.
+pub(super) fn person(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
+    match args {
+        [] => Ok(person_at(&anywhere(evaluation))),
+        _ => Err(EvaluateError::Shape),
+    }
+}
+
+/// Evaluates `company`: a company made up, another on every call.
+pub(super) fn company(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
+    match args {
+        [] => Ok(company_at(&anywhere(evaluation))),
+        _ => Err(EvaluateError::Shape),
+    }
+}
+
+/// Evaluates a function that samples in a walk drawn `per` something: one draw at the address of the call.
+pub(super) fn sample(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
+    let [Value::String(label), per, Value::String(kind), rest @ ..] = args else {
+        return Err(EvaluateError::Shape);
+    };
+    let (seed, _) = evaluation.address();
+    let at = address(seed, &drawn_for(per)?, label);
+    let drawn = draw(&at);
+    let number = |value: &Value| match value {
+        Value::Number(number) => number.as_f64().ok_or(EvaluateError::Shape),
+        _ => Err(EvaluateError::Shape),
+    };
+    let length = |value: &Value| number(value).map(|length| length as usize);
+    Ok(match (kind.as_str(), rest) {
+        ("hex", [size]) => Value::String(text_at(&at, HEX, length(size)?)),
+        ("alphanum", [size]) => Value::String(text_at(&at, ALPHANUM, length(size)?)),
+        ("uuid", []) => Value::String(uuid_at(&at)),
+        ("integer", [Value::Number(low), Value::Number(high)]) => {
+            let (low, high) = (
+                low.as_i64().ok_or(EvaluateError::Shape)?,
+                high.as_i64().ok_or(EvaluateError::Shape)?,
+            );
+            Value::Number((low + (drawn * (high - low + 1) as f64) as i64).into())
+        }
+        ("float", [low, high]) => {
+            let (low, high) = (number(low)?, number(high)?);
+            serde_json::Number::from_f64(low + drawn * (high - low))
+                .map(Value::Number)
+                .ok_or(EvaluateError::Shape)?
+        }
+        ("chance", [probability]) => Value::Bool(drawn < number(probability)?),
+        ("choice", [Value::Array(values)]) => {
+            (values.get((drawn * values.len() as f64) as usize).cloned()).ok_or(EvaluateError::Shape)?
+        }
+        ("weighted", [Value::Array(weights), Value::Array(values)]) => {
+            let weights = weights.iter().map(number).collect::<Result<Vec<_>, _>>()?;
+            (take(&weights, drawn).and_then(|taken| values.get(taken)).cloned()).unwrap_or(Value::Null)
+        }
+        ("person", []) => person_at(&at),
+        ("company", []) => company_at(&at),
+        _ => return Err(EvaluateError::Shape),
+    })
+}
+
 /// Evaluates `merge`: one object from many, where later keys win and null replaces nothing.
 pub(super) fn merge(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
     let [Value::Object(base), Value::Array(objects)] = args else {
@@ -1376,11 +1778,28 @@ pub(super) fn merge(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, Eva
 
 /// The text the helpers that need the seed share, for one language.
 pub(super) fn runtime(lang: crate::mocking::ScorerLang, _agent: bool) -> String {
+    // the names people and companies are made up from, the same lists in every language
+    let pools = [
+        ("FIRST", FIRST),
+        ("LAST", LAST),
+        ("MAIL", MAIL),
+        ("STEM", STEM),
+        ("TRADE", TRADE),
+    ];
     match lang {
-        crate::mocking::ScorerLang::Python => PY_RUNTIME,
-        crate::mocking::ScorerLang::Typescript => TS_RUNTIME,
+        crate::mocking::ScorerLang::Python => {
+            let pools: String = (pools.iter())
+                .map(|(name, words)| format!("_WORLD_{name} = \"{words}\".split()\n"))
+                .collect();
+            format!("{PY_RUNTIME}\n\n{pools}")
+        }
+        crate::mocking::ScorerLang::Typescript => {
+            let pools: String = (pools.iter())
+                .map(|(name, words)| format!("const _WORLD_{name} = \"{words}\".split(\" \");\n"))
+                .collect();
+            format!("{TS_RUNTIME}{pools}")
+        }
     }
-    .to_owned()
 }
 
 // `seeded` gives a run its seed
@@ -1480,6 +1899,70 @@ def _world_draws(label, *rest):
 def _world_id(label, per, random_source):
     address = f"{random_source.seed}/{_world_per(per)}/{label}#"
     return f"{_world_hash(address + 'a'):08x}{_world_hash(address + 'b'):08x}"
+
+
+def _world_member(label, size, skew, *rest):
+    *per, random_source = rest
+    size, skew = _value(size), _value(skew)
+    if type(size) is float and size.is_integer(): size = int(size)
+    if type(size) is not int or not 1 <= size <= 100000: raise ValueError("a population has a whole number of members from 1 to 100000")
+    if type(skew) not in (int, float) or not _math.isfinite(skew) or skew < 0: raise ValueError("the skew of a population is a number from 0 up")
+    drawn_for = _world_per(per[0]) if per else str(random_source.trace)
+    drawn, skew, total, reached = _world_draw(f"{random_source.seed}/{drawn_for}/{label}@"), float(skew), 0.0, 0.0
+    for rank in range(1, size + 1): total += float(rank) ** -skew
+    for rank in range(1, size + 1):
+        reached += float(rank) ** -skew
+        if drawn * total < reached: return rank - 1
+    return size - 1
+
+
+def _world_text(address, charset, length):
+    return "".join(charset[_world_hash(f"{address}~{place}") % len(charset)] for place in range(length))
+
+
+def _world_one(pool, address, part):
+    return pool[_world_hash(f"{address}#{part}") % len(pool)]
+
+
+def _world_person(address):
+    first, last = _world_one(_WORLD_FIRST, address, "first"), _world_one(_WORLD_LAST, address, "last")
+    email = f"{first}.{last}@{_world_one(_WORLD_MAIL, address, 'mail')}".lower()
+    return {"name": f"{first} {last}", "first": first, "last": last, "email": email}
+
+
+def _world_company(address):
+    stem = _world_one(_WORLD_STEM, address, "stem")
+    return {"name": f"{stem} {_world_one(_WORLD_TRADE, address, 'trade')}", "domain": f"{stem.lower()}.example"}
+
+
+def _world_any_person(random_source):
+    return _world_person(str(int(_draw(random_source) * 4294967296)))
+
+
+def _world_any_company(random_source):
+    return _world_company(str(int(_draw(random_source) * 4294967296)))
+
+
+def _world_sample(label, per, kind, *rest):
+    *args, random_source = rest
+    args = [_value(arg) for arg in args]
+    address = f"{random_source.seed}/{_world_per(per)}/{label}"
+    drawn = _world_draw(address)
+    if kind == "hex": return _world_text(address, "0123456789abcdef", args[0])
+    if kind == "alphanum": return _world_text(address, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", args[0])
+    if kind == "uuid":
+        digits = list(_world_text(address, "0123456789abcdef", 32))
+        digits[12], digits[16] = "4", "89ab"[_world_hash(f"{address}~16") % 4]
+        text = "".join(digits)
+        return f"{text[:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:]}"
+    if kind == "integer": return args[0] + int(drawn * (args[1] - args[0] + 1))
+    if kind == "float": return args[0] + drawn * (args[1] - args[0])
+    if kind == "chance": return drawn < args[0]
+    if kind == "choice": return args[0][int(drawn * len(args[0]))]
+    if kind == "weighted":
+        taken = _world_take([float(weight) for weight in args[0]], drawn)
+        return None if taken is None else args[1][taken]
+    return _world_person(address) if kind == "person" else _world_company(address)
 "#;
 
 const TS_RUNTIME: &str = r#"
@@ -1575,6 +2058,81 @@ function _world_id(label: string, per: unknown, randomSource: () => number): str
     const address = `${seed}/${_world_per(per)}/${label}#`;
     const half = (part: string) => _world_hash(address + part).toString(16).padStart(8, "0");
     return half("a") + half("b");
+}
+function _world_member(label: string, size: unknown, skew: unknown, ...rest: unknown[]): number {
+    const randomSource = rest[rest.length - 1] as () => number;
+    const [count, lean] = [_serialize(size), _serialize(skew)];
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 100000) throw new RangeError("a population has a whole number of members from 1 to 100000");
+    if (typeof lean !== "number" || !Number.isFinite(lean) || lean < 0) throw new RangeError("the skew of a population is a number from 0 up");
+    const drawnFor = rest.length > 1 ? _world_per(rest[0]) : String(traceOf(randomSource));
+    const seed = (randomSource as { seed?: number | bigint }).seed;
+    const drawn = _world_draw(`${seed}/${drawnFor}/${label}@`);
+    let total = 0;
+    for (let rank = 1; rank <= count; rank += 1) total += Math.pow(rank, -lean);
+    let reached = 0;
+    for (let rank = 1; rank <= count; rank += 1) {
+        reached += Math.pow(rank, -lean);
+        if (drawn * total < reached) return rank - 1;
+    }
+    return count - 1;
+}
+function _world_text(address: string, charset: string, length: number): string {
+    return Array.from({ length }, (_, place) => charset[_world_hash(`${address}~${place}`) % charset.length]).join("");
+}
+function _world_one(pool: string[], address: string, part: string): string {
+    return pool[_world_hash(`${address}#${part}`) % pool.length];
+}
+function _world_person(address: string): { name: string; first: string; last: string; email: string } {
+    const [first, last] = [_world_one(_WORLD_FIRST, address, "first"), _world_one(_WORLD_LAST, address, "last")];
+    const email = `${first}.${last}@${_world_one(_WORLD_MAIL, address, "mail")}`.toLowerCase();
+    return { name: `${first} ${last}`, first, last, email };
+}
+function _world_company(address: string): { name: string; domain: string } {
+    const stem = _world_one(_WORLD_STEM, address, "stem");
+    return { name: `${stem} ${_world_one(_WORLD_TRADE, address, "trade")}`, domain: `${stem.toLowerCase()}.example` };
+}
+function _world_any_person(randomSource: () => number): { name: string; first: string; last: string; email: string } {
+    return _world_person(String(Math.floor(_draw(randomSource) * 4294967296)));
+}
+function _world_any_company(randomSource: () => number): { name: string; domain: string } {
+    return _world_company(String(Math.floor(_draw(randomSource) * 4294967296)));
+}
+function _world_sample(label: string, per: unknown, kind: string, ...rest: unknown[]): any {
+    const randomSource = rest[rest.length - 1] as () => number;
+    const args = rest.slice(0, -1).map(arg => _serialize(arg)) as any[];
+    const seed = (randomSource as { seed?: number | bigint }).seed;
+    const address = `${seed}/${_world_per(per)}/${label}`;
+    const drawn = _world_draw(address);
+    const hex = "0123456789abcdef";
+    switch (kind) {
+        case "hex":
+            return _world_text(address, hex, args[0]);
+        case "alphanum":
+            return _world_text(address, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", args[0]);
+        case "uuid": {
+            const digits = _world_text(address, hex, 32).split("");
+            digits[12] = "4";
+            digits[16] = "89ab"[_world_hash(`${address}~16`) % 4];
+            const text = digits.join("");
+            return `${text.slice(0, 8)}-${text.slice(8, 12)}-${text.slice(12, 16)}-${text.slice(16, 20)}-${text.slice(20)}`;
+        }
+        case "integer":
+            return args[0] + Math.floor(drawn * (args[1] - args[0] + 1));
+        case "float":
+            return args[0] + drawn * (args[1] - args[0]);
+        case "chance":
+            return drawn < args[0];
+        case "choice":
+            return args[0][Math.floor(drawn * args[0].length)];
+        case "weighted": {
+            const taken = _world_take(args[0], drawn);
+            return taken === null ? null : args[1][taken];
+        }
+        case "person":
+            return _world_person(address);
+        default:
+            return _world_company(address);
+    }
 }
 "#;
 
@@ -1704,6 +2262,60 @@ pub(super) fn named(_: &[Known]) -> Known {
     Known::Text(None)
 }
 
+/// Whether the member of a population is sure to be drawn without raising.
+pub(super) fn member_fits(args: &[Known]) -> bool {
+    let (size, skew, per) = match args {
+        [Known::Text(_), size, skew] => (size, skew, None),
+        [Known::Text(_), size, skew, per] => (size, skew, Some(per)),
+        _ => return false,
+    };
+    matches!(size, Known::Number { low, high, whole: true } if *low >= 1.0 && *high <= MOST as f64)
+        && matches!(skew, Known::Number { low, high, .. } if *low >= 0.0 && high.is_finite())
+        && per.is_none_or(Known::key)
+}
+
+/// What the member of a population is: a whole number counted from zero.
+pub(super) fn member_given(_: &[Known]) -> Known {
+    Known::whole(0.0, (MOST - 1) as f64)
+}
+
+/// Whether a draw in a walk drawn `per` something is sure to be given without raising.
+pub(super) fn sample_fits(args: &[Known]) -> bool {
+    // a list to draw from may turn out empty
+    matches!(args, [Known::Text(_), per, Known::Text(Some(kind)), ..] if per.key() && kind != "choice")
+}
+
+/// What a draw in a walk drawn `per` something gives, by the way it draws.
+pub(super) fn sample_given(args: &[Known]) -> Known {
+    let text = || Known::Text(None);
+    let object = |keys: &[&str]| Known::Object(keys.iter().map(|key| ((*key).to_owned(), text())).collect());
+    // one of the values written in a list
+    let among = |values: &Known| match values {
+        Known::Items(items) if !items.iter().any(|item| matches!(item, Known::Run(_))) => {
+            items.iter().cloned().reduce(Known::join).unwrap_or(Known::Unknown)
+        }
+        _ => Known::Unknown,
+    };
+    match args {
+        [_, _, Known::Text(Some(kind)), rest @ ..] => match (kind.as_str(), rest) {
+            ("hex" | "alphanum" | "uuid", _) => text(),
+            ("integer", [Known::Number { low, .. }, Known::Number { high, .. }]) => Known::whole(*low, *high),
+            ("float", [Known::Number { low, .. }, Known::Number { high, .. }]) => Known::Number {
+                low: *low,
+                high: *high,
+                whole: false,
+            },
+            ("chance", _) => Known::Bool,
+            ("choice", [values]) => among(values),
+            ("weighted", [_, values]) => Known::Maybe(Box::new(among(values))),
+            ("person", _) => object(&["name", "first", "last", "email"]),
+            ("company", _) => object(&["name", "domain"]),
+            _ => Known::Unknown,
+        },
+        _ => Known::Unknown,
+    }
+}
+
 /// The Python text of `merge`.
 pub(super) const PY_MERGE: &str = r#"
 def _world_merge(base, objects):
@@ -1744,6 +2356,45 @@ mod tests {
         assert_eq!(draw("42/0/ask.1"), draw(&address(42, "0", "ask.1")));
         assert_ne!(draw("42/0/ask.1"), draw("42/1/ask.1"));
         assert_eq!(hash("42/0/chat#a"), 0x7afdce9);
+    }
+
+    #[test]
+    fn a_population_draws_its_first_members_most() {
+        let drawn = |skew: f64| {
+            let mut counts = [0u32; 10];
+            for step in 0..10_000 {
+                counts[member_at(f64::from(step) / 10_000.0, 10, skew) as usize] += 1;
+            }
+            counts
+        };
+        // without skew every member is drawn alike
+        assert_eq!(drawn(0.0), [1000; 10]);
+        // with a skew of 1 the first is drawn twice as often as the second and ten times as often as the last
+        let counts = drawn(1.0);
+        assert!(counts.windows(2).all(|pair| pair[0] > pair[1]), "{counts:?}");
+        assert!((counts[0] / counts[1], counts[0] / counts[9]) == (2, 10), "{counts:?}");
+        // a greater skew leaves more to the first
+        assert!(drawn(2.0)[0] > counts[0]);
+        assert_eq!(member_at(0.999_999, 1, 1.0), 0);
+        // a member is someone, with an email address that agrees with the name
+        let Value::Object(person) = person_at("7/3/customer:1") else {
+            panic!()
+        };
+        assert_eq!(
+            person,
+            match person_at("7/3/customer:1") {
+                Value::Object(again) => again,
+                _ => panic!(),
+            }
+        );
+        let text = |key: &str| match &person[key] {
+            Value::String(text) => text.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(text("name"), format!("{} {}", text("first"), text("last")));
+        assert!(text("email").starts_with(&format!("{}.{}@", text("first"), text("last")).to_lowercase()));
+        assert_eq!(uuid_at("7/3/customer:2").len(), 36);
+        assert_eq!(&uuid_at("7/3/customer:2")[14..15], "4");
     }
 
     #[test]
@@ -1837,24 +2488,20 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_drawn_for_more_than_a_trace_holds_nothing_that_samples() {
+    fn a_walk_drawn_for_more_than_a_trace_samples_by_what_it_is_drawn_for() {
         // a function that samples is drawn again for every trace, so the walk would differ from turn to turn
         let told = |function: &str| format!("`{function}` samples again on every trace");
         for (world, function) in [
-            (r#"(ticket:fact{per: "run"}) -|:control|->(:given{value: hex(8)});"#, "hex"),
+            // a distribution has no draw addressed like a split's
             (
-                r#"(ticket:fact{per: "run"}) -|:control|->(:given{value: {id: format("T-{}", range(1, 9))}});"#,
-                "range",
+                r#"(ticket:fact{per: "run"}) -|:control|->(:given{value: normal(5, 1)});"#,
+                "normal",
             ),
+            // what the walk itself is written with is not a step
             (
                 r#"(customer:persona{style: choice("professional", "text_message"), per: "run"})
         -|:control|->(:statement{subject: "I", person: "first", verb: "wait"});"#,
                 "choice",
-            ),
-            (
-                r#"(ask:sentence{per: "run"})
-        -|:control|->(:part{subject: "I", person: "first", verb: "need", complement: uuid()});"#,
-                "uuid",
             ),
         ] {
             let source = shape(world);
@@ -1868,15 +2515,26 @@ mod tests {
                 .unwrap_or_else(|errors| panic!("{errors}\n{each_trace}"));
         }
         // it is reported where it is written
-        let source = shape(r#"(ticket:fact{per: "run"}) -|:control|->(:given{value: hex(8)});"#);
+        let source = shape(r#"(ticket:fact{per: "run"}) -|:control|->(:given{value: normal(5, 1)});"#);
         let errors = provider().compile_module(&source, false).unwrap_err();
         let error = errors.into_iter().next().unwrap();
-        assert_eq!(&source[error.r#where.start..error.r#where.end], "hex(8)");
-        // a walk that is a step and does not say is drawn for what its walk is drawn for
-        let inner = r#"(outer:list{per: "run"})
+        assert_eq!(&source[error.r#where.start..error.r#where.end], "normal(5, 1)");
+        // a step samples by what the walk is drawn for, in what it gives and in what it is written with,
+        // and so does a walk that is a step and does not say what it is drawn for
+        for world in [
+            r#"(ticket:fact{per: "run"}) -|:control|->(:given{value: hex(8)});"#,
+            r#"(ticket:fact{per: "run"}) -|:control|->(:given{value: {id: format("T-{}", range(1, 9))}});"#,
+            r#"(ask:sentence{per: "run"})
+        -|:control|->(:part{subject: "I", person: "first", verb: "need", complement: uuid()});"#,
+            r#"(outer:list{per: "run"})
         -|:control|->(code:fact)
-            -|:control|->(:given{value: hex(8)});"#;
-        assert!(rejected(&shape(inner)).contains(&told("hex")));
+            -|:control|->(:given{value: hex(8)});"#,
+        ] {
+            let source = shape(world);
+            provider()
+                .compile(&source)
+                .unwrap_or_else(|errors| panic!("{errors}\n{source}"));
+        }
     }
 
     #[test]

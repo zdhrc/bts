@@ -5364,3 +5364,73 @@ fn a_definition_takes_what_each_instance_sets_as_a_property() {
     assert!(written.contains(r#"draft(context, "security")"#), "{written}");
     assert!(written.contains(r#"draft(context, "style")"#), "{written}");
 }
+
+#[test]
+fn a_population_agrees_in_data_and_code() {
+    // a member keeps a name, an id and a plan, and whoever draws that member again finds them the same
+    let source = r#"(chat:series{turns: 2});
+(customer:population{size: 40, skew: 1.2, per: chat.number})
+    -|:control|->(:given{value: person()})
+    -|:control|->(:given{value: {
+        id: format("cus_{}", alphanum(14)),
+        token: hex(8),
+        key: uuid(),
+        seats: range(1, 40),
+        spend: decimal(range(10.0, 900.0), 2),
+        trial: chance(0.3),
+        region: choice("emea", "amer", "apac"),
+        tier: weighted(["gold", 1], ["silver", 3]),
+        employer: company(),
+    }})
+    =|:exclusive|=>[
+        -|:control{weight: 6}|->(:given{value: {plan: "free"}}),
+        -|:control{weight: 3}|->(:given{value: {plan: "pro"}}),
+    ];
+(history:entity{per: customer.number})
+    -|:control|->(:given{value: {orders: range(1, 12)}});
+(desk:agent {input: "hi", output: t.output});
+(desk)-|:control|->(t:task{name: "turn"} {
+    input: desk.input,
+    output: {member: customer.number, customer: customer.attributes, history: history.attributes},
+});
+"#;
+    let (traces, _) = agrees(source, "desk", 40, Some(5));
+    let outputs: Vec<&Value> = traces.iter().map(|trace| &trace[0][2]).collect();
+    let mut members = std::collections::BTreeMap::new();
+    for (index, output) in outputs.iter().enumerate() {
+        // both turns of a conversation are with one customer
+        assert_eq!(output["member"], outputs[index - index % 2]["member"]);
+        // a member drawn again is who they were, with the history they had
+        let known = members.entry(output["member"].as_u64().unwrap()).or_insert(*output);
+        assert_eq!(known, output);
+        let customer = &output["customer"];
+        let name = customer["name"].as_str().unwrap();
+        assert_eq!(
+            name,
+            format!(
+                "{} {}",
+                customer["first"].as_str().unwrap(),
+                customer["last"].as_str().unwrap()
+            )
+        );
+        let email = customer["email"].as_str().unwrap();
+        assert!(email.starts_with(&name.to_lowercase().replace(' ', ".")), "{email}");
+        assert!(email.ends_with(".example"), "{email}");
+        assert_eq!(customer["id"].as_str().unwrap().len(), 18);
+        assert_eq!(customer["key"].as_str().unwrap().len(), 36);
+        assert!((1..=40).contains(&customer["seats"].as_i64().unwrap()));
+        assert!((1..=12).contains(&output["history"]["orders"].as_i64().unwrap()));
+    }
+    // some members come back and most of the population is never seen
+    assert!((2..20).contains(&members.len()), "{}", members.len());
+
+    // a function that cannot be drawn for the member is reported where it is written
+    let errors = SELECTED
+        .compile_module(&source.replace("range(1, 12)", "normal(6, 2)"), false)
+        .unwrap_err();
+    assert!(
+        errors[0].what.contains("`normal` samples again on every trace"),
+        "{}",
+        errors[0].what
+    );
+}

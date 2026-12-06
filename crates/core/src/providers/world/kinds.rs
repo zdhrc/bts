@@ -236,6 +236,21 @@ static ENTITY: LazyLock<VertexKind> = LazyLock::new(|| {
         .build()
 });
 
+// an entity that is one member of many, drawn anew for each trace and the same whenever that member is drawn
+static POPULATION: LazyLock<VertexKind> = LazyLock::new(|| {
+    ext::vertex("population")
+        .extends(ENTITY.clone())
+        .closed()
+        .property("size", T::Number)
+        .required()
+        .property("skew", T::Number)
+        .default(1)
+        .field("number", T::Number)
+        .value("context.member")
+        .requires("member", T::Number)
+        .build()
+});
+
 static SETTING: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("setting")
         .extends(kinds::Subgraph)
@@ -448,6 +463,7 @@ pub(super) const KINDS: &[fn() -> KindDef] = &[
     || EITHER.clone().into(),
     || FACT.clone().into(),
     || ENTITY.clone().into(),
+    || POPULATION.clone().into(),
     || SETTING.clone().into(),
     || PERSONA.clone().into(),
     || SERIES.clone().into(),
