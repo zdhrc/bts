@@ -2063,7 +2063,8 @@ mod native {
         if let Some(schema) = &input_schema {
             contracts.push(("AgentInput".into(), schema.clone()));
         }
-        annotate(functions, &types.borrow(), &counts, &mut contracts, lang);
+        let handed = declared_types(functions, &mut types.borrow_mut(), &counts, lang);
+        annotate(functions, &types.borrow(), &handed, &counts, &mut contracts, lang);
         expand_results(functions, lang, &types.borrow(), &counts);
         local_names(functions, lang, numbered);
         native_locals(functions, &types.borrow(), &contracts, &counts, lang);
@@ -2238,6 +2239,127 @@ mod native {
         }
         Some(contracts)
     }
+    // A name an earlier pass knew only as plain data is what the finished code declares it with,
+    // where every declaration of it says what that is.
+    //
+    // A step takes what its callers hand it. Where they hand it something other than what its
+    // parameter's name holds elsewhere, the parameter is what they hand it, which is returned
+    // by step and parameter.
+    fn declared_types(
+        functions: &[code::Function],
+        types: &mut HashMap<String, Type>,
+        counts: &Counts,
+        lang: ScorerLang,
+    ) -> HashMap<(String, String), Type> {
+        fn vague(kind: &Type) -> bool {
+            match kind {
+                Type::Unknown | Type::Value => true,
+                Type::List(kind) | Type::Rest(kind) | Type::Optional(kind) => vague(kind),
+                Type::Array(items) => items.iter().any(vague),
+                Type::Object(fields) => fields.values().any(vague),
+                _ => false,
+            }
+        }
+        // a name given another value later is not only what it was declared with
+        fn declarations<'b>(body: &'b [Statement], found: &mut Vec<(&'b str, &'b Expr)>, given: &mut HashSet<&'b str>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, value, .. }) => found.push((name, value)),
+                    Statement::Variable(Variable::Assign {
+                        name: Expr::Name(name), ..
+                    }) => {
+                        given.insert(name);
+                    }
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        declarations(body, found, given)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        declarations(then_body, found, given);
+                        declarations(else_body, found, given);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (mut found, mut given) = (Vec::new(), HashSet::new());
+        for function in functions {
+            declarations(&function.body, &mut found, &mut given);
+        }
+        found.retain(|(name, value)| !given.contains(name) && !matches!(value, Expr::Null));
+        // one name read through another settles once the other has
+        let known = |types: &HashMap<String, Type>| Environment {
+            names: types.clone(),
+            returns: (types.iter())
+                .filter_map(|(name, kind)| Some((name.strip_prefix('@')?.to_string(), kind.clone())))
+                .collect(),
+            counts: counts.clone(),
+            ..Environment::default()
+        };
+        for _ in 0..4 {
+            let env = known(types);
+            let mut said: HashMap<&str, Option<Type>> = HashMap::new();
+            for (name, value) in &found {
+                if !types.get(*name).is_some_and(vague) {
+                    continue;
+                }
+                let kind = expression((*value).clone(), &env, lang).1;
+                let kind = (!vague(&kind) && materialized(&kind) && !matches!(kind, Type::Null)).then_some(kind);
+                match said.remove(name) {
+                    None => said.insert(name, kind),
+                    Some(known) => said.insert(name, known.zip(kind).map(|(known, kind)| join(known, kind))),
+                };
+            }
+            let settled: Vec<(String, Type)> = (said.into_iter())
+                .filter_map(|(name, kind)| Some((name.to_string(), kind?)))
+                .filter(|(_, kind)| !vague(kind))
+                .collect();
+            if settled.is_empty() {
+                break;
+            }
+            types.extend(settled);
+        }
+        let mut handed: HashMap<(String, String), Option<Type>> = HashMap::new();
+        for caller in functions {
+            let mut env = known(types);
+            let (mut found, mut given) = (Vec::new(), HashSet::new());
+            declarations(&caller.body, &mut found, &mut given);
+            for (name, value) in found {
+                let kind = expression(value.clone(), &env, lang).1;
+                if !given.contains(name) && !vague(&kind) && materialized(&kind) && !matches!(kind, Type::Null) {
+                    env.names.insert(name.to_string(), kind);
+                }
+            }
+            code::rewrite(&mut caller.body.clone(), &mut |value| {
+                if let Expr::Call { function, args, .. } = value
+                    && let Expr::Name(callee) = &**function
+                    && let Some(callee) = functions.iter().find(|function| function.name == *callee)
+                {
+                    for (parameter, arg) in callee.parameters.iter().zip(args.iter()) {
+                        let Expr::Name(passed) = arg else { continue };
+                        if parameter.name == "context" {
+                            continue;
+                        }
+                        let kind = env
+                            .names
+                            .get(passed)
+                            .filter(|kind| !vague(kind) && materialized(kind))
+                            .cloned();
+                        let key = (callee.name.clone(), parameter.name.clone());
+                        match handed.remove(&key) {
+                            None => handed.insert(key, kind),
+                            Some(known) => handed.insert(key, known.zip(kind).map(|(known, kind)| join(known, kind))),
+                        };
+                    }
+                }
+            });
+        }
+        (handed.into_iter())
+            .filter_map(|(key, kind)| Some((key, kind?)))
+            .filter(|((_, parameter), kind)| !vague(kind) && types.get(parameter).map(type_schema) != Some(type_schema(kind)))
+            .collect()
+    }
     fn type_schema(kind: &Type) -> Json {
         match kind {
             Type::Null => json!({"type":"null"}),
@@ -2260,6 +2382,7 @@ mod native {
     fn annotate(
         functions: &mut [code::Function],
         types: &HashMap<String, Type>,
+        handed: &HashMap<(String, String), Type>,
         counts: &Counts,
         contracts: &mut Vec<(String, Json)>,
         lang: ScorerLang,
@@ -2374,6 +2497,42 @@ mod native {
         for function in functions.iter_mut() {
             shaped(&mut function.body, types, counts, contracts, lang);
         }
+        // TypeScript asks what a list that starts empty holds, so a list of objects is named
+        fn started_empty(body: &[Statement], found: &mut Vec<String>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare {
+                        name,
+                        value: Expr::Array(items),
+                        ..
+                    }) if items.is_empty() => found.push(name.clone()),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        started_empty(body, found)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        started_empty(then_body, found);
+                        started_empty(else_body, found);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if lang == ScorerLang::Typescript {
+            let mut empty = Vec::new();
+            for function in functions.iter() {
+                started_empty(&function.body, &mut empty);
+            }
+            for name in empty {
+                if let Some(kind @ Type::List(item)) = types.get(&name)
+                    && matches!(**item, Type::Object(_))
+                    && materialized(item)
+                {
+                    annotation(kind, &name, contracts, lang);
+                }
+            }
+        }
         for function in functions {
             if function.exported || function.name == "_execute" {
                 continue;
@@ -2381,7 +2540,9 @@ mod native {
             for parameter in &mut function.parameters {
                 parameter.annotation = Some(if parameter.name == "context" {
                     "ExecutionContext".into()
-                } else if let Some(kind) = types.get(&parameter.name) {
+                } else if let Some(kind) =
+                    (handed.get(&(function.name.clone(), parameter.name.clone()))).or_else(|| types.get(&parameter.name))
+                {
                     annotation(kind, &parameter.name, contracts, lang)
                 } else {
                     parameter
@@ -3882,7 +4043,9 @@ mod native {
         let mut traverses = false;
         for function in functions.iter_mut() {
             code::rewrite(&mut function.body, &mut |e| {
-                if matches!(e, Expr::Member(_, member) if member == "children") {
+                if matches!(e, Expr::Member(_, member) if member == "children")
+                    || matches!(e, Expr::Call { function, .. } if matches!(&**function, Expr::Name(name) if name == "_child"))
+                {
                     traverses = true;
                 }
             });
@@ -4104,7 +4267,13 @@ mod native {
                 }
             }
         }
-        fn apply(body: &mut [Statement], env: &Environment, contracts: &[(String, Json)], lang: ScorerLang) {
+        fn apply(
+            body: &mut [Statement],
+            env: &Environment,
+            contracts: &[(String, Json)],
+            handed: &HashMap<String, String>,
+            lang: ScorerLang,
+        ) {
             for statement in body {
                 match statement {
                     Statement::Variable(Variable::Declare {
@@ -4139,8 +4308,12 @@ mod native {
                             && annotation.is_none()
                             && matches!(kind, Type::Unknown | Type::Value)
                         {
-                            // nothing is known of it, so nothing is read from it
-                            *annotation = Some("unknown".into());
+                            // it is what the functions it is handed to take, and with none of those nothing is read from it
+                            *annotation = Some(match handed.get(name) {
+                                Some(taken) if taken.ends_with("| null") => taken.clone(),
+                                Some(taken) => format!("{taken} | null"),
+                                None => "unknown".into(),
+                            });
                         }
                     }
                     Statement::Variable(Variable::Declare {
@@ -4159,20 +4332,55 @@ mod native {
                                 });
                             }
                         }
+                        // TypeScript asks what an empty list holds: the list named for what is known of its
+                        // items, and failing that the list the functions it is handed to are written with
+                        if lang == ScorerLang::Typescript
+                            && annotation.is_none()
+                            && let Some(Type::List(item)) = env.names.get(name)
+                        {
+                            let shape = type_schema(item);
+                            let listed =
+                                (contracts.iter()).find(|(_, schema)| schema["type"] == "array" && schema["items"] == shape);
+                            if let Some((name, _)) = listed {
+                                *annotation = Some(name.clone());
+                            }
+                        }
+                        if lang == ScorerLang::Typescript && annotation.is_none() {
+                            let role = name.trim_end_matches(|digit: char| digit.is_ascii_digit());
+                            let role: String = role
+                                .chars()
+                                .take(1)
+                                .flat_map(char::to_uppercase)
+                                .chain(role.chars().skip(1))
+                                .collect();
+                            let named = (contracts.iter()).find(|(name, schema)| *name == role && schema["type"] == "array");
+                            *annotation = Some(match (handed.get(name), named) {
+                                (Some(taken), _) => taken.clone(),
+                                (None, Some((name, _))) => name.clone(),
+                                (None, None) => "Array<Record<string, any>>".into(),
+                            });
+                        }
                     }
                     Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
-                        apply(body, env, contracts, lang)
+                        apply(body, env, contracts, handed, lang)
                     }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
-                        apply(then_body, env, contracts, lang);
-                        apply(else_body, env, contracts, lang);
+                        apply(then_body, env, contracts, handed, lang);
+                        apply(else_body, env, contracts, handed, lang);
                     }
                     _ => {}
                 }
             }
         }
+        // what each function takes under a name, which a value declared under that name before it is known is
+        let handed: HashMap<String, String> = (functions.iter())
+            .flat_map(|function| &function.parameters)
+            .filter(|parameter| parameter.name != "context")
+            .filter_map(|parameter| Some((parameter.name.clone(), parameter.annotation.clone()?)))
+            .filter(|(_, taken)| !["unknown", "any"].contains(&taken.as_str()))
+            .collect();
         for function in functions {
             let mut env = Environment {
                 names: types.clone(),
@@ -4195,18 +4403,99 @@ mod native {
                     }
                 }
             }
+            chosen(&mut function.body);
             infer(&function.body, &mut env, lang);
             if lang == ScorerLang::Typescript {
+                // a result declared before the branch that computes it is null until then
+                fn pending(body: &[Statement], found: &mut HashSet<String>) {
+                    for statement in body {
+                        match statement {
+                            Statement::Variable(Variable::Declare {
+                                name, value: Expr::Null, ..
+                            }) => {
+                                found.insert(name.clone());
+                            }
+                            Statement::Repeat { body, .. }
+                            | Statement::TraceScope { body, .. }
+                            | Statement::ForRange { body, .. } => pending(body, found),
+                            Statement::If {
+                                then_body, else_body, ..
+                            } => {
+                                pending(then_body, found);
+                                pending(else_body, found);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut declared = HashSet::new();
+                pending(&function.body, &mut declared);
                 code::rewrite(&mut function.body, &mut |value| {
                     if let Expr::Index(target, _) | Expr::Member(target, _) = value
-                        && matches!(expression((**target).clone(), &env, lang).1, Type::Optional(_))
+                        && (matches!(expression((**target).clone(), &env, lang).1, Type::Optional(_))
+                            || matches!(&**target, Expr::Name(name) if declared.contains(name)))
                     {
                         **target = Expr::Required(target.clone());
                     }
                 });
             }
             known(&mut function.body);
-            apply(&mut function.body, &env, contracts, lang);
+            apply(&mut function.body, &env, contracts, &handed, lang);
+        }
+    }
+    // A value that is one thing or another by a condition is written as the choice between them,
+    // in place of a declaration that an `if` then fills in on both sides.
+    fn chosen(body: &mut Vec<Statement>) {
+        let mut at = 0;
+        while at < body.len() {
+            match &mut body[at] {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    chosen(then_body);
+                    chosen(else_body);
+                }
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    chosen(body)
+                }
+                Statement::Function(function) => chosen(&mut function.body),
+                _ => {}
+            }
+            let assigned = |side: &[Statement], declared: &str| match side {
+                [
+                    Statement::Variable(Variable::Assign {
+                        name: Expr::Name(name),
+                        value,
+                    }),
+                ] if name == declared => Some(value.clone()),
+                _ => None,
+            };
+            if let [
+                Statement::Variable(Variable::Declare {
+                    name, value: Expr::Null, ..
+                }),
+                Statement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                },
+                ..,
+            ] = &body[at..]
+                && let (Some(yes), Some(no)) = (assigned(then_body, name), assigned(else_body, name))
+            {
+                body[at] = Statement::Variable(Variable::Declare {
+                    name: name.clone(),
+                    value: Expr::Conditional {
+                        condition: Box::new(condition.clone()),
+                        yes: Box::new(yes),
+                        no: Box::new(no),
+                    },
+                    mutable: false,
+                    annotation: None,
+                });
+                body.remove(at + 1);
+            }
+            at += 1;
         }
     }
     // a value just compared with null is known where it is read, so it is read as it is
@@ -6296,6 +6585,15 @@ mod native {
                         }
                         ("_child", [scope, Expr::String(key)], [Type::Span(_, children), _]) => {
                             if let Some(kind) = children.get(key) {
+                                // TypeScript holds a child that has not run yet as a function, so the helper reads it
+                                if lang == ScorerLang::Typescript {
+                                    let value = if matches!(kind, Type::Optional(_)) {
+                                        call
+                                    } else {
+                                        Expr::Required(Box::new(call))
+                                    };
+                                    return (value, kind.clone());
+                                }
                                 let children = scope.clone().member("children");
                                 let value = if matches!(kind, Type::Optional(_)) {
                                     if lang == ScorerLang::Python {

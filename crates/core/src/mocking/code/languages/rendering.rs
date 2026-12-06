@@ -1206,7 +1206,7 @@ function _serialize(value: unknown): any {
 function _read(scope: Span, key: string): any {
     try {return _force(scope.fields[key] ?? null);} catch(error) {scope.fail(error); throw error;}
 }
-function _child(scope: Span, key: string): Span | null { return _force(scope.children[key]) ?? null; }
+function _child(scope: Span | null, key: string): Span | null { return scope === null ? null : (_force(scope.children[key]) ?? null); }
 function _at(scope: Span | null, read: (scope: Span) => unknown): unknown { return scope === null ? null : read(scope); }
 function _duration(value: unknown): number {
     const number = _num(value);
