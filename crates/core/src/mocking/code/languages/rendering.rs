@@ -2180,6 +2180,11 @@ fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'s
     };
     let mut names = names.to_vec();
     names.extend(helpers.iter().filter_map(|helper| Some((helper.name, helper.reads_as?))));
+    names.extend(
+        helpers
+            .iter()
+            .filter_map(|helper| helper.whole.map(|whole| (whole.name, whole.reads_as))),
+    );
     names
 }
 
@@ -2233,12 +2238,13 @@ pub(in crate::mocking::code) fn module(lang: ScorerLang, name: &str, helpers: &[
     renamed(&text, &library_names(lang, helpers))
 }
 
-/// The module of one agent, without the runtime it imports, and the types it declares.
+/// The functions of one agent, the types it declares, and those of them its functions name.
+///
+/// The module that holds the functions imports what they read, which the assembly writes.
 pub(in crate::mocking::code) fn agent(
     agent: &crate::mocking::code::lowering::Agent,
     lang: ScorerLang,
-    types_module: &str,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, Vec<String>) {
     let mut declarations = Vec::new();
     if !agent.contracts.is_empty() && lang == ScorerLang::Python {
         declarations.push("from typing import Any, TypedDict".into());
@@ -2306,33 +2312,15 @@ pub(in crate::mocking::code) fn agent(
         })
         .collect();
     let functions = format!("{constants}{functions}");
-    let imports = type_names
-        .iter()
+    // the types the functions name, which the module imports beside its runtime
+    let named: Vec<String> = (type_names.into_iter())
         .filter(|name| crate::mocking::code::planning::mentions(&functions, name))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    let declarations = if imports.is_empty() {
-        String::new()
-    } else if lang == ScorerLang::Python {
-        format!("if __package__:\n    from .{types_module} import {imports}\nelse:\n    from {types_module} import {imports}\n")
-    } else {
-        format!("import type {{{imports}}} from \"./{types_module}.mts\";\n")
-    };
-    let declarations = if lang == ScorerLang::Python && crate::mocking::code::planning::mentions(&functions, "Any") {
-        format!("from typing import Any\n{declarations}")
-    } else {
-        declarations
-    };
+        .collect();
     let source = match lang {
-        ScorerLang::Python => {
-            format!("_MISSING = object()\n\n{declarations}\n\n{functions}\nif __name__ == \"__main__\":\n    print(run())\n")
-        }
-        ScorerLang::Typescript => format!(
-            "const _MISSING = Symbol(\"omitted input\");\n\n{declarations}\n\n{functions}\nif (import.meta.main) console.log(run());\n"
-        ),
+        ScorerLang::Python => format!("{functions}\nif __name__ == \"__main__\":\n    print(run())\n"),
+        ScorerLang::Typescript => format!("{functions}\nif (import.meta.main) console.log(run());\n"),
     };
-    (source, types)
+    (source, types, named)
 }
 fn runtime_helpers(lang: ScorerLang, helpers: &[Helper]) -> String {
     let base = match lang {

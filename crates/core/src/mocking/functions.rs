@@ -201,6 +201,8 @@ pub struct Helper {
     /// in it costs every project what it imports. One that names a module stands there
     /// instead, and the module is written only for the agents that call the helper.
     pub module: Option<&'static str>,
+    /// A helper that gives in one call an object a step would build from calls of this one.
+    pub whole: Option<Whole>,
     /// The text several helpers of one provider are defined in, included once.
     pub runtime: Option<Runtime>,
     /// The name scorer code calls, which takes what an agent's call takes.
@@ -345,6 +347,22 @@ impl Helper {
         self.draws = Some(draws);
         self
     }
+}
+
+/// An object whose fields are each one call of a helper, with their sum, as one call.
+///
+/// A step that builds exactly this object calls `name` with the arguments of the
+/// calls, in the order of `fields`. The helper's text defines `name` beside it.
+#[derive(Clone, Copy, Debug)]
+pub struct Whole {
+    /// The name of the function in the runtime text.
+    pub name: &'static str,
+    /// The name generated code reads it by.
+    pub reads_as: &'static str,
+    /// The fields that each hold one call of the helper, in the order of the arguments.
+    pub fields: &'static [&'static str],
+    /// The field that holds the sum of the others.
+    pub total: &'static str,
 }
 
 /// The text several helpers share, which generated code carries once.

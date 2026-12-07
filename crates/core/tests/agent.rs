@@ -3308,6 +3308,20 @@ fn types_are_named_for_what_they_are_and_written_as_their_fields_are() {
         assert_eq!(types.matches(message).count(), 1, "{types}");
         // a whole number is an integer, and the fields of a result stand as its step writes them
         assert!(types.contains(counted), "{types}");
+        // the usage of a model call is one call, and one block brings in what the module reads
+        let (usage, blocks) = if lang == ScorerLang::Python {
+            (
+                "span.log(metrics=token_usage(request, result))",
+                agent.matches("if __package__:").count(),
+            )
+        } else {
+            ("span.log({ metrics: tokenUsage(request, result) });", 1)
+        };
+        assert_eq!(agent.matches(usage).count(), 2, "{agent}");
+        assert_eq!(blocks, 1, "{agent}");
+        for told in ["count_tokens", "countTokens", "prompt_tokens"] {
+            assert!(!agent.contains(told), "{told} in {agent}");
+        }
         // neither model step lends the other the name of what it returns
         for borrowed in ["DraftResult", "ReviseResult"] {
             assert!(
@@ -4489,7 +4503,8 @@ fn a_composition_agrees_in_data_and_code() {
         "desk = \"idle\"",
         "elif desk == \"triage\":",
         "lookup_order_output = lookup_order(context)",
-        "answering_output = answering(actions, context, lookup_order_output)",
+        // the context is the first thing every step takes
+        "answering_output = answering(context, actions, lookup_order_output)",
     ] {
         assert!(python.contains(line), "{line}\n{python}");
     }

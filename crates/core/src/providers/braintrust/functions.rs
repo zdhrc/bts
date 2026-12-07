@@ -192,6 +192,13 @@ pub static FUNCTIONS: &[Function] = &[
             operation: None,
             // the tokenizer is a package only an agent that counts tokens needs
             module: Some("token_count"),
+            // the usage of a model call is its two counts and their sum
+            whole: Some(crate::mocking::Whole {
+                name: "_token_usage",
+                reads_as: "token_usage",
+                fields: &["prompt_tokens", "completion_tokens"],
+                total: "tokens",
+            }),
             runtime: None,
             scorer: None,
         }),
@@ -210,6 +217,13 @@ pub static FUNCTIONS: &[Function] = &[
             operation: None,
             // the tokenizer is a package only an agent that counts tokens needs
             module: Some("token_count"),
+            // the usage of a model call is its two counts and their sum
+            whole: Some(crate::mocking::Whole {
+                name: "_token_usage",
+                reads_as: "tokenUsage",
+                fields: &["prompt_tokens", "completion_tokens"],
+                total: "tokens",
+            }),
             runtime: None,
             scorer: None,
         }),
@@ -240,6 +254,7 @@ pub static FUNCTIONS: &[Function] = &[
             text: PY_NOISE,
             operation: None,
             module: None,
+            whole: None,
             runtime: None,
             scorer: None,
         }),
@@ -257,6 +272,7 @@ pub static FUNCTIONS: &[Function] = &[
             text: TS_NOISE,
             operation: None,
             module: None,
+            whole: None,
             runtime: None,
             scorer: None,
         }),
@@ -279,6 +295,7 @@ pub static FUNCTIONS: &[Function] = &[
             text: PY_JSON,
             operation: None,
             module: None,
+            whole: None,
             runtime: None,
             scorer: None,
         }),
@@ -296,6 +313,7 @@ pub static FUNCTIONS: &[Function] = &[
             text: TS_JSON,
             operation: None,
             module: None,
+            whole: None,
             runtime: None,
             scorer: None,
         }),
@@ -318,6 +336,7 @@ pub static FUNCTIONS: &[Function] = &[
             text: PY_DECIMAL,
             operation: None,
             module: None,
+            whole: None,
             runtime: None,
             scorer: None,
         }),
@@ -335,6 +354,7 @@ pub static FUNCTIONS: &[Function] = &[
             text: TS_DECIMAL,
             operation: None,
             module: None,
+            whole: None,
             runtime: None,
             scorer: None,
         }),
@@ -561,6 +581,11 @@ def _tokens(value):
     if isinstance(value, list) and value and all(is_message(item) for item in value):
         return sum(message(item) + 3 for item in value) + 3
     return message(value) if is_message(value) else text(value)
+
+def _token_usage(prompt, completion):
+    prompt_tokens = _tokens(prompt)
+    completion_tokens = _tokens(completion)
+    return {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "tokens": prompt_tokens + completion_tokens}
 "#;
 
 const TS_TOKENS: &str = r#"
@@ -588,6 +613,11 @@ function _tokens(value: unknown): number {
         return given.reduce((sum: number, item: any) => sum + message(item) + 3, 3);
     }
     return isMessage(given) ? message(given) : text(given);
+}
+function _token_usage(prompt: unknown, completion: unknown): { prompt_tokens: number; completion_tokens: number; tokens: number } {
+    const promptTokens = _tokens(prompt);
+    const completionTokens = _tokens(completion);
+    return { prompt_tokens: promptTokens, completion_tokens: completionTokens, tokens: promptTokens + completionTokens };
 }
 "#;
 

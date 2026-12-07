@@ -601,7 +601,7 @@ fn random_name(lang: ScorerLang) -> &'static str {
 
 // the names an agent's own values and functions may not take
 fn reserved() -> HashSet<String> {
-    "context ExecutionContext input run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals join_firings joinFirings select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf"
+    "context ExecutionContext input random run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals join_firings joinFirings select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf"
         .split_whitespace()
         .map(str::to_owned)
         .collect()
@@ -1293,7 +1293,7 @@ fn assemble(
             ScorerLang::Python => vec![
                 code::Parameter::new("input").with_default("_MISSING"),
                 code::Parameter::new("random_source")
-                    .with_default(Expr::from("_random").member("random"))
+                    .with_default(Expr::from("random").member("random"))
                     .keyword(),
                 code::Parameter::new("logger").with_default(Expr::Null).keyword(),
             ],
@@ -2078,6 +2078,7 @@ mod native {
         handed_on(functions);
         arithmetic_steps(functions, lang);
         silent_steps(functions, lang);
+        whole_objects(functions, &counts.helpers);
         // A step reached along more than one path is one function, however many places call it.
         loop {
             let same = |a: &code::Function, b: &code::Function| {
@@ -2674,6 +2675,112 @@ mod native {
         }
     }
 
+    // An object a step builds from calls of one helper and their sum is one call, where the helper
+    // names a function that gives the object whole.
+    fn whole_objects(functions: &mut [code::Function], helpers: &[crate::mocking::Helper]) {
+        fn gather(body: &mut Vec<Statement>, helper: &str, whole: &crate::mocking::Whole, mentioned: &dyn Fn(&str) -> usize) {
+            for statement in body.iter_mut() {
+                match statement {
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        gather(body, helper, whole, mentioned)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        gather(then_body, helper, whole, mentioned);
+                        gather(else_body, helper, whole, mentioned);
+                    }
+                    _ => {}
+                }
+            }
+            let count = whole.fields.len();
+            let mut at = 0;
+            while at + count < body.len() {
+                // the counts stand one after another, each under a name of its own
+                let counted: Option<Vec<(String, Expr)>> = (body[at..at + count].iter())
+                    .map(|statement| match statement {
+                        Statement::Variable(Variable::Declare {
+                            name,
+                            value:
+                                Expr::Call {
+                                    function,
+                                    args,
+                                    keywords,
+                                },
+                            ..
+                        }) if matches!(&**function, Expr::Name(called) if called == helper)
+                            && args.len() == 1
+                            && keywords.is_empty() =>
+                        {
+                            Some((name.clone(), args[0].clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let Some(counted) = counted else {
+                    at += 1;
+                    continue;
+                };
+                // each name is read by its field and by the sum, and by nothing else
+                if counted.iter().any(|(name, _)| mentioned(name) != 2) {
+                    at += 1;
+                    continue;
+                }
+                let mut gathered = false;
+                code::rewrite(&mut body[at + count..at + count + 1], &mut |value| {
+                    let Expr::Object(fields) = value else { return };
+                    let held = fields.len() == count + 1
+                        && (whole.fields.iter().zip(&counted)).all(|(key, (name, _))| {
+                            (fields.iter())
+                                .any(|(field, value)| field == key && matches!(value, Expr::Name(read) if read == name))
+                        });
+                    let summed = fields.iter().any(|(field, value)| {
+                        field == whole.total
+                            && match value {
+                                Expr::Call { function, args, .. } => {
+                                    matches!(&**function, Expr::Name(called) if called == "_arithmetic")
+                                        && matches!(args.first(), Some(Expr::String(sign)) if sign == "+")
+                                        && args.len() == count + 1
+                                        && (args[1..].iter().zip(&counted))
+                                            .all(|(arg, (name, _))| matches!(arg, Expr::Name(read) if read == name))
+                                }
+                                Expr::Binary {
+                                    left,
+                                    op: BinOp::Add,
+                                    right,
+                                } if count == 2 => {
+                                    matches!(&**left, Expr::Name(read) if *read == counted[0].0)
+                                        && matches!(&**right, Expr::Name(read) if *read == counted[1].0)
+                                }
+                                _ => false,
+                            }
+                    });
+                    if held && summed {
+                        *value = Expr::call(whole.name, counted.iter().map(|(_, arg)| arg.clone()).collect());
+                        gathered = true;
+                    }
+                });
+                if gathered {
+                    body.drain(at..at + count);
+                }
+                at += 1;
+            }
+        }
+        for helper in helpers {
+            let Some(whole) = helper.whole else { continue };
+            for function in functions.iter_mut() {
+                let mut names: HashMap<String, usize> = HashMap::new();
+                code::rewrite(&mut function.body.clone(), &mut |value| {
+                    if let Expr::Name(name) = value {
+                        *names.entry(name.clone()).or_default() += 1;
+                    }
+                });
+                gather(&mut function.body, helper.name, &whole, &|name| {
+                    names.get(name).copied().unwrap_or(0)
+                });
+            }
+        }
+    }
     // A step that hands nothing back returns nothing, and is called for what it does.
     fn silent_steps(functions: &mut [code::Function], lang: ScorerLang) {
         fn mentions(body: &[Statement], name: &str) -> usize {
@@ -5074,7 +5181,8 @@ mod native {
                 }
                 needed.retain(|n| !owned.contains(n));
                 let mut needed: Vec<_> = needed.into_iter().collect();
-                needed.sort();
+                // the context comes first in every step, so that it stands in one place whatever else a step takes
+                needed.sort_by_key(|name| (name != "context", name.clone()));
                 captures.insert(f.name.clone(), needed);
             }
             if captures == previous {

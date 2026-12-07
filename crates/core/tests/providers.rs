@@ -496,6 +496,7 @@ static INCONSISTENT_FUNCTIONS: &[Function] = &[
             text: "\ndef _weigh(value):\n    return 0\n",
             operation: None,
             module: None,
+            whole: None,
             runtime: None,
             scorer: None,
         }),

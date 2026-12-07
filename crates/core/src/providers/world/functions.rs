@@ -430,6 +430,7 @@ const fn function(name: &'static str, data: Evaluate, texts: bool, draws: fn(&[K
         text: "",
         operation: Some(name),
         module: None,
+        whole: None,
         runtime: Some(Runtime {
             name: "english",
             source: super::runtime::source,
@@ -608,6 +609,7 @@ const fn seeded(name: &'static str, reads_as: &'static str) -> Helper {
         text: "",
         operation: None,
         module: None,
+        whole: None,
         runtime: Some(Runtime {
             name: "world",
             source: super::walk::runtime,
@@ -640,6 +642,7 @@ const fn walked(name: &'static str, reads_as: &'static str, text: &'static str) 
         text,
         operation: None,
         module: None,
+        whole: None,
         runtime: None,
         scorer: None,
     }

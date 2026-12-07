@@ -339,7 +339,7 @@ pub fn assemble_agents(
         let path = std::path::Path::new(&file);
         let extension = path.extension().unwrap().to_string_lossy().into_owned();
         let module = format!("{}_types", path.file_stem().unwrap().to_string_lossy());
-        let (body, definitions) = super::languages::rendering::agent(&function, lang, &module);
+        let (body, definitions, named) = super::languages::rendering::agent(&function, lang);
         if let Some(contents) = definitions {
             let name = path.with_file_name(format!("{module}.{extension}"));
             types.push(super::SourceFile {
@@ -349,20 +349,48 @@ pub fn assemble_agents(
                 contents,
             });
         }
-        let mut symbols = read(&shared, &body);
-        if lang == ScorerLang::Python && !symbols.iter().any(|name| name == "_random") {
-            symbols.push("_random".into());
-            symbols.sort_unstable();
-        }
-        let mut imports = format!("{header}{}", bring(RUNTIME, &symbols));
+        // one block brings in everything the module reads: the runtime, a helper's own module, its types
+        let mut brought = vec![(RUNTIME.to_string(), read(&shared, &body))];
         for (module, text, used) in &mut modules {
             let public: Vec<&str> = (defined(text).into_iter()).filter(|name| !name.starts_with('_')).collect();
             let names = read(&public, &body);
             if !names.is_empty() {
-                imports.push_str(&bring(module, &names));
+                brought.push((module.to_string(), names));
                 *used = true;
             }
         }
+        if !named.is_empty() {
+            brought.push((module.clone(), named));
+        }
+        let imports = match lang {
+            ScorerLang::Python => {
+                let lines = |dot: &str| -> String {
+                    (brought.iter())
+                        .map(|(module, names)| format!("    from {dot}{module} import {}\n", names.join(", ")))
+                        .collect()
+                };
+                let standard = if planning::mentions(&body, "Any") {
+                    "import random\nfrom typing import Any\n"
+                } else {
+                    "import random\n"
+                };
+                format!(
+                    "{standard}\nif __package__:\n{}else:\n{}\n_MISSING = object()\n",
+                    lines("."),
+                    lines("")
+                )
+            }
+            ScorerLang::Typescript => {
+                let lines: String = (brought.iter())
+                    .map(|(name, names)| {
+                        let kind = if *name == module { "import type" } else { "import" };
+                        format!("{kind} {{{}}} from \"./{name}.mts\";\n", names.join(", "))
+                    })
+                    .collect();
+                format!("{lines}\nconst _MISSING = Symbol(\"omitted input\");\n")
+            }
+        };
+        let imports = format!("{header}{imports}\n");
         beside.get_or_insert_with(|| (path.to_path_buf(), extension));
         sources.push(super::SourceFile {
             slugs: Vec::new(),
