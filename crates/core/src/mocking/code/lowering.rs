@@ -1241,6 +1241,14 @@ fn differing(values: &[Expr]) -> Option<Vec<Expr>> {
         .then_some(parts)
 }
 
+// The name of the function that holds what an agent does. The other entries call it.
+fn details_name(lang: ScorerLang) -> &'static str {
+    match lang {
+        ScorerLang::Python => "run_details",
+        ScorerLang::Typescript => "runDetails",
+    }
+}
+
 // The functions of an agent around what its entry function does. `ordered` prints statements in
 // the order they run, and is tried before the deferred form. `told` is whether the agent reads
 // which trace of a run it is.
@@ -1289,76 +1297,63 @@ fn assemble(
                 code::Parameter::new("trace").typed("number").with_default(Expr::number(0)),
             ],
         };
+        let details_name = details_name(lang);
+        let logger = match lang {
+            ScorerLang::Python => code::Parameter::new("logger").with_default(Expr::Null).keyword(),
+            ScorerLang::Typescript => code::Parameter::new("logger").typed("any").with_default(Expr::Null),
+        };
         let mut parameters = match lang {
             ScorerLang::Python => vec![
                 code::Parameter::new("input").with_default("_MISSING"),
                 code::Parameter::new("random_source")
                     .with_default(Expr::from("random").member("random"))
                     .keyword(),
-                code::Parameter::new("logger").with_default(Expr::Null).keyword(),
             ],
             ScorerLang::Typescript => vec![
                 code::Parameter::new("input").typed("unknown").with_default("_MISSING"),
                 code::Parameter::new("randomSource")
                     .typed("() => number")
                     .with_default(Expr::from("Math").member("random")),
-                code::Parameter::new("logger").typed("any").with_default(Expr::Null),
             ],
         };
-        parameters.extend(seed.clone());
-        let mut function = code::Function::new("_execute", parameters);
-        function.declare("root", scope_expr(&trace_name, "task", Expr::Null))?;
-        function.body.append(&mut body);
-        let mut parameters = function.parameters[..2].to_vec();
         parameters.extend(seed);
-        let details_name = if lang == ScorerLang::Python {
-            "run_details"
-        } else {
-            "runDetails"
-        };
-        let invoke = |name: &str, traced: bool| {
+        // the logger comes last, so a caller that gives none writes what it always wrote
+        let mut details = code::Function::new(details_name, parameters.iter().cloned().chain([logger]).collect());
+        details.exported = true;
+        details.declare("root", scope_expr(&trace_name, "task", Expr::Null))?;
+        details.body.append(&mut body);
+        let invoke = |traced: bool| {
             let random = Expr::Name(random_name(lang).into());
             if lang == ScorerLang::Python {
-                let mut keywords = if traced {
-                    vec![("random_source".into(), random), ("logger".into(), "logger".into())]
-                } else {
-                    vec![("random_source".into(), random)]
-                };
+                let mut keywords = vec![("random_source".into(), random)];
                 if seeded {
                     keywords.push(("seed".into(), "seed".into()));
                     keywords.push(("trace".into(), "trace".into()));
                 }
+                if traced {
+                    keywords.push(("logger".into(), "logger".into()));
+                }
                 Expr::Call {
-                    function: Box::new(name.into()),
+                    function: Box::new(details_name.into()),
                     args: vec!["input".into()],
                     keywords,
                 }
             } else {
-                let mut args = if traced {
-                    vec!["input".into(), random, "logger".into()]
-                } else {
-                    vec!["input".into(), random]
-                };
+                let mut args = vec!["input".into(), random];
                 if seeded {
-                    // the seed follows the logger where there is one
-                    if !traced && name == "_execute" {
-                        args.push(Expr::Null);
-                    }
                     args.push("seed".into());
                     args.push("trace".into());
                 }
-                Expr::call(name, args)
+                if traced {
+                    args.push("logger".into());
+                }
+                Expr::call(details_name, args)
             }
         };
-        let details_call = invoke("_execute", false);
-        let run_call = invoke(details_name, false).index(Expr::string("output"));
-        let traced_call = invoke("_execute", true).index(Expr::string("output"));
-        let mut details = code::Function::new(details_name, parameters.clone());
-        details.exported = true;
-        details.body.push(code::Statement::Return(details_call));
         let mut run = code::Function::new("run", parameters.clone());
         run.exported = true;
-        run.body.push(code::Statement::Return(run_call));
+        run.body
+            .push(code::Statement::Return(invoke(false).index(Expr::string("output"))));
         let logger = if lang == ScorerLang::Python {
             code::Parameter::new("logger")
         } else {
@@ -1373,12 +1368,14 @@ fn assemble(
             std::iter::once(logger).chain(parameters).collect(),
         );
         traced.exported = true;
-        traced.body.push(code::Statement::Return(traced_call));
+        traced
+            .body
+            .push(code::Statement::Return(invoke(true).index(Expr::string("output"))));
         if lang == ScorerLang::Typescript {
             run.returns = Some("unknown".into());
             traced.returns = Some("unknown".into());
         }
-        let mut functions = vec![function, details, run, traced];
+        let mut functions = vec![details, run, traced];
         let contracts = if matches!(functions[0].body.get(1), Some(Statement::TraceScope { .. })) {
             match typing::functions(&mut functions, lang, &numbered, &helpers) {
                 Some(contracts) => contracts,
@@ -1393,7 +1390,7 @@ fn assemble(
             let seeded = |source: Expr| Expr::call("seeded", vec![source, "seed".into(), "trace".into()]);
             let mut given = false;
             let execute = (functions.iter_mut())
-                .find(|function| function.name == "_execute")
+                .find(|function| function.name == details_name)
                 .ok_or("the agent has no entry function")?;
             for statement in &mut execute.body {
                 if let Statement::Variable(Variable::Declare {
@@ -2213,7 +2210,7 @@ mod typing {
                 "validate_input",
                 vec!["value".into(), schema_expr(&schema)],
             )));
-            if let Some(execute) = functions.iter_mut().find(|f| f.name == "_execute") {
+            if let Some(execute) = functions.iter_mut().find(|f| f.name == details_name(lang)) {
                 let mut input = None;
                 for statement in &mut execute.body {
                     if let Statement::TraceScope { body, .. } = statement
@@ -2544,7 +2541,7 @@ mod typing {
             }
         }
         for function in functions {
-            if function.exported || function.name == "_execute" {
+            if function.exported {
                 continue;
             }
             for parameter in &mut function.parameters {
@@ -4663,7 +4660,7 @@ mod typing {
 
     fn observe(functions: &mut [code::Function], lang: ScorerLang) {
         for function in functions {
-            if function.name != "_execute" {
+            if function.name != details_name(lang) {
                 continue;
             }
             let mut result = Expr::Null;

@@ -3028,9 +3028,7 @@ fn every_fixture_agent_reads_as_written_by_hand() {
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                         .collect();
                     let called = body[at + name.len()..].starts_with('(');
-                    if starts && called {
-                        assert_eq!(name, "_execute", "private helper {name} in {}", file.name);
-                    }
+                    assert!(!(starts && called), "private helper {name} in {}", file.name);
                 }
             }
         }
@@ -3321,11 +3319,21 @@ fn function_text<'a>(agent: &'a str, name: &str) -> &'a str {
         .find_map(|keyword| agent.find(&format!("{keyword}{name}(")))
         .unwrap_or_else(|| panic!("no function {name} in {agent}"));
     let rest = &agent[start..];
-    let end = (["\ndef ", "\nfunction "].iter())
+    let end = (["\ndef ", "\nfunction ", "\nexport function "].iter())
         .filter_map(|keyword| rest[1..].find(keyword))
         .min()
         .map_or(rest.len(), |end| end + 1);
     &rest[..end]
+}
+
+// The function that holds what an agent does, in either language.
+fn entry_text(agent: &str) -> &str {
+    let name = if agent.contains("def run_details(") {
+        "run_details"
+    } else {
+        "runDetails"
+    };
+    function_text(agent, name)
 }
 
 fn step<'a>(details: &'a Value, name: &str) -> &'a Value {
@@ -3422,7 +3430,7 @@ fn a_step_that_returns_nothing_has_no_result_type() {
         assert!(!failed.contains("return"), "{failed}");
         assert!(!failed.contains("result"), "{failed}");
         // the step is called for what it does, on the branch that runs it
-        let entry = function_text(&agent, "_execute");
+        let entry = entry_text(&agent);
         let (_, taken) = entry.split_once(branch).unwrap_or_else(|| panic!("no branch in {entry}"));
         assert!(!entry.contains("= failed(") && taken.contains("failed("), "{entry}");
         assert!(!entry.contains("failed_result") && !entry.contains("failedResult"), "{entry}");
@@ -3911,7 +3919,7 @@ fn a_value_that_can_fail_is_computed_on_the_branch_that_reads_it() {
         assert_eq!(called_parameters(&agent), Vec::<String>::new(), "{agent}");
         // it is computed once, inside the branch that runs the step, and handed to the step as a value
         assert_eq!(agent.matches(call).count(), 1, "{agent}");
-        let guarded = function_text(&agent, "_execute");
+        let guarded = entry_text(&agent);
         let (before, inside) = guarded.split_once(branch).unwrap_or_else(|| panic!("no branch in {guarded}"));
         assert!(!before.contains(call) && inside.contains(call), "{guarded}");
     }
@@ -4057,7 +4065,7 @@ fn a_value_that_can_fail_on_two_branches_is_computed_on_each() {
         let (agent, _) = agent_module(&model, lang);
         assert!(!agent.contains("_lazy("), "{agent}");
         assert_eq!(called_parameters(&agent), Vec::<String>::new(), "{agent}");
-        let entry = function_text(&agent, "_execute");
+        let entry = entry_text(&agent);
         // what can raise is computed on the one branch that reads it, or once on each branch that does
         assert_eq!(agent.matches(history).count(), 1, "{agent}");
         assert_eq!(agent.matches(note).count(), 2, "{agent}");

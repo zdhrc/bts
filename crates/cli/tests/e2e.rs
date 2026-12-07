@@ -3633,16 +3633,16 @@ fn every_example_agent_type_checks() {
         "{checked:?}"
     );
 
-    // the check has teeth: an agent takes an input, a random source, a seed and a trace, and tsc says so
-    // of a call that hands it more, where Vertex would not
+    // the check has teeth: an agent takes an input, a random source, a seed, a trace and a logger, and tsc
+    // says so of a call that hands it more, where Vertex would not
     let agent = root.join("card_dispute");
     fs::write(
         agent.join("src/agents/seeded.mts"),
-        "import { runDetails } from \"./disputes_agent.mts\";\nconsole.log(runDetails(undefined, Math.random, 7, 3, 1));\n",
+        "import { runDetails } from \"./disputes_agent.mts\";\nconsole.log(runDetails(undefined, Math.random, 7, 3, null, 1));\n",
     )
     .unwrap();
     let (compiled, said) = npm(&agent, &["run", "build"]);
-    assert!(!compiled && said.contains("Expected 0-4 arguments, but got 5"), "{said}");
+    assert!(!compiled && said.contains("Expected 0-5 arguments, but got 6"), "{said}");
     fs::remove_dir_all(root).unwrap();
 }
 
