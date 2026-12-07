@@ -409,7 +409,7 @@ fn alternate_agent_target_assembles_and_plans_without_sdk_or_filesystem_access()
         let runtime = plan
             .files
             .iter()
-            .find(|file| file.path == Path::new(&format!("generated/src/agents/support_agent_runtime.{extension}")))
+            .find(|file| file.path == Path::new(&format!("generated/src/agents/agent_runtime.{extension}")))
             .unwrap();
         assert!(runtime.contents.contains(tracing));
         assert!(plan.files.iter().all(|file| !file.contents.contains("braintrust")));

@@ -2106,56 +2106,9 @@ fn contract_type(
     }
 }
 
-pub(in crate::mocking::code) fn agent(
-    agent: &crate::mocking::code::lowering::Agent,
-    lang: ScorerLang,
-    types_module: &str,
-    tracing: &str,
-) -> (String, Option<String>) {
-    let mut declarations = Vec::new();
-    if !agent.contracts.is_empty() && lang == ScorerLang::Python {
-        declarations.push("from typing import Any, TypedDict".into());
-    }
-    let mut known = Vec::new();
-    let orders = written_orders(agent);
-    for (name, schema) in &agent.contracts {
-        let kind = contract_type(schema, lang, name, &orders, &mut declarations, &mut known);
-        if &kind != name {
-            declarations.push(if lang == ScorerLang::Python {
-                format!("{name} = {kind}")
-            } else {
-                format!("type {name} = {kind};")
-            });
-        }
-    }
-    let types = if declarations.is_empty() {
-        None
-    } else {
-        Some(
-            declarations
-                .iter()
-                .map(|line| {
-                    if lang == ScorerLang::Typescript {
-                        format!("export {line}")
-                    } else {
-                        line.clone()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-    };
-    let type_names: Vec<_> = declarations
-        .iter()
-        .filter_map(|line| {
-            if let Some(class) = line.strip_prefix("class ") {
-                return class.split_once('(').map(|(name, _)| name.to_string());
-            }
-            let line = line.strip_prefix("type ").unwrap_or(line);
-            line.split_once(" = ").map(|(name, _)| name.to_string())
-        })
-        .collect();
-    // The helpers an agent calls by name read as ordinary library functions.
+// The helpers an agent calls by name read as ordinary library functions, and a provider's helpers
+// read by the names the provider gives them.
+fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'static str)> {
     let names = if lang == ScorerLang::Python {
         [
             ("_index", "item_at"),
@@ -2225,14 +2178,111 @@ pub(in crate::mocking::code) fn agent(
             ("_clamp", "clamp"),
         ]
     };
-    // a provider's helpers read by the names the provider gives them
     let mut names = names.to_vec();
-    names.extend(
-        agent
-            .helpers
-            .iter()
-            .filter_map(|helper| Some((helper.name, helper.reads_as?))),
-    );
+    names.extend(helpers.iter().filter_map(|helper| Some((helper.name, helper.reads_as?))));
+    names
+}
+
+// A text with every helper in it called by the name it reads as.
+fn renamed(source: &str, names: &[(&str, &str)]) -> String {
+    let mut output = String::new();
+    let mut word = String::new();
+    for c in source.chars().chain(std::iter::once('\n')) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            output.push_str(
+                names
+                    .iter()
+                    .find(|(old, _)| old == &word)
+                    .map(|(_, new)| *new)
+                    .unwrap_or(&word),
+            );
+            word.clear();
+            output.push(c);
+        }
+    }
+    output
+}
+
+/// The runtime module the agents of a project share.
+///
+/// It is whole whichever agents are built, so that building one agent leaves the module
+/// the others import as it was. `helpers` are those of every function the providers have.
+pub(in crate::mocking::code) fn runtime(lang: ScorerLang, tracing: &str, helpers: &[Helper]) -> String {
+    let base = match lang {
+        ScorerLang::Python => format!("{PYTHON_HELPERS}\n{PY_RUNTIME}\n{tracing}"),
+        ScorerLang::Typescript => format!("{TYPESCRIPT_HELPERS}\n{TS_RUNTIME}\n{tracing}"),
+    };
+    let names = library_names(lang, helpers);
+    // a helper that stands in a module of its own is not part of the runtime every agent shares
+    let shared: Vec<Helper> = (helpers.iter()).filter(|helper| helper.module.is_none()).copied().collect();
+    format!(
+        "{}\n{}",
+        renamed(&base, &names),
+        renamed(&runtime_helpers(lang, &shared), &names)
+    )
+}
+
+/// The text of the helpers that stand in one module of their own, called as the runtime calls them.
+pub(in crate::mocking::code) fn module(lang: ScorerLang, name: &str, helpers: &[Helper]) -> String {
+    let text: String = (helpers.iter())
+        .filter(|helper| helper.module == Some(name))
+        .map(|helper| helper.text)
+        .collect();
+    renamed(&text, &library_names(lang, helpers))
+}
+
+/// The module of one agent, without the runtime it imports, and the types it declares.
+pub(in crate::mocking::code) fn agent(
+    agent: &crate::mocking::code::lowering::Agent,
+    lang: ScorerLang,
+    types_module: &str,
+) -> (String, Option<String>) {
+    let mut declarations = Vec::new();
+    if !agent.contracts.is_empty() && lang == ScorerLang::Python {
+        declarations.push("from typing import Any, TypedDict".into());
+    }
+    let mut known = Vec::new();
+    let orders = written_orders(agent);
+    for (name, schema) in &agent.contracts {
+        let kind = contract_type(schema, lang, name, &orders, &mut declarations, &mut known);
+        if &kind != name {
+            declarations.push(if lang == ScorerLang::Python {
+                format!("{name} = {kind}")
+            } else {
+                format!("type {name} = {kind};")
+            });
+        }
+    }
+    let types = if declarations.is_empty() {
+        None
+    } else {
+        Some(
+            declarations
+                .iter()
+                .map(|line| {
+                    if lang == ScorerLang::Typescript {
+                        format!("export {line}")
+                    } else {
+                        line.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+    let type_names: Vec<_> = declarations
+        .iter()
+        .filter_map(|line| {
+            if let Some(class) = line.strip_prefix("class ") {
+                return class.split_once('(').map(|(name, _)| name.to_string());
+            }
+            let line = line.strip_prefix("type ").unwrap_or(line);
+            line.split_once(" = ").map(|(name, _)| name.to_string())
+        })
+        .collect();
+    let names = library_names(lang, &agent.helpers);
     let mut functions = agent.functions.clone();
     for function in &mut functions {
         crate::mocking::code::lowering::code::rewrite(&mut function.body, &mut |value| {
@@ -2274,39 +2324,12 @@ pub(in crate::mocking::code) fn agent(
     } else {
         declarations
     };
-    let helpers = match lang {
-        ScorerLang::Python => format!("{PYTHON_HELPERS}\n{PY_RUNTIME}\n{tracing}"),
-        ScorerLang::Typescript => format!("{TYPESCRIPT_HELPERS}\n{TS_RUNTIME}\n{tracing}"),
-    };
-    let extra = runtime_helpers(lang, &agent.helpers);
-    let rename = |source: &str| {
-        let mut output = String::new();
-        let mut word = String::new();
-        for c in source.chars().chain(std::iter::once('\n')) {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                word.push(c);
-            } else {
-                output.push_str(
-                    names
-                        .iter()
-                        .find(|(old, _)| old == &word)
-                        .map(|(_, new)| *new)
-                        .unwrap_or(&word),
-                );
-                word.clear();
-                output.push(c);
-            }
-        }
-        output
-    };
-    let helpers = rename(&helpers);
-    let extra = rename(&extra);
     let source = match lang {
-        ScorerLang::Python => format!(
-            "# Generated by bts; edits will be overwritten.\n{helpers}\n{extra}\n_MISSING = object()\n\n{declarations}\n\n{functions}\nif __name__ == \"__main__\":\n    print(run())\n"
-        ),
+        ScorerLang::Python => {
+            format!("_MISSING = object()\n\n{declarations}\n\n{functions}\nif __name__ == \"__main__\":\n    print(run())\n")
+        }
         ScorerLang::Typescript => format!(
-            "// Generated by bts; edits will be overwritten.\n{helpers}\n{extra}\nconst _MISSING = Symbol(\"omitted input\");\n\n{declarations}\n\n{functions}\nif (import.meta.main) console.log(run());\n"
+            "const _MISSING = Symbol(\"omitted input\");\n\n{declarations}\n\n{functions}\nif (import.meta.main) console.log(run());\n"
         ),
     };
     (source, types)

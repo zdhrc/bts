@@ -195,6 +195,12 @@ pub struct Helper {
     /// A call then passes the operation, the arguments as one list, and the random
     /// source when the helper takes one.
     pub operation: Option<&'static str>,
+    /// The module the definition stands in, when it needs a package a project may not have.
+    ///
+    /// The runtime every agent shares is whole whichever agents are built, so a helper
+    /// in it costs every project what it imports. One that names a module stands there
+    /// instead, and the module is written only for the agents that call the helper.
+    pub module: Option<&'static str>,
     /// The text several helpers of one provider are defined in, included once.
     pub runtime: Option<Runtime>,
     /// The name scorer code calls, which takes what an agent's call takes.
@@ -354,7 +360,16 @@ pub struct Runtime {
     /// also defines the helpers agents call, over the agent runtime's own
     /// functions. A scorer file gets the text that stands alone.
     pub source: fn(ScorerLang, bool) -> String,
+    /// Data the runtime reads, which a project of agents keeps in a module of its own.
+    ///
+    /// It gives the name the data is held by and the text of that module for one
+    /// language. Where there is one, the text for an agent's runtime module reads
+    /// the name without defining it.
+    pub data: Option<Data>,
 }
+
+/// Gives the name a runtime's data is held by and the text of its module for one language.
+pub type Data = fn(ScorerLang) -> (&'static str, String);
 
 impl PartialEq for Runtime {
     fn eq(&self, other: &Self) -> bool {

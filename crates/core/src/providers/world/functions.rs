@@ -429,9 +429,11 @@ const fn function(name: &'static str, data: Evaluate, texts: bool, draws: fn(&[K
         draws: Some(draws),
         text: "",
         operation: Some(name),
+        module: None,
         runtime: Some(Runtime {
             name: "english",
             source: super::runtime::source,
+            data: Some(super::runtime::data),
         }),
         scorer: Some("_language_english"),
     };
@@ -605,9 +607,11 @@ const fn seeded(name: &'static str, reads_as: &'static str) -> Helper {
         draws: Some(never),
         text: "",
         operation: None,
+        module: None,
         runtime: Some(Runtime {
             name: "world",
             source: super::walk::runtime,
+            data: None,
         }),
         scorer: None,
     }
@@ -635,6 +639,7 @@ const fn walked(name: &'static str, reads_as: &'static str, text: &'static str) 
         draws: None,
         text,
         operation: None,
+        module: None,
         runtime: None,
         scorer: None,
     }
@@ -645,6 +650,7 @@ const fn scored(mut helper: Helper) -> Helper {
     helper.runtime = Some(Runtime {
         name: "world_merge",
         source: merge_alone,
+        data: None,
     });
     helper.scorer = Some("_world_merge_alone");
     // the runtime carries the text for an agent too

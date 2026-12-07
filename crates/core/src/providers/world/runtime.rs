@@ -1211,13 +1211,18 @@ function _englishStyle(value: any, supplied: any, random: () => number, details 
 /// The runtime text for one language.
 ///
 /// It stands alone, so a scorer file can carry it. An agent's runtime module also
-/// gets `_english`, which hands the agent's values and random source to it.
+/// gets `_english`, which hands the agent's values and random source to it, and
+/// reads the data from the module [`data`] gives.
 pub(crate) fn source(lang: ScorerLang, agent: bool) -> String {
     let data = super::english::runtime_data().to_string();
     match lang {
         ScorerLang::Python => format!(
-            "import json as _english_json\nimport re as _english_re\nimport math as _english_math\n\nclass _EnglishData:\n    data = _english_json.loads({})\n\n{}\n{}",
-            serde_json::to_string(&data).unwrap(),
+            "import json as _english_json\nimport re as _english_re\nimport math as _english_math\n\nclass _EnglishData:\n    data = {}\n\n{}\n{}",
+            if agent {
+                DATA.to_string()
+            } else {
+                format!("_english_json.loads({})", serde_json::to_string(&data).unwrap())
+            },
             PY_ENGLISH,
             if agent {
                 "def _english(operation, args, random_source):\n    return _language_english(operation, _value(args), lambda: _draw(random_source))\n"
@@ -1226,7 +1231,8 @@ pub(crate) fn source(lang: ScorerLang, agent: bool) -> String {
             }
         ),
         ScorerLang::Typescript => format!(
-            "const _englishData: any = {data};\n{}\n{}",
+            "const _englishData: any = {};\n{}\n{}",
+            if agent { DATA } else { &data },
             TS_ENGLISH,
             if agent {
                 "function _english(operation: string, args: unknown[], randomSource: any): any { return _language_english(operation, _serialize(args), () => _draw(randomSource)); }\n"
@@ -1235,6 +1241,74 @@ pub(crate) fn source(lang: ScorerLang, agent: bool) -> String {
             }
         ),
     }
+}
+
+// the name the data is held by in its own module
+const DATA: &str = "ENGLISH";
+
+/// The verb forms, negations and styles the runtime reads, as a module of one language.
+pub(crate) fn data(lang: ScorerLang) -> (&'static str, String) {
+    // a value written over lines the way the language writes it
+    fn written(value: &serde_json::Value, lang: ScorerLang, depth: usize, out: &mut String) {
+        use serde_json::Value;
+        let pad = "    ".repeat(depth + 1);
+        let close = "    ".repeat(depth);
+        match value {
+            Value::Null if lang == ScorerLang::Python => out.push_str("None"),
+            Value::Bool(value) if lang == ScorerLang::Python => out.push_str(if *value { "True" } else { "False" }),
+            // a list of words stays on one line where it fits, and fills lines where it does not
+            Value::Array(items) if items.iter().all(|item| item.is_string() || item.is_number()) => {
+                let words: Vec<String> = items.iter().map(Value::to_string).collect();
+                let whole = words.join(", ");
+                if pad.len() + whole.len() <= 96 {
+                    out.push_str(&format!("[{whole}]"));
+                } else {
+                    out.push('[');
+                    let mut line = String::new();
+                    for word in words {
+                        if !line.is_empty() && pad.len() + line.len() + word.len() > 96 {
+                            out.push_str(&format!("\n{pad}{}", line.trim_end()));
+                            line.clear();
+                        }
+                        line.push_str(&word);
+                        line.push_str(", ");
+                    }
+                    out.push_str(&format!("\n{pad}{}\n{close}]", line.trim_end()));
+                }
+            }
+            Value::Array(items) => {
+                out.push_str("[\n");
+                for item in items {
+                    out.push_str(&pad);
+                    written(item, lang, depth + 1, out);
+                    out.push_str(",\n");
+                }
+                out.push_str(&close);
+                out.push(']');
+            }
+            Value::Object(fields) if fields.is_empty() => out.push_str("{}"),
+            Value::Object(fields) => {
+                out.push_str("{\n");
+                for (key, value) in fields {
+                    out.push_str(&pad);
+                    out.push_str(&serde_json::to_string(key).unwrap());
+                    out.push_str(": ");
+                    written(value, lang, depth + 1, out);
+                    out.push_str(",\n");
+                }
+                out.push_str(&close);
+                out.push('}');
+            }
+            value => out.push_str(&value.to_string()),
+        }
+    }
+    let mut text = String::new();
+    written(&super::english::runtime_data(), lang, 0, &mut text);
+    let module = match lang {
+        ScorerLang::Python => format!("{DATA} = {text}\n"),
+        ScorerLang::Typescript => format!("export const {DATA}: any = {text};\n"),
+    };
+    (DATA, module)
 }
 
 #[cfg(all(test, feature = "native"))]

@@ -2365,7 +2365,17 @@ fn the_world_example_agrees_in_data_and_code() {
     // the world leaves no function, deferred value or graph behind, and the agent takes a seed and a trace
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
-        for file in assembly.files.iter().filter(|file| !file.name.contains("runtime")) {
+        let library = |name: &str| name.contains("runtime") || name.contains("english_data");
+        // the data the runtime reads is a module of its own, written over lines
+        let data = (assembly.files.iter())
+            .find(|file| file.name.contains("english_data"))
+            .unwrap();
+        assert!(data.contents.lines().all(|line| line.len() < 400), "{}", data.name);
+        let runtime = (assembly.files.iter())
+            .find(|file| file.name.contains("agent_runtime"))
+            .unwrap();
+        assert!(runtime.contents.contains("english_data") && runtime.contents.lines().all(|line| line.len() < 2000));
+        for file in assembly.files.iter().filter(|file| !library(&file.name)) {
             for told in ["chance(", "included", "fee(", "FeeResult", "_lazy", "policies(", "ask("] {
                 assert!(!file.contents.contains(told), "{told} in {}", file.name);
             }
@@ -2383,7 +2393,9 @@ fn the_world_example_agrees_in_data_and_code() {
     let plain = lower(include_str!("fixtures/computed_fields.bt")).unwrap();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let assembly = code::assemble_agents(&plain, lang, &CodeTarget::new("local-test")).unwrap();
-        assert!(assembly.files.iter().all(|file| !file.contents.contains("seed")));
+        // the runtime every agent shares is whole, so it is the agent's own module that says so
+        let own = (assembly.files.iter()).filter(|file| !file.name.contains("runtime") && !file.name.contains("_data"));
+        assert!(own.into_iter().all(|file| !file.contents.contains("seed")));
     }
 }
 
