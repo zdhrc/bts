@@ -19,7 +19,14 @@ fn previews_experiments_through_the_public_api() {
 (experiment_trial:experiment{name: "trial"} {dataset: (dataset_cases), task: (answer_root), scorers: [("quality")]});"#,
     )
     .unwrap();
-    let preview = experiments::preview(&model, &[], Path::new("shape.bt"), 42, UNIX_EPOCH + Duration::from_secs(3600)).unwrap();
+    let preview = experiments::preview(experiments::Request {
+        model: &model,
+        path: Path::new("shape.bt"),
+        selectors: &[],
+        seed: 42,
+        now: UNIX_EPOCH + Duration::from_secs(3600),
+    })
+    .unwrap();
     assert_eq!(preview["scorers_executed"], false);
     assert_eq!(preview["experiments"][0]["name"], "trial");
     assert_eq!(preview["experiments"][0]["results"][0]["events"][0]["output"], "hello");
@@ -226,8 +233,14 @@ fn experiment_preview_keeps_the_underlying_generation_failure() {
     "#,
     )
     .unwrap();
-    let error =
-        experiments::preview(&model, &[], Path::new("shape.bt"), 42, UNIX_EPOCH + Duration::from_secs(3600)).unwrap_err();
+    let error = experiments::preview(experiments::Request {
+        model: &model,
+        path: Path::new("shape.bt"),
+        selectors: &[],
+        seed: 42,
+        now: UNIX_EPOCH + Duration::from_secs(3600),
+    })
+    .unwrap_err();
     assert!(error.to_string().contains("experiment \"trial\", row"));
     let mut cause: &dyn std::error::Error = &error;
     while let Some(source) = cause.source() {

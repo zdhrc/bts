@@ -105,6 +105,27 @@ struct Plan<'a> {
     results: Vec<ResultTrace>,
 }
 
+/// A compiled model and what a run of its experiments is generated from.
+///
+/// `path` resolves attachment paths, and `seed` and `now` decide what is generated.
+/// Empty selectors include every experiment.
+pub struct Request<'a> {
+    pub model: &'a Model,
+    pub path: &'a Path,
+    pub selectors: &'a [ResourceSelector],
+    pub seed: u64,
+    pub now: SystemTime,
+}
+
+/// What a run of experiments reports as it goes.
+#[derive(Debug)]
+pub enum Progress {
+    /// The results are generated and the scorers are about to be invoked.
+    Planned { experiments: usize, scorer_calls: usize },
+    /// An experiment was created and its results are about to be written.
+    Created { name: String, id: String },
+}
+
 /// Checks experiment selectors and required baselines without accessing files or services.
 /// Empty selectors include every experiment. Returns an error when no experiments
 /// exist, a selector is invalid, or a selected experiment's baseline is not selected.
@@ -113,10 +134,16 @@ pub fn validate_selection(model: &Model, selectors: &[ResourceSelector]) -> Resu
 }
 
 /// Generates a preview from local dataset definitions without invoking scorers or making API calls.
-/// Uses `path` to resolve attachment paths and `seed` and `now` for local generation.
 /// The returned JSON includes the selected experiments and their generated result events.
 /// Returns selection, generation, attachment path, or encoding errors before returning a preview.
-pub fn preview(model: &Model, selectors: &[ResourceSelector], path: &Path, seed: u64, now: SystemTime) -> Result<Value, Error> {
+pub fn preview(request: Request<'_>) -> Result<Value, Error> {
+    let Request {
+        model,
+        path,
+        selectors,
+        seed,
+        now,
+    } = request;
     let selected = select(model, selectors)?;
     let mut snapshots = HashMap::new();
     for experiment in &selected {
@@ -180,22 +207,21 @@ pub struct Outcome {
 
 /// Generates results from synced dataset rows, invokes deployed scorers, and writes new experiments.
 /// Required baselines must be selected and are written before dependent experiments.
-/// Uses `path`, `seed`, and `now` for local generation, then reports the planned experiment
-/// and scorer call counts before uploading attachments or invoking scorers.
+/// Reports the planned experiment and scorer call counts before uploading attachments or
+/// invoking scorers, and each experiment as it is created.
 ///
 /// Returns an outer error if selection, dependency loading, preparation, attachment upload,
 /// or scoring fails. Attachments or scorer calls may already have completed in those cases.
 /// Once experiment creation starts, returns an [`Outcome`] containing the known experiment
 /// IDs and any creation or result upload error. Callers must inspect [`Outcome::result`].
-pub fn run(
-    model: &Model,
-    selectors: &[ResourceSelector],
-    path: &Path,
-    seed: u64,
-    now: SystemTime,
-    client: &Client,
-    report: &mut dyn FnMut(usize, usize),
-) -> Result<Outcome, Error> {
+pub fn run(request: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress)) -> Result<Outcome, Error> {
+    let Request {
+        model,
+        path,
+        selectors,
+        seed,
+        now,
+    } = request;
     let selected = select(model, selectors)?;
     let Dependencies { snapshots, functions } = dependencies(client, model, &selected)?;
     let mut plans = prepare(model, &selected, &snapshots, path, seed, now)?;
@@ -212,11 +238,14 @@ pub fn run(
         .iter()
         .map(|plan| plan.results.len() * plan.definition.scorers.len())
         .sum();
-    report(plans.len(), calls);
+    report(Progress::Planned {
+        experiments: plans.len(),
+        scorer_calls: calls,
+    });
     writer::upload(client, &attachments).map_err(Error::from)?;
     score(client, &mut plans, &functions)?;
     let mut summaries = Vec::new();
-    let outcome = upload(client, &plans, seed, &mut summaries);
+    let outcome = upload(client, &plans, seed, &mut summaries, report);
     Ok(Outcome {
         summaries,
         result: outcome,
@@ -546,7 +575,13 @@ fn score(client: &Client, plans: &mut [Plan<'_>], functions: &HashMap<String, Fu
     Ok(())
 }
 
-fn upload(client: &Client, plans: &[Plan<'_>], seed: u64, summaries: &mut Vec<Summary>) -> Result<(), Error> {
+fn upload(
+    client: &Client,
+    plans: &[Plan<'_>],
+    seed: u64,
+    summaries: &mut Vec<Summary>,
+    report: &mut dyn FnMut(Progress),
+) -> Result<(), Error> {
     let run = Uuid::new_v4().to_string();
     let mut ids = HashMap::new();
     for plan in plans {
@@ -576,6 +611,10 @@ fn upload(client: &Client, plans: &[Plan<'_>], seed: u64, summaries: &mut Vec<Su
             .filter(|id| !id.is_empty())
             .ok_or_else(|| invalid(format!("{context}: created experiment has no id")))?;
         ids.insert(plan.definition.name.clone(), id.to_owned());
+        report(Progress::Created {
+            name: name.clone(),
+            id: id.to_owned(),
+        });
         summaries.push(Summary {
             id: id.to_owned(),
             name,
@@ -814,7 +853,7 @@ mod tests {
         let mut plans = prepare(&model, &selected, &snapshots, Path::new("shape.bt"), 42, SystemTime::now()).unwrap();
         score(&client, &mut plans, &functions).unwrap();
         let mut summaries = Vec::new();
-        upload(&client, &plans, 42, &mut summaries).unwrap();
+        upload(&client, &plans, 42, &mut summaries, &mut |_| {}).unwrap();
         assert_eq!(summaries.len(), 2);
         let requests = requests.into_iter().collect::<Vec<_>>();
         assert_eq!(requests.len(), 9);
@@ -854,7 +893,14 @@ mod tests {
         let model = crate::providers::braintrust::mocking::compile(source).unwrap();
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7200);
         let path = Path::new("shape.bt");
-        let preview = preview(&model, &[], path, 42, now).unwrap();
+        let preview = preview(Request {
+            model: &model,
+            path,
+            selectors: &[],
+            seed: 42,
+            now,
+        })
+        .unwrap();
         let previewed = preview["experiments"][0]["results"].as_array().unwrap();
         // the rows as a project holds them: under its own ids, in the order of those ids, with one added by hand
         let dataset = &model.datasets[0];
@@ -932,7 +978,9 @@ mod tests {
             },
         ]);
         let mut summaries = Vec::new();
-        let error = upload(&client, &plans, 42, &mut summaries).unwrap_err().to_string();
+        let error = upload(&client, &plans, 42, &mut summaries, &mut |_| {})
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("experiment \"fixed\""));
         assert!(error.contains("fixed-id"));
         assert!(error.contains("insert results"));
