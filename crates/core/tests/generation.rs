@@ -24,7 +24,7 @@ const SOURCE: &str = include_str!("fixtures/generation.bt");
 fn generates_correlated_session_events() {
     let model = compile(SOURCE).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(86_400);
-    let batch = data::generate(model, 20, Duration::from_secs(3_600), Distribution::Even, now, 42, &()).unwrap();
+    let batch = data::generate(model, 20, Duration::from_secs(3_600), Distribution::Even, now, 42).unwrap();
 
     assert_eq!(batch.trace_count, 20);
     let roots: Vec<_> = batch.events.iter().filter(|event| event.span_parents.is_empty()).collect();
@@ -89,7 +89,6 @@ fn reproduces_the_same_events_with_a_fixed_seed() {
             "daily".parse().unwrap(),
             now,
             42,
-            &(),
         )
         .unwrap();
         batch.assign_stable_ids("generation-test");
@@ -197,7 +196,6 @@ fn preserves_native_seeded_samples() {
             Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(1_735_689_660),
             seed,
-            &(),
         )
         .unwrap();
         let outputs: Vec<_> = batch
@@ -239,7 +237,6 @@ fn language_composition_is_seeded_and_preserves_structure() {
             Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(86400),
             42,
-            &(),
         )
         .unwrap()
     };
@@ -300,8 +297,7 @@ fn language_composition_rejects_invalid_values() {
                 Duration::from_secs(3600),
                 Distribution::Even,
                 UNIX_EPOCH + Duration::from_secs(86400),
-                42,
-                &()
+                42
             )
             .is_err(),
             "{expression}"

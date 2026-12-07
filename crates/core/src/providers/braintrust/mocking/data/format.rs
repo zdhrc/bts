@@ -185,7 +185,6 @@ mod tests {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             42,
-            &Format,
         )
         .unwrap()
     }
@@ -222,24 +221,23 @@ mod tests {
     }
 
     #[test]
-    fn projects_attachment_fields_and_token_counts_with_braintrust_encoding() {
+    fn an_attachment_is_read_by_its_own_fields_and_written_as_braintrust_writes_it() {
         let batch = generate(
-            r#"(example_root:task{name: "example"} {input: example.input, output: self.input ["type"], metrics: {count: tokens([self.input])}});
+            r#"(example_root:task{name: "example"} {input: example.input, output: self.input ["filename"], metrics: {count: tokens([self.input])}});
 (example:agent {input: attachment("report.txt", "text/plain"), output: example_root.output});
 (example)-|:control|->(example_root);"#,
         );
-        let attachment = Format.attachment(&batch.attachments[0]).unwrap();
+        let read = batch.attachments[0].view();
         let expected_tokens = tiktoken_rs::o200k_base()
             .unwrap()
-            .encode_ordinary(&json!([attachment.clone()]).to_string())
+            .encode_ordinary(&json!([read]).to_string())
             .len();
-        assert_eq!(
-            batch.events[0].output.as_ref().and_then(Value::as_str),
-            Some("braintrust_attachment")
-        );
+        assert_eq!(batch.events[0].output.as_ref().and_then(Value::as_str), Some("report.txt"));
         assert_eq!(batch.events[0].metrics["count"].as_u64(), Some(expected_tokens as u64));
         let encoded = Format.encode(&batch).unwrap();
-        assert_eq!(encoded.events[0].input, Some(attachment));
+        let written = Format.attachment(&batch.attachments[0]).unwrap();
+        assert_eq!(written["type"], "braintrust_attachment");
+        assert_eq!(encoded.events[0].input, Some(written));
         assert!(matches!(batch.events[0].input, Some(Value::Attachment(_))));
     }
 

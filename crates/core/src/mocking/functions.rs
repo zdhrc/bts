@@ -7,7 +7,7 @@
 //! [`Function::runs`] says so before anything is generated.
 
 use super::ScorerLang;
-use super::data::{AttachmentFormat, UnsupportedAttachment, Value};
+use super::data::{UnsupportedAttachment, Value};
 use rand::Rng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::borrow::Cow;
@@ -89,7 +89,6 @@ pub type Evaluate = fn(&[Value], &mut Evaluation<'_>) -> Result<Value, EvaluateE
 /// What an evaluator may use besides its arguments.
 pub struct Evaluation<'a> {
     pub(crate) rng: &'a mut Xoshiro256PlusPlus,
-    pub(crate) format: &'a dyn AttachmentFormat,
     pub(crate) seed: u64,
     pub(crate) trace_index: usize,
 }
@@ -105,9 +104,9 @@ impl Evaluation<'_> {
         random_text(charset, length, self.rng)
     }
 
-    /// Presents a value the way the selected format writes it.
-    pub fn project(&self, value: &Value) -> Result<serde_json::Value, UnsupportedAttachment> {
-        value.project(self.format)
+    /// Presents a value as an expression reads it, whichever format it is written in.
+    pub fn view(&self, value: &Value) -> serde_json::Value {
+        value.view()
     }
 
     /// Presents a value as plain data, which no attachment has.
@@ -140,8 +139,6 @@ pub(crate) fn random_text(charset: &[u8], length: usize, rng: &mut Xoshiro256Plu
 pub enum EvaluateError {
     /// An argument has the wrong shape for its position.
     Shape,
-    /// The selected format cannot present an attachment among the arguments.
-    UnsupportedAttachment,
     /// The arguments are not valid for the function, with the reason.
     Invalid(Cow<'static, str>),
 }

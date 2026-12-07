@@ -1,11 +1,11 @@
-//! Braintrust's side of a run of the language's walk.
+//! Data generation's side of a run of the language's walk.
 //!
 //! [`Mocking`] is the environment a run asks for what the model does not say: every
-//! draw, every provider function, the context keys Braintrust supplies, and the row
+//! draw, every provider function, the context keys a provider supplies, and the row
 //! an experiment feeds a task. Data generation runs each agent's plan with it and
 //! turns what happened into events.
 
-use crate::mocking::data::{Attachment, AttachmentFormat, Value as Json};
+use crate::mocking::data::{Attachment, Value as Json};
 use crate::mocking::{EvaluateError, Evaluation, Function};
 use crate::providers::Supplied;
 use bts_lang::walking::{Answer, Datum, Draw, Environment, Foreign, Part, Plan, Position};
@@ -15,14 +15,13 @@ use rand_distr::{Beta, Exp, LogNormal, Normal, Pareto, Poisson};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::collections::HashMap;
 
-/// The environment of one Braintrust mocking run over one agent's plan.
+/// The environment of one mocking run over one agent's plan.
 ///
 /// The run index is the trace index.
 pub struct Mocking<'a> {
     model: &'a Model,
     functions: &'a [Function],
     supplied: &'a Supplied,
-    format: &'a dyn AttachmentFormat,
     seed: u64,
     // for each step, the step it runs inside
     holders: HashMap<VertexId, VertexId>,
@@ -40,14 +39,7 @@ fn mix(hash: u64, value: u64) -> u64 {
 
 impl<'a> Mocking<'a> {
     /// The environment for runs of one plan of a model.
-    pub fn new(
-        model: &'a Model,
-        plan: &Plan,
-        functions: &'a [Function],
-        supplied: &'a Supplied,
-        format: &'a dyn AttachmentFormat,
-        seed: u64,
-    ) -> Self {
+    pub fn new(model: &'a Model, plan: &Plan, functions: &'a [Function], supplied: &'a Supplied, seed: u64) -> Self {
         fn gather(parts: &[Part], holder: Option<VertexId>, holders: &mut HashMap<VertexId, VertexId>) {
             for part in parts {
                 match part {
@@ -79,7 +71,6 @@ impl<'a> Mocking<'a> {
             model,
             functions,
             supplied,
-            format,
             seed,
             holders,
             row: Vec::new(),
@@ -180,7 +171,7 @@ pub fn json(value: &Datum) -> Json {
         Datum::Str(value) => Json::String(value.clone()),
         Datum::Array(values) => Json::Array(values.iter().map(json).collect()),
         Datum::Object(entries) => Json::Object(entries.iter().map(|(key, value)| (key.clone(), json(value))).collect()),
-        // the one value of its own Braintrust hands a run is a file to attach
+        // the one value of its own a run is handed is a file to attach
         Datum::Foreign(foreign) => foreign
             .get::<Attachment>()
             .map_or(Json::Null, |attachment| Json::Attachment(attachment.clone())),
@@ -306,7 +297,7 @@ impl Environment for Mocking<'_> {
                 }
                 Datum::Array(picked)
             }
-            _ => return Err("a draw Braintrust mocking does not know".to_owned()),
+            _ => return Err("a draw mocking does not know".to_owned()),
         })
     }
 
@@ -319,14 +310,12 @@ impl Environment for Mocking<'_> {
         let mut rng = self.generator(at);
         let mut evaluation = Evaluation {
             rng: &mut rng,
-            format: self.format,
             seed: self.seed,
             trace_index: at.run,
         };
         match evaluate(&args, &mut evaluation) {
             Ok(value) => Ok(datum(&value)),
             Err(EvaluateError::Shape) => Err("referenced value has the wrong shape for this position".to_owned()),
-            Err(EvaluateError::UnsupportedAttachment) => Err("the selected format does not support attachments".to_owned()),
             Err(EvaluateError::Invalid(detail)) => Err(detail.into_owned()),
         }
     }
@@ -359,12 +348,9 @@ impl Environment for Mocking<'_> {
         Some(answer.clone())
     }
 
-    // a file to attach holds what the selected format writes for it
+    // a file to attach holds the same whichever format it is written in
     fn open(&self, value: &Foreign) -> Result<Datum, String> {
         let attachment = value.get::<Attachment>().ok_or("this value cannot be looked inside")?;
-        match self.format.attachment(attachment) {
-            Some(projected) => Ok(plain(&projected)),
-            None => Err("the selected format does not support attachments".to_owned()),
-        }
+        Ok(plain(&attachment.view()))
     }
 }

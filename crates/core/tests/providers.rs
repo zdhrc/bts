@@ -362,7 +362,6 @@ fn a_provider_joined_by_a_contributor_has_the_kinds_and_functions_of_both() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(10),
         1,
-        &(),
     )
     .unwrap();
     let output = batch.events[0].output.as_ref().unwrap().project(&()).unwrap();
@@ -687,16 +686,7 @@ fn braintrust_declares_and_implements_the_functions_that_left_the_language() {
     // data generation runs all three
     let model = compile(TWO_AGENTS).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let events = data::generate(
-        model,
-        2,
-        Duration::from_secs(60),
-        data::Distribution::Even,
-        now,
-        7,
-        &braintrust::Bundle.format(),
-    )
-    .unwrap();
+    let events = data::generate(model, 2, Duration::from_secs(60), data::Distribution::Even, now, 7).unwrap();
     let outputs: Vec<_> = events.events.iter().filter_map(|event| event.output.as_ref()).collect();
     assert!(
         outputs
@@ -794,16 +784,7 @@ fn an_llm_span_counts_its_own_tokens() {
 "#;
     let model = compile(source).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let batch = data::generate(
-        model,
-        1,
-        Duration::from_secs(60),
-        data::Distribution::Even,
-        now,
-        7,
-        &braintrust::Bundle.format(),
-    )
-    .unwrap();
+    let batch = data::generate(model, 1, Duration::from_secs(60), data::Distribution::Even, now, 7).unwrap();
     let metric = |span: &str, key: &str| -> Option<data::Value> {
         let event = batch.events.iter().find(|event| event.name == span).unwrap();
         event.metrics.get(key).cloned()

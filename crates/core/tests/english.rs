@@ -549,7 +549,6 @@ fn toolkit_materializes_through_the_dsl_with_explicit_conversation_scope() {
             Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(1_000),
             seed,
-            &(),
         )
         .unwrap();
         batch
@@ -1363,7 +1362,6 @@ mod parity {
             0,
             seed,
             std::time::UNIX_EPOCH + Duration::from_secs(1_000),
-            &(),
         )
         .map_err(|error| error.to_string())?;
         Ok(batch

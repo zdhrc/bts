@@ -80,22 +80,14 @@ impl Args {
                     .map_err(|diags| Error::Invalid {
                         details: SourceDiags::module(&source, diags),
                     })?;
-                let events = data::generate(
-                    model,
-                    self.count.get(),
-                    self.over,
-                    self.dist.clone(),
-                    SystemTime::now(),
-                    seed,
-                    &crate::providers::SELECTED.format(),
-                )
-                .map_err(|error| match error {
-                    // show expression errors with their line and column
-                    data::Error::Plan(plan_error) => Error::FailedGeneration {
-                        details: SourceDiags::module(&source, vec![plan_error.into()]),
-                    },
-                    other => Error::Generate(other),
-                })?;
+                let events = data::generate(model, self.count.get(), self.over, self.dist.clone(), SystemTime::now(), seed)
+                    .map_err(|error| match error {
+                        // show expression errors with their line and column
+                        data::Error::Plan(plan_error) => Error::FailedGeneration {
+                            details: SourceDiags::module(&source, vec![plan_error.into()]),
+                        },
+                        other => Error::Generate(other),
+                    })?;
                 let encoded = crate::providers::SELECTED.format().encode(&events).map_err(Error::Format)?;
                 let stats = crate::client::writer::pack_stats(&encoded).map_err(Error::Pack)?;
                 recorder.record("total", started.elapsed());

@@ -4,9 +4,9 @@
 //! runs and reads each one: a step whose kind is a span becomes an event under the
 //! span it ran inside, a scorer step scores that span, and a step of any other kind
 //! holds values and emits nothing.
-use super::super::{Attachment, AttachmentFormat, EventKind, Value as JsonValue};
+use super::super::{Attachment, EventKind, Value as JsonValue};
+use super::walk::{Mocking, json};
 use crate::mocking::{DatasetCase, DatasetSource, Model, SrcRange, Walked, WalkedAgent};
-use crate::providers::braintrust::mocking::walk::{Mocking, json};
 use crate::selection::filter::WriteFilter;
 use bts_lang::walking::{Datum, Failure, FailureKind, Occurred, Outcome, Part, Plan as Walk, run, unfold};
 use bts_lang::{ArrayElem, BindingId, ElementId, Object, ObjectField, Value, VertexId};
@@ -426,10 +426,7 @@ fn failed(graph: &bts_lang::Model, plan: &Walk, failure: &Failure) -> Error {
         FailureKind::Shape => ErrorKind::RefShapeMismatch,
         FailureKind::Ambiguous => ErrorKind::AmbiguousRead,
         FailureKind::Unsupplied => ErrorKind::Unsupplied,
-        FailureKind::Environment => match failure.detail.as_deref() {
-            Some("the selected format does not support attachments") => ErrorKind::UnsupportedAttachment,
-            _ => ErrorKind::InvalidCall,
-        },
+        FailureKind::Environment => ErrorKind::InvalidCall,
         _ => ErrorKind::Unsupported,
     };
     // a failure inside a definition is reported where the author wrote the element, since the definition is not theirs to change
@@ -453,10 +450,7 @@ fn failed(graph: &bts_lang::Model, plan: &Walk, failure: &Failure) -> Error {
     Error {
         kind,
         range,
-        detail: match kind {
-            ErrorKind::UnsupportedAttachment => None,
-            _ => failure.detail.clone(),
-        },
+        detail: failure.detail.clone(),
     }
 }
 
@@ -477,13 +471,7 @@ fn entry(outcome: &Outcome, agent: &WalkedAgent) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-pub(super) fn plan_with_filter(
-    model: &Model,
-    count: usize,
-    seed: u64,
-    filter: &WriteFilter,
-    format: &dyn AttachmentFormat,
-) -> Result<Plan, Error> {
+pub(super) fn plan_with_filter(model: &Model, count: usize, seed: u64, filter: &WriteFilter) -> Result<Plan, Error> {
     let walked = walked(model);
     let graph = &walked.graph;
     let selected: Vec<&WalkedAgent> = (walked.agents.iter())
@@ -498,7 +486,7 @@ pub(super) fn plan_with_filter(
         // every draw is addressed by the seed, the trace index and its place in the plan,
         // so a trace's values depend on nothing generated before it
         let agent = selected[index % selected.len()];
-        let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, format, seed);
+        let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed);
         let outcome = ran(model, &agent.plan, &environment, index)?;
         let start = events.len();
         if let Some(entry) = entry(&outcome, agent) {
@@ -527,7 +515,7 @@ pub(super) fn plan_with_filter(
 
 #[cfg(test)]
 pub(super) fn plan(model: Model, count: usize, seed: u64) -> Result<Plan, Error> {
-    plan_with_filter(&model, count, seed, &WriteFilter::default(), &())
+    plan_with_filter(&model, count, seed, &WriteFilter::default())
 }
 
 pub(super) fn plan_experiment(
@@ -536,14 +524,13 @@ pub(super) fn plan_experiment(
     row: &serde_json::Value,
     index: usize,
     seed: u64,
-    format: &dyn AttachmentFormat,
 ) -> Result<Plan, Error> {
     let walked = walked(model);
     let graph = &walked.graph;
     let agent = (walked.agents.iter())
         .find(|agent| agent.plan.steps().iter().any(|step| step.element == ElementId::Vertex(task)))
         .expect("a validated experiment task belongs to an agent");
-    let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, format, seed).fed(task, row);
+    let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed).fed(task, row);
     let outcome = run(graph, &agent.plan, &environment, index);
     let filter = "part.kind != \"scorer\"".parse().expect("valid scorer filter");
     let mut events = Vec::new();
@@ -601,7 +588,6 @@ pub(super) fn case_fields(
     case: &DatasetCase,
     sources: bool,
     seed: u64,
-    format: &dyn AttachmentFormat,
 ) -> Result<(JsonMap<String, JsonValue>, Vec<Attachment>), Error> {
     let walked = walked(model);
     let graph = &walked.graph;
@@ -610,7 +596,7 @@ pub(super) fn case_fields(
         range: diags.first().map_or(graph.vertices[case.vertex.0].range, |diag| diag.r#where),
         detail: diags.first().map(|diag| diag.what.clone()),
     })?;
-    let mut environment = Mocking::new(graph, &plan, model.functions, &walked.supplied, format, seed);
+    let mut environment = Mocking::new(graph, &plan, model.functions, &walked.supplied, seed);
     // the step a source names, as an expression over its fields
     let expected = field(graph, case.vertex, "expected").is_some();
     let step = |vertex: &VertexId| {
@@ -690,13 +676,8 @@ pub(super) fn case_fields(
 }
 
 /// The fields of a dataset case as the one event of a trace, with the fields in its input.
-pub(super) fn plan_case_data(
-    model: &Model,
-    case: &DatasetCase,
-    seed: u64,
-    format: &dyn AttachmentFormat,
-) -> Result<Plan, Error> {
-    let (fields, attachments) = case_fields(model, case, false, seed, format)?;
+pub(super) fn plan_case_data(model: &Model, case: &DatasetCase, seed: u64) -> Result<Plan, Error> {
+    let (fields, attachments) = case_fields(model, case, false, seed)?;
     let event = EventPlan {
         root: EventRef(0),
         parent: None,
@@ -749,7 +730,6 @@ pub enum ErrorKind {
     LoopBudget,
     SchemaTypeMismatch,
     Unfed,
-    UnsupportedAttachment,
     DivisionByZero,
     NonFiniteResult,
     IndexOutOfBounds,
@@ -787,7 +767,6 @@ impl fmt::Display for ErrorKind {
             Self::LoopBudget => "graph execution budget exceeded (10000 traversals)",
             Self::SchemaTypeMismatch => "upstream value does not satisfy its field schema",
             Self::Unfed => "a field that takes an upstream value has no edge that feeds it",
-            Self::UnsupportedAttachment => "the selected format does not support attachments",
             Self::DivisionByZero => "expression divides by zero",
             Self::NonFiniteResult => "expression result overflowed or is not finite",
             Self::IndexOutOfBounds => "array index is out of bounds",
@@ -844,14 +823,8 @@ mod tests {
     use crate::providers::braintrust::functions::count_tokens;
     use serde_json::Value as InputValue;
 
-    fn plan_with_filter(
-        model: Model,
-        count: usize,
-        seed: u64,
-        filter: &WriteFilter,
-        format: &dyn AttachmentFormat,
-    ) -> Result<Plan, Error> {
-        super::plan_with_filter(&model, count, seed, filter, format)
+    fn plan_with_filter(model: Model, count: usize, seed: u64, filter: &WriteFilter) -> Result<Plan, Error> {
+        super::plan_with_filter(&model, count, seed, filter)
     }
 
     use crate::providers::braintrust::mocking::compile;
@@ -864,32 +837,6 @@ mod tests {
 
     macro_rules! value {
         ($($tokens:tt)*) => { JsonValue::from(serde_json::json!($($tokens)*)) };
-    }
-
-    struct AttachmentView;
-
-    impl AttachmentFormat for AttachmentView {
-        fn attachment(&self, attachment: &Attachment) -> Option<InputValue> {
-            Some(serde_json::json!({"name": attachment.filename, "reference": attachment.key}))
-        }
-    }
-
-    struct ProjectedAttachment(InputValue);
-
-    impl AttachmentFormat for ProjectedAttachment {
-        fn attachment(&self, _: &Attachment) -> Option<InputValue> {
-            Some(self.0.clone())
-        }
-    }
-
-    fn plan_with_projection(source: &str, projection: InputValue) -> Result<Plan, Error> {
-        plan_with_filter(
-            compile(source).unwrap(),
-            1,
-            0,
-            &WriteFilter::default(),
-            &ProjectedAttachment(projection),
-        )
     }
 
     #[test]
@@ -911,16 +858,16 @@ mod tests {
     }
 
     #[test]
-    fn uses_the_selected_attachment_projection_for_fields_and_tokens() {
+    fn an_attachment_reads_the_same_whichever_format_writes_it() {
         let model = compile(
-            r#"(source_root:task{name: "source"} {input: source_node.input, output: self.input ["name"], metrics: {count: tokens([self.input])}});
+            r#"(source_root:task{name: "source"} {input: source_node.input, output: self.input ["filename"], metrics: {count: tokens([self.input])}});
 (source_node:agent {input: attachment("report.txt", "text/plain"), output: source_root.output});
 (source_node)-|:control|->(source_root);"#,
         )
         .unwrap();
-        let plan = plan_with_filter(model, 1, 0, &WriteFilter::default(), &AttachmentView).unwrap();
+        let plan = plan(model, 1, 0).unwrap();
         assert_eq!(plan.events[0].fields.output, Some("report.txt".into()));
-        let rendered = InputValue::Array(vec![AttachmentView.attachment(&plan.attachments[0]).unwrap()]).to_string();
+        let rendered = InputValue::Array(vec![plan.attachments[0].view()]).to_string();
         assert_eq!(
             plan.events[0].fields.metrics.as_ref().unwrap()["count"].as_u64(),
             Some(count_tokens(&rendered) as u64)
@@ -928,198 +875,66 @@ mod tests {
         assert!(matches!(plan.events[0].fields.input, Some(JsonValue::Attachment(_))));
     }
 
-    #[test]
-    fn unsupported_attachment_projection_keeps_the_expression_range() {
-        let source = r#"(source_root:task{name: "source"} {input: source_node.input, metrics: {count: tokens(self.input)}});
-(source_node:agent {input: attachment("report.txt", "text/plain"), output: null});
-(source_node)-|:control|->(source_root);"#;
-        let error = plan(compile(source).unwrap(), 1, 0).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::UnsupportedAttachment);
-        assert_eq!(&source[error.range.start..error.range.end], "tokens(self.input)");
+    fn inside_an_attachment(expression: &str) -> (String, Result<Plan, Error>) {
+        let source = format!(
+            r#"(source_root:task{{name: "source"}} {{input: source_node.input, expected: ["seed"], output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}});
+(source_node:agent {{input: source_root.local.file, output: source_root.output}});
+(source_node)-|:control|->(source_root);"#
+        );
+        let planned = plan(compile(&source).unwrap(), 1, 0);
+        (source, planned)
     }
 
     #[test]
-    fn attachment_projection_shape_errors_point_to_the_consuming_selection() {
-        for (projection, expression) in [
-            (serde_json::json!(["value"]), r#"source_root.local.file["key"]"#),
-            (serde_json::json!("value"), r#"source_root.local.file["key"]"#),
-            (serde_json::json!(false), r#"source_root.local.file["key"]"#),
-            (InputValue::Null, r#"source_root.local.file["key"]"#),
-            (serde_json::json!(42), r#"attachment("report.txt", "text/plain")["key"]"#),
-            (serde_json::json!({"nested": "value"}), r#"self.input["nested"]["key"]"#),
-            (
-                serde_json::json!({"nested": "value"}),
-                r#"source_root.local.selected["nested"]["key"]"#,
-            ),
-            (serde_json::json!({}), r#"source_root.local.selected[:]"#),
-            (serde_json::json!("value"), r#"source_root.local.selected[:]"#),
-            (serde_json::json!(["value"]), r#"source_root.local.selected[true]"#),
+    fn what_an_attachment_holds_is_read_by_key() {
+        for (expression, expected) in [
+            (r#"source_root.local.file["filename"]"#, value!("report.txt")),
+            (r#"self.input["content_type"]"#, value!("text/plain")),
+            (r#"source_root.local.selected["content_type"]"#, value!("text/plain")),
         ] {
-            let source = format!(
-                r#"(source_root:task{{name: "source"}} {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}});
-(source_node:agent {{input: source_root.local.file, output: source_root.output}});
-(source_node)-|:control|->(source_root);"#
+            let (_, planned) = inside_an_attachment(expression);
+            assert_eq!(
+                planned.unwrap().events[0].fields.output.as_ref(),
+                Some(&expected),
+                "{expression}"
             );
-            let error = plan_with_projection(&source, projection).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::RefShapeMismatch, "{expression}");
-            assert_eq!(&source[error.range.start..error.range.end], expression);
         }
     }
 
     #[test]
-    fn attachment_projection_arrays_and_objects_support_compatible_selections() {
-        for (projection, expression, expected) in [
+    fn a_read_inside_an_attachment_fails_where_it_is_written() {
+        for (expression, at, kind) in [
             (
-                serde_json::json!({"name": "report.txt"}),
-                r#"source_root.local.file["name"]"#,
-                value!("report.txt"),
-            ),
-            (serde_json::json!(["first", "second"]), "self.input[1]", value!("second")),
-            (
-                serde_json::json!(["first", "second"]),
-                "source_root.local.selected[1:]",
-                value!(["second"]),
-            ),
-            (
-                serde_json::json!(["first", "second"]),
-                "[...source_root.local.selected]",
-                value!(["first", "second"]),
-            ),
-        ] {
-            let source = format!(
-                r#"(source_root:task{{name: "source"}} {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}});
-(source_node:agent {{input: source_root.local.file, output: source_root.output}});
-(source_node)-|:control|->(source_root);"#
-            );
-            let plan = plan_with_projection(&source, projection).unwrap();
-            assert_eq!(plan.events[0].fields.output.as_ref(), Some(&expected), "{expression}");
-        }
-    }
-
-    #[test]
-    fn attachment_projection_navigation_preserves_specific_errors() {
-        for (projection, expression, kind) in [
-            (
-                serde_json::json!({}),
+                r#"source_root.local.file["missing"]"#,
                 r#"source_root.local.file["missing"]"#,
                 ErrorKind::MissingObjectKey,
             ),
             (
-                serde_json::json!(["value"]),
-                "source_root.local.selected[3]",
-                ErrorKind::IndexOutOfBounds,
-            ),
-            (
-                serde_json::json!(["value"]),
-                "source_root.local.selected[0.5]",
-                ErrorKind::NonIntegerIndex,
-            ),
-            (
-                serde_json::json!({"items": ["value"], "bound": -1}),
-                r#"self.input["items"][self.input["bound"]:]"#,
-                ErrorKind::NegativeSliceBound,
-            ),
-            (
-                serde_json::json!({"items": ["value"], "bound": 0.5}),
-                r#"self.input["items"][self.input["bound"]:]"#,
-                ErrorKind::NonIntegerSliceBound,
-            ),
-            (
-                serde_json::json!({"items": ["value"], "bound": "wrong"}),
-                r#"self.input["items"][self.input["bound"]:]"#,
+                r#"self.input["filename"]["key"]"#,
+                r#"self.input["filename"]["key"]"#,
                 ErrorKind::RefShapeMismatch,
             ),
             (
-                serde_json::json!({"items": ["value"], "bound": false}),
-                r#"self.input["items"][:self.input["bound"]]"#,
+                "source_root.local.selected[:]",
+                "source_root.local.selected[:]",
+                ErrorKind::RefShapeMismatch,
+            ),
+            (
+                "source_root.local.selected[0]",
+                "source_root.local.selected[0]",
+                ErrorKind::RefShapeMismatch,
+            ),
+            ("[...self.input]", "self.input", ErrorKind::RefShapeMismatch),
+            (
+                r#"[...self.expected, ...source_root.local.selected["key"]]"#,
+                r#"source_root.local.selected["key"]"#,
                 ErrorKind::RefShapeMismatch,
             ),
         ] {
-            let source = format!(
-                r#"(source_root:task{{name: "source"}} {{input: source_node.input, output: {expression}, local: {{file: attachment("report.txt", "text/plain"), selected: source_root.input}}}});
-(source_node:agent {{input: source_root.local.file, output: source_root.output}});
-(source_node)-|:control|->(source_root);"#
-            );
-            let error = plan_with_projection(&source, projection).unwrap_err();
+            let (source, planned) = inside_an_attachment(expression);
+            let error = planned.unwrap_err();
             assert_eq!(error.kind(), kind, "{expression}");
-            assert_eq!(&source[error.range.start..error.range.end], expression);
-        }
-    }
-
-    #[test]
-    fn attachment_projection_rejects_non_array_spreads_without_panicking() {
-        let source = r#"(source_root:task{name: "source"} {input: source_node.input, output: [... self.input]});
-(source_node:agent {input: attachment("report.txt", "text/plain"), output: source_root.output});
-(source_node)-|:control|->(source_root);"#;
-        for projection in [serde_json::json!({}), serde_json::json!("value"), InputValue::Null] {
-            let error = plan_with_projection(source, projection).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::RefShapeMismatch);
-            assert_eq!(&source[error.range.start..error.range.end], "self.input");
-        }
-    }
-
-    #[test]
-    fn attachment_projection_spreads_report_the_current_expression() {
-        for (projection, expression, expected) in [
-            (serde_json::json!("value"), "[...self.expected, ...self.input]", "self.input"),
-            (
-                serde_json::json!({"nested": "value"}),
-                r#"[...self.expected, ...source_root.local.selected["nested"]]"#,
-                r#"source_root.local.selected["nested"]"#,
-            ),
-            (
-                serde_json::json!({"nested": "value"}),
-                r#"[...source_root.local.selected["nested"]]"#,
-                r#"source_root.local.selected["nested"]"#,
-            ),
-            (
-                serde_json::json!("value"),
-                "[...self.expected, ...choice(self.input, self.input)]",
-                "choice(self.input, self.input)",
-            ),
-        ] {
-            let source = format!(
-                r#"(source_root:task{{name: "source"}} {{input: source_node.input, expected: ["seed"], output: {expression}, local: {{selected: source_root.input}}}});
-(source_node:agent {{input: attachment("report.txt", "text/plain"), output: source_root.output}});
-(source_node)-|:control|->(source_root);"#
-            );
-            let error = plan_with_projection(&source, projection).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::RefShapeMismatch, "{expression}");
-            assert_eq!(&source[error.range.start..error.range.end], expected);
-        }
-    }
-
-    #[test]
-    fn attachment_projection_accepts_any_json_for_projection_and_token_counting() {
-        let source = r#"(source_root:task{name: "source"} {input: source_node.input, metrics: {count: tokens(self.input)}});
-(source_node:agent {input: attachment("report.txt", "text/plain"), output: null});
-(source_node)-|:control|->(source_root);"#;
-        for projection in [
-            serde_json::json!({"name": "report.txt"}),
-            serde_json::json!(["value"]),
-            serde_json::json!("value"),
-            serde_json::json!(42),
-            serde_json::json!(false),
-            InputValue::Null,
-        ] {
-            let plan = plan_with_projection(source, projection.clone()).unwrap();
-            let fields = &plan.events[0].fields;
-            assert_eq!(
-                fields
-                    .input
-                    .as_ref()
-                    .unwrap()
-                    .project(&ProjectedAttachment(projection.clone()))
-                    .unwrap(),
-                projection,
-            );
-            // text counts as text, nothing counts 0, and anything else counts its compact json serialization
-            let counted = match &projection {
-                InputValue::Null => 0,
-                InputValue::String(text) => count_tokens(text),
-                other => count_tokens(&other.to_string()),
-            };
-            assert_eq!(fields.metrics.as_ref().unwrap()["count"].as_u64(), Some(counted as u64));
+            assert_eq!(&source[error.range.start..error.range.end], at, "{expression}");
         }
     }
 
@@ -2590,7 +2405,7 @@ mod tests {
                 vec!["root", "copied", "copied"],
             ),
         ] {
-            let plan = plan_with_filter(compile(source).unwrap(), 1, 0, &filter.parse().unwrap(), &()).unwrap();
+            let plan = plan_with_filter(compile(source).unwrap(), 1, 0, &filter.parse().unwrap()).unwrap();
             assert_eq!(plan.events.iter().map(|event| event.name.as_str()).collect::<Vec<_>>(), names);
         }
     }

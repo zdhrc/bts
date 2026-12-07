@@ -159,7 +159,7 @@ fn prepare_for_project(
             let row_id = row_id(project_id, &dataset.name, &case.name);
             // a case is drawn by its name, so its row reads the same in every project and in a preview
             let case_key = format!("bts/dataset/{}/{}", dataset.name, case.name);
-            let mut data = data::case_data(model, case, seed(&case_key), &braintrust_data::Format).map_err(Error::from)?;
+            let mut data = data::case_data(model, case, seed(&case_key)).map_err(Error::from)?;
             data.resolve_attachment_paths(path).map_err(Error::from)?;
             let mut row =
                 serde_json::to_value(braintrust_data::Format.encode(&data).map_err(Error::Format)?)?["events"][0]["input"]
@@ -205,7 +205,6 @@ fn prepare_for_project(
                     now,
                     source_seed,
                     &filter,
-                    &braintrust_data::Format,
                 )
                 .map_err(Error::from)?;
                 let key = format!("bts/dataset/{project_id}/{source_key}");

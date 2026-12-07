@@ -36,7 +36,8 @@ export interface GenerateOptions {
   filter?: string;
   id_prefix?: string;
 }
-export interface AttachmentDescriptor { path: string; filename: string; content_type: string; key: string }
+// path is the file an author wrote, and is absent for an attachment that is not a local file
+export interface AttachmentDescriptor { path?: string; filename: string; content_type: string; key: string }
 export interface GenerateOutput {
   provider: "braintrust";
   seed: string;
@@ -338,14 +339,13 @@ fn generate_batch(source: &Module, options: GenerateOptions) -> Result<Generated
             .map_err(|error| OperationError::new("filter", error))?,
         None => bts_core::selection::filter::WriteFilter::default(),
     };
-    let mut batch = data::generate_filtered(model, count, over, distribution, until, seed, &filter, &BraintrustFormat)
-        .map_err(|error| {
-            let mut result = OperationError::new("generate", &error);
-            if let data::Error::Plan(error) = error {
-                result.diagnostics.push(source.diagnostic(error.into()));
-            }
-            result
-        })?;
+    let mut batch = data::generate_filtered(model, count, over, distribution, until, seed, &filter).map_err(|error| {
+        let mut result = OperationError::new("generate", &error);
+        if let data::Error::Plan(error) = error {
+            result.diagnostics.push(source.diagnostic(error.into()));
+        }
+        result
+    })?;
     if let Some(prefix) = options.id_prefix {
         if prefix.is_empty() {
             return Err(OperationError::new("options", "id_prefix must not be empty"));

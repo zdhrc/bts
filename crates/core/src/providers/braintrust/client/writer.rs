@@ -838,16 +838,7 @@ mod tests {
 (send)-|:control|->(send_root)-|:calls|->(first)-|:control|->(second)-|:control|->(third)-|:control|->(fourth);"#,
         )
         .unwrap();
-        let events = data::generate(
-            model,
-            1,
-            Duration::from_secs(3_600),
-            Distribution::Even,
-            SystemTime::now(),
-            0,
-            &Format,
-        )
-        .unwrap();
+        let events = data::generate(model, 1, Duration::from_secs(3_600), Distribution::Even, SystemTime::now(), 0).unwrap();
         let events = Format.encode(&events).unwrap();
 
         let inserted = write(&config, &events).unwrap();
@@ -874,16 +865,7 @@ mod tests {
 (example)-|:control|->(example_root);"#,
         )
         .unwrap();
-        let events = data::generate(
-            model,
-            1,
-            Duration::from_secs(3_600),
-            Distribution::Even,
-            SystemTime::now(),
-            0,
-            &Format,
-        )
-        .unwrap();
+        let events = data::generate(model, 1, Duration::from_secs(3_600), Distribution::Even, SystemTime::now(), 0).unwrap();
         let events = Format.encode(&events).unwrap();
 
         let error = write(&config, &events).unwrap_err();

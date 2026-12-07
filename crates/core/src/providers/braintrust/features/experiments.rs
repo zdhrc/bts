@@ -421,11 +421,12 @@ fn prepare<'a>(
                 };
                 let row_seed = seed ^ u64::from_le_bytes(data::stable_uuid(&identity).as_bytes()[..8].try_into().unwrap());
                 let mut batch =
-                    data::experiment_result(model, experiment.task, row, index, row_seed, now, &braintrust_data::Format)
-                        .map_err(|error| Error::Context {
+                    data::experiment_result(model, experiment.task, row, index, row_seed, now).map_err(|error| {
+                        Error::Context {
                             context: format!("experiment {:?}, row {}", experiment.name, row["id"]),
                             source: Box::new(error.into()),
-                        })?;
+                        }
+                    })?;
                 batch.resolve_attachment_paths(path).map_err(Error::from)?;
                 let mut reuse = HashMap::new();
                 for attachment in &batch.attachments {

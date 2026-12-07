@@ -59,7 +59,7 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
             id: Id::new("func.attachment"),
             name: "attachment",
             syntax: "attachment(path, content_type)",
-            summary: "References a local file as an attachment in a logged value. The path may be absolute or relative to the shape file's directory.",
+            summary: "References a local file as an attachment in a logged value. The path may be absolute or relative to the shape file's directory. An expression reads its filename, content_type and key.",
             examples: &[
                 "attachment(\"report.pdf\", \"application/pdf\")",
                 "attachment(\"/tmp/report.pdf\", \"application/pdf\")",
@@ -427,10 +427,7 @@ fn tokens(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<Value, Eval
         // nothing was said, so nothing is counted
         Value::Null => 0,
         Value::String(text) => count_tokens(text),
-        value => {
-            let projected = (evaluation.project(value)).map_err(|_| EvaluateError::UnsupportedAttachment)?;
-            counted_tokens(&projected)
-        }
+        value => counted_tokens(&evaluation.view(value)),
     };
     Ok(Value::from(count as i64))
 }
@@ -478,8 +475,7 @@ fn counted_tokens(value: &serde_json::Value) -> usize {
 // the same text the token count is taken from: compact, with keys in order
 fn json(args: &[Value], evaluation: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
     let [value] = args else { return Err(EvaluateError::Shape) };
-    let projected = (evaluation.project(value)).map_err(|_| EvaluateError::UnsupportedAttachment)?;
-    Ok(Value::String(projected.to_string()))
+    Ok(Value::String(evaluation.view(value).to_string()))
 }
 
 // half up at the last place kept, by the same arithmetic in data and in an agent

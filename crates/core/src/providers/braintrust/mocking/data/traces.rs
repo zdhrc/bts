@@ -471,7 +471,6 @@ mod tests {
             Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(3600),
             42,
-            &Format,
         )
         .unwrap();
         Format.encode(&events).unwrap()

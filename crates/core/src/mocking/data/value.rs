@@ -23,7 +23,31 @@ pub enum Value {
     Attachment(Attachment),
 }
 
+impl Attachment {
+    /// What an expression sees inside an attachment, whichever format it is written in.
+    pub fn view(&self) -> JsonValue {
+        serde_json::json!({
+            "filename": self.filename,
+            "content_type": self.content_type,
+            "key": self.key,
+        })
+    }
+}
+
 impl Value {
+    /// The value as an expression reads it, with each attachment as its own view.
+    pub fn view(&self) -> JsonValue {
+        match self {
+            Self::Null => JsonValue::Null,
+            Self::Bool(value) => JsonValue::Bool(*value),
+            Self::Number(value) => JsonValue::Number(value.clone()),
+            Self::String(value) => JsonValue::String(value.clone()),
+            Self::Array(values) => JsonValue::Array(values.iter().map(Self::view).collect()),
+            Self::Object(values) => JsonValue::Object(values.iter().map(|(key, value)| (key.clone(), value.view())).collect()),
+            Self::Attachment(attachment) => attachment.view(),
+        }
+    }
+
     /// Projects nested attachment references using the selected format.
     pub fn project(&self, format: &dyn AttachmentFormat) -> Result<JsonValue, UnsupportedAttachment> {
         Ok(match self {
@@ -181,7 +205,7 @@ mod tests {
     #[test]
     fn projects_only_typed_attachments() {
         let ordinary = json!({
-            "type": "braintrust_attachment",
+            "type": "attachment",
             "filename": "report.txt",
             "content_type": "text/plain",
             "key": "local"

@@ -66,7 +66,6 @@ fn intake_fixture_routes_known_and_unknown_patients() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(3600),
             42,
-            &(),
         )
         .unwrap();
         assert_eq!(batch.trace_count, 1);
@@ -138,7 +137,6 @@ fn check_agent(source: &str, sibling: bool) {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap();
     assert_eq!(batch.trace_count, 1);
@@ -312,7 +310,6 @@ fn graph_bindings_cache_samples_per_invocation() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(3600),
             42,
-            &(),
         )
         .unwrap();
         batch.assign_stable_ids("graph-sampling");
@@ -354,7 +351,6 @@ fn typed_propagation_is_checked_by_data_and_generated_code() {
                 data::Distribution::Even,
                 UNIX_EPOCH + Duration::from_secs(3600),
                 42,
-                &(),
             );
             if valid {
                 assert!(result.is_ok(), "{result:?}");
@@ -407,7 +403,6 @@ fn agent_result_does_not_overwrite_span_output() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(3600),
             42,
-            &(),
         )
         .unwrap();
         let expected = if root_output.is_empty() {
@@ -459,7 +454,6 @@ fn guarded_splits_select_the_same_spans_in_data_and_code() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(3600),
             42,
-            &(),
         )
         .unwrap();
         assert_eq!(batch.events.len(), count);
@@ -489,7 +483,6 @@ fn guarded_splits_select_the_same_spans_in_data_and_code() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap();
     assert_eq!(batch.events.len(), 3);
@@ -515,7 +508,6 @@ fn scorer_vertex_supports_span_and_callable_behaviors() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap();
     assert_eq!(batch.events.len(), 2);
@@ -609,7 +601,6 @@ fn accumulate_groups_results_and_rejects_missing_inputs() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap();
     assert_eq!(batch.events[3].output.as_ref().unwrap().project(&()).unwrap(), expected);
@@ -621,7 +612,6 @@ fn accumulate_groups_results_and_rejects_missing_inputs() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap_err();
     assert!(error.to_string().contains("missing listed input"), "{error}");
@@ -676,7 +666,6 @@ fn each_materializes_distinct_occurrences() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap();
     assert_eq!(batch.events.len(), 4);
@@ -731,7 +720,6 @@ fn repeat_preserves_iteration_scope_and_empty_groups() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap();
     assert_eq!(batch.events.len(), 4);
@@ -803,7 +791,6 @@ fn repeat_history_contains_only_completed_earlier_occurrences() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(3600),
             42,
-            &(),
         )
         .unwrap();
         assert_eq!(
@@ -869,7 +856,6 @@ fn weighted_splits_select_once_and_allow_no_selection() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             42,
-            &(),
         )
         .unwrap()
     };
@@ -956,7 +942,6 @@ fn weighted_splits_resample_in_each_repetition_scope() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap();
     let expected = ["root", "turn", "a", "turn", "b", "turn", "b"];
@@ -1004,7 +989,6 @@ fn one_trace(source: &str) -> data::EventBatch {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         42,
-        &(),
     )
     .unwrap()
 }
@@ -1084,7 +1068,6 @@ fn cycles_create_fresh_occurrences_carry_inputs_and_preserve_history() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         42,
-        &(),
     )
     .unwrap_err();
     assert!(error.to_string().contains("max_traversals"), "{error}");
@@ -1471,7 +1454,6 @@ fn cycles_and_joins_fail_explicitly_without_partial_success() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             42,
-            &(),
         )
         .unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
@@ -1538,7 +1520,6 @@ fn weighted_cycles_preserve_named_history_and_budget_failures() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         42,
-        &(),
     )
     .unwrap_err();
     assert!(error.to_string().contains("execution budget"), "{error}");
@@ -1859,7 +1840,6 @@ fn agents_share_a_step_under_their_own_parents() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             42 + trace,
-            &(),
         )
         .unwrap();
         seen.extend(parent_names(&batch));
@@ -2250,7 +2230,6 @@ fn the_world_example_agrees_in_data_and_code() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             *seed,
-            &(),
         )
         .unwrap();
         let names: Vec<_> = batch.events.iter().map(|event| event.name.as_str()).collect();
@@ -2334,7 +2313,6 @@ fn the_world_example_agrees_in_data_and_code() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         7,
-        &(),
     )
     .unwrap();
     let fourth = project(&later.events[3 * 3 + 2].output)["content"].clone();
@@ -2428,7 +2406,6 @@ fn a_walk_drawn_for_more_than_a_trace_agrees_in_data_and_code() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             seed,
-            &(),
         )
         .unwrap();
         let said: Vec<_> = (batch.events.iter())
@@ -2473,7 +2450,6 @@ fn every_piece_of_a_world_agrees_in_data_and_code() {
                 data::Distribution::Even,
                 UNIX_EPOCH + Duration::from_secs(7200),
                 *seed,
-                &(),
             )
             .unwrap();
             batch.events[0].output.as_ref().unwrap().project(&()).unwrap()
@@ -2559,7 +2535,6 @@ fn a_way_of_talking_that_samples_agrees_in_data_and_code() {
                 data::Distribution::Even,
                 UNIX_EPOCH + Duration::from_secs(7200),
                 *seed,
-                &(),
             )
             .unwrap();
             batch.events[0].output.as_ref().unwrap().project(&()).unwrap()
@@ -2619,7 +2594,6 @@ fn a_series_agrees_in_data_and_code() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             seed,
-            &(),
         )
         .unwrap();
         let traces: Vec<_> = (batch.events.iter())
@@ -2697,7 +2671,6 @@ fn an_agent_input_that_reads_a_series_agrees_in_data_and_code() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             seed,
-            &(),
         )
         .unwrap();
         let python = execute_generated(
@@ -2760,7 +2733,6 @@ fn a_conversation_is_the_messages_up_to_a_turn() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             1,
-            &(),
         );
         generated.map(|batch| {
             (batch.events.iter())
@@ -2880,7 +2852,6 @@ fn json_text_and_decimal_places_agree_in_data_and_code() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         1,
-        &(),
     )
     .unwrap();
     let output = batch.events[0].output.as_ref().unwrap().project(&()).unwrap();
@@ -2965,7 +2936,6 @@ fn a_conversation_agrees_in_data_and_code() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             seed,
-            &(),
         )
         .unwrap();
         let python = execute_generated(
@@ -3594,7 +3564,6 @@ fn a_step_reads_the_steps_inside_an_earlier_turn() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         7,
-        &(),
     )
     .unwrap();
     let value = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
@@ -3876,7 +3845,6 @@ fn a_world_is_computed_once_as_typed_values() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             seed,
-            &(),
         )
         .unwrap();
         let expected = span_records(&batch);
@@ -4444,7 +4412,6 @@ fn a_composition_agrees_in_data_and_code() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         seed,
-        &(),
     )
     .unwrap();
     let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
@@ -4533,7 +4500,6 @@ fn a_belief_and_the_record_disagree_at_the_same_turn_for_the_same_seed() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         seed,
-        &(),
     )
     .unwrap();
     let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
@@ -4696,7 +4662,6 @@ fn a_message_said_piece_by_piece_agrees_in_data_and_code() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         seed,
-        &(),
     )
     .unwrap();
     let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
@@ -4850,7 +4815,6 @@ fn a_graph_is_a_step_and_its_steps_run_where_it_stands() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         seed,
-        &(),
     )
     .unwrap();
     let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
@@ -4994,7 +4958,6 @@ fn a_state_reads_what_its_member_holds_and_what_ran_inside_an_earlier_state() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         seed,
-        &(),
     )
     .unwrap();
     let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
@@ -5059,7 +5022,6 @@ fn agrees(source: &str, agent: &str, traces: usize, seed: Option<u64>) -> (Vec<V
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         seed.unwrap_or(1),
-        &(),
     )
     .unwrap();
     let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());

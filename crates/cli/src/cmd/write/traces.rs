@@ -166,7 +166,7 @@ impl Args {
                 source,
             },
         };
-        let events = data::prepare(request, &format).map_err(prepare_error)?;
+        let events = data::prepare(request).map_err(prepare_error)?;
         if self.dry_run {
             let encoded = tracing::info_span!("encode").in_scope(|| {
                 let batch = format.encode(&events).map_err(TraceError::Format)?;

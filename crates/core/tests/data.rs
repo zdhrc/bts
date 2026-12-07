@@ -1,6 +1,6 @@
 use bts_core::mocking::data::{
-    self, Attachment, AttachmentFormat, Distribution, EventBatch, Format, PrepareError, Request, RunError, Sink,
-    UnsupportedAttachment, Value, WriteError,
+    self, Attachment, AttachmentFormat, Distribution, EventBatch, Format, Request, RunError, Sink, UnsupportedAttachment,
+    Value, WriteError,
 };
 use bts_core::providers::braintrust::Bundle;
 use bts_core::providers::{Contributor, Provider};
@@ -182,7 +182,7 @@ fn downstream_capabilities_generate_project_and_deliver_with_their_own_receipt()
         });
         (archive_agent)-|:control|->(archive:task {
             input: archive_agent.input,
-            output: self.input["files"][0]["name"],
+            output: self.input["files"][0]["filename"],
         })-|:calls|->(copy:tool {input: archive.input, output: archive.input["files"][0]});
     "#;
     let format = ArchiveFormat::default();
@@ -269,9 +269,9 @@ fn delivery_failure_preserves_the_downstream_typed_cause() {
 }
 
 #[test]
-fn unsupported_projection_preserves_the_source_range_and_stops_before_encoding() {
+fn a_format_without_attachments_fails_at_encoding_and_sends_nothing() {
     let source = r#"(archive_agent:agent {input: attachment("report.txt", "text/plain"), output: archive.output});
-        (archive_agent)-|:control|->(archive:task {input: archive_agent.input, output: self.input["name"]});"#;
+        (archive_agent)-|:control|->(archive:task {input: archive_agent.input, output: self.input["filename"]});"#;
     let format = ArchiveFormat {
         attachments: false,
         ..Default::default()
@@ -281,38 +281,26 @@ fn unsupported_projection_preserves_the_source_range_and_stops_before_encoding()
         .err()
         .unwrap();
 
-    let RunError::Prepare(PrepareError::Generate(data::Error::Plan(cause))) = error else {
-        panic!("expected a planning error, got {error}");
+    let RunError::Write(WriteError::Format(EncodeError::Attachment(UnsupportedAttachment))) = error else {
+        panic!("expected an encoding error, got {error}");
     };
-    assert_eq!(cause.kind(), data::generation::EvaluationErrorKind::UnsupportedAttachment);
-    assert_eq!(&source[cause.range.start..cause.range.end], r#"self.input["name"]"#);
-    assert_eq!(format.encodes.get(), 0);
+    assert_eq!(format.encodes.get(), 1);
     assert_eq!(sink.attempts.get(), 0);
 }
 
 #[test]
-fn incompatible_projection_stops_before_encoding_and_delivery() {
+fn a_read_inside_an_attachment_does_not_depend_on_the_format() {
     let source = r#"(archive_agent:agent {input: null, output: archive.output});
         (archive_agent)-|:control|->(archive:task {
             local: {file: attachment("report.txt", "text/plain")},
             input: archive_agent.input,
-            output: self.local.file["name"],
+            output: self.local.file["filename"],
         });"#;
     let format = ArchiveFormat {
         projection: Some(json!(["report.txt"])),
         ..Default::default()
     };
     let sink = ArchiveSink::default();
-    let error = data::run(request(source, &WriteFilter::default()), &format, &sink)
-        .err()
-        .unwrap();
-
-    let RunError::Prepare(PrepareError::Generate(data::Error::Plan(cause))) = error else {
-        panic!("expected a planning error, got {error}");
-    };
-    assert_eq!(cause.kind(), data::generation::EvaluationErrorKind::RefShapeMismatch);
-    assert_eq!(&source[cause.range.start..cause.range.end], r#"self.local.file["name"]"#);
-    assert_eq!(format.encodes.get(), 0);
-    assert_eq!(sink.attempts.get(), 0);
-    assert!(sink.received.borrow().is_empty());
+    let written = data::run(request(source, &WriteFilter::default()), &format, &sink).unwrap();
+    assert_eq!(written.events.events[0].output, Some("report.txt".into()));
 }

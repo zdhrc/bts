@@ -634,7 +634,6 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
             Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(1000),
             42,
-            &(),
         )
     };
     let source = format!(

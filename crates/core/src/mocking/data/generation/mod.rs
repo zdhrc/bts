@@ -1,12 +1,13 @@
 mod materialization;
 mod output;
+pub mod walk;
 
 pub use materialization::{
     Distribution, Error as MaterializationError, ErrorKind as MaterializationErrorKind, RATE_PRESETS, Rate, RateError,
 };
 pub use output::{Error as EvaluationError, ErrorKind as EvaluationErrorKind};
 
-use super::{AttachmentFormat, EventBatch, Request};
+use super::{EventBatch, Request};
 use crate::mocking::Model;
 use crate::selection::filter::WriteFilter;
 use std::fmt;
@@ -16,7 +17,7 @@ use std::time::{Duration, SystemTime};
 ///
 /// Resolves attachment paths relative to `request.source` without reading their
 /// contents. Generation and path-resolution errors retain their concrete causes.
-pub fn prepare(request: Request<'_>, format: &dyn AttachmentFormat) -> Result<EventBatch, PrepareError> {
+pub fn prepare(request: Request<'_>) -> Result<EventBatch, PrepareError> {
     let mut events = tracing::info_span!("generate")
         .in_scope(|| {
             generate_filtered(
@@ -27,7 +28,6 @@ pub fn prepare(request: Request<'_>, format: &dyn AttachmentFormat) -> Result<Ev
                 request.until,
                 request.seed,
                 request.filter,
-                format,
             )
         })
         .map_err(PrepareError::Generate)?;
@@ -71,9 +71,8 @@ pub fn generate(
     distribution: Distribution,
     now: SystemTime,
     seed: u64,
-    format: &dyn AttachmentFormat,
 ) -> Result<EventBatch, Error> {
-    generate_filtered(model, count, over, distribution, now, seed, &WriteFilter::default(), format)
+    generate_filtered(model, count, over, distribution, now, seed, &WriteFilter::default())
 }
 
 /// Generates events from selected blocks while preserving their reference scopes.
@@ -96,7 +95,6 @@ pub fn generate_filtered(
     now: SystemTime,
     seed: u64,
     filter: &WriteFilter,
-    format: &dyn AttachmentFormat,
 ) -> Result<EventBatch, Error> {
     if model.walked.agents.is_empty() {
         return Err(Error::EmptyShape);
@@ -110,7 +108,7 @@ pub fn generate_filtered(
     }
 
     let plan = tracing::info_span!("plan")
-        .in_scope(|| output::plan_with_filter(&model, count, seed, filter, format))
+        .in_scope(|| output::plan_with_filter(&model, count, seed, filter))
         .map_err(Error::Plan)?;
     tracing::info_span!("materialize")
         .in_scope(|| materialization::materialize(plan, over, &distribution, now, Some(seed)))
@@ -130,9 +128,8 @@ pub fn experiment_result(
     index: usize,
     seed: u64,
     now: SystemTime,
-    format: &dyn AttachmentFormat,
 ) -> Result<EventBatch, Error> {
-    let plan = output::plan_experiment(model, task, row, index, seed, format).map_err(Error::Plan)?;
+    let plan = output::plan_experiment(model, task, row, index, seed).map_err(Error::Plan)?;
     // one trace is placed so that it ends now, whatever the window, and the window only has to hold it
     materialization::materialize(plan, Duration::from_secs(86_400), &Distribution::Even, now, None).map_err(Error::Materialize)
 }
@@ -171,13 +168,8 @@ impl std::error::Error for Error {
 /// The case must belong to `model`, with its resolved references intact. The
 /// returned batch stores the case fields in its root input. Its timestamps use
 /// the current clock, and its attachment paths have not been resolved.
-pub fn case_data(
-    model: &Model,
-    case: &crate::mocking::DatasetCase,
-    seed: u64,
-    format: &dyn AttachmentFormat,
-) -> Result<EventBatch, Error> {
-    let plan = output::plan_case_data(model, case, seed, format).map_err(Error::Plan)?;
+pub fn case_data(model: &Model, case: &crate::mocking::DatasetCase, seed: u64) -> Result<EventBatch, Error> {
+    let plan = output::plan_case_data(model, case, seed).map_err(Error::Plan)?;
     materialization::materialize(plan, Duration::from_secs(3600), &Distribution::Even, SystemTime::now(), None)
         .map_err(Error::Materialize)
 }
@@ -188,7 +180,7 @@ pub fn case_data(
 /// expected. Groups preserve source order as arrays. References within one case
 /// share one reading, so sampled inputs and expected values stay consistent.
 pub fn case_snapshot(model: &Model, case: &crate::mocking::DatasetCase, seed: u64) -> Result<super::Value, Error> {
-    let (fields, _) = output::case_fields(model, case, true, seed, &()).map_err(Error::Plan)?;
+    let (fields, _) = output::case_fields(model, case, true, seed).map_err(Error::Plan)?;
     Ok(super::Value::Object(fields))
 }
 
@@ -324,7 +316,7 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn attachments_stay_typed_and_fail_without_a_projection() {
+    fn attachments_stay_typed_and_are_read_without_a_format() {
         let model = compile(
             r#"(document_root:task{name: "document"} {input: document.input});
 (document:agent {input: attachment ("report.txt" , "text/plain"), output: null});
@@ -341,8 +333,8 @@ mod snapshot_tests {
         let trace = case_snapshot(&model, &model.datasets[0].cases[1], 42).unwrap();
         assert!(matches!(trace["input"], Value::Attachment(_)));
         assert_eq!(trace.project(&()).unwrap_err(), UnsupportedAttachment);
-        let error = case_snapshot(&model, &model.datasets[0].cases[2], 42).unwrap_err();
-        assert!(matches!(error, Error::Plan(error) if error.kind() == EvaluationErrorKind::UnsupportedAttachment));
+        let projected = case_snapshot(&model, &model.datasets[0].cases[2], 42).unwrap();
+        assert_eq!(projected["input"], Value::from(serde_json::json!("report.txt")));
     }
 }
 
@@ -371,7 +363,7 @@ mod experiment_tests {
 (dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_whole), (dataset_cases_span), (dataset_cases_fields), (dataset_cases_group)]});"#,
         )
         .unwrap();
-        let batch = case_data(&model, &model.datasets[0].cases[2], 3, &()).unwrap();
+        let batch = case_data(&model, &model.datasets[0].cases[2], 3).unwrap();
         assert_eq!(
             batch.events[0].input,
             Some(json!({"input":"question","expected":"answer"}).into())
@@ -407,7 +399,6 @@ mod experiment_tests {
                 0,
                 42,
                 SystemTime::now(),
-                &(),
             )
             .unwrap();
             let events = &batch.events;
@@ -441,7 +432,6 @@ mod experiment_tests {
                 0,
                 42,
                 SystemTime::now(),
-                &(),
             )
             .is_ok()
         );
@@ -455,7 +445,6 @@ mod experiment_tests {
             0,
             42,
             SystemTime::now(),
-            &(),
         )
         .unwrap_err();
         assert!(matches!(error, Error::Plan(error) if error.kind() == EvaluationErrorKind::DivisionByZero));
@@ -476,16 +465,7 @@ mod experiment_tests {
 "#;
         let model = crate::providers::braintrust::mocking::compile(source).unwrap();
         let now = SystemTime::now();
-        let batch = experiment_result(
-            &model,
-            model.experiments[0].task,
-            &json!({"input":"question"}),
-            0,
-            42,
-            now,
-            &(),
-        )
-        .unwrap();
+        let batch = experiment_result(&model, model.experiments[0].task, &json!({"input":"question"}), 0, 42, now).unwrap();
         let root = batch.events.iter().find(|event| event.span_parents.is_empty()).unwrap();
         let length = root.end.duration_since(root.start).unwrap();
         assert!(length > Duration::from_secs(3), "{length:?}");
@@ -511,7 +491,7 @@ mod experiment_tests {
         )
         .unwrap();
         let row = json!({"input":"dataset input", "expected":"dataset expectation", "metadata":{"tier":"enterprise"}, "tags":["regression"]});
-        let batch = experiment_result(&model, model.experiments[0].task, &row, 0, 42, SystemTime::now(), &()).unwrap();
+        let batch = experiment_result(&model, model.experiments[0].task, &row, 0, 42, SystemTime::now()).unwrap();
         let events = &batch.events;
         assert_eq!(events.len(), 2);
         assert_eq!(text(&events[0].input), Some("dataset input"));
@@ -550,7 +530,6 @@ mod experiment_tests {
             0,
             1,
             SystemTime::now(),
-            &(),
         )
         .unwrap();
         assert_eq!(batch.events.len(), 3);

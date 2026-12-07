@@ -27,7 +27,6 @@ fn outputs(source: &str, seeds: std::ops::Range<u64>) -> Vec<Value> {
                 data::Distribution::Even,
                 UNIX_EPOCH + Duration::from_secs(7200),
                 seed,
-                &(),
             )
             .unwrap();
             batch.events[0].output.as_ref().unwrap().project(&()).unwrap()
@@ -358,7 +357,6 @@ fn a_walk_says_what_it_is_drawn_for() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         5,
-        &(),
     )
     .unwrap();
     let said: Vec<_> = (batch.events.iter())
@@ -389,7 +387,6 @@ fn a_walk_says_what_it_is_drawn_for() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         5,
-        &(),
     )
     .unwrap_err();
     assert!(
@@ -453,7 +450,6 @@ fn a_walk_that_is_a_step_is_drawn_for_what_its_walk_is_drawn_for() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             3,
-            &(),
         )
         .unwrap();
         (batch.events.iter())
@@ -750,7 +746,6 @@ fn a_series_is_several_traces_that_belong_together() {
             data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             seed,
-            &(),
         )
         .unwrap();
         (batch.events.iter())
@@ -871,7 +866,6 @@ fn a_series_is_several_traces_that_belong_together() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         5,
-        &(),
     )
     .unwrap_err();
     assert!(error.to_string().contains(weights), "{error}");
@@ -941,7 +935,6 @@ fn a_tag_is_written_or_computed() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         1,
-        &(),
     )
     .unwrap();
     assert_eq!(&*batch.events[0].tags, ["claims", "home", "vip", "web"]);
@@ -968,7 +961,6 @@ fn the_world_example_in_the_skill_generates() {
         data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         3,
-        &(),
     )
     .unwrap();
     let roots: Vec<_> = batch.events.iter().filter(|event| event.span_parents.is_empty()).collect();

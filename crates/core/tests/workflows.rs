@@ -64,19 +64,16 @@ fn prepares_preview_attachments_without_reading_or_uploading_files() {
 (review)-|:control|->(review_root);"#,
     )
     .unwrap();
-    let batch = data::prepare(
-        data::Request {
-            model,
-            count: 2,
-            over: Duration::from_secs(60),
-            distribution: data::Distribution::Even,
-            until: UNIX_EPOCH + Duration::from_secs(3600),
-            seed: 42,
-            filter: &WriteFilter::default(),
-            source: &source,
-        },
-        &(),
-    )
+    let batch = data::prepare(data::Request {
+        model,
+        count: 2,
+        over: Duration::from_secs(60),
+        distribution: data::Distribution::Even,
+        until: UNIX_EPOCH + Duration::from_secs(3600),
+        seed: 42,
+        filter: &WriteFilter::default(),
+        source: &source,
+    })
     .unwrap();
     assert_eq!(batch.trace_count(), 2);
     assert_eq!(batch.attachments.len(), 1);
@@ -144,7 +141,6 @@ fn generation_errors_keep_their_kind_range_and_diagnostic_conversion() {
         Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap_err();
     let evaluation = error.source().unwrap().downcast_ref::<generation::EvaluationError>().unwrap();
@@ -174,7 +170,6 @@ fn materialization_errors_expose_the_failure_and_event() {
         Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap_err();
     let data::Error::Materialize(error) = error else {

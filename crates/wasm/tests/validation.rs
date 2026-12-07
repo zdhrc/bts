@@ -708,7 +708,6 @@ fn generation_matches_shared_core_with_filtering_tokens_and_maximum_seed() {
         UNIX_EPOCH + Duration::from_millis(1735689600000),
         u64::MAX,
         &filter.parse::<WriteFilter>().unwrap(),
-        &Format,
     )
     .unwrap();
     batch.assign_stable_ids("browser-parity");

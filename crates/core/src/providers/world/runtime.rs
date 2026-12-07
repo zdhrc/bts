@@ -1380,7 +1380,6 @@ mod tests {
             Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(10),
             42,
-            &(),
         ) {
             Ok(batch) => json!({"value":batch.events[0].output.as_ref().unwrap().project(&()).unwrap()}),
             Err(_) => json!({"error":true}),

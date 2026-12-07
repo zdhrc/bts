@@ -262,7 +262,6 @@ mod tests {
             Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             0,
-            &(),
         )
         .unwrap();
         let shape = std::env::temp_dir().join("bts-attachment-values/shape.bt");
