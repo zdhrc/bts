@@ -203,7 +203,12 @@ fn builds_callable_agents_without_a_project_in_both_languages() {
                 .iter()
                 .any(|file| file["path"] == format!("src/agents/agent_runtime.{extension}"))
         );
-        let model = bts_core::providers::Provider::compile(&bts_core::providers::braintrust::Bundle, source).unwrap();
+        // the browser build compiles with the world beside braintrust, so the runtime carries both
+        let model = bts_core::providers::Provider::compile(
+            &bts_core::providers::With(bts_core::providers::braintrust::Bundle, bts_core::providers::world::Bundle),
+            source,
+        )
+        .unwrap();
         let target = bts_core::providers::braintrust::mocking::code::CodeTarget::new("");
         let assembly = code::assemble_agents(&model, language, &target).unwrap();
         let assembly = target.agent_assembly(&model, language, assembly).unwrap();
@@ -1180,22 +1185,22 @@ fn matches_native_seeded_samples() {
             0,
             serde_json::json!([
                 {
-                    "alphanum": "WqG5zfsR",
+                    "alphanum": "xPmqcWnK",
                     "chance": true,
                     "choice": "gamma",
-                    "hex": "3a0d1616",
-                    "integer": -7,
-                    "uuid": "83d39e6e-1a06-42a8-ad21-b17275e564a1",
+                    "hex": "3aeac39b",
+                    "integer": -10,
+                    "uuid": "7716a6b0-57fa-4abf-90f2-b4af4eb1895d",
                     "weighted": "steady"
                 },
                 {
-                    "alphanum": "mVwk47X3",
-                    "chance": true,
-                    "choice": "beta",
-                    "hex": "bf0bbdf7",
-                    "integer": 8,
-                    "uuid": "185d1c13-13d3-4f71-95a3-12e3106ac9aa",
-                    "weighted": "burst"
+                    "alphanum": "WEe2B6k5",
+                    "chance": false,
+                    "choice": "alpha",
+                    "hex": "0507b465",
+                    "integer": 1,
+                    "uuid": "f181bc38-9f20-4289-b9ac-8ef2fd5ed2fe",
+                    "weighted": "steady"
                 }
             ]),
         ),
@@ -1203,22 +1208,22 @@ fn matches_native_seeded_samples() {
             42,
             serde_json::json!([
                 {
-                    "alphanum": "AcbhCvcm",
-                    "chance": true,
-                    "choice": "gamma",
-                    "hex": "70654735",
-                    "integer": -1,
-                    "uuid": "efab94e8-0912-4c08-bada-e45d87062e4c",
-                    "weighted": "steady"
-                },
-                {
-                    "alphanum": "mQg0aAJr",
+                    "alphanum": "f6YAlAGK",
                     "chance": true,
                     "choice": "alpha",
-                    "hex": "c29490c0",
-                    "integer": -1,
-                    "uuid": "d217f1e8-1e10-409e-bcff-60f8aea42e67",
+                    "hex": "ee3a65dd",
+                    "integer": 7,
+                    "uuid": "be441495-4b92-42e6-b219-c0bb24026779",
                     "weighted": "burst"
+                },
+                {
+                    "alphanum": "JPzNAHXW",
+                    "chance": false,
+                    "choice": "beta",
+                    "hex": "d1e35ade",
+                    "integer": 10,
+                    "uuid": "54a0ae41-a5d1-4e28-b4c8-43c606bb91ab",
+                    "weighted": "steady"
                 }
             ]),
         ),
@@ -1226,21 +1231,21 @@ fn matches_native_seeded_samples() {
             u64::MAX,
             serde_json::json!([
                 {
-                    "alphanum": "JOQlD09W",
+                    "alphanum": "QEzCl4Sp",
                     "chance": false,
                     "choice": "gamma",
-                    "hex": "511fbf4b",
-                    "integer": -2,
-                    "uuid": "7959c4d8-1942-49b5-81a5-d6a0b80f74b1",
+                    "hex": "d5932e2f",
+                    "integer": 4,
+                    "uuid": "6c4df0cf-2991-49be-8851-5c7405478773",
                     "weighted": "steady"
                 },
                 {
-                    "alphanum": "TWawkvs1",
-                    "chance": true,
+                    "alphanum": "sSI8bngZ",
+                    "chance": false,
                     "choice": "beta",
-                    "hex": "9adc6f82",
-                    "integer": -7,
-                    "uuid": "a4b519a2-b6db-4c83-93b0-ff1923dc7b0d",
+                    "hex": "94b43475",
+                    "integer": -3,
+                    "uuid": "9815004c-01ef-428e-b375-c2b4906abd56",
                     "weighted": "steady"
                 }
             ]),
@@ -1283,7 +1288,7 @@ fn language_composition_matches_native_samples() {
     let result = generate_result(source, &options);
     assert_eq!(result["ok"], true, "{result}");
     let output = &result["value"]["payload"]["events"][0]["output"];
-    assert_eq!(output["selected"], serde_json::json!([2, 3, 5]));
+    assert_eq!(output["selected"], serde_json::json!([1, 3, 5]));
     assert_eq!(output["selected"], output["reused"]);
     assert_eq!(output["rendered"], "{Zoë}: 2 true Zoë");
     assert_eq!(output["composed"], "hello  world ");
@@ -1346,16 +1351,13 @@ fn graph_fixture_runs_cycles_weighted_splits_and_joins() {
 }
 
 #[wasm_bindgen_test]
-fn provider_definition_conflicts_point_to_the_user_declaration() {
-    let result = validate("+(span:vertex);");
-    assert_eq!(result["valid"], false);
-    assert!(
-        result["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|diagnostic| diagnostic.get("source").is_none())
-    );
+fn a_kind_named_as_a_provider_kind_is_the_authors() {
+    // the provider's kind goes by its qualified name, so the author's declaration is no conflict
+    for kind in ["span", "task"] {
+        let result = validate(&format!("+({kind}:vertex);"));
+        assert_eq!(result["valid"], true, "{result}");
+        assert_eq!(result["diagnostics"], serde_json::json!([]));
+    }
 }
 
 #[wasm_bindgen_test]

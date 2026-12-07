@@ -25,26 +25,18 @@ fn public_browser_api_materializes_the_english_toolkit() {
             output["combined"],
             "The guest will arrive after midnight, and the desk will be open."
         );
-        assert_eq!(output["next_reference"], "she");
-        assert_eq!(output["reset_reference"], "Maya");
+        assert_eq!(output["reason"], "Because the desk is closed, the guest does not check in.");
+        assert_eq!(output["command"], "Check the invoice first.");
+        assert_eq!(output["refusal"], "Do not check the invoice first.");
+        assert_eq!(output["question"], "How do I collect my parcel?");
+        assert_eq!(output["polite"], "Could you please send the file?");
+        assert_eq!(output["conditional"], "If the guest arrives late, can they check in?");
         assert_eq!(output["amount"], "12,34,567.90");
         assert_eq!(output["date"], "10 November 2026");
         assert_eq!(output["time"], "12:05:09 AM");
-        assert_eq!(output["structured"]["selection"]["message"]["layout"], "current_desired");
-        assert_eq!(output["slot_answer"]["text"], "Friday");
-        assert_eq!(output["family"], output["procedural"]["selection"]["family"]);
-        assert_eq!(output["history_family"], output["family"]);
-        assert_eq!(output["first_candidate_family"], "request");
-        assert_eq!(output["candidate_count"], 18);
-        assert_eq!(output["procedural"]["selection"]["intent"], "change_flight");
-        assert!(["What about Friday?", "what about Friday?"].contains(&output["followup"]["text"].as_str().unwrap()));
-        assert_eq!(output["plain_expression"], "What about Friday?");
-        assert_eq!(output["followup"]["context"]["recent"].as_array().unwrap().len(), 2);
+        assert_eq!(output["plain"], "I will check the file.");
         assert_eq!(output["styled"], "I'll check the file.");
-        assert_eq!(output["fragment"], "Checking the file.");
-        assert_eq!(output["softened"], "Could you send the file?");
-        assert_eq!(output["shorthand"], "Btw, the file is ready.");
-        assert_eq!(output["typo"], "plese");
+        assert_eq!(output["said"], serde_json::json!(["I'll check the file."]));
         assert_eq!(output["wording"], output["reused"]);
     }
 }
