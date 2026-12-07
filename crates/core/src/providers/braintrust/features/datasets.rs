@@ -186,7 +186,9 @@ fn prepare_for_project(
             let mut sources = Vec::new();
             for (index, step) in steps.iter().enumerate() {
                 let (agent, _) = located(model, *step).ok_or_else(|| invalid("source trace not found"))?;
-                let trace = braintrust_mocking::emitted(graph, agent.entry).ok_or_else(|| invalid("source trace not found"))?;
+                let trace = mocking::data::span_name(graph, agent.entry)
+                    .ok()
+                    .ok_or_else(|| invalid("source trace not found"))?;
                 let (source_key, source_seed) = if matches!(case.source, DatasetSource::Group(_)) {
                     (format!("{row_id}/group/{index}"), seed(&format!("{case_key}/group/{index}")))
                 } else {
@@ -256,14 +258,12 @@ fn span_path(model: &Model, step: bts_lang::VertexId) -> Result<Vec<(String, Str
     let (_, path) = located(model, step).ok_or_else(|| invalid("span source requires a static span path"))?;
     (path.into_iter())
         .map(|vertex| {
-            let kind = match braintrust_mocking::span_kind(graph, vertex) {
-                mocking::SpanKind::Task => "task",
-                mocking::SpanKind::Llm => "llm",
-                mocking::SpanKind::Tool => "tool",
-                mocking::SpanKind::Function => "function",
-            };
-            let name =
-                braintrust_mocking::emitted(graph, vertex).ok_or_else(|| invalid("span source requires a static span path"))?;
+            let kind = mocking::data::span_kind(graph, vertex)
+                .unwrap_or(mocking::data::EventKind::Task)
+                .as_str();
+            let name = mocking::data::span_name(graph, vertex)
+                .ok()
+                .ok_or_else(|| invalid("span source requires a static span path"))?;
             Ok((kind.to_owned(), name))
         })
         .collect()

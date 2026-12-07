@@ -8,8 +8,8 @@
 use super::code::{self, Dependency, Expr, Statement, Variable};
 use super::{Body, Unsupported, allocate, random_name, read_field, reserved, scope_expr, unsupported_call};
 use crate::mocking::code::planning::{Operation, identifier_stem, order};
-use crate::mocking::{BinOp, Model, ScorerLang, SpanKind, UnaryOp, Walked, WalkedAgent};
-use crate::providers::braintrust::mocking::{emitted, span_kind};
+use crate::mocking::data::{EventKind, emits, span_kind, span_name};
+use crate::mocking::{BinOp, Model, ScorerLang, UnaryOp, Walked, WalkedAgent};
 use bts_lang as graph;
 use graph::walking::{
     Address, Enabling, Input, Instances, Instancing, Join, Loop, Observe, Part, Plan, Resolved, Routing, Split, Step,
@@ -37,10 +37,9 @@ enum Sort {
 }
 
 fn sort(graph: &graph::Model, vertex: graph::VertexId) -> Sort {
-    use crate::providers::braintrust::kinds::Output;
-    match graph.vertices[vertex.0].def.detail::<Output>() {
-        Some(Output::Span(_)) => Sort::Span,
-        Some(Output::Score) => Sort::Scorer,
+    match emits(graph, vertex) {
+        Some(EventKind::Scorer) => Sort::Scorer,
+        Some(_) => Sort::Span,
         None => Sort::Holder,
     }
 }
@@ -234,7 +233,9 @@ pub(super) fn body(
     };
     let mut used = reserved();
     let taken = used.clone();
-    let trace_name = emitted(graph, root).ok_or("mocking span names must be constant strings")?;
+    let trace_name = span_name(graph, root)
+        .ok()
+        .ok_or("mocking span names must be constant strings")?;
     let frames = frames(graph, entry, lang, &mut used)?;
     // steps written once in a definition and run once for each of its instances
     let mut written: Vec<(graph::SrcRange, Vec<usize>)> = Vec::new();
@@ -1091,7 +1092,9 @@ fn frames<'a>(
     }
     let name = |step: &Step| -> Result<String, String> {
         let vertex = step.element.vertex().ok_or("a step is a vertex")?;
-        emitted(graph, vertex).ok_or_else(|| "mocking span names must be constant strings".to_owned())
+        span_name(graph, vertex)
+            .ok()
+            .ok_or_else(|| "mocking span names must be constant strings".to_owned())
     };
     let sort = |step: &Step| step.element.vertex().map(|vertex| sort(graph, vertex));
     // a step that only holds values has no frame, what it holds runs in the frame around it
@@ -1158,11 +1161,7 @@ impl Emitter<'_> {
         let ElementId::Vertex(vertex) = binding.owner else {
             return false;
         };
-        !self.graph.vertices[vertex.0]
-            .def
-            .detail::<crate::providers::braintrust::kinds::Output>()
-            .is_some()
-            || !PAYLOAD.contains(&binding.path[0].as_str())
+        emits(self.graph, vertex).is_none() || !PAYLOAD.contains(&binding.path[0].as_str())
     }
 
     // The values declared under a name of their own, in the order they are named: what each step
@@ -4108,14 +4107,15 @@ impl Emitter<'_> {
         let mut within = at.clone();
         within.reader = self.frames[frame].address.clone();
         within.running.push(frame);
-        let name = emitted(self.graph, *vertex).ok_or("mocking span names must be constant strings")?;
-        let kind = match span_kind(self.graph, *vertex) {
-            _ if self.frames[frame].scorer => "scorer",
-            SpanKind::Task => "task",
-            SpanKind::Tool => "tool",
-            SpanKind::Llm => "llm",
-            SpanKind::Function => "function",
-        };
+        let name = span_name(self.graph, *vertex)
+            .ok()
+            .ok_or("mocking span names must be constant strings")?;
+        let kind = if self.frames[frame].scorer {
+            EventKind::Scorer
+        } else {
+            span_kind(self.graph, *vertex).unwrap_or(EventKind::Task)
+        }
+        .as_str();
         let mut work = self.scope(frame, &self.placed(&Place::Frame(frame)), held, &within, false)?;
         if self.frames[frame].scorer {
             // a scorer scores the span it runs inside, with a reason when it gives one

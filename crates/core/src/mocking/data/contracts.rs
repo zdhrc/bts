@@ -1,4 +1,4 @@
-use super::{Attachment, EventBatch};
+use super::{Attachment, EventBatch, EventKind};
 use serde_json::Value as JsonValue;
 use std::error::Error;
 
@@ -89,7 +89,42 @@ pub struct WalkedAgent {
     pub plan: bts_lang::walking::Plan,
 }
 
-pub use crate::providers::braintrust::kinds::SpanKind;
+/// What a step is to a trace, which every consumer reads here.
+///
+/// A provider states it on a kind with `describes`, giving the [`EventKind`] of
+/// what a step of that kind emits: a span of one of four roles, or a score on the
+/// span of the step it runs inside. A kind that states none holds values and
+/// emits nothing.
+pub fn emits(graph: &bts_lang::Model, vertex: bts_lang::VertexId) -> Option<EventKind> {
+    graph.vertices[vertex.0].def.detail::<EventKind>().copied()
+}
+
+/// The kind of span a step emits, when it emits one of its own.
+pub fn span_kind(graph: &bts_lang::Model, vertex: bts_lang::VertexId) -> Option<EventKind> {
+    emits(graph, vertex).filter(|kind| *kind != EventKind::Scorer)
+}
+
+/// The name a step's span is written under.
+///
+/// It is the step's `name` property, or the name the step is declared by, or one
+/// made from its kind. A name that is not a constant string is no name, and where
+/// it is written is given back.
+pub fn span_name(graph: &bts_lang::Model, vertex: bts_lang::VertexId) -> Result<String, bts_lang::SrcRange> {
+    let declared = &graph.vertices[vertex.0];
+    for id in &declared.props {
+        let binding = &graph.bindings[id.0];
+        if binding.path == ["name"] {
+            return match &binding.value {
+                bts_lang::Value::Str(name) => Ok(name.clone()),
+                _ => Err(binding.range),
+            };
+        }
+    }
+    Ok(declared
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("{}_{}", declared.kind, vertex.0)))
+}
 
 /// A named callable agent and its entry vertex.
 #[derive(Debug, Clone)]

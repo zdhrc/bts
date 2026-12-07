@@ -342,8 +342,8 @@ impl Environment for Mocking<'_> {
         }
         // a scorer reads the span it runs inside
         if matches!(key, "input" | "output" | "expected" | "metadata")
-            && self.model.vertices[vertex.0].def.detail::<super::super::kinds::Output>()
-                == Some(&super::super::kinds::Output::Score)
+            && self.model.vertices[vertex.0].def.detail::<crate::mocking::data::EventKind>()
+                == Some(&crate::mocking::data::EventKind::Scorer)
         {
             let parent = self.holders.get(&vertex)?;
             return Some(match self.field(*parent, key) {

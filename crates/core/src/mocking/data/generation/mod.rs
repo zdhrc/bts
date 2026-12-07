@@ -103,7 +103,7 @@ pub fn generate_filtered(
     }
     // a trace is known by the name of the span its agent enters
     if !model.walked.agents.iter().any(|agent| {
-        let name = crate::providers::braintrust::mocking::emitted(&model.walked.graph, agent.entry);
+        let name = crate::mocking::data::span_name(&model.walked.graph, agent.entry).ok();
         filter.matches("entry", name.as_deref())
     }) {
         return Err(Error::NoMatchingTraces);

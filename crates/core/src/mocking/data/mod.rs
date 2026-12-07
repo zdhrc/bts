@@ -13,7 +13,7 @@ pub mod generation;
 pub mod request;
 pub mod value;
 
-pub use contracts::{AttachmentFormat, Format, Sink};
+pub use contracts::{AttachmentFormat, Format, Sink, emits, span_kind, span_name};
 pub use delivery::{RunError, RunResult, WriteError, Written, run, write};
 pub use events::{Event, EventBatch, EventKind, stable_uuid};
 pub use generation::{

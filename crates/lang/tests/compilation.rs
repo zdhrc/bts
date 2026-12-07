@@ -13,6 +13,19 @@ const COMPILATION_SOURCE: &str = include_str!("fixtures/compilation.bt");
 // use the same kinds the provider registers
 #[path = "../../core/src/providers/braintrust/kinds.rs"]
 mod braintrust_kinds;
+// the kinds say what a step emits in a type of the crate they are written in
+mod mocking {
+    pub mod data {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum EventKind {
+            Task,
+            Llm,
+            Tool,
+            Function,
+            Scorer,
+        }
+    }
+}
 const BRAINTRUST_FIXTURE: &str = include_str!("../../core/tests/fixtures/braintrust.bt");
 
 fn compile_braintrust(source: &str) -> Result<bts_lang::Model, bts_lang::Diags> {

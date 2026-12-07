@@ -1,25 +1,7 @@
 //! The kinds Braintrust contributes to the language.
+use crate::mocking::data::EventKind;
 use bts_lang::{FieldType as T, KindDef, Value, VertexKind, ext, kinds};
 use std::sync::LazyLock;
-
-/// The role assigned to an ordinary span.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpanKind {
-    /// A task span.
-    Task,
-    /// A language model call.
-    Llm,
-    /// A tool call.
-    Tool,
-    /// A function span.
-    Function,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Output {
-    Span(SpanKind),
-    Score,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Resource {
@@ -84,7 +66,7 @@ static AGENT: LazyLock<VertexKind> = LazyLock::new(|| {
 static SPAN: LazyLock<VertexKind> = LazyLock::new(|| {
     named("span")
         .describes(Entry::Declared)
-        .describes(Output::Span(SpanKind::Task))
+        .describes(EventKind::Task)
         .field("input", T::Any)
         .role("input")
         .field("output", T::Any)
@@ -108,18 +90,14 @@ fn span(name: &str) -> ext::VertexBuilder {
     ext::vertex(name).extends(SPAN.clone())
 }
 
-static TOOL: LazyLock<VertexKind> = LazyLock::new(|| span("tool").describes(Output::Span(SpanKind::Tool)).build());
-static TASK: LazyLock<VertexKind> = LazyLock::new(|| {
-    span("task")
-        .describes(Entry::Inherited)
-        .describes(Output::Span(SpanKind::Task))
-        .build()
-});
-static FUNCTION: LazyLock<VertexKind> = LazyLock::new(|| span("function").describes(Output::Span(SpanKind::Function)).build());
+static TOOL: LazyLock<VertexKind> = LazyLock::new(|| span("tool").describes(EventKind::Tool).build());
+static TASK: LazyLock<VertexKind> =
+    LazyLock::new(|| span("task").describes(Entry::Inherited).describes(EventKind::Task).build());
+static FUNCTION: LazyLock<VertexKind> = LazyLock::new(|| span("function").describes(EventKind::Function).build());
 
 static LLM: LazyLock<VertexKind> = LazyLock::new(|| {
     span("llm")
-        .describes(Output::Span(SpanKind::Llm))
+        .describes(EventKind::Llm)
         .field("input", T::Any)
         .role("input")
         .default(Value::Null)
@@ -144,7 +122,7 @@ pub fn calls() -> KindDef {
 
 static SCORER: LazyLock<VertexKind> = LazyLock::new(|| {
     span("scorer")
-        .describes(Output::Score)
+        .describes(EventKind::Scorer)
         .describes(Resource::Scorer)
         .summary("A scorer evaluates its steps in order. A step with guard may supply a score or nested steps. A group written as {instances: n, steps: [...]} evaluates its steps n times with context.index and context.count.")
         .property("lang", T::String)

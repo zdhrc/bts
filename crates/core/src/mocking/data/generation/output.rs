@@ -60,41 +60,13 @@ fn field(graph: &bts_lang::Model, vertex: VertexId, name: &str) -> Option<Bindin
     (graph.vertices[vertex.0].fields.iter().copied()).find(|id| graph.bindings[id.0].path == [name])
 }
 
-/// The name a step's span is written under: its `name` property, or the name it is declared by.
+// the name a step's span is written under, which is one made from its kind where none is written out
 fn span_name(graph: &bts_lang::Model, vertex: VertexId) -> String {
     let declared = &graph.vertices[vertex.0];
-    let named = (declared.props.iter()).find_map(|id| match &graph.bindings[id.0] {
-        binding if binding.path == ["name"] => match &binding.value {
-            Value::Str(name) => Some(name.clone()),
-            _ => None,
-        },
-        _ => None,
-    });
-    named
+    crate::mocking::data::span_name(graph, vertex)
+        .ok()
         .or_else(|| declared.name.clone())
         .unwrap_or_else(|| format!("{}_{}", declared.kind, vertex.0))
-}
-
-// what a step is to a trace
-enum Emits {
-    // holds values and emits no span
-    Nothing,
-    Scorer,
-    Span(EventKind),
-}
-
-fn emits(graph: &bts_lang::Model, vertex: VertexId) -> Emits {
-    use crate::providers::braintrust::kinds::{Output, SpanKind};
-    match graph.vertices[vertex.0].def.detail::<Output>() {
-        None => Emits::Nothing,
-        Some(Output::Score) => Emits::Scorer,
-        Some(Output::Span(kind)) => Emits::Span(match kind {
-            SpanKind::Task => EventKind::Task,
-            SpanKind::Tool => EventKind::Tool,
-            SpanKind::Llm => EventKind::Llm,
-            SpanKind::Function => EventKind::Function,
-        }),
-    }
 }
 
 // the part of a plan an occurrence is
@@ -123,7 +95,7 @@ fn part<'p>(plan: &'p Walk, address: &[usize]) -> Option<&'p Part> {
 
 fn has_scorer(graph: &bts_lang::Model, plan: &Walk) -> bool {
     plan.steps().iter().any(|step| match step.element {
-        ElementId::Vertex(vertex) => matches!(emits(graph, vertex), Emits::Scorer),
+        ElementId::Vertex(vertex) => crate::mocking::data::emits(graph, vertex) == Some(EventKind::Scorer),
         _ => false,
     })
 }
@@ -333,19 +305,18 @@ impl Reader<'_> {
             } => {
                 let vertex = *vertex;
                 let name = span_name(self.graph, vertex);
-                match emits(self.graph, vertex) {
-                    Emits::Nothing => {
+                match crate::mocking::data::emits(self.graph, vertex) {
+                    None => {
                         if !self.filter.matches("step", self.graph.vertices[vertex.0].name.as_deref()) {
                             return Ok(None);
                         }
                         parent
                     }
-                    shape => {
-                        let (part_kind, kind) = match shape {
-                            Emits::Scorer => ("scorer", EventKind::Scorer),
-                            Emits::Span(kind) if occurrence == self.entry => ("entry", kind),
-                            Emits::Span(kind) => (kind.as_str(), kind),
-                            Emits::Nothing => unreachable!("handled above"),
+                    Some(kind) => {
+                        let part_kind = match kind {
+                            EventKind::Scorer => "scorer",
+                            _ if occurrence == self.entry => "entry",
+                            kind => kind.as_str(),
                         };
                         if !self.filter.matches(part_kind, Some(&name)) {
                             return Ok(None);

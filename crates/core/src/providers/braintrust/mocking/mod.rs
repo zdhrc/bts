@@ -8,8 +8,9 @@ pub mod code;
 pub mod data;
 pub mod walk;
 
-use super::kinds::{Output, Resource};
+use super::kinds::Resource;
 use crate::mocking as execution;
+use crate::mocking::data::EventKind;
 use crate::providers::Supplied;
 use bts_lang as graph;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -61,7 +62,7 @@ pub fn elements(model: &graph::Model) -> Vec<graph::ElementId> {
     let mut elements = BTreeSet::new();
     for (index, vertex) in model.vertices.iter().enumerate() {
         let id = graph::VertexId(index);
-        if vertex.def.detail::<Output>() == Some(&Output::Score) {
+        if vertex.def.detail::<EventKind>() == Some(&EventKind::Scorer) {
             elements.insert(graph::ElementId::Vertex(id));
         }
         if vertex.def.detail::<Resource>() != Some(&Resource::Agent) {
@@ -237,7 +238,7 @@ fn lower_model(
         agents.push(check.check().at(vertex.range)?);
     }
     for (index, vertex) in model.vertices.iter().enumerate() {
-        if vertex.def.detail::<Output>() != Some(&Output::Score) {
+        if vertex.def.detail::<EventKind>() != Some(&EventKind::Scorer) {
             continue;
         }
         result.scorers.push(scorer(model, graph::VertexId(index), functions)?);
@@ -273,7 +274,7 @@ fn lower_model(
 fn scored(model: &graph::Model, functions: &[crate::mocking::Function], supplied: &Supplied) -> Result<graph::Model, Error> {
     let mut scored = model.clone();
     for (index, vertex) in model.vertices.iter().enumerate() {
-        if vertex.def.detail::<Output>() != Some(&Output::Score) {
+        if vertex.def.detail::<EventKind>() != Some(&EventKind::Scorer) {
             continue;
         }
         let mut written = Inlined {
@@ -307,7 +308,7 @@ impl Inlined<'_> {
         let graph::ElementId::Vertex(owner) = binding.owner else {
             return Ok(None);
         };
-        if owner == self.scorer || self.model.vertices[owner.0].def.detail::<Output>().is_some() {
+        if owner == self.scorer || self.model.vertices[owner.0].def.detail::<EventKind>().is_some() {
             return Ok(None);
         }
         if self.reading.contains(&id) {
@@ -520,7 +521,7 @@ pub(crate) fn fixed(
 ) -> Option<Vec<graph::VertexId>> {
     use graph::walking::{Enabling, Part, Routing};
     // a step that emits a span of its own, which a scorer and a holder of values do not
-    let emits = |vertex: graph::VertexId| matches!(graph.vertices[vertex.0].def.detail::<Output>(), Some(Output::Span(_)));
+    let emits = |vertex: graph::VertexId| crate::mocking::data::span_kind(graph, vertex).is_some();
     fn find(
         graph: &graph::Model,
         plan: &graph::walking::Plan,
@@ -574,19 +575,6 @@ pub(crate) fn fixed(
     }
     let mut path = Vec::new();
     find(graph, plan, &plan.root.parts, vertex, &mut path, &emits).then(|| path.split_off(1))
-}
-
-/// The name a step's span is emitted under, when it is a constant.
-pub(crate) fn emitted(graph: &graph::Model, vertex: graph::VertexId) -> Option<String> {
-    span_name(graph, vertex).ok()
-}
-
-/// The kind of span a step emits.
-pub(crate) fn span_kind(graph: &graph::Model, vertex: graph::VertexId) -> execution::SpanKind {
-    match graph.vertices[vertex.0].def.detail::<Output>() {
-        Some(Output::Span(kind)) => *kind,
-        _ => execution::SpanKind::Task,
-    }
 }
 
 // failures that name no narrower element are located at the resource vertex by the caller
@@ -883,19 +871,10 @@ fn scorer(
     })
 }
 
-// the name a span is emitted under: the one written, or one made from its kind
+// the name a span is emitted under, which the language of mocking asks to be written out
 fn span_name(graph: &graph::Model, vertex: graph::VertexId) -> Result<String, Error> {
-    let n = &graph.vertices[vertex.0];
-    for id in &n.props {
-        let binding = &graph.bindings[id.0];
-        if binding.path == ["name"] {
-            if let graph::Value::Str(name) = &binding.value {
-                return Ok(name.clone());
-            }
-            return Err(located(binding.range, "mocking span names must be constant strings"));
-        }
-    }
-    Ok(n.name.clone().unwrap_or_else(|| format!("{}_{}", n.kind, vertex.0)))
+    crate::mocking::data::span_name(graph, vertex)
+        .map_err(|range| located(range, "mocking span names must be constant strings"))
 }
 
 // A scorer's steps, by the keys of each. The expressions stay as written.
@@ -1931,7 +1910,7 @@ impl<'a> AgentCheck<'a> {
                 && self.enclosing(vertex).is_none()
                 && !binding.property
                 && !resolved(self.graph, &binding.value).is_graph_reference()
-                && (self.graph.vertices[vertex.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
+                && (self.graph.vertices[vertex.0].def.detail::<EventKind>().is_none() || !Self::payload(&binding.path[0]))
             {
                 self.binding_value(graph::BindingId(index))?;
             }
@@ -2279,7 +2258,8 @@ impl<'a> AgentCheck<'a> {
                     self.within(vertex, group)
                         && !binding.property
                         && !resolved(self.graph, &binding.value).is_graph_reference()
-                        && (self.graph.vertices[vertex.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]))
+                        && (self.graph.vertices[vertex.0].def.detail::<EventKind>().is_none()
+                            || !Self::payload(&binding.path[0]))
                 }
                 graph::ElementId::Edge(edge) => {
                     binding.path == ["guard"]
@@ -2638,8 +2618,8 @@ impl<'a> AgentCheck<'a> {
             {
                 return Err(located(range, "each branch spans must be children of the split source"));
             }
-            let output = self.graph.vertices[vertex.0].def.detail::<Output>();
-            if output == Some(&Output::Score) {
+            let output = self.graph.vertices[vertex.0].def.detail::<EventKind>();
+            if output == Some(&EventKind::Scorer) {
                 if self.parents.values().any(|parent| *parent == vertex) {
                     return Err(located(range, "scorer spans cannot contain child spans yet"));
                 }
@@ -2651,7 +2631,7 @@ impl<'a> AgentCheck<'a> {
                 self.binding_value(score)?;
                 self.check_split_values(vertex)?;
             } else {
-                if matches!(output, Some(Output::Span(_))) {
+                if output.is_some() {
                     self.name(vertex)?;
                     self.fields(vertex)?;
                 }
@@ -2801,7 +2781,7 @@ impl<'a> AgentCheck<'a> {
         if binding.property {
             return self.value(&binding.value.clone());
         }
-        if self.graph.vertices[vertex.0].def.detail::<Output>().is_none() || !Self::payload(&binding.path[0]) {
+        if self.graph.vertices[vertex.0].def.detail::<EventKind>().is_none() || !Self::payload(&binding.path[0]) {
             return self.scoped(vertex);
         }
         self.route(vertex, End::Span)?;
@@ -3081,7 +3061,7 @@ impl<'a> AgentCheck<'a> {
                 let graph::ElementId::Vertex(vertex) = owner else {
                     return Err("scorer context requires a vertex".into());
                 };
-                if self.graph.vertices[vertex.0].def.detail::<Output>() != Some(&Output::Score) {
+                if self.graph.vertices[vertex.0].def.detail::<EventKind>() != Some(&EventKind::Scorer) {
                     return Err("this context requires a scorer vertex".into());
                 }
                 let parent = *self.parents.get(vertex).ok_or("scorer span needs a parent")?;
