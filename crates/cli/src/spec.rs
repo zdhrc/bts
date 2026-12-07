@@ -90,22 +90,22 @@ pub(crate) static SPEC: Spec = Spec {
         },
         CommandDesc {
             tags: &["preview"],
-            path: &["sync", "automation", "scorers"],
+            path: &["sync", "automations", "scorers"],
             guidance: &[
                 "Push scorer functions before syncing automations that reference them. Use `--dry-run` to review the proposed changes. --select accepts scorer or automation traversals; repeat it to select multiple resources. Matching automations are synced in full.",
             ],
-            examples: &["bts sync automation scorers --from shape.bt --select 'scorer.brand' --dry-run"],
+            examples: &["bts sync automations scorers --from shape.bt --select 'scorer.brand' --dry-run"],
         },
         CommandDesc {
             tags: &["preview"],
-            path: &["sync", "automation", "topics"],
+            path: &["sync", "automations", "topics"],
             guidance: &[
                 "Sync referenced facet definitions, their topic maps, and Topics automations. No scorer build or push is required. Use --dry-run to review without writes.",
                 "Sync reconciles resources previously managed from the same source path and selected project; locally removed definitions are deleted remotely after successful updates. All sync commands share .bt/bts/state.json, grouped by project ID and shape path. Keep this state for removal and recovery tracking; content comparisons read Braintrust.",
                 "Prompt changes apply to future traces by default. Add --regenerate to reprocess the existing Topics lookback window for automations whose referenced facet prompt changed. Interrupted regeneration is resumed on the next sync.",
                 "--select accepts facet or automation traversals; repeat it to select multiple resources. Matching automations are synced in full, with all their dependencies. Omitting --select syncs all Topics automations.",
             ],
-            examples: &["bts sync automation topics --from shape.bt --select 'facet[\"Churn risk\"]' --dry-run"],
+            examples: &["bts sync automations topics --from shape.bt --select 'facet[\"Churn risk\"]' --dry-run"],
         },
         CommandDesc {
             tags: &["preview"],

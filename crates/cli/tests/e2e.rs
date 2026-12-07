@@ -1161,7 +1161,7 @@ fn sync_automations_resolves_pushed_scorers_and_creates_rules() {
     let (api_url, requests) = serve_json_sequence(replies);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .env("BRAINTRUST_API_KEY", "test-secret")
         .env("BRAINTRUST_API_URL", api_url)
@@ -1206,7 +1206,7 @@ fn sync_automations_dry_run_does_not_put_rules() {
     let (api_url, requests) = serve_json_sequence(replies);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .arg("--dry-run")
         .env("BRAINTRUST_API_KEY", "test-secret")
@@ -1252,7 +1252,7 @@ fn sync_automations_skips_unchanged_rules_and_updates_changed_bindings() {
     let (api_url, requests) = serve_json_sequence(replies);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .env("BRAINTRUST_API_KEY", "test-secret")
         .env("BRAINTRUST_API_URL", api_url)
@@ -1478,7 +1478,7 @@ fn run_topic_sync(project: Uuid, api: &str, dry_run: bool) -> std::process::Outp
     let mut command = bts();
     command
         .current_dir(&root)
-        .args(["sync", "automation", "topics", "--from"])
+        .args(["sync", "automations", "topics", "--from"])
         .arg(&shape)
         .args([
             "--select",
@@ -1638,7 +1638,7 @@ fn topic_sync_command(root: &std::path::Path, shape: &std::path::Path, api: &str
     let mut command = bts();
     command
         .current_dir(root)
-        .args(["sync", "automation", "topics", "--from"])
+        .args(["sync", "automations", "topics", "--from"])
         .arg(shape)
         .args(["--select", "automation[\"support-topics\"]"])
         .env("BRAINTRUST_API_KEY", "test-secret")
@@ -1855,7 +1855,7 @@ fn sync_scorers_removes_owned_rules_without_deleting_pushed_functions() {
     ]);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .env("BRAINTRUST_API_KEY", "test-secret")
         .env("BRAINTRUST_API_URL", &api)
@@ -1867,7 +1867,7 @@ fn sync_scorers_removes_owned_rules_without_deleting_pushed_functions() {
     let (api, requests) = serve_json_sequence(vec![serde_json::json!({"objects":[rule]}), serde_json::json!({})]);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .args(["--select", "automation.rule"])
         .env("BRAINTRUST_API_KEY", "test-secret")
@@ -1899,7 +1899,7 @@ fn sync_scorer_selection_keeps_all_functions_in_shared_automation() {
     ]);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .args(["--select", "scorer[\"reset-instructions\"]"])
         .env("BRAINTRUST_API_KEY", "test-secret")

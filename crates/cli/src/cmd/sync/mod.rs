@@ -1,16 +1,16 @@
-mod automation;
+mod automations;
 pub(crate) mod datasets;
 
 #[derive(Debug)]
 pub enum Error {
-    Automation(automation::Error),
+    Automations(automations::Error),
     Datasets(datasets::Error),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Automation(error) => error.fmt(f),
+            Self::Automations(error) => error.fmt(f),
             Self::Datasets(error) => error.fmt(f),
         }
     }
@@ -19,14 +19,14 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Automation(source) => Some(source),
+            Self::Automations(source) => Some(source),
             Self::Datasets(source) => Some(source),
         }
     }
 }
 
 #[derive(Debug, clap::Args)]
-#[command(about = "sync named Braintrust resources from a bts shape")]
+#[command(about = "Sync named Braintrust resources from a bts shape.")]
 pub struct Args {
     #[command(subcommand)]
     command: Cmd,
@@ -35,7 +35,7 @@ pub struct Args {
 #[derive(Debug, clap::Subcommand)]
 enum Cmd {
     /// Sync scorer or Topics automations.
-    Automation(automation::Args),
+    Automations(automations::Args),
     /// Create or update datasets and their generated trace sources.
     Datasets(datasets::Args),
 }
@@ -43,7 +43,7 @@ enum Cmd {
 impl Args {
     pub fn run(self) -> Result<(), Error> {
         match self.command {
-            Cmd::Automation(args) => args.run().map_err(Error::Automation),
+            Cmd::Automations(args) => args.run().map_err(Error::Automations),
             Cmd::Datasets(args) => args.run().map_err(Error::Datasets),
         }
     }

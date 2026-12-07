@@ -6,7 +6,7 @@ use bts_core::providers::Provider as _;
 use std::path::PathBuf;
 
 #[derive(Debug, clap::Args)]
-#[command(about = "sync scorer or Topics automations from a bts shape")]
+#[command(about = "Sync scorer or Topics automations from a bts shape.")]
 pub struct Args {
     #[command(subcommand)]
     command: Cmd,
