@@ -11,9 +11,11 @@
 pub mod functions;
 pub mod kinds;
 pub(crate) mod lowering;
+pub mod manifests;
 pub mod skill;
 
 pub use lowering::SCHEMA;
+pub use manifests::ManifestError;
 
 /// The agent provider: its schema and its lowering for the mocking consumers.
 #[derive(Clone, Copy, Debug, Default)]
@@ -101,7 +103,8 @@ use std::path::PathBuf;
 /// Builds agents and scorers as source that depends on no service.
 ///
 /// An agent built for it takes no logger and its runtime has no span hooks. It
-/// writes the source files alone, so a manifest is left to whoever packages them.
+/// writes the manifests that make the source installable, naming only the
+/// packages the source imports.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CodeTarget;
 
@@ -134,9 +137,11 @@ impl Target for CodeTarget {
         Err(CodeError::Judge(judge.name.to_owned()))
     }
 
-    fn codebase(&self, assembly: &Assembly, _: &CodebaseContext<'_>) -> Result<CodebasePlan, CodeError> {
+    fn codebase(&self, assembly: &Assembly, context: &CodebaseContext<'_>) -> Result<CodebasePlan, CodeError> {
+        let mut files = manifests::plan(assembly, context, &[], &[]).map_err(CodeError::Manifest)?;
+        files.extend(placed(&assembly.files, "src/scorers"));
         Ok(CodebasePlan {
-            files: placed(&assembly.files, "src/scorers"),
+            files,
             removals: Vec::new(),
         })
     }
@@ -150,12 +155,14 @@ impl AgentTarget for CodeTarget {
     fn agent_codebase(
         &self,
         sources: &[SourceFile],
-        _: ScorerLang,
+        lang: ScorerLang,
         context: &CodebaseContext<'_>,
     ) -> Result<CodebasePlan, CodeError> {
+        let mut files = manifests::plan_agents(sources, lang, context, &[]).map_err(CodeError::Manifest)?;
+        files.extend(placed(sources, ""));
         Ok(CodebasePlan {
-            files: placed(sources, ""),
-            removals: replaced(sources, &["src/agents/"], context)?,
+            files,
+            removals: replaced(sources, &["src/agents/"], context).map_err(CodeError::Manifest)?,
         })
     }
 }
@@ -177,7 +184,7 @@ pub fn replaced(
     sources: &[SourceFile],
     folders: &[&str],
     context: &CodebaseContext<'_>,
-) -> Result<Vec<CodebaseRemoval>, CodeError> {
+) -> Result<Vec<CodebaseRemoval>, ManifestError> {
     let mut candidates = std::collections::BTreeSet::new();
     for source in sources {
         let Some(name) = folders.iter().find_map(|folder| source.name.strip_prefix(folder)) else {
@@ -192,7 +199,7 @@ pub fn replaced(
     }
     let mut removals = Vec::new();
     for path in candidates {
-        let read = context.files.read(&path).map_err(|source| CodeError::Read {
+        let read = context.files.read(&path).map_err(|source| ManifestError::Read {
             path: context.root.join(&path),
             source,
         })?;
@@ -214,8 +221,8 @@ pub fn replaced(
 pub enum CodeError {
     /// A judge asks a model, which needs a provider that runs one.
     Judge(String),
-    /// A file already in the codebase could not be read.
-    Read { path: PathBuf, source: std::io::Error },
+    /// A manifest or a file already in the codebase could not be read or merged.
+    Manifest(ManifestError),
 }
 
 impl std::fmt::Display for CodeError {
@@ -225,7 +232,7 @@ impl std::fmt::Display for CodeError {
                 formatter,
                 "scorer \"{name}\" is a judge, which needs a provider that runs models"
             ),
-            Self::Read { path, source } => write!(formatter, "failed to read {}: {source}", path.display()),
+            Self::Manifest(source) => source.fmt(formatter),
         }
     }
 }
@@ -234,7 +241,7 @@ impl std::error::Error for CodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Judge(_) => None,
-            Self::Read { source, .. } => Some(source),
+            Self::Manifest(source) => Some(source),
         }
     }
 }

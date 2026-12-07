@@ -439,6 +439,8 @@ const RUNTIME: &str = "agent_runtime";
 #[cfg(test)]
 mod agent_tests {
     use super::*;
+    use crate::mocking::code::AgentTarget as _;
+    use crate::mocking::code::codebase::{CodebaseContext, ExistingFiles};
     use crate::providers::agent::{CodeTarget, compile};
 
     #[test]
@@ -486,6 +488,29 @@ mod agent_tests {
                 }
             }
             let together = assemble_agents(&model, lang, &target).unwrap();
+            // the build installs as it stands, and asks for no package but the tokenizer its source imports
+            struct Empty;
+            impl ExistingFiles for Empty {
+                fn read(&self, _: &std::path::Path) -> std::io::Result<Option<String>> {
+                    Ok(None)
+                }
+            }
+            let context = CodebaseContext {
+                root: std::path::Path::new("/virtual/support desk"),
+                files: &Empty,
+            };
+            let plan = target.agent_codebase(&together.files, lang, &context).unwrap();
+            let (manifest, tokenizer) = match lang {
+                ScorerLang::Python => ("pyproject.toml", "dependencies = [\"tiktoken>=0.9,<1\"]"),
+                ScorerLang::Typescript => ("package.json", "\"dependencies\": {\n    \"js-tiktoken\": \"1.0.21\"\n  }"),
+            };
+            let manifest = &(plan.files.iter())
+                .find(|file| file.path == std::path::Path::new(manifest))
+                .unwrap()
+                .contents;
+            assert!(manifest.contains("support-desk"), "{manifest}");
+            assert!(manifest.contains(tokenizer), "{manifest}");
+            assert!(!manifest.contains("braintrust"), "{manifest}");
             assert_eq!(
                 combined,
                 together.files.into_iter().map(|file| (file.name, file.contents)).collect()

@@ -1,20 +1,28 @@
 //! The package manifests of a build, merged with the ones already in the directory.
 use crate::mocking::ScorerLang;
-use crate::mocking::code::{Assembly, CodebaseContext, CodebaseFile};
+use crate::mocking::code::{Assembly, CodebaseContext, CodebaseFile, SourceFile, Target as _};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use toml::Value as TomlValue;
 
-pub(super) fn plan(assembly: &Assembly, context: &CodebaseContext<'_>) -> Result<Vec<CodebaseFile>, ManifestError> {
+/// The manifests of a scorer build, with the packages its target adds in each language.
+///
+/// A package is its name and the requirement written for it.
+pub fn plan(
+    assembly: &Assembly,
+    context: &CodebaseContext<'_>,
+    python: &[(&str, &str)],
+    typescript: &[(&str, &str)],
+) -> Result<Vec<CodebaseFile>, ManifestError> {
     let has_python = assembly.files.iter().any(|file| file.lang == ScorerLang::Python);
     let has_typescript = assembly.files.iter().any(|file| file.lang == ScorerLang::Typescript);
     let mut files = Vec::new();
     if has_typescript {
         files.push(CodebaseFile {
             path: "package.json".into(),
-            contents: package_json(context, false)?,
+            contents: package_json(context, false, typescript)?,
             slugs: Vec::new(),
         });
         let path = Path::new("tsconfig.json");
@@ -38,7 +46,7 @@ pub(super) fn plan(assembly: &Assembly, context: &CodebaseContext<'_>) -> Result
             .collect::<Vec<_>>();
         files.push(CodebaseFile {
             path: "pyproject.toml".into(),
-            contents: scorer_python_modules(pyproject_toml(context, SCORER_PYTHON_DEPS)?, &modules, context)?,
+            contents: scorer_python_modules(pyproject_toml(context, python)?, &modules, context)?,
             slugs: Vec::new(),
         });
         files.extend(python_packages(&modules, context)?);
@@ -49,7 +57,7 @@ pub(super) fn plan(assembly: &Assembly, context: &CodebaseContext<'_>) -> Result
 fn project_name(root: &Path) -> String {
     root.file_name()
         .and_then(|name| name.to_str())
-        .and_then(crate::providers::braintrust::naming::slugify)
+        .and_then(|name| super::CodeTarget.slug(name))
         .unwrap_or_else(|| "bts-scorers".to_owned())
 }
 
@@ -60,7 +68,7 @@ fn read_optional(path: &Path, context: &CodebaseContext<'_>) -> Result<Option<St
     })
 }
 
-fn package_json(context: &CodebaseContext<'_>, agent: bool) -> Result<String, ManifestError> {
+fn package_json(context: &CodebaseContext<'_>, agent: bool, runtime: &[(&str, &str)]) -> Result<String, ManifestError> {
     let relative = Path::new("package.json");
     let path = context.root.join(relative);
     let root = context.root;
@@ -84,11 +92,6 @@ fn package_json(context: &CodebaseContext<'_>, agent: bool) -> Result<String, Ma
         field: "root",
         expected: "an object",
     })?;
-    let runtime: &[(&str, &str)] = if agent {
-        &[("braintrust", "^3.30.0")]
-    } else {
-        &[("braintrust", "^3.30.0"), ("zod", "^4.0.0")]
-    };
     let dev: &[(&str, &str)] = if agent {
         &[("typescript", "^5.7.0"), ("@types/node", "^24.2.0")]
     } else {
@@ -126,8 +129,6 @@ fn package_json(context: &CodebaseContext<'_>, agent: bool) -> Result<String, Ma
         serde_json::to_string_pretty(&value).expect("JSON values serialize")
     ))
 }
-
-const SCORER_PYTHON_DEPS: &[(&str, &str)] = &[("braintrust", "braintrust>=0.39,<1"), ("pydantic", "pydantic>=2,<3")];
 
 fn pyproject_toml(context: &CodebaseContext<'_>, requirements: &[(&str, &str)]) -> Result<String, ManifestError> {
     let relative = Path::new("pyproject.toml");
@@ -312,38 +313,29 @@ impl std::error::Error for ManifestError {
     }
 }
 
-pub(super) fn plan_agents(
-    modules: &[String],
+/// The manifests of an agent build, with the packages its target adds in the build's language.
+///
+/// An agent that counts tokens also depends on a tokenizer.
+pub fn plan_agents(
+    sources: &[SourceFile],
     lang: ScorerLang,
     context: &CodebaseContext<'_>,
-    tokens: bool,
+    dependencies: &[(&str, &str)],
 ) -> Result<Vec<CodebaseFile>, ManifestError> {
+    let modules = sources.iter().map(|source| source.name.clone()).collect::<Vec<_>>();
+    // the token helper is the only generated code that imports a tokenizer
+    let tokens = sources
+        .iter()
+        .any(|source| source.contents.contains("import tiktoken") || source.contents.contains("\"js-tiktoken\""));
     match lang {
         ScorerLang::Typescript => {
-            let path = PathBuf::from("package.json");
+            let mut dependencies = dependencies.to_vec();
+            if tokens {
+                dependencies.push(("js-tiktoken", "1.0.21"));
+            }
             let mut artifacts = vec![CodebaseFile {
-                contents: {
-                    let contents = package_json(context, true)?;
-                    let mut value: JsonValue = serde_json::from_str(&contents).expect("validated manifest");
-                    let original = value.clone();
-                    let dependencies = value["dependencies"].as_object_mut().expect("validated dependencies");
-                    if modules.iter().any(|module| module.ends_with(".scorer.ts")) {
-                        dependencies.entry("zod").or_insert_with(|| json!("^4.0.0"));
-                    }
-                    if modules.iter().any(|module| module.ends_with(".judge.ts")) {
-                        dependencies.entry("autoevals").or_insert_with(|| json!("^0.4.1"));
-                        dependencies.entry("zod").or_insert_with(|| json!("^4.0.0"));
-                    }
-                    if tokens {
-                        dependencies.entry("js-tiktoken").or_insert_with(|| json!("1.0.21"));
-                    }
-                    if original == value {
-                        contents
-                    } else {
-                        format!("{}\n", serde_json::to_string_pretty(&value).unwrap())
-                    }
-                },
-                path,
+                path: PathBuf::from("package.json"),
+                contents: package_json(context, true, &dependencies)?,
                 slugs: Vec::new(),
             }];
             if let Some(config) = agent_typescript_config(context)? {
@@ -352,26 +344,18 @@ pub(super) fn plan_agents(
             Ok(artifacts)
         }
         ScorerLang::Python => {
-            let path = PathBuf::from("pyproject.toml");
-            let mut dependencies = vec![("braintrust", "braintrust>=0.39,<1")];
-            if modules.iter().any(|p| p.ends_with("_scorer.py")) {
-                dependencies.push(("pydantic", "pydantic>=2,<3"));
-            }
-            if modules.iter().any(|p| p.ends_with("_judge.py")) {
-                dependencies.push(("autoevals", "autoevals>=0.4,<0.5"));
-                dependencies.push(("openai", "openai>=2,<3"));
-            }
+            let mut dependencies = dependencies.to_vec();
             if tokens {
                 dependencies.push(("tiktoken", "tiktoken>=0.9,<1"));
             }
             let contents = pyproject_toml(context, &dependencies)?;
-            let contents = python_modules(contents, modules, context)?;
+            let contents = python_modules(contents, &modules, context)?;
             let mut artifacts = vec![CodebaseFile {
-                path,
+                path: PathBuf::from("pyproject.toml"),
                 contents,
                 slugs: Vec::new(),
             }];
-            artifacts.extend(python_packages(modules, context)?);
+            artifacts.extend(python_packages(&modules, context)?);
             Ok(artifacts)
         }
     }

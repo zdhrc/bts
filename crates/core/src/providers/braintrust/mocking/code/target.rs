@@ -1,10 +1,11 @@
 //! The Braintrust build target: where each file goes and what a project needs beside it.
-use super::{ManifestError, evaluation, manifests, registrations, tracing};
+use super::{ManifestError, evaluation, registrations, tracing};
 use crate::mocking::code::{
     self, AgentTarget, Assembly, CodeGroup, CodebaseContext, CodebaseFile, CodebasePlan, Judge, Module, SourceFile, Target,
     planning,
 };
 use crate::mocking::{Model, Scorer, ScorerLang};
+use crate::providers::agent::manifests;
 use crate::providers::braintrust::naming::slugify;
 use std::fmt;
 
@@ -69,7 +70,13 @@ impl Target for CodeTarget {
     }
 
     fn codebase(&self, assembly: &Assembly, context: &CodebaseContext<'_>) -> Result<CodebasePlan, Error> {
-        let mut files = manifests::plan(assembly, context).map_err(Error::Manifest)?;
+        let mut files = manifests::plan(
+            assembly,
+            context,
+            &[("braintrust", "braintrust>=0.39,<1"), ("pydantic", "pydantic>=2,<3")],
+            &[("braintrust", "^3.30.0"), ("zod", "^4.0.0")],
+        )
+        .map_err(Error::Manifest)?;
         files.extend(assembly.files.iter().map(|file| CodebaseFile {
             path: std::path::Path::new("src/scorers").join(&file.name),
             contents: file.contents.clone(),
@@ -102,26 +109,38 @@ impl AgentTarget for CodeTarget {
         lang: ScorerLang,
         context: &CodebaseContext<'_>,
     ) -> Result<CodebasePlan, Error> {
-        let modules = sources.iter().map(|source| source.name.clone()).collect::<Vec<_>>();
-        // the token helper is the only generated code that imports a tokenizer
-        let tokens = sources
-            .iter()
-            .any(|source| source.contents.contains("import tiktoken") || source.contents.contains("\"js-tiktoken\""));
-        let mut files = manifests::plan_agents(&modules, lang, context, tokens).map_err(Error::Manifest)?;
+        // braintrust itself, and what the scorers and judges built beside the agent import
+        let has = |suffix: &str| sources.iter().any(|source| source.name.ends_with(suffix));
+        let mut dependencies = Vec::new();
+        match lang {
+            ScorerLang::Python => {
+                dependencies.push(("braintrust", "braintrust>=0.39,<1"));
+                if has("_scorer.py") {
+                    dependencies.push(("pydantic", "pydantic>=2,<3"));
+                }
+                if has("_judge.py") {
+                    dependencies.extend([("autoevals", "autoevals>=0.4,<0.5"), ("openai", "openai>=2,<3")]);
+                }
+            }
+            ScorerLang::Typescript => {
+                dependencies.push(("braintrust", "^3.30.0"));
+                if has(".scorer.ts") {
+                    dependencies.push(("zod", "^4.0.0"));
+                }
+                if has(".judge.ts") {
+                    dependencies.extend([("autoevals", "^0.4.1"), ("zod", "^4.0.0")]);
+                }
+            }
+        }
+        let mut files = manifests::plan_agents(sources, lang, context, &dependencies).map_err(Error::Manifest)?;
         files.extend(sources.iter().map(|source| CodebaseFile {
             path: source.name.clone().into(),
             contents: source.contents.clone(),
             slugs: source.slugs.clone(),
         }));
         // the sources and what they replace are placed as the agent target places them
-        let removals = crate::providers::agent::replaced(sources, &["src/agents/", "src/evals/"], context).map_err(
-            |error| match error {
-                crate::providers::agent::CodeError::Read { path, source } => {
-                    Error::Manifest(ManifestError::Read { path, source })
-                }
-                error => Error::Agent(error.to_string()),
-            },
-        )?;
+        let removals =
+            crate::providers::agent::replaced(sources, &["src/agents/", "src/evals/"], context).map_err(Error::Manifest)?;
         Ok(CodebasePlan { files, removals })
     }
 }
