@@ -1,5 +1,5 @@
-use crate::dsl::Diags;
 use bts_core::providers::Contributor as _;
+use bts_lang::Diags;
 use std::fmt;
 
 // keep the original source and locations until the cli renders the failure
@@ -78,7 +78,7 @@ mod tests {
     #[test]
     fn preserves_language_diagnostics_until_rendering() {
         let source = "(run:task {\n\toutput: })";
-        let diags = crate::dsl::semantics::compile(source).unwrap_err();
+        let diags = bts_lang::semantics::compile(source).unwrap_err();
         let expected = diags
             .iter()
             .map(|diag| diag.render("shape.bt", source))

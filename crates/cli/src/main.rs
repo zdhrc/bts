@@ -11,7 +11,6 @@ use bts_core::{
     mocking::{code, data},
     selection,
 };
-use bts_lang as dsl;
 
 fn main() -> std::process::ExitCode {
     match cmd::Cli::parse_compatible().run() {

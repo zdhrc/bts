@@ -1,4 +1,4 @@
-use crate::dsl::semantics::Source;
+use bts_lang::semantics::Source;
 use std::{fs, io, path::Path};
 
 /// The user files of one CLI input, in stable discovery order.

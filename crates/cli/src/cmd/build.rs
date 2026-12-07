@@ -156,7 +156,7 @@ impl Args {
         Ok((model, source))
     }
 
-    fn invalid<A, E, T>(&self, source: &crate::source::Module, diags: crate::dsl::Diags) -> BuildError<A, E, T> {
+    fn invalid<A, E, T>(&self, source: &crate::source::Module, diags: bts_lang::Diags) -> BuildError<A, E, T> {
         BuildError::InvalidShape {
             details: SourceDiags::module(source, diags),
         }

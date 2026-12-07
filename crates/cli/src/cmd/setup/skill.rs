@@ -1,6 +1,6 @@
 use crate::cmd::Cli;
-use crate::dsl::spec::{SPEC as DSL_SPEC, Spec as DslSpec};
 use crate::spec::{SPEC as CLI_SPEC, Spec as CliSpec};
+use bts_lang::spec::{SPEC as DSL_SPEC, Spec as DslSpec};
 use clap::CommandFactory as _;
 use std::env;
 use std::fmt::{self, Write as _};
