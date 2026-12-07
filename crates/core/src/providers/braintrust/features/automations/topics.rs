@@ -230,7 +230,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
         let mut desired = existing.as_ref().map(|rule| rule["config"].clone()).unwrap_or_else(|| {
             json!({
                 "rerun_seconds": 86400,
-                "backfill_time_range": "1d",
+                "backfill_time_range": BACKFILL,
                 "relabel_overlap_seconds": 3600,
                 "data_scope": { "type": "project_logs" },
             })
@@ -449,8 +449,11 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
     Ok(())
 }
 
+// how far back topics read logs when an automation does not say
+const BACKFILL: &str = "1d";
+
 fn regeneration_start(config: &Value) -> Result<String, Error> {
-    let window = config["backfill_time_range"].as_str().unwrap_or("3d");
+    let window = config["backfill_time_range"].as_str().unwrap_or(BACKFILL);
     let seconds = crate::config::parse_duration(window).map_err(Error::Duration)?.as_secs();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
