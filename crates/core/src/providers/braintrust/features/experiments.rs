@@ -134,10 +134,14 @@ pub fn validate_selection(model: &Model, selectors: &[ResourceSelector]) -> Resu
     select(model, selectors).map(|_| ())
 }
 
-/// Generates a preview from local dataset definitions without invoking scorers or making API calls.
+/// Generates the results of the selected experiments without invoking scorers or writing anything.
+///
+/// With a client the rows are those of the synced datasets, and a dataset that is not synced or a
+/// scorer that is not deployed is an error, as it is in [`run`]. Without one the rows come from the
+/// dataset definitions in the model and nothing is contacted.
 /// The returned JSON includes the selected experiments and their generated result events.
-/// Returns selection, generation, attachment path, or encoding errors before returning a preview.
-pub fn preview(request: Request<'_>) -> Result<Value, Error> {
+/// Returns selection, dependency, generation, attachment, or encoding errors before returning a preview.
+pub fn preview(request: Request<'_>, client: Option<&Client>) -> Result<Value, Error> {
     let Request {
         model,
         path,
@@ -146,33 +150,65 @@ pub fn preview(request: Request<'_>) -> Result<Value, Error> {
         now,
     } = request;
     let selected = select(model, selectors)?;
-    let mut snapshots = HashMap::new();
-    for experiment in &selected {
-        if !snapshots.contains_key(&experiment.dataset) {
-            let dataset = model
-                .datasets
-                .iter()
-                .find(|dataset| dataset.name == experiment.dataset)
-                .unwrap();
-            snapshots.insert(
-                experiment.dataset.clone(),
-                Snapshot {
-                    id: experiment.dataset.clone(),
-                    project: datasets::PREVIEW_PROJECT.to_owned(),
-                    version: None,
-                    rows: datasets::preview_rows(dataset, model, path, now).map_err(Error::from)?,
-                },
-            );
+    let snapshots = match client {
+        Some(client) => dependencies(client, model, &selected)?.snapshots,
+        None => {
+            let mut snapshots = HashMap::new();
+            for experiment in &selected {
+                if !snapshots.contains_key(&experiment.dataset) {
+                    let dataset = model
+                        .datasets
+                        .iter()
+                        .find(|dataset| dataset.name == experiment.dataset)
+                        .unwrap();
+                    snapshots.insert(
+                        experiment.dataset.clone(),
+                        Snapshot {
+                            id: experiment.dataset.clone(),
+                            project: datasets::PREVIEW_PROJECT.to_owned(),
+                            version: None,
+                            rows: datasets::preview_rows(dataset, model, path, now).map_err(Error::from)?,
+                        },
+                    );
+                }
+            }
+            snapshots
         }
-    }
+    };
     let plans = prepare(model, &selected, &snapshots, path, seed, now)?;
-    let preview = plans.iter().map(|plan| json!({
+    if let Some(client) = client {
+        writer::validate_attachments(client, &attachments(&plans)).map_err(Error::from)?;
+    }
+    let preview = (plans.iter())
+        .map(|plan| {
+            let mut experiment = json!({
                 "name": plan.definition.name, "description": plan.definition.description,
                 "dataset": plan.definition.dataset, "baseline": plan.definition.baseline,
                 "scorers": plan.definition.scorers,
                 "results": plan.results.iter().map(|result| json!({"case_id": result.row["id"], "events": result.events})).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>();
-    Ok(json!({"seed":seed, "dataset_source":"local", "scorers_executed":false, "experiments":preview}))
+            });
+            // a synced dataset is named by the snapshot the rows were read from
+            if client.is_some() {
+                experiment["dataset_id"] = json!(plan.dataset_id);
+                experiment["dataset_version"] = json!(plan.dataset_version);
+            }
+            experiment
+        })
+        .collect::<Vec<_>>();
+    let source = if client.is_some() { "remote" } else { "local" };
+    Ok(json!({"seed":seed, "dataset_source":source, "scorers_executed":false, "experiments":preview}))
+}
+
+// Every attachment the results name, once each.
+fn attachments(plans: &[Plan<'_>]) -> Vec<data::Attachment> {
+    plans
+        .iter()
+        .flat_map(|plan| &plan.results)
+        .flat_map(|result| result.batch.attachments.iter())
+        .map(|attachment| (attachment.key.clone(), attachment.clone()))
+        .collect::<BTreeMap<_, _>>()
+        .into_values()
+        .collect()
 }
 
 /// The write status of an experiment created during a run.
@@ -226,14 +262,7 @@ pub fn run(request: Request<'_>, client: &Client, report: &mut dyn FnMut(Progres
     let selected = select(model, selectors)?;
     let Dependencies { snapshots, functions } = dependencies(client, model, &selected)?;
     let mut plans = prepare(model, &selected, &snapshots, path, seed, now)?;
-    let attachments = plans
-        .iter()
-        .flat_map(|plan| &plan.results)
-        .flat_map(|result| result.batch.attachments.iter())
-        .map(|attachment| (attachment.key.clone(), attachment.clone()))
-        .collect::<BTreeMap<_, _>>()
-        .into_values()
-        .collect::<Vec<_>>();
+    let attachments = attachments(&plans);
     writer::validate_attachments(client, &attachments).map_err(Error::from)?;
     let calls: usize = plans
         .iter()
@@ -894,13 +923,16 @@ mod tests {
         let model = crate::providers::braintrust::mocking::compile(source).unwrap();
         let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7200);
         let path = Path::new("shape.bt");
-        let preview = preview(Request {
-            model: &model,
-            path,
-            selectors: &[],
-            seed: 42,
-            now,
-        })
+        let preview = preview(
+            Request {
+                model: &model,
+                path,
+                selectors: &[],
+                seed: 42,
+                now,
+            },
+            None,
+        )
         .unwrap();
         let previewed = preview["experiments"][0]["results"].as_array().unwrap();
         // the rows as a project holds them: under its own ids, in the order of those ids, with one added by hand

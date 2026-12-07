@@ -306,12 +306,12 @@ The experiment supplies each case's input to the task and scores its result. Sco
 Cases can use inline values or capture a graph `vertex` through `source: (search)`. [password_recovery.bt](examples/password_recovery.bt) has a dataset of inline cases and one captured from a trace, and compares basic and improved account recovery against the same cases, linking the improved experiment with `baseline: (recovery_baseline)`.
 
 ```sh
-bts write experiments --from support.bt --dry-run
+bts write experiments --from support.bt --dry-run --local
 bts sync datasets --from support.bt
 bts build scorers --from support.bt --lang python
 ```
 
-Dataset sync reconciles rows, including removing cases no longer defined locally. Scorer builds print the `bt functions push` command and directory to run it from. After syncing the dataset and deploying scorers, run `bts write experiments --from support.bt` to evaluate generated results with the deployed functions.
+Dataset sync reconciles rows, including removing cases no longer defined locally. Scorer builds print the `bt functions push` command and directory to run it from. `--dry-run --local` previews the results from the cases in the file and contacts nothing. After syncing the dataset and deploying scorers, `bts write experiments --from support.bt --dry-run` generates from the synced rows and checks that each scorer is deployed, without invoking scorers or writing. Omit `--dry-run` to evaluate generated results with the deployed functions.
 
 Agent builds also emit local eval entrypoints when experiments are present. Select a project with `bt switch` before building them. From the generated Python directory, run:
 

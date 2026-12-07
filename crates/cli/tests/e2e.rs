@@ -106,7 +106,7 @@ fn experiment_selection_errors_precede_credentials_and_seed_output() {
 }
 
 #[test]
-fn experiment_dry_run_selects_tasks_without_auth_or_scorer_calls() {
+fn experiment_local_dry_run_selects_tasks_without_auth_or_scorer_calls() {
     let shape = write_shape(
         r#"(workflow_agent:agent{name: "workflow"} {input: null, output: workflow.output});
 (workflow_agent)-|:control|->(workflow);
@@ -170,7 +170,7 @@ fn experiment_dry_run_selects_tasks_without_auth_or_scorer_calls() {
     let output = bts()
         .args(["write", "experiments", "--from"])
         .arg(&shape)
-        .args(["--select", "experiment.selected", "--seed", "42", "--dry-run"])
+        .args(["--select", "experiment.selected", "--seed", "42", "--dry-run", "--local"])
         .env_remove("BRAINTRUST_API_KEY")
         .env("BRAINTRUST_API_URL", "http://127.0.0.1:1")
         .output()
@@ -269,6 +269,99 @@ fn experiment_upload_failure_reports_completed_runs_in_human_and_json_output() {
         }
         assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap().len(), 8);
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn experiment_dry_run_reads_the_synced_dataset_and_checks_scorers_without_writing() {
+    let project = Uuid::new_v4();
+    let root = write_project_context(project);
+    let shape = root.join("shape.bt");
+    fs::write(
+        &shape,
+        r#"(t_agent:agent{name: "t"} {input: "fallback", output: t.output});
+(t_agent)-|:control|->(t);
+(t:task {
+    input: t_agent.input,
+    output: t.input
+});
+(cases:dataset {
+    cases: [(one)]
+});
+(one:case {
+    input: "question"
+});
+(quality:scorer {
+    score: 1
+});
+(baseline:experiment {
+    dataset: (cases),
+    task: (t),
+    scorers: [(quality)]
+});
+(fixed:experiment {
+    dataset: (cases),
+    task: (t),
+    scorers: [(quality)],
+    baseline: (baseline)
+});"#,
+    )
+    .unwrap();
+    let run = |replies: Vec<JsonValue>, flags: &[&str]| {
+        let (api, requests) = serve_json_sequence(replies);
+        let output = bts()
+            .current_dir(&root)
+            .args(["write", "experiments", "--from"])
+            .arg(&shape)
+            .args(["--select", "experiment.baseline", "--seed", "42"])
+            .args(flags)
+            .env("BRAINTRUST_API_KEY", "test-key")
+            .env("BRAINTRUST_API_URL", &api)
+            .env("BTS_LOG", "off")
+            .output()
+            .unwrap();
+        (output, requests)
+    };
+    let function = serde_json::json!({"objects":[{"id":"function","project_id":project.to_string(),"slug":"quality","function_type":"scorer","_xact_id":"20"}]});
+    // the rows are the synced ones, a row added by hand among them, and nothing follows the three reads
+    let (output, requests) = run(
+        vec![
+            function,
+            serde_json::json!({"objects":[{"id":"dataset","project_id":project.to_string(),"name":"cases"}]}),
+            serde_json::json!({"events":[{"id":"by-hand","input":"added","_xact_id":"10"}]}),
+        ],
+        &["--dry-run"],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let preview: JsonValue = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(preview["dataset_source"], "remote");
+    assert_eq!(preview["scorers_executed"], false);
+    let experiment = &preview["experiments"][0];
+    assert_eq!(experiment["dataset_id"], "dataset");
+    assert_eq!(experiment["dataset_version"], "10");
+    assert_eq!(experiment["results"][0]["case_id"], "by-hand");
+    assert_eq!(experiment["results"][0]["events"][0]["output"], "added");
+    assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap().len(), 3);
+
+    // a scorer that is not deployed stops the dry run as it stops a write
+    let (output, _) = run(vec![serde_json::json!({"objects":[]})], &["--dry-run"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("expected one synced function \"quality\", found 0"),
+        "{stderr}"
+    );
+
+    // the file's own cases are read only when asked for, and only in a dry run
+    let (output, _) = run(vec![], &["--dry-run", "--local"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let preview: JsonValue = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(preview["dataset_source"], "local");
+    assert_eq!(preview["experiments"][0]["results"][0]["events"][0]["output"], "question");
+    assert!(preview["experiments"][0].get("dataset_id").is_none());
+    let (output, _) = run(vec![], &["--local"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--dry-run"));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -4210,7 +4303,7 @@ fn recovery_example_previews_both_versions_against_all_cases() {
     let output = bts()
         .args(["write", "experiments", "--from"])
         .arg(&shape)
-        .args(["--seed", "42", "--dry-run"])
+        .args(["--seed", "42", "--dry-run", "--local"])
         .env_remove("BRAINTRUST_API_KEY")
         .output()
         .unwrap();

@@ -20,9 +20,12 @@ pub struct Args {
     /// The seed for task generation. It does not control randomness in deployed scorers.
     #[arg(long)]
     seed: Option<u64>,
-    /// Preview local dataset cases and generated tasks without invoking scorers.
+    /// Generate from the synced dataset and check the deployed scorers without invoking them or writing.
     #[arg(long)]
     dry_run: bool,
+    /// With --dry-run, read cases from the dataset definitions in the file and contact nothing.
+    #[arg(long, requires = "dry_run")]
+    local: bool,
     /// Print the final run summary as JSON. Cannot be used with --dry-run.
     #[arg(long, conflicts_with = "dry_run")]
     json: bool,
@@ -60,14 +63,19 @@ impl Args {
             seed,
             now: SystemTime::now(),
         };
-        if self.dry_run {
-            let preview = experiments::preview(request)?;
+        if self.local {
+            let preview = experiments::preview(request, None)?;
             println!("{}", serde_json::to_string_pretty(&preview).map_err(Error::Encode)?);
             return Ok(());
         }
         let client = crate::providers::SELECTED
             .client(&crate::providers::braintrust::config(settings)?)
             .map_err(Error::Client)?;
+        if self.dry_run {
+            let preview = experiments::preview(request, Some(&client)).map_err(Error::Core)?;
+            println!("{}", serde_json::to_string_pretty(&preview).map_err(Error::Encode)?);
+            return Ok(());
+        }
         let result = experiments::run(request, &client, &mut |event| eprintln!("{}", render_progress(event)))?;
         let summaries = result.summaries;
         let outcome = result.result;

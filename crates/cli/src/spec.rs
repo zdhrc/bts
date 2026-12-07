@@ -61,9 +61,12 @@ pub(crate) static SPEC: Spec = Spec {
                 "Each row replaces the selected root's input and expected fields. Its metadata overrides matching root keys, and tags are appended. Use self.input or the selected root's input in output expressions. The selected subtree retains its original reference scopes.",
                 "--select accepts experiment traversals; repeat it to choose several. Omitting it writes all experiments. Referenced baselines must be selected in the same write and are written first. Every invocation creates new runs with a shared generated name suffix.",
                 "Upload summaries retain created experiment IDs on failure. --json includes an error and per-experiment status (complete or incomplete); incomplete uploads may contain some results. Scorer failures identify the experiment, dataset row, and scorer.",
-                "--dry-run previews local cases and tasks without API access or scorer invocation; uploaded dataset corrections are only consumed by live writes. A row is drawn by the name of its case, so a dry run and a live write with the same seed sample the same values for a case, and only span ids and what a correction changed differ. Authored synthetic scorer spans are excluded. Live writes invoke deployed scorers, so judge scorers incur model costs. --seed controls generation, not scorer randomness.",
+                "--dry-run generates from the synced dataset rows and checks that each scorer is deployed, without invoking scorers or writing. It fails where a write would for a dataset that is not synced or a scorer that is not deployed. Add --local to read the cases in the file instead and contact nothing, which needs no credentials and does not see corrections uploaded to the dataset. A row is drawn by the name of its case, so a local dry run, a dry run and a live write with the same seed sample the same values for a case, and only span ids and what a correction changed differ. Authored synthetic scorer spans are excluded. Live writes invoke deployed scorers, so judge scorers incur model costs. --seed controls generation, not scorer randomness.",
             ],
-            examples: &["bts write experiments --from shape.bt --select 'experiment.baseline' --seed 42 --dry-run"],
+            examples: &[
+                "bts write experiments --from shape.bt --select 'experiment.baseline' --seed 42 --dry-run --local",
+                "bts write experiments --from shape.bt --select 'experiment.baseline' --seed 42 --dry-run",
+            ],
         },
         CommandDesc {
             tags: &["preview"],
