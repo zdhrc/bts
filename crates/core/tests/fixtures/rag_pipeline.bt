@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 # retrieval, ranking and an answer share the same document evidence
 # a retrieval step states how many documents it considered, whatever span kind it is
 +(retrieval:schema {considered: {type: "number", required: true}})

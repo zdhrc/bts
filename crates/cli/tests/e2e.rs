@@ -10,7 +10,9 @@ use std::{
 };
 use uuid::Uuid;
 
-const SIMPLE_SHAPE: &str = r#"(conversation_agent:agent{name: "conversation"} {input: null, output: conversation.output});
+const SIMPLE_SHAPE: &str = r#"(agent:provider);
+(braintrust:provider);
+(conversation_agent:agent{name: "conversation"} {input: null, output: conversation.output});
 (conversation_agent)-|:control|->(conversation);
 (conversation:task {
     input: conversation_agent.input,
@@ -28,7 +30,9 @@ const SIMPLE_SHAPE: &str = r#"(conversation_agent:agent{name: "conversation"} {i
 
 #[test]
 fn experiment_selection_errors_precede_credentials_and_seed_output() {
-    let experiments = r#"(t_agent:agent{name: "t"} {input: "fallback", output: t.output});
+    let experiments = r#"(agent:provider);
+(braintrust:provider);
+(t_agent:agent{name: "t"} {input: "fallback", output: t.output});
 (t_agent)-|:control|->(t);
 (t:task {
     input: t_agent.input,
@@ -108,7 +112,9 @@ fn experiment_selection_errors_precede_credentials_and_seed_output() {
 #[test]
 fn experiment_local_dry_run_selects_tasks_without_auth_or_scorer_calls() {
     let shape = write_shape(
-        r#"(workflow_agent:agent{name: "workflow"} {input: null, output: workflow.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(workflow_agent:agent{name: "workflow"} {input: null, output: workflow.output});
 (workflow_agent)-|:control|->(workflow);
 (workflow:task {
     input: workflow_agent.input,
@@ -201,7 +207,9 @@ fn experiment_upload_failure_reports_completed_runs_in_human_and_json_output() {
     let shape = root.join("shape.bt");
     fs::write(
         &shape,
-        r#"(t_agent:agent{name: "t"} {input: "fallback", output: t.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(t_agent:agent{name: "t"} {input: "fallback", output: t.output});
 (t_agent)-|:control|->(t);
 (t:task {
     input: t_agent.input,
@@ -279,7 +287,9 @@ fn experiment_dry_run_reads_the_synced_dataset_and_checks_scorers_without_writin
     let shape = root.join("shape.bt");
     fs::write(
         &shape,
-        r#"(t_agent:agent{name: "t"} {input: "fallback", output: t.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(t_agent:agent{name: "t"} {input: "fallback", output: t.output});
 (t_agent)-|:control|->(t);
 (t:task {
     input: t_agent.input,
@@ -446,7 +456,9 @@ fn dry_run_expands_a_shape_into_the_requested_window() {
 #[test]
 fn write_filter_omits_synthetic_scorers_without_changing_application_values() {
     let shape = write_shape(
-        r#"(support_agent:agent{name: "support"} {input: "question ${context.trace_index}", output: support.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(support_agent:agent{name: "support"} {input: "question ${context.trace_index}", output: support.output});
 (support_agent)-|:control|->(support);
 (support:task {
     input: support_agent.input,
@@ -524,7 +536,9 @@ fn write_filter_omits_synthetic_scorers_without_changing_application_values() {
 #[test]
 fn dry_run_varies_trace_shapes_through_drawn_counts() {
     let shape = write_shape(
-        r#"(session_agent:agent{name: "session"} {input: null, output: session.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(session_agent:agent{name: "session"} {input: null, output: session.output});
 (session_agent)-|:control|->(session);
 (session:task {
     input: session_agent.input,
@@ -584,7 +598,9 @@ fn dry_run_varies_trace_shapes_through_drawn_counts() {
 #[test]
 fn dry_run_resolves_context_references_in_expressions() {
     let shape = write_shape(
-        r#"(conversation_agent:agent{name: "conversation"} {input: null, output: conversation.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(conversation_agent:agent{name: "conversation"} {input: null, output: conversation.output});
 (conversation_agent)-|:control|->(conversation);
 (conversation:task {
     input: conversation_agent.input,
@@ -669,7 +685,9 @@ fn dry_run_fills_an_absolute_window_at_the_requested_rate() {
 #[test]
 fn dry_run_honors_span_durations() {
     let shape = write_shape(
-        r#"(session_agent:agent{name: "session"} {input: null, output: session.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(session_agent:agent{name: "session"} {input: null, output: session.output});
 (session_agent)-|:control|->(session);
 (session:task {
     input: session_agent.input,
@@ -704,7 +722,9 @@ fn dry_run_honors_span_durations() {
 #[test]
 fn renders_a_generation_diagnostic_for_dynamic_division_by_zero() {
     let shape = write_shape(
-        r#"(t_agent:agent{name: "t"} {input: 100 / range(0, 0), output: t.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(t_agent:agent{name: "t"} {input: 100 / range(0, 0), output: t.output});
 (t_agent)-|:control|->(t);
 (t:task {
     input: t_agent.input,
@@ -724,7 +744,7 @@ fn renders_a_generation_diagnostic_for_dynamic_division_by_zero() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("generation failed:"), "stderr: {stderr}");
     assert!(
-        stderr.contains(":1:35: generation error: expression divides by zero"),
+        stderr.contains(":3:35: generation error: expression divides by zero"),
         "stderr: {stderr}"
     );
 }
@@ -732,7 +752,9 @@ fn renders_a_generation_diagnostic_for_dynamic_division_by_zero() {
 #[test]
 fn threads_referenced_content_across_spans() {
     let shape = write_shape(
-        r#"(support_agent:agent{name: "support"} {input: "Can I get invoices with our VAT number on them?", output: support.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(support_agent:agent{name: "support"} {input: "Can I get invoices with our VAT number on them?", output: support.output});
 (support_agent)-|:control|->(support);
 (support:task {
     input: support_agent.input,
@@ -810,7 +832,7 @@ fn uploads_an_attachment_before_inserting_its_reference() {
     fs::write(&file, contents).unwrap();
     let path_literal = serde_json::to_string(&file.display().to_string()).unwrap();
     let shape = write_shape(&format!(
-        "(review_agent:agent {{input: {{document: attachment({path_literal}, \"application/pdf\")}}, output: null}}); (review_agent)-|:control|->(review:task {{input: review_agent.input}});"
+        "(agent:provider); (braintrust:provider); (review_agent:agent {{input: {{document: attachment({path_literal}, \"application/pdf\")}}, output: null}}); (review_agent)-|:control|->(review:task {{input: review_agent.input}});"
     ));
     let project_id = Uuid::new_v4();
     let root = write_project_context(project_id);
@@ -872,7 +894,9 @@ fn uploads_an_attachment_before_inserting_its_reference() {
 #[test]
 fn filtered_blocks_do_not_upload_attachments_or_emit_scorer_spans() {
     let shape = write_shape(
-        r#"(review_agent:agent{name: "review"} {input: null, output: review.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(review_agent:agent{name: "review"} {input: null, output: review.output});
 (review_agent)-|:control|->(review);
 (review:task {
     input: review_agent.input,
@@ -941,7 +965,7 @@ fn attachment_keys_are_run_scoped_and_distinguish_full_paths() {
     fs::write(
         &shape,
         format!(
-            "(review_agent:agent {{input: {{first: attachment({first_name}, \"application/pdf\"), same: attachment({first_path}, \"application/pdf\"), second: attachment({second_path}, \"application/pdf\"), other_type: attachment({first_path}, \"text/plain\")}}, output: null}}); (review_agent)-|:control|->(review:task {{input: review_agent.input}});"
+            "(agent:provider); (braintrust:provider); (review_agent:agent {{input: {{first: attachment({first_name}, \"application/pdf\"), same: attachment({first_path}, \"application/pdf\"), second: attachment({second_path}, \"application/pdf\"), other_type: attachment({first_path}, \"text/plain\")}}, output: null}}); (review_agent)-|:control|->(review:task {{input: review_agent.input}});"
         ),
     )
     .unwrap();
@@ -985,7 +1009,9 @@ fn resolves_relative_attachments_from_the_shape_directory() {
     fs::write(&file, contents).unwrap();
     fs::write(
         &shape,
-        r#"(review_agent:agent{name: "review"} {input: {document: attachment("report.pdf", "application/pdf")}, output: review.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(review_agent:agent{name: "review"} {input: {document: attachment("report.pdf", "application/pdf")}, output: review.output});
 (review_agent)-|:control|->(review);
 (review:task {
     input: review_agent.input,
@@ -1214,7 +1240,9 @@ fn scoring_example_generates_each_reset_outcome_and_scored_span() {
     );
 }
 
-const AUTOMATION_SYNC_SHAPE: &str = r#"("reset-instructions":scorer {
+const AUTOMATION_SYNC_SHAPE: &str = r#"(agent:provider);
+(braintrust:provider);
+("reset-instructions":scorer {
     score: 1
 });
 ("response-helpfulness":scorer {
@@ -1509,7 +1537,9 @@ fn split_request(request: &[u8]) -> (&str, &[u8]) {
     (headers, &request[header_end + 4..])
 }
 
-const TOPICS_SYNC_SHAPE: &str = r#"("Churn risk":facet {
+const TOPICS_SYNC_SHAPE: &str = r#"(agent:provider);
+(braintrust:provider);
+("Churn risk":facet {
     prompt: "Summarize churn risk.",
     description: "Retention",
     no_match_pattern: "^NONE$"
@@ -1930,7 +1960,9 @@ fn sync_scorers_removes_owned_rules_without_deleting_pushed_functions() {
     let shape = root.join("shape.bt");
     fs::write(
         &shape,
-        r#"(brand:scorer {
+        r#"(agent:provider);
+(braintrust:provider);
+(brand:scorer {
     score: 1
 });
 (rule:automation {
@@ -2014,7 +2046,9 @@ fn sync_dataset_selection_skips_unselected_source_generation() {
     let project = Uuid::new_v4();
     let root = write_project_context(project);
     let shape = write_shape(
-        r#"(unavailable_agent:agent{name: "unavailable"} {input: attachment("missing-selection.jpg", "image/jpeg"), output: unavailable.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(unavailable_agent:agent{name: "unavailable"} {input: attachment("missing-selection.jpg", "image/jpeg"), output: unavailable.output});
 (unavailable_agent)-|:control|->(unavailable);
 (unavailable:task {
     input: unavailable_agent.input,
@@ -2134,7 +2168,9 @@ fn sync_datasets_keeps_shared_datasets_until_the_last_shape_removes_them() {
     for shape in [&first, &second] {
         fs::write(
             shape,
-            r#"(cases:dataset {
+            r#"(agent:provider);
+(braintrust:provider);
+(cases:dataset {
     cases: []
 });"#,
         )
@@ -2166,7 +2202,9 @@ fn sync_datasets_recovers_an_ambiguous_create_without_creating_a_duplicate() {
     let shape = root.join("shape.bt");
     fs::write(
         &shape,
-        r#"(cases:dataset {
+        r#"(agent:provider);
+(braintrust:provider);
+(cases:dataset {
     cases: []
 });"#,
     )
@@ -2219,11 +2257,13 @@ fn syntax_check_validates_files_and_stdin_semantics() {
             Some("<stdin>:1:1: validation error: subgraph contains an underlying cycle"),
         ),
         (
-            "(quality:scorer {scroe:1});",
-            Some("<stdin>:1:18: validation error: unknown field `scroe`"),
+            "(agent:provider);\n(quality:scorer {scroe:1});",
+            Some("<stdin>:2:18: validation error: unknown field `scroe`"),
         ),
         (
-            r#"(valid_agent:agent{name: "valid"} {input: null, output: valid.output});
+            r#"(agent:provider);
+(braintrust:provider);
+(valid_agent:agent{name: "valid"} {input: null, output: valid.output});
 (valid_agent)-|:control|->(valid);
 (valid:task {
     output: "hello",
@@ -2233,7 +2273,9 @@ fn syntax_check_validates_files_and_stdin_semantics() {
             None,
         ),
         (
-            r#"(invalid_agent:agent{name: "invalid"} {input: null, output: invalid.output});
+            r#"(agent:provider);
+(braintrust:provider);
+(invalid_agent:agent{name: "invalid"} {input: null, output: invalid.output});
 (invalid_agent)-|:control|->(invalid);
 (invalid:task {
     output: missing.output,
@@ -2268,7 +2310,9 @@ fn syntax_check_validates_files_and_stdin_semantics() {
     }
 }
 
-const AGENT_HELLO_WORLD: &str = r#"("hello-world":agent {input: "Hello, world!", output: ("trace_hello-world").output});
+const AGENT_HELLO_WORLD: &str = r#"(agent:provider);
+(braintrust:provider);
+("hello-world":agent {input: "Hello, world!", output: ("trace_hello-world").output});
 ("hello-world")-|:control|->("trace_hello-world");
 ("trace_hello-world":task{name: "hello-world"} {
     input: ("hello-world").input,
@@ -2361,6 +2405,79 @@ assert run(False) is False
 }
 
 #[test]
+fn a_build_follows_the_providers_the_shape_declares() {
+    let root = std::env::temp_dir().join(format!("bts-declared-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let plain = AGENT_HELLO_WORLD.replace("(braintrust:provider);\n", "");
+    for (name, source) in [("plain", plain.as_str()), ("traced", AGENT_HELLO_WORLD)] {
+        fs::write(root.join(format!("{name}.bt")), source).unwrap();
+        for (lang, manifest, agent) in [
+            ("python", "pyproject.toml", "src/agents/hello_world_agent.py"),
+            ("typescript", "package.json", "src/agents/hello_world_agent.mts"),
+        ] {
+            let out = root.join(name).join(lang);
+            let output = bts()
+                .current_dir(&root)
+                .args(["build", "agent", "--from", &format!("{name}.bt"), "--lang", lang, "--out"])
+                .arg(&out)
+                .env_remove("BRAINTRUST_API_KEY")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let manifest = fs::read_to_string(out.join(manifest)).unwrap();
+            let agent = fs::read_to_string(out.join(agent)).unwrap();
+            // the agent provider alone builds code that takes no logger and depends on no service
+            assert_eq!(manifest.contains("braintrust"), name == "traced", "{manifest}");
+            assert_eq!(agent.contains("logger"), name == "traced", "{agent}");
+        }
+    }
+    let script = Command::new("python3")
+        .arg(root.join("plain/python/src/agents/hello_world_agent.py"))
+        .output()
+        .unwrap();
+    assert!(script.status.success(), "{}", String::from_utf8_lossy(&script.stderr));
+    assert_eq!(String::from_utf8_lossy(&script.stdout), "Hello, world!\n");
+
+    // traces go to braintrust, so a shape that does not declare it has nowhere to send them
+    let output = bts()
+        .current_dir(&root)
+        .args([
+            "write",
+            "traces",
+            "--from",
+            "plain.bt",
+            "--count",
+            "1",
+            "--over",
+            "1h",
+            "--dry-run",
+        ])
+        .env_remove("BRAINTRUST_API_KEY")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("add `(braintrust:provider);`"), "{stderr}");
+
+    // a shape that declares nothing is checked against the language alone
+    let bare = AGENT_HELLO_WORLD.replace("(agent:provider);\n(braintrust:provider);\n", "");
+    fs::write(root.join("bare.bt"), bare).unwrap();
+    let output = bts()
+        .current_dir(&root)
+        .args(["check", "syntax", "bare.bt"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .contains("`agent` is a kind of the provider `agent`, which the module does not declare, add `(agent:provider);`"),
+        "{stderr}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn agent_typescript_builds_and_runs_without_project_or_sdk() {
     let root = std::env::temp_dir().join(format!("bts-agent-ts-{}", Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
@@ -2369,7 +2486,9 @@ fn agent_typescript_builds_and_runs_without_project_or_sdk() {
         format!(
             "{}\n{}",
             AGENT_HELLO_WORLD,
-            r#"(literals:agent {input: null, output: trace_literals.output});
+            r#"(agent:provider);
+(braintrust:provider);
+(literals:agent {input: null, output: trace_literals.output});
 (literals)-|:control|->(trace_literals);
 (trace_literals:task{name: "literals"} {
     output: {label: "ordinary key", values:[true, false, null, 42, 1.5, "hello\nworld"]},
@@ -2708,7 +2827,9 @@ for (const value of [{}, null, [null], [{name: 'Maya', reservation_id: 123, mess
 fn agent_scalar_expressions_preserve_integer_and_short_circuit_semantics() {
     let root = std::env::temp_dir().join(format!("bts-agent-expressions-{}", Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
-    let source = r#"(expressions:agent {input: {n: - 7, d: 3, guard: false}, output: values.output});
+    let source = r#"(agent:provider);
+(braintrust:provider);
+(expressions:agent {input: {n: - 7, d: 3, guard: false}, output: values.output});
 (expressions)-|:control|->(values);
 (values:task {
     input: expressions.input,
@@ -2851,7 +2972,9 @@ fn agent_collections_and_nested_repeats_run_in_both_languages() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("collections.bt"),
-        r#"(collections:agent {input: {values:[10, 20, 30], start: 1, end: 99, index: 0, text: "a😀é"}, output: t.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(collections:agent {input: {values:[10, 20, 30], start: 1, end: 99, index: 0, text: "a😀é"}, output: t.output});
 (collections)-|:control|->(t);
 (t:task {
     input: collections.input,
@@ -2958,7 +3081,9 @@ fn agent_branches_preserve_selection_nulls_and_lazy_execution() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("branches.bt"),
-        r#"(branches:agent {input: {}, output: root.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(branches:agent {input: {}, output: root.output});
 (branches)-|:control|->(root:task {
     input: branches.input,
     local: {route: range(0, 1)},
@@ -3073,7 +3198,9 @@ fn agent_text_numeric_fields_and_forward_references_match_planner() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("fields.bt"),
-        r#"(fields:agent {input: {text: "  Straße|HELLO  ", number: - 2.5, items:["alpha", 2, true], separator: "|", index: 0, duration: 0.25}, output: t.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(fields:agent {input: {text: "  Straße|HELLO  ", number: - 2.5, items:["alpha", 2, true], separator: "|", index: 0, duration: 0.25}, output: t.output});
 (fields)-|:control|->(t);
 (t:task {
     input: fields.input,
@@ -3263,7 +3390,9 @@ fn agent_random_values_are_cached_scoped_and_lazy() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("random.bt"),
-        r#"(random:agent {input: {}, output: t.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(random:agent {input: {}, output: t.output});
 (random)-|:control|->(t);
 (t:task {
     input: random.input,
@@ -3369,7 +3498,9 @@ fn agent_traces_execution_and_preserves_partial_failures() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("trace.bt"),
-        r#"(workflow:agent {input: {divisor: 2}, output: trace_workflow.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(workflow:agent {input: {divisor: 2}, output: trace_workflow.output});
 (workflow)-|:control|->(trace_workflow);
 (trace_workflow:task{name: "workflow"} {
     input: workflow.input,
@@ -3483,7 +3614,9 @@ fn agent_native_values_preserve_results_names_and_lazy_failures() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("native.bt"),
-        r#"(native:agent {input: {}, output: t.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(native:agent {input: {}, output: t.output});
 (native)-|:control|->(t);
 (t:task {
     input: native.input,
@@ -3553,7 +3686,9 @@ assert.deepEqual(runDetails().spans.filter(s=>s.name==='check').map(s=>s.output)
 fn scorer_rebuild_updates_existing_agent_evals_in_both_languages() {
     let root = write_project_context(Uuid::new_v4());
     let shape = root.join("support.bt");
-    let source = r#"(support:agent {input: "hello", output: trace_support.output});
+    let source = r#"(agent:provider);
+(braintrust:provider);
+(support:agent {input: "hello", output: trace_support.output});
 (support)-|:control|->(trace_support);
 (trace_support:task{name: "support"} {
     input: support.input,
@@ -3748,7 +3883,9 @@ fn agent_evals_register_and_run_with_braintrust_sdks() {
         format!(
             "{}\n{}",
             include_str!("../../core/tests/fixtures/customer_support_agent.bt"),
-            r#"(class:scorer {
+            r#"(agent:provider);
+(braintrust:provider);
+(class:scorer {
     score: 1
 });
 (foo:scorer {
@@ -3973,7 +4110,9 @@ fn selected_agent_evals_snapshot_dynamic_and_source_cases() {
     let root = write_project_context(Uuid::new_v4());
     fs::write(
         root.join("cases.bt"),
-        r#"(echo:agent {input: 0, output: trace_echo.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(echo:agent {input: 0, output: trace_echo.output});
 (echo)-|:control|->(trace_echo);
 (trace_echo:task{name: "echo"} {
     input: echo.input,
@@ -4160,7 +4299,10 @@ console.log(JSON.stringify(cases));
 fn check_syntax_reports_what_generation_would_refuse() {
     // a verb with no forms and a step with no parent span both compile, and neither can be generated from
     let verb = write_shape(
-        r#"(notes:list)
+        r#"(agent:provider);
+(braintrust:provider);
+(world:provider);
+(notes:list)
     -|:control|->(:statement{subject: "the retry", verb: "zorble", complement: "twice"});
 (bot:agent {input: "x", output: work.output});
 (bot)-|:control|->(work:task{name: "work"} {input: bot.input, output: notes.text});
@@ -4171,7 +4313,9 @@ fn check_syntax_reports_what_generation_would_refuse() {
     let stderr = String::from_utf8_lossy(&checked.stderr);
     assert!(stderr.contains(r#"unknown English verb "zorble""#), "{stderr}");
     let orphan = write_shape(
-        r#"(bot:agent {input: "x", output: work.output});
+        r#"(agent:provider);
+(braintrust:provider);
+(bot:agent {input: "x", output: work.output});
 (bot)-|:control|->(work:task{name: "work"} {input: bot.input, output: 1})
     -|:control|->(late:tool{name: "late"} {input: 1, output: 2});
 "#,

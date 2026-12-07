@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 # one sampled decision keeps the failed charge, escalation and retry consistent
 # the request carries its invoice, and every step it leads to reads it from context
 +(invoiced:schema{account: {type: "string", required: true}, amount_usd: {type: "number", required: true}})

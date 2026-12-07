@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 # later messages can reverse an earlier cancellation threat
 (catalog:vars {
     conversations: [

@@ -4,6 +4,11 @@
 # The agent holds the change policies, and rebooking is a graph used as a step with a fare graph nested inside it.
 # The same fare graph prices the change again before the card is charged.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the messages the two sides exchange. An ask also carries the day it is about, as a parsed request would
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);

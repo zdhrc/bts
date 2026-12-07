@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 # each iteration retains earlier assistant messages and chooses one diagnostic tool
 (ops:agent {input: "Why is checkout-api throwing 502s?", output: closing.output.content});
 (ops)-|:control|->(request:task{name: "ops-agent"} {

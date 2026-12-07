@@ -8,6 +8,8 @@ use std::sync::Arc;
 pub struct Model {
     /// Number of user files at the start of the source list.
     pub user_sources: usize,
+    /// The providers the module declares and the ones those stand on, by identifier.
+    pub providers: Vec<String>,
     /// Source names indexed by source ranges, with user files first.
     pub sources: Vec<String>,
     /// Resolved kind schemas with inherited fields.
@@ -2052,7 +2054,22 @@ pub struct ProviderSchema<'a> {
     ///
     /// Empty when everything belongs to the provider `id` names. The identifier
     /// qualifies a kind, as in `world.sentence`.
-    pub joined: &'a [(&'a str, usize, usize)],
+    pub joined: &'a [JoinedProvider<'a>],
+}
+
+/// One of the providers joined into a schema, and which parts of the schema are its own.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinedProvider<'a> {
+    /// The provider's identifier, which a module declares it by.
+    pub id: &'a str,
+    /// How many of the schema's `definitions` are its own.
+    pub definitions: usize,
+    /// How many of the schema's `kinds` are its own.
+    pub kinds: usize,
+    /// How many of the schema's `functions` are its own.
+    pub functions: usize,
+    /// The providers it stands on, which a module that declares it gets as well.
+    pub requires: &'a [&'a str],
 }
 
 /// A function a provider contributes, as the language sees it.

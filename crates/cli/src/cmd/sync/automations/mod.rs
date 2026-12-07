@@ -50,7 +50,7 @@ impl Options {
             source,
         })?;
         crate::providers::SELECTED
-            .compile_files(&source.files(), true)
+            .compile_declared(&source.files(), true)
             .map_err(|diags| Error::InvalidShape {
                 details: SourceDiags::module(&source, diags),
             })

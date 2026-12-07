@@ -3,6 +3,11 @@
 # and applies a mitigation. During a change freeze the first attempt is refused and a person approves it.
 # The diagnosis is a graph, and the timeline it builds is another graph inside it.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # what is actually wrong, which the checks read and the agent has to find
 (incident:entity)
     -|:control|->(:given{value: {service: "checkout-api", region: "us-east-1"}})

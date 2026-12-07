@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 +(lookup_request:vertex {next_attempt: {type: "number"}})-|:extends|->(task);
 +(lookup_tool:vertex{service: {type: "string", required: true}} {attempt: {type: "number"}, next_attempt: {type: "number"}})-|:extends|->(tool);
 

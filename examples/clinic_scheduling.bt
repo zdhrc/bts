@@ -5,6 +5,11 @@
 # Finding a slot is a graph that holds the calendar graph, and the assistant uses it once for the
 # first opening and again when the patient asks for a morning.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);

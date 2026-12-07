@@ -178,7 +178,7 @@ impl Module {
             .iter()
             .map(|(name, text)| bts_lang::semantics::Source { name, text })
             .collect();
-        PROVIDER.validate_files(&files, false)
+        PROVIDER.validate_declared(&files, false)
     }
 
     fn prepare(&self, stage: &'static str) -> Result<bts_core::mocking::Model, OperationError> {
@@ -625,7 +625,40 @@ fn build_module(source: &Module, build_options: JsValue) -> Result<JsValue, JsVa
             root: std::path::Path::new(&build_options.root),
             files: &existing,
         };
+        // a module that declares braintrust builds for it, and any other builds code that depends on no service
+        let plain = bts_core::providers::agent::CodeTarget;
+        let instrumented = (model.walked.graph.providers.iter()).any(|provider| provider == "braintrust");
         let plan = match build_options.target {
+            BuildTarget::Scorers if !instrumented => {
+                if model.scorers.is_empty() {
+                    return Err(OperationError::new("build", "the graph declares no scorer vertices"));
+                }
+                let assembly = code::assemble(&model, &model.scorers, language, &PROVIDER.emitter(), &plain).map_err(
+                    |error| match error {
+                        code::AssemblyError::Unsupported(diagnostics) => source.unsupported("build", diagnostics),
+                        error => OperationError::new("build", error),
+                    },
+                )?;
+                code::plan_codebase(&assembly, &plain, &context).map_err(|error| OperationError::new("build", error))?
+            }
+            BuildTarget::Agent if !instrumented => {
+                let selectors = build_options
+                    .select
+                    .iter()
+                    .map(|value| value.parse::<bts_core::selection::ResourceSelector>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| OperationError::new("options", error))?;
+                let model =
+                    bts_core::selection::agents(&model, &selectors).map_err(|error| OperationError::new("build", error))?;
+                let language = language.unwrap_or(bts_core::mocking::ScorerLang::Python);
+                let assembly = code::assemble_agents(&model, language, &plain).map_err(|error| match error {
+                    code::AgentError::Unsupported(diagnostics) => source.unsupported("build", diagnostics),
+                    error => OperationError::new("build", error),
+                })?;
+                plain
+                    .agent_codebase(&assembly.files, language, &context)
+                    .map_err(|error| OperationError::new("build", error))?
+            }
             BuildTarget::Scorers => {
                 if model.scorers.is_empty() {
                     return Err(OperationError::new("build", "the graph declares no scorer vertices"));

@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 +(intake_request:vertex {patient_id: {type: "string"}})-|:extends|->(task);
 +(patient_lookup:vertex {patient_id: {type: "string"}})-|:extends|->(tool);
 

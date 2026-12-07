@@ -4,6 +4,11 @@
 # Each lens is a small graph of its own: a brief, then one instance of the reviewer.
 # The template reads the brief of whichever lens it stands in.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the pull request under review, which every reviewer reads
 (change:entity)
     -|:control|->(:given{value: {repo: "payments-api", base: "main", author: "dana"}})

@@ -3,6 +3,11 @@
 # The world is drawn once for a thread, so the invoice the customer names is the one the lookup returns.
 # The lookup is a graph used as a step, and the refund review that holds it is a graph too.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # a thread is one to four traces, and most threads are two or three messages long
 (thread:series{turns: 1, up_to: 4, weights: [2, 4, 3, 1]});
 

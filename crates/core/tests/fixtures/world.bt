@@ -1,3 +1,7 @@
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # every piece of a world in one shape: a policy that varies inside a list, a fact, entities and a relation,
 # a persona, a repeat, and a world that reads the agent's input
 (policies:list)

@@ -5,6 +5,11 @@
 # say cancelled.
 # A cancelled train is rerouted by a graph used as one step, with a step-free access check nested inside it.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);

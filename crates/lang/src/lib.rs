@@ -104,6 +104,20 @@ pub mod semantics {
         compile_files(&[source], provider, allow_empty)
     }
 
+    /// Compiles all user files with the providers the module declares, and no others.
+    ///
+    /// A module declares a provider with a statement such as `(agent:provider);`, and
+    /// gets the providers that one stands on as well. The kinds and functions of a
+    /// provider the module does not declare are unknown to it. A module that declares
+    /// none is checked against the language alone.
+    pub fn compile_declared(
+        files: &[Source<'_>],
+        provider: &crate::ProviderSchema<'_>,
+        allow_empty: bool,
+    ) -> Result<Model, Diags> {
+        compile_joined(files, provider, allow_empty, true)
+    }
+
     /// Compiles all user files in one namespace, followed by provider sources.
     /// A diagnostic's source index selects its file and its offsets are local to that file.
     pub fn compile_files(
@@ -111,7 +125,22 @@ pub mod semantics {
         provider: &crate::ProviderSchema<'_>,
         allow_empty: bool,
     ) -> Result<Model, Diags> {
-        let whole = [(provider.id, provider.definitions.len(), provider.kinds.len())];
+        compile_joined(files, provider, allow_empty, false)
+    }
+
+    fn compile_joined(
+        files: &[Source<'_>],
+        provider: &crate::ProviderSchema<'_>,
+        allow_empty: bool,
+        declared: bool,
+    ) -> Result<Model, Diags> {
+        let whole = [crate::JoinedProvider {
+            id: provider.id,
+            definitions: provider.definitions.len(),
+            kinds: provider.kinds.len(),
+            functions: provider.functions.len(),
+            requires: &[],
+        }];
         let owners = if provider.joined.is_empty() {
             &whole[..]
         } else {
@@ -124,6 +153,7 @@ pub mod semantics {
             provider.kinds,
             owners,
             allow_empty,
+            declared,
         )
     }
 
@@ -136,7 +166,7 @@ pub mod semantics {
         definitions: &[Source<'_>],
         allow_empty: bool,
     ) -> Result<Model, Diags> {
-        compile_sources(&[source], definitions, &[], &[], &[], allow_empty)
+        compile_sources(&[source], definitions, &[], &[], &[], allow_empty, false)
     }
 
     fn compile_sources(
@@ -144,8 +174,9 @@ pub mod semantics {
         definitions: &[Source<'_>],
         functions: &[crate::FunctionDesc],
         kinds: &[fn() -> crate::KindDef],
-        owners: &[(&str, usize, usize)],
+        owners: &[crate::JoinedProvider<'_>],
         allow_empty: bool,
+        declared: bool,
     ) -> Result<Model, Diags> {
         fn document(source: Source<'_>, index: usize) -> Result<crate::ast::GraphDocument, Diags> {
             let mut tokens = tracing::info_span!("lex")
@@ -183,9 +214,114 @@ pub mod semantics {
         }
 
         let empty = ast.rules.is_empty() && ast.paths.is_empty() && ast.definitions.is_empty();
+        // a provider declaration is a statement about the module, and leaves no vertex
+        let mut providers: Vec<&str> = Vec::new();
+        ast.paths.retain(|path| {
+            let crate::ast::GraphOrigin::Vertex(crate::ast::GraphVertex::Declaration(vertex)) = &path.start else {
+                return true;
+            };
+            if vertex.header.kind != "provider" || !path.steps.is_empty() {
+                return true;
+            }
+            let header = &vertex.header;
+            let report = |what: String, range| Diag {
+                when: DiagPhase::Validation,
+                what,
+                r#where: range,
+            };
+            let bare = header.indices.is_empty()
+                && header.props.is_none()
+                && vertex.body.is_none()
+                && vertex.vertices.is_empty()
+                && vertex.paths.is_empty()
+                && vertex.members.is_empty();
+            match header
+                .name
+                .as_deref()
+                .and_then(|name| owners.iter().find(|owner| owner.id == name))
+            {
+                _ if !bare => errors.push(report(
+                    "a provider declaration is a name and the kind alone, as in `(agent:provider);`".to_owned(),
+                    header.range,
+                )),
+                Some(owner) if providers.contains(&owner.id) => {}
+                Some(owner) => providers.push(owner.id),
+                // a caller compiling for the providers it has is not choosing among them
+                None if !declared && header.name.is_some() => {}
+                None => {
+                    let known: Vec<_> = owners.iter().map(|owner| format!("`{}`", owner.id)).collect();
+                    let known = match known.split_last() {
+                        None => "no provider is available here".to_owned(),
+                        Some((last, [])) => format!("the provider here is {last}"),
+                        Some((last, rest)) => format!("the providers here are {} and {last}", rest.join(", ")),
+                    };
+                    errors.push(match &header.name {
+                        Some(name) => report(
+                            format!("unknown provider `{name}`, {known}"),
+                            header.name_range.unwrap_or(header.range),
+                        ),
+                        None => report(format!("a provider declaration names its provider, {known}"), header.range),
+                    });
+                }
+            }
+            false
+        });
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        // a declared provider brings the ones it stands on
+        let mut next = 0;
+        while let Some(&id) = providers.get(next) {
+            for required in owners.iter().filter(|owner| owner.id == id).flat_map(|owner| owner.requires) {
+                if let Some(owner) = owners.iter().find(|owner| owner.id == *required)
+                    && !providers.contains(&owner.id)
+                {
+                    providers.push(owner.id);
+                }
+            }
+            next += 1;
+        }
+        let scoped = |owner: &crate::JoinedProvider<'_>| !declared || providers.contains(&owner.id);
+        // what each provider out of scope would have defined, so a use of it can say which to declare
+        let mut hidden = std::collections::HashMap::new();
+        let (mut functions_kept, mut kinds_kept, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut function, mut kind) = (0, 0);
+        let mut owner_of_definition = Vec::new();
+        for owner in owners {
+            let in_scope = scoped(owner);
+            for described in functions.iter().skip(function).take(owner.functions) {
+                if in_scope {
+                    functions_kept.push(*described);
+                } else {
+                    hidden.insert(described.doc.name.to_owned(), owner.id);
+                }
+            }
+            let mut built = 0;
+            for make in kinds.iter().skip(kind).take(owner.kinds) {
+                if in_scope {
+                    kinds_kept.push(*make);
+                    built += 1;
+                } else {
+                    hidden.insert(make().name().to_owned(), owner.id);
+                }
+            }
+            owner_of_definition.extend(std::iter::repeat_n((owner.id, in_scope), owner.definitions));
+            kept.push((owner.id, owner.definitions, built));
+            function += owner.functions;
+            kind += owner.kinds;
+        }
+        let (functions, kinds, owners) = (&functions_kept[..], &kinds_kept[..], &kept[..]);
         let mut supplied_definitions = Vec::new();
         for (index, definition) in definitions.iter().enumerate() {
             let supplied = document(*definition, index + files.len())?;
+            if let Some((id, false)) = owner_of_definition.get(index) {
+                for definition in supplied.definitions {
+                    if let Some(name) = definition.head.header.name {
+                        hidden.insert(name, id);
+                    }
+                }
+                continue;
+            }
             if let Some(range) = supplied
                 .paths
                 .first()
@@ -209,12 +345,27 @@ pub mod semantics {
         }
         supplied_definitions.append(&mut ast.definitions);
         ast.definitions = supplied_definitions;
-        let built = qualify(&mut ast, files.len(), kinds, owners)?;
+        let built = qualify(&mut ast, files.len(), kinds, owners, &hidden)?;
         let mut compiled = if ast.rules.is_empty() && ast.paths.is_empty() && ast.definitions.is_empty() && kinds.is_empty() {
             Model::default()
         } else {
-            tracing::info_span!("model").in_scope(|| model(ast, functions, kinds, &built, files.len(), definitions.len()))?
+            tracing::info_span!("model")
+                .in_scope(|| model(ast, functions, kinds, &built, files.len(), definitions.len()))
+                .map_err(|mut errors| {
+                    // a call to a function of a provider out of scope says which provider to declare
+                    for error in &mut errors {
+                        let called = error
+                            .what
+                            .strip_prefix("unknown function `")
+                            .and_then(|rest| rest.split('`').next());
+                        if let Some((name, id)) = called.and_then(|name| hidden.get_key_value(name)) {
+                            error.what = undeclared(name, "function", id);
+                        }
+                    }
+                    errors
+                })?
         };
+        compiled.providers = providers.iter().map(|id| (*id).to_owned()).collect();
         compiled.user_sources = files.len();
         compiled.sources = files
             .iter()
@@ -224,6 +375,13 @@ pub mod semantics {
             .map(|source| source.name.to_owned())
             .collect();
         Ok(compiled)
+    }
+
+    // what a use of something from a provider the module does not declare is told
+    fn undeclared(name: &str, what: &str, provider: &str) -> String {
+        format!(
+            "`{name}` is a {what} of the provider `{provider}`, which the module does not declare, add `({provider}:provider);`"
+        )
     }
 
     /// Settles whose kind each kind name means, before anything is resolved.
@@ -239,6 +397,7 @@ pub mod semantics {
         user_count: usize,
         kinds: &[fn() -> crate::KindDef],
         owners: &[(&str, usize, usize)],
+        hidden: &std::collections::HashMap<String, &str>,
     ) -> Result<Vec<std::collections::HashMap<String, String>>, Diags> {
         use crate::ast::*;
         use std::collections::{HashMap, HashSet};
@@ -282,6 +441,18 @@ pub mod semantics {
         };
         // the name a kind goes by, read from where it is written
         let settle = |scope: Option<usize>, written: &str, range: SrcRange| -> Result<String, Diag> {
+            let missing =
+                |name: &str| (hidden.get(name)).filter(|_| scope.is_none() && !user.contains(name) && holders(name) == 0);
+            let bare = written.split_once('.').map_or(written, |(_, name)| name);
+            if let Some(provider) =
+                missing(bare).filter(|provider| bare == written || written.starts_with(&format!("{provider}.")))
+            {
+                return Err(Diag {
+                    when: DiagPhase::Validation,
+                    what: undeclared(bare, "kind", provider),
+                    r#where: range,
+                });
+            }
             if let Some((provider, name)) = written.split_once('.') {
                 return Ok(match owners.iter().position(|owner| owner.0 == provider) {
                     Some(owner) if names[owner].contains(name) => known(owner, name),

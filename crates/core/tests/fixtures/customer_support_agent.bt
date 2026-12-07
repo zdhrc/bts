@@ -1,3 +1,7 @@
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the hotel's reservations stand beside the agent as entities of a world, each defined once
 # the lookup tool finds a reservation by its number, so every step that reads a booking reads the same one
 (overnight_stay:entity)

@@ -5,6 +5,11 @@
 # when the shopper turns the first suggestion down.
 # A recommendation is a graph that holds a retrieval graph, and the assistant uses it twice.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);

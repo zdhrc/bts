@@ -172,3 +172,15 @@ impl AgentAdapter for Adapter {
             .map_err(|error| code::AgentError::Generation(error.to_string()))
     }
 }
+
+/// Keeps a model whose module declares Braintrust, for a command that sends to it.
+pub(crate) fn declared(model: bts_core::mocking::Model) -> Result<bts_core::mocking::Model, bts_lang::Diags> {
+    if model.walked.graph.providers.iter().any(|provider| provider == "braintrust") {
+        return Ok(model);
+    }
+    Err(vec![bts_lang::Diag {
+        when: bts_lang::DiagPhase::Validation,
+        what: "this sends to Braintrust, which the module does not declare, add `(braintrust:provider);`".to_owned(),
+        r#where: bts_lang::SrcRange::new(0, 0),
+    }])
+}

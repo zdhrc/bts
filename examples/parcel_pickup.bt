@@ -3,6 +3,11 @@
 # Who will go to the counter is the customer's own business until they say so.
 # When it is a housemate, the assistant hands the question to a subagent that rules on it.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);

@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 # compare two agents against the same five recovery cases
 (basic_agent:agent {input: {message: "I forgot my password.", email_verified: true, account_locked: false, mfa_available: true}, output: ("basic-flow").output});
 (basic_agent)-|:control|->("basic-flow");

@@ -4,6 +4,11 @@
 # The assistant answers from the rules through a retrieval graph, which sits inside the admission graph
 # and again inside the handoff to the door lead. Each of the three is a graph used as one step.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);

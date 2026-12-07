@@ -94,6 +94,6 @@ Inspect the rendered result, not just the source. Check that names, nesting, cha
 
 pub const GRAPH: &str = r#"## Braintrust graph definitions
 
-These kinds are resources of a Braintrust project and build on the agent definitions. Dataset cases refer to graph vertices through source or supply inline input. Experiments reference a dataset, task and scorer vertices. Facet and automation vertices are synchronization resources, not emitted spans.
+Write `(braintrust:provider);` at the top of a shape for these kinds, which are resources of a Braintrust project and build on the agent definitions. The statement brings the agent provider with it. A shape needs it to write traces to Braintrust, and an agent built from such a shape logs to Braintrust. Dataset cases refer to graph vertices through source or supply inline input. Experiments reference a dataset, task and scorer vertices. Facet and automation vertices are synchronization resources, not emitted spans.
 
 "#;

@@ -4,6 +4,11 @@
 # Each section of the note is written by one graph definition, used three times side by side.
 # A section is a graph that holds a graph: it grounds itself in the transcript before it drafts.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the visit: what brought the patient in, what the exam found, what was agreed and what they take
 (encounter:entity)
     -|:control|->(:given{value: {id: "ENC-30418", setting: "primary care follow-up"}})

@@ -5,6 +5,11 @@
 # and the customer still has no service, a field service subagent books a technician.
 # The retrieval graph is written once and stands in two places, one of them inside the subagent.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);

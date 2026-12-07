@@ -978,6 +978,11 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     },
     RuleDesc {
         tags: &[],
+        id: Id::new("graph.providers"),
+        summary: "A module declares the providers it is written with. A declaration is a root statement of a name and the kind provider alone, as in (agent:provider);, and the name is a provider's identifier. It declares no vertex and takes no name from the instance namespace. One declaration anywhere in a module covers every file, and a declaration may be repeated. A declared provider brings the providers it stands on. A host that offers several providers compiles through semantics::compile_declared, which gives a module the kinds and functions of the providers it declares and no others. The kind or function of a provider the module does not declare is an error where it is written, and the message names the provider to declare. A module that declares none is checked against the language alone. An unknown provider is an error at its name. A declaration with indices, properties, a body or contents is an error. A caller that compiles for one provider through semantics::compile_files reads the declarations, keeps every kind and function in scope and passes over a provider it does not have. Models retain the declared providers and the ones those stand on.",
+    },
+    RuleDesc {
+        tags: &[],
         id: Id::new("graph.attachment"),
         summary: "Indentation attaches continuation lines. Aligned edge and split lines share an origin, the last vertex of the nearest shallower line. A line indented deeper continues from the last vertex of the line it sits under. Indentation also attaches selectors and joins to splits. Selectors must select the opposite endpoints of branches in their attached split. Split origin determines the branch target even for undirected edges.",
     },
@@ -1249,6 +1254,12 @@ const CONCEPTS: &[Concept] = &[
         spelling: "+(road:edge)-|:extends|->(link);",
         result: "An edge kind",
         constraint: "Definition names are unquoted and share a namespace separate from instances.",
+    },
+    Concept {
+        name: "Provider declaration",
+        spelling: "(agent:provider);",
+        result: "The kinds and functions of the agent provider",
+        constraint: "A root statement of a name and the kind alone. The name is a provider's identifier, and the statement declares no vertex.",
     },
     Concept {
         name: "Directed edge",

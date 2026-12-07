@@ -8,6 +8,8 @@ use wasm_bindgen_test::*;
 wasm_bindgen_test_configure!(run_in_browser);
 
 const SOURCE: &str = r#"
+(agent:provider);
+(braintrust:provider);
 (root:agent {input: null, output: begin.output});
 (root)-|:control|->(begin:task {input: root.input, output: true});
 (begin)=|:each{items: [0,1]}|=>[-|:calls|->(start:task {output: context.index})];
@@ -101,6 +103,8 @@ fn public_generation_reports_unsupported_scheduling() {
         serde_wasm_bindgen::from_value(result).unwrap()
     };
     let baseline = r#"
+(agent:provider);
+(braintrust:provider);
 (root:agent {input: null, output: begin.output});
 (root)-|:control|->(begin:task {input: root.input, output: true});
 (begin)-|:calls|->(start:task {output: 0});

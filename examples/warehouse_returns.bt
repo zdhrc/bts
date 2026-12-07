@@ -3,6 +3,11 @@
 # and each later step takes them, so no step reaches back by name for what it was handed.
 # One rule matches every tool on the path and records the system it runs against.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the return as it arrives at the dock: the item, why it came back and the state it is in
 (parcel:entity)
     -|:control|->(:given{value: {carrier: "UPS", dock: "D4"}})

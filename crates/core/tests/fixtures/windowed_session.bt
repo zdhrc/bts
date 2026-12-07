@@ -1,3 +1,7 @@
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # a session is two traces in a row that carry one identifier: the window that opens it, then a later one
 (session:series{turns: 2});
 

@@ -4,6 +4,11 @@
 # underwriter or declined. Reading holds the appetite check inside it, and each request to the
 # broker is an instance of one exchange graph.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the account a broker submits, and what the submission left out
 (submission:entity)
     -|:control|->(:given{value: {broker: "Hallam & Pryce", reference: "SUB-33170"}})

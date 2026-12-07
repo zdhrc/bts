@@ -5,6 +5,11 @@
 # and the ruling decides which of three ways the conversation ends.
 # The replies quote what the steps inside that graph found, read through the instance.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);

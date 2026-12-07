@@ -1,3 +1,7 @@
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the world an agent works in stands beside it, and the world provider builds it by walking
 # a walk is built by the steps under it, taken in the order written, and neither it nor its steps emit a span
 

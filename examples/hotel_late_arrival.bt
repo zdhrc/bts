@@ -6,6 +6,11 @@
 # A note to the front desk is a graph written once. It stands on the ordinary path and again inside the
 # late handoff, which is itself a graph the assistant calls when the desk will be closed.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);

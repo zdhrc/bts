@@ -4,6 +4,11 @@
 # The enrichment is a graph that holds two more graphs, a company profile and a contact profile, which
 # run in parallel and are joined. The score is a kind of its own that computes its output from its input.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # who wrote in, drawn together so the company, the title and the size agree
 (lead:entity)
     =|:exclusive|=>[

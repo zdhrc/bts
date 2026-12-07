@@ -375,7 +375,22 @@ fn a_kind_is_named_with_its_provider_where_a_bare_name_means_another() {
     let provider = ProviderSchema {
         definitions: &[desk, post],
         functions: &[],
-        joined: &[("desk", 1, 0), ("post", 1, 0)],
+        joined: &[
+            bts_lang::JoinedProvider {
+                id: "desk",
+                definitions: 1,
+                kinds: 0,
+                functions: 0,
+                requires: &[],
+            },
+            bts_lang::JoinedProvider {
+                id: "post",
+                definitions: 1,
+                kinds: 0,
+                functions: 0,
+                requires: &[],
+            },
+        ],
         ..PROVIDER
     };
     let compile = |text: &str| {
@@ -5987,4 +6002,88 @@ fn a_rule_leaves_one_binding_for_each_field() {
     let wire = model.edges.iter().find_map(|edge| edge.wire.as_ref()).unwrap();
     let taker = model.names["b"].vertex().unwrap();
     assert!(model.vertices[taker.0].fields.contains(&wire.take));
+}
+
+#[test]
+fn a_module_gets_the_providers_it_declares_and_the_ones_those_stand_on() {
+    let desk = Source {
+        name: "desk.bt",
+        text: "+(note:vertex)\n    -|:extends|->(vars);",
+    };
+    let post = Source {
+        name: "post.bt",
+        text: "+(parcel:vertex {size: {type: \"number\"}})\n    -|:extends|->(note);",
+    };
+    let part = |id, functions, requires| bts_lang::JoinedProvider {
+        id,
+        definitions: 1,
+        kinds: 0,
+        functions,
+        requires,
+    };
+    let provider = ProviderSchema {
+        definitions: &[desk, post],
+        functions: &PROVIDER_FUNCTIONS[..1],
+        joined: &[part("desk", 0, &[]), part("post", 1, &["desk"])],
+        ..PROVIDER
+    };
+    let compile = |text: &str| {
+        let files = [Source { name: "user.bt", text }];
+        bts_lang::semantics::compile_declared(&files, &provider, false)
+    };
+    let what = |text: &str| compile(text).unwrap_err().remove(0).what;
+
+    // a module that declares nothing is checked against the language alone
+    let bare = compile("(a:vertex)-|:control|->(b:vertex);").unwrap();
+    assert!(bare.providers.is_empty() && !bare.kind_names.contains_key("note"));
+    assert_eq!(
+        what("(a:note);"),
+        "`note` is a kind of the provider `desk`, which the module does not declare, add `(desk:provider);`"
+    );
+    assert_eq!(
+        what("(a:vertex {size: tokens(\"hi\")});"),
+        "`tokens` is a function of the provider `post`, which the module does not declare, add `(post:provider);`"
+    );
+
+    // a declaration brings a provider's kinds and leaves no vertex or name behind
+    let desk = compile("(desk:provider);\n(desk:note);").unwrap();
+    assert_eq!(desk.providers, ["desk"]);
+    assert_eq!(desk.vertices.len(), 1);
+    assert_eq!(
+        what("(desk:provider);\n(a:post.parcel);"),
+        "`parcel` is a kind of the provider `post`, which the module does not declare, add `(post:provider);`"
+    );
+
+    // a provider that stands on another brings it, and a module may say so itself
+    for source in [
+        "(post:provider);\n(a:parcel {size: tokens(\"hi\")});\n(b:note);",
+        "(post:provider);\n(desk:provider);\n(post:provider);\n(a:parcel);\n(b:desk.note);",
+    ] {
+        let model = compile(source).unwrap();
+        assert_eq!(model.providers.len(), 2, "{source}");
+        assert_eq!(model.vertices.len(), 2, "{source}");
+    }
+
+    // a declaration alone is a module, and it is its name and kind and nothing more
+    assert!(compile("(desk:provider);").is_ok());
+    assert_eq!(
+        what("(mail:provider);"),
+        "unknown provider `mail`, the providers here are `desk` and `post`"
+    );
+    assert_eq!(
+        what("(:provider);"),
+        "a provider declaration names its provider, the providers here are `desk` and `post`"
+    );
+    assert_eq!(
+        what("(desk:provider {note: 1});"),
+        "a provider declaration is a name and the kind alone, as in `(agent:provider);`"
+    );
+
+    // a provider compiling source for itself has everything in scope, and still reads the declarations
+    let files = [Source {
+        name: "user.bt",
+        text: "(desk:provider);\n(mail:provider);\n(a:parcel);",
+    }];
+    let whole = bts_lang::semantics::compile_files(&files, &provider, false).unwrap();
+    assert_eq!((whole.providers.len(), whole.vertices.len()), (1, 1));
 }

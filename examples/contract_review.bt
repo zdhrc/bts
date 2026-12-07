@@ -4,6 +4,11 @@
 # Every clause is reviewed by one graph definition, once for each clause, and the definition holds
 # a second graph that looks up the playbook position. Deviations are collected into a redline summary.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # what this vendor's paper says, drawn term by term
 (cap_months:fact)
     =|:exclusive|=>[

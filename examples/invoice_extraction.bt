@@ -5,6 +5,11 @@
 # The vendor is stated once on the entry task and reaches every step through context.
 # Reading the document is a graph, and the page pass inside it is another.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the invoice as the supplier sent it
 (invoice:entity)
     -|:control|->(:given{value: {currency: "USD", terms: "net 30"}})

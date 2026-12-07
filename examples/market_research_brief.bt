@@ -5,6 +5,11 @@
 # A researcher is one graph written once. Gathering sources is a graph inside it,
 # and the checker uses that same gathering graph on its own.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the market the client asked about
 (market:entity)
     =|:exclusive|=>[

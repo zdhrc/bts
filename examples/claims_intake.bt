@@ -4,6 +4,11 @@
 # estimate graph inside it. The claim number is stated once on the intake and every step
 # under it reads it from context.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the policy the claim is made on
 (policy:entity)
     -|:control|->(:given{value: {number: "MTR-558201", holder: "Dana Whitlock", vehicle: "2021 Subaru Outback"}})

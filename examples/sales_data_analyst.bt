@@ -5,6 +5,11 @@
 # A draft is a graph that holds a schema lookup, which is a graph too, and the first draft
 # and the repair are two instances of it, each standing behind a brief of its own.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # what is being asked about, with the table that answers it and what the warehouse holds
 (subject:entity)
     =|:exclusive|=>[

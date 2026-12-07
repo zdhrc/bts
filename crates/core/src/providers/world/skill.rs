@@ -16,7 +16,7 @@ In the world provider, English is graph. A `sentence` is built from parts, and a
 
 pub const DEFINITIONS: &str = r#"## World definitions
 
-The world provider represents English as graph. A `statement` is one sentence written as its grammar, and its `text` field is the sentence. It emits no span. Place it on the agent's path before the steps that read it, or make it a step of a walk. Nothing in a shape calls a function to word a sentence: a shape writes the grammar as a graph and reads the `text` the kinds give.
+Write `(world:provider);` at the top of a shape for these kinds and functions. The world provider represents English as graph. A `statement` is one sentence written as its grammar, and its `text` field is the sentence. It emits no span. Place it on the agent's path before the steps that read it, or make it a step of a walk. Nothing in a shape calls a function to word a sentence: a shape writes the grammar as a graph and reads the `text` the kinds give.
 
 The grammar of a `statement`, and of each `part` of a `sentence`, is these properties.
 
@@ -202,6 +202,10 @@ Here `order` is read by the customer and by the assistant, whose lookup returns 
 One shape with each piece in place: a series, a fact that sets what a thread is about, two entities that belong together, rules of which one varies, a persona whose way of writing is drawn once for the series, a second persona for the agent's replies, and an agent that reads them all. The customer's first sentence and the agent's first reply are guarded on the same fact, so the reply answers what was asked, and each turn has its own reply.
 
 ```bts
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # a thread is one to four traces, one for each message a customer sends
 (thread:series{turns: 1, up_to: 4});
 

@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 # a session with bounded turns, one route, and an optional handoff
 (session:task{name: "support-session"} {
     input: support.input,

@@ -22,7 +22,7 @@ impl Args {
     pub fn run(self) -> Result<(), Error> {
         let source = crate::source::Module::read(&self.from).map_err(Error::Read)?;
         let model = crate::providers::SELECTED
-            .compile_files(&source.files(), true)
+            .compile_declared(&source.files(), true)
             .map_err(|diags| Error::Invalid(SourceDiags::module(&source, diags)))?;
         let client = crate::providers::SELECTED
             .client(&crate::providers::braintrust::config(&Settings::load()?)?)

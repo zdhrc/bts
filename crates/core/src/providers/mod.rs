@@ -240,6 +240,30 @@ pub trait Provider: Contributor {
         bts_lang::semantics::compile_files(files, &self.schema(), allow_empty)
     }
 
+    /// Resolves a module against the providers it declares, and no others.
+    ///
+    /// A host that offers several providers compiles an author's module this way. A
+    /// module declares a provider with a statement such as `(agent:provider);`.
+    fn validate_declared(&self, files: &[Source<'_>], allow_empty: bool) -> Result<Model, Diags> {
+        bts_lang::semantics::compile_declared(files, &self.schema(), allow_empty)
+    }
+
+    /// Compiles and lowers the files of one module with the providers it declares.
+    fn compile_declared(&self, files: &[Source<'_>], allow_empty: bool) -> Result<Self::Lowered, Diags> {
+        let model = self.validate_declared(files, allow_empty)?;
+        self.prepare(&model)
+    }
+
+    /// Checks the files of one module against the providers it declares: that they
+    /// are valid, and that what they declare lowers.
+    fn check_declared(&self, files: &[Source<'_>]) -> Result<(), Diags> {
+        let model = self.validate_declared(files, false)?;
+        if self.lowers(&model) {
+            self.prepare(&model)?;
+        }
+        Ok(())
+    }
+
     /// Compiles and lowers the files of one module together.
     fn compile_files(&self, files: &[Source<'_>], allow_empty: bool) -> Result<Self::Lowered, Diags> {
         let model = self.validate_files(files, allow_empty)?;
@@ -292,7 +316,13 @@ struct Joined {
 
 // Joins the schemas and functions of two contributors once for each pairing. Definitions compile in
 // the order given, and the pairing goes by the identity of `lead`.
-fn joined<T: 'static>(lead: ProviderSchema<'static>, first: &impl Contributor, second: &impl Contributor) -> &'static Joined {
+// When the second stands on the first, a module that declares the second gets the first as well.
+fn joined<T: 'static>(
+    lead: ProviderSchema<'static>,
+    first: &impl Contributor,
+    second: &impl Contributor,
+    stands: bool,
+) -> &'static Joined {
     static JOINED: Mutex<Vec<(TypeId, &'static Joined)>> = Mutex::new(Vec::new());
     let id = TypeId::of::<T>();
     let known = |joined: &[(TypeId, &'static Joined)]| joined.iter().find(|(known, _)| *known == id).map(|(_, known)| *known);
@@ -309,11 +339,25 @@ fn joined<T: 'static>(lead: ProviderSchema<'static>, first: &impl Contributor, s
         Box::leak([first, second].concat().into_boxed_slice())
     }
     // each provider keeps its own name for its kinds, however many are joined
-    fn parts(schema: &ProviderSchema<'static>) -> Vec<(&'static str, usize, usize)> {
+    fn parts(schema: &ProviderSchema<'static>) -> Vec<bts_lang::JoinedProvider<'static>> {
         if schema.joined.is_empty() {
-            vec![(schema.id, schema.definitions.len(), schema.kinds.len())]
+            vec![bts_lang::JoinedProvider {
+                id: schema.id,
+                definitions: schema.definitions.len(),
+                kinds: schema.kinds.len(),
+                functions: schema.functions.len(),
+                requires: &[],
+            }]
         } else {
             schema.joined.to_vec()
+        }
+    }
+    let beneath = parts(&base);
+    let mut above = parts(&added);
+    if stands {
+        let ids: Vec<&'static str> = beneath.iter().map(|part| part.id).collect();
+        for part in &mut above {
+            part.requires = both(part.requires, &ids);
         }
     }
     let built: &'static Joined = Box::leak(Box::new(Joined {
@@ -327,7 +371,7 @@ fn joined<T: 'static>(lead: ProviderSchema<'static>, first: &impl Contributor, s
             context: both(base.context, added.context),
             functions: both(base.functions, added.functions),
             kinds: both(base.kinds, added.kinds),
-            joined: both(&parts(&base), &parts(&added)),
+            joined: both(&beneath, &above),
             ..lead
         },
         functions,
@@ -373,7 +417,7 @@ fn walked_together(first: &impl Contributor, second: &impl Contributor, model: &
 
 impl<P: Provider + 'static, C: Contributor + 'static> With<P, C> {
     fn joined(&self) -> &'static Joined {
-        joined::<Self>(self.0.schema(), &self.0, &self.1)
+        joined::<Self>(self.0.schema(), &self.0, &self.1, false)
     }
 }
 
@@ -509,7 +553,7 @@ pub struct On<E, B>(pub E, pub B);
 
 impl<E: Extends<B::Lowered> + 'static, B: Provider + 'static> On<E, B> {
     fn joined(&self) -> &'static Joined {
-        joined::<Self>(self.0.schema(), &self.1, &self.0)
+        joined::<Self>(self.0.schema(), &self.1, &self.0, true)
     }
 }
 

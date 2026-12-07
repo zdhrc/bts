@@ -3,6 +3,11 @@
 # graph holds a reading graph of its own. A sanctions screen follows, and the application
 # is approved, sent back for a document or escalated to a compliance analyst.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the company applying, and whether its director appears on a sanctions list
 (company:entity)
     =|:exclusive|=>[

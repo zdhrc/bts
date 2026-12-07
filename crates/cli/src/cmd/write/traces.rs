@@ -131,7 +131,10 @@ impl Args {
             source,
         })?;
         let model = tracing::info_span!("compile")
-            .in_scope(|| crate::providers::SELECTED.compile_files(&source.files(), false))
+            .in_scope(|| {
+                (crate::providers::SELECTED.compile_declared(&source.files(), false))
+                    .and_then(crate::providers::braintrust::declared)
+            })
             .map_err(|diags| TraceError::InvalidShape {
                 details: SourceDiags::module(&source, diags),
             })?;

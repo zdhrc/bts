@@ -1,3 +1,7 @@
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # A customer asks a furniture shop about a delivery.
 # The order record is what is true, and both sides of the conversation can check it.
 # The day the customer remembers is the customer's own, and now and then it is the wrong one.

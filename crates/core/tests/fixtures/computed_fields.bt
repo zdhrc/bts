@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 # a kind states once how a field is computed, and every instance that omits the field gets it
 # the query cleaner derives its output from its input, so its instance writes an input alone
 +(clean_query:vertex {output: {type: "string", value: lower(trim(self.input))}})

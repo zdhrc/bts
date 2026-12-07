@@ -18,7 +18,7 @@ Use the CLI for authoring and generation workflows, embed the Rust libraries in 
 | [CLI](crates/cli/) | Commands to validate shapes, preview data, build code, synchronize resources, and generate authoring skills. |
 | [WebAssembly API](#browser-wasm) | Validation, generation, code builds, and trace delivery for applications that supply their own UI, storage, and transport. |
 
-Providers bundle the definitions and capabilities needed for a particular use. Their kind definitions participate in compilation, and their integration code interprets the resulting graph for supported workflows. The agent provider supplies kinds such as `agent`, `span`, `tool`, `llm`, and `scorer`, and builds an agent as plain code that runs by itself. The Braintrust provider stands on it and adds datasets, experiments, and automations, along with trace formatting, generated code that logs to Braintrust, and the workflows that manage those resources. These build on the language's constructs, keeping domain-specific contracts and behavior in the provider.
+Providers bundle the definitions and capabilities needed for a particular use. Their kind definitions participate in compilation, and their integration code interprets the resulting graph for supported workflows. The agent provider supplies kinds such as `agent`, `span`, `tool`, `llm`, and `scorer`, and builds an agent as plain code that runs by itself. The Braintrust provider stands on it and adds datasets, experiments, and automations, along with trace formatting, generated code that logs to Braintrust, and the workflows that manage those resources. These build on the language's constructs, keeping domain-specific contracts and behavior in the provider. A shape declares each provider it is written with, as in `(agent:provider);`, and gets the kinds and functions of those providers and no others.
 
 With these providers, an agent's behavior model can produce synthetic traces or callable mock code. Dataset and scorer definitions can stand on their own or join an agent in an evaluation workflow. You can validate the graph, preview generated data locally, build code, or deliver results as separate operations. The examples below use this provider to show how these pieces fit together.
 
@@ -62,6 +62,9 @@ Neither command requires a project or API key. Start small, inspect the output, 
 This graph models a support agent that looks up an article and uses it in a response. Braintrust kinds describe the agent and its steps, while `edges` define progression, span nesting, and data flow. Save it as `support.bt`:
 
 ```bts
+(agent:provider);
+(braintrust:provider);
+
 (support:agent {
     input: {question: "Where can I download my invoices?"},
     output: reply.output,
@@ -96,6 +99,8 @@ This graph models a support agent that looks up an article and uses it in a resp
 
 `search.output` gives an object through an anonymous `data` wire. The braces after the space are the wire's body, the object it gives. Wire properties would hug the kind, as in `data{key: value}`. On `reply.input`, the header `handoff:data` names the wire and `(search).output` selects the giving field. A take ends in `|~`. A relay, such as `input: <~|output|~>`, takes the upstream field and gives its value onward. See [warehouse returns](examples/warehouse_returns.bt), where a lookup gives an authorization number that later tools take and relay.
 
+The first two statements declare the providers the shape is written with. Declaring Braintrust brings the agent provider with it, and writing both says what the shape depends on. A shape with no declaration is checked against the language alone.
+
 The agent provider interprets the `agent` `vertex` and every step its entry leads to as a behavior model. During trace generation, the agent does not emit a span itself. Its entry task becomes the trace root. Here `search` is a child of `request` because a `calls` edge reaches it, and `reply` follows `search` along `control`, so it is a child of `request` too.
 
 `tool`, `llm`, and `task` are Braintrust kinds built on the language's `vertex` construct. In mock generation they describe data and spans, not real tool or model calls. The `reply` reads the lookup's actual article, keeping the response consistent with the evidence in the trace.
@@ -105,6 +110,9 @@ The agent provider interprets the `agent` `vertex` and every step its entry lead
 `Splits` make possible paths visible in the graph. This standalone shape models alternative routes. When evaluated, it chooses one route and collects its result:
 
 ```bts
+(agent:provider);
+(braintrust:provider);
+
 (intake:agent {input: "Find my patient record", output: finish.output});
 (intake)-|:control|->(intake_request:task {
     input: intake.input,
@@ -167,6 +175,10 @@ The provider writes what people say as graph. A `statement` is one sentence writ
 Two graphs can be walked together as one component. Each is written on its own and shares only the messages it exchanges with the other, as interface automata do. This standalone shape is a customer and a support assistant:
 
 ```bts
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);
 +(ask:edge)-|:extends|->(user_act);
@@ -265,6 +277,8 @@ Build the same shape into callable Python or TypeScript:
 bts build agent --from support.bt --lang python --out generated/python
 bts build agent --from support.bt --lang typescript --out generated/typescript
 ```
+
+The providers a shape declares decide what is built. `support.bt` declares Braintrust, so its agent logs to Braintrust and its package depends on the Braintrust SDK. A shape that declares `(agent:provider);` alone builds the same agent as plain code. It takes no logger, exports `run` and its detailed form alone, and installs with no dependency except a tokenizer when the agent counts tokens.
 
 Builds use `uvx` for pinned Ruff formatting or `npx` for pinned Prettier formatting. The first uncached build needs network access. Generated Python requires Python 3.10 or newer, and generated TypeScript requires Node.js 24.2 or newer.
 

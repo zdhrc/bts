@@ -4,6 +4,11 @@
 # arithmetic is written once. It sits in a graph that holds another graph, and the reply
 # quotes the same numbers the tools returned.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the borrower's finances
 (income:entity)
     =|:exclusive|=>[

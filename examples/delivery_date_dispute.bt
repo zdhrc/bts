@@ -3,6 +3,11 @@
 # The day the customer remembers is the customer's own, and now and then it is the wrong one.
 # When it is, the customer's second message disputes the day the assistant gave.
 
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
     -|:extends|->(action);

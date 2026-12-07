@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 # sample a whole conversation so each turn has a coherent history and outcome
 (billing:agent {
     input: choice(

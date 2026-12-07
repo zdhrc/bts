@@ -1,3 +1,7 @@
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # provider definitions are supplied by the host
 +(intake_request:vertex {patient_id: {type: "string"}})-|:extends|->(span);
 +(patient_lookup:vertex{resource: {type: "string", default: "patients"}} {

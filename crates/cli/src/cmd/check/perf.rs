@@ -77,7 +77,7 @@ impl Args {
             for _ in 0..self.iterations.get() {
                 let started = Instant::now();
                 let model = tracing::info_span!("compile")
-                    .in_scope(|| crate::providers::SELECTED.compile_files(&source.files(), false))
+                    .in_scope(|| crate::providers::SELECTED.compile_declared(&source.files(), false))
                     .map_err(|diags| Error::Invalid {
                         details: SourceDiags::module(&source, diags),
                     })?;

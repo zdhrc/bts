@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 # independent workers produce findings that are collected in a stable order
 (digest:agent {input: "Summarize last week's incident reports.", output: reduce_reports.output});
 (digest)-|:control|->(request:task{name: "incident-digest"} {

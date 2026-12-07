@@ -68,3 +68,31 @@ where
         code::assemble_agents(model, lang, target)
     }
 }
+
+/// Builds code that depends on no service, for a module that declares no provider that delivers.
+pub struct Plain;
+
+impl CodeAdapter for Plain {
+    type Provider = bts_core::providers::agent::Bundle;
+    type Error = std::convert::Infallible;
+
+    fn provider(&self) -> Self::Provider {
+        bts_core::providers::agent::Bundle
+    }
+
+    fn config(&self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn report_build(&self, _: &Path, _: &[code::writing::Built]) {}
+}
+
+impl AgentAdapter for Plain {
+    fn agent_target(
+        &self,
+        _: &bts_core::mocking::Model,
+        _: u64,
+    ) -> Result<bts_core::providers::agent::CodeTarget, Self::Error> {
+        Ok(bts_core::providers::agent::CodeTarget)
+    }
+}

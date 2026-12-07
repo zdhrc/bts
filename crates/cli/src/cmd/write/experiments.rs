@@ -51,7 +51,7 @@ impl Args {
     fn execute(self, settings: &Settings) -> Result<(), Error> {
         let source = crate::source::Module::read(&self.from).map_err(Error::Read)?;
         let model = crate::providers::SELECTED
-            .compile_files(&source.files(), false)
+            .compile_declared(&source.files(), false)
             .map_err(|errors| Error::Invalid(SourceDiags::module(&source, errors)))?;
         experiments::validate_selection(&model, &self.select)?;
         let seed = self.seed.unwrap_or_else(rand::random);

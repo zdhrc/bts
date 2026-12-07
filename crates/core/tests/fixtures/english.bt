@@ -1,3 +1,7 @@
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
 # what the guest does and what the desk does, each written as its grammar
 (arrival:statement{subject: "the guest", verb: "arrive", complement: "after midnight", tense: "future"});
 (access:statement{subject: "the desk", verb: "be", complement: "open", tense: "future"});

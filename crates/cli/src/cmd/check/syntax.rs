@@ -26,7 +26,7 @@ impl Args {
             (self.path.display().to_string(), src)
         };
 
-        match crate::providers::SELECTED.check_files(&src.files()) {
+        match crate::providers::SELECTED.check_declared(&src.files()) {
             Ok(()) => {
                 println!("{source_name}: valid");
                 Ok(())

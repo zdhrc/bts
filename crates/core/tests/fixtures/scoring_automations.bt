@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 ("password-reset-assistant_agent":agent{name: "password-reset-assistant"} {input: {email: "sam@example.com", message: "Please help me reset my password."}, output: ("password-reset-assistant").output});
 ("password-reset-assistant_agent")-|:control|->("password-reset-assistant");
 ("password-reset-assistant":task {

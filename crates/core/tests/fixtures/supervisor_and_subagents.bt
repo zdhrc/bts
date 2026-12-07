@@ -1,3 +1,6 @@
+(agent:provider);
+(braintrust:provider);
+
 # delegated tasks have their own span trees and reconcile before synthesis
 (supervisor:agent {input: "Compare checkout latency to the last two releases.", output: synthesis.output.content});
 (supervisor)-|:control|->(request:task{name: "research-supervisor"} {
