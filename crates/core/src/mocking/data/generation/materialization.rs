@@ -612,7 +612,7 @@ mod tests {
     use super::super::output::plan;
     use super::*;
     use crate::mocking::data::Value;
-    use crate::providers::braintrust::mocking::compile;
+    use crate::providers::agent::compile;
     use std::collections::BTreeMap;
 
     // most tests place traces evenly and take fresh ids

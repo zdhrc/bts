@@ -140,7 +140,7 @@ fn build_matches_shared_core_planning_for_both_languages() {
         let result = build_result(source, &options);
         assert_eq!(result["ok"], true, "{result}");
 
-        let model = bts_core::providers::Provider::compile(&bts_core::providers::braintrust::Bundle, source).unwrap();
+        let model = bts_core::providers::Provider::compile(&bts_core::providers::braintrust::PROVIDER, source).unwrap();
         let target = bts_core::providers::braintrust::mocking::code::CodeTarget::new("Browser Project");
         let assembly = bts_core::mocking::code::assemble(
             &model,
@@ -205,7 +205,7 @@ fn builds_callable_agents_without_a_project_in_both_languages() {
         );
         // the browser build compiles with the world beside braintrust, so the runtime carries both
         let model = bts_core::providers::Provider::compile(
-            &bts_core::providers::With(bts_core::providers::braintrust::Bundle, bts_core::providers::world::Bundle),
+            &bts_core::providers::With(bts_core::providers::braintrust::PROVIDER, bts_core::providers::world::Bundle),
             source,
         )
         .unwrap();
@@ -640,7 +640,7 @@ fn exposes_shared_reference_and_browser_authoring_guidance() {
     // the providers the browser interface selects
     assert!(skill.starts_with(&bts_core::skill::render(
         &bts_lang::spec::SPEC,
-        &bts_core::providers::With(bts_core::providers::braintrust::Bundle, bts_core::providers::world::Bundle)
+        &bts_core::providers::With(bts_core::providers::braintrust::PROVIDER, bts_core::providers::world::Bundle)
     )));
     assert!(skill.contains("## World functions"));
     assert!(skill.contains("validate(source)"));
@@ -706,7 +706,7 @@ fn generation_matches_shared_core_with_filtering_tokens_and_maximum_seed() {
     assert_eq!(value["attachments"], serde_json::json!([]));
 
     let mut batch = data::generate_filtered(
-        bts_core::providers::Provider::compile(&bts_core::providers::braintrust::Bundle, source).unwrap(),
+        bts_core::providers::Provider::compile(&bts_core::providers::braintrust::PROVIDER, source).unwrap(),
         3,
         Duration::from_secs(60),
         "daily".parse().unwrap(),

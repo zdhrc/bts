@@ -820,19 +820,19 @@ impl From<Error> for crate::mocking::Diag {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::braintrust::functions::count_tokens;
+    use crate::providers::agent::functions::count_tokens;
     use serde_json::Value as InputValue;
 
     fn plan_with_filter(model: Model, count: usize, seed: u64, filter: &WriteFilter) -> Result<Plan, Error> {
         super::plan_with_filter(&model, count, seed, filter)
     }
 
-    use crate::providers::braintrust::mocking::compile;
+    use crate::providers::agent::compile;
 
     // the English functions belong to the world provider
     fn compile_with_world(source: &str) -> Result<Model, String> {
-        use crate::providers::{Provider, With, braintrust, world};
-        With(braintrust::Bundle, world::Bundle).compile(source)
+        use crate::providers::{Provider, With, agent, world};
+        With(agent::Bundle, world::Bundle).compile(source)
     }
 
     macro_rules! value {

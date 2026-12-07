@@ -1,11 +1,10 @@
-//! The Braintrust provider: its kinds and functions, mocking for its traces and code, and its resources.
+//! The Braintrust provider: the kinds of its resources, mocking for its traces and code, and its sync workflows.
 #[cfg(feature = "native")]
 pub mod client;
 #[cfg(feature = "native")]
 pub mod config;
 #[cfg(feature = "native")]
 pub mod features;
-pub mod functions;
 pub mod kinds;
 pub mod mocking;
 pub(crate) mod naming;
@@ -17,9 +16,17 @@ use mocking::code;
 #[cfg(feature = "native")]
 use mocking::data;
 
-/// The Braintrust provider: its schema, its lowering for the mocking consumers, and its delivery and code workflows.
+/// The Braintrust provider: the kinds of its resources, their lowering, and its delivery and code workflows.
+///
+/// It builds on the agent provider, so a host compiles with [`PROVIDER`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Bundle;
+
+/// Braintrust on the agent provider: what lowers a graph and delivers what it produces.
+pub type Provider = super::On<Bundle, super::agent::Bundle>;
+
+/// Braintrust on the agent provider.
+pub const PROVIDER: Provider = super::On(Bundle, super::agent::Bundle);
 
 impl super::Bundle for Bundle {
     const ID: &'static str = "braintrust";
@@ -30,10 +37,6 @@ impl super::Contributor for Bundle {
         mocking::SCHEMA
     }
 
-    fn functions(&self) -> &'static [crate::mocking::Function] {
-        functions::FUNCTIONS
-    }
-
     fn guidance(&self) -> super::Guidance {
         super::Guidance {
             workflow: skill::WORKFLOW,
@@ -41,39 +44,21 @@ impl super::Contributor for Bundle {
             definitions: skill::GRAPH,
         }
     }
-
-    fn elements(&self, model: &bts_lang::Model) -> Vec<bts_lang::ElementId> {
-        mocking::elements(model)
-    }
 }
 
-impl super::Provider for Bundle {
-    type Lowered = crate::mocking::Model;
-
-    /// Lowers an agent graph for the shared mock data and mock code consumers.
-    fn lower(
+impl super::Extends<crate::mocking::Model> for Bundle {
+    /// Adds the datasets, experiments, facets and automations of a graph.
+    fn extend(
         &self,
-        model: &bts_lang::Model,
+        _model: &bts_lang::Model,
         functions: &'static [crate::mocking::Function],
-    ) -> Result<crate::mocking::Model, bts_lang::Diag> {
-        mocking::lower(model, functions, &super::Supplied::default())
+        lowered: &mut crate::mocking::Model,
+    ) -> Result<(), bts_lang::Diag> {
+        mocking::extend(functions, lowered)
     }
 
-    fn lowers(&self, model: &bts_lang::Model) -> bool {
-        model
-            .vertices
-            .iter()
-            .any(|vertex| vertex.def.detail::<kinds::Resource>().is_some())
-    }
-
-    /// Lowers an agent graph whose steps read what a contributor built beside it.
-    fn lower_with(
-        &self,
-        model: &bts_lang::Model,
-        functions: &'static [crate::mocking::Function],
-        supplied: &super::Supplied,
-    ) -> Result<crate::mocking::Model, bts_lang::Diag> {
-        mocking::lower(model, functions, supplied)
+    fn adds(&self, model: &bts_lang::Model) -> bool {
+        (model.vertices.iter()).any(|vertex| vertex.def.detail::<kinds::Resource>().is_some())
     }
 }
 

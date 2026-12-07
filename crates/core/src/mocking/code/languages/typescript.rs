@@ -101,7 +101,7 @@ fn helper_snippet(helper: Helper) -> String {
 mod tests {
     use super::*;
     use crate::mocking::{Scorer, ScorerKind};
-    use crate::providers::braintrust::mocking::compile;
+    use crate::providers::agent::compile;
 
     fn render(source: &str) -> Result<String, Error> {
         let model = compile(source).unwrap();

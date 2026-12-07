@@ -2478,8 +2478,8 @@ mod tests {
         )
     }
 
-    fn provider() -> crate::providers::With<crate::providers::braintrust::Bundle, crate::providers::world::Bundle> {
-        crate::providers::With(crate::providers::braintrust::Bundle, crate::providers::world::Bundle)
+    fn provider() -> crate::providers::With<crate::providers::agent::Bundle, crate::providers::world::Bundle> {
+        crate::providers::With(crate::providers::agent::Bundle, crate::providers::world::Bundle)
     }
 
     fn rejected(source: &str) -> String {

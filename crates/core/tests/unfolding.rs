@@ -1,12 +1,11 @@
 //! The resolution pass agrees with a run for every example agent.
-use bts_core::providers::braintrust::Bundle;
-use bts_core::providers::{Contributor, With, world};
+use bts_core::providers::{Contributor, With, braintrust, world};
 use bts_lang::semantics::{Source, compile_module_with_provider};
 
 #[path = "support/reads.rs"]
 mod reads;
 
-const SELECTED: With<Bundle, world::Bundle> = With(Bundle, world::Bundle);
+const SELECTED: With<braintrust::Provider, world::Bundle> = With(braintrust::PROVIDER, world::Bundle);
 
 #[test]
 fn every_read_of_every_example_resolves_where_a_run_finds_it() {

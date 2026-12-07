@@ -53,7 +53,7 @@ fn scripted_event_precedes_cancellation_in_its_instance() {
             name: "timing.bt",
             text: SOURCE,
         },
-        &braintrust::Bundle.schema(),
+        &braintrust::PROVIDER.schema(),
         false,
     )
     .unwrap();

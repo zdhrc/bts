@@ -74,7 +74,7 @@ fn helper_snippet(helper: Helper) -> String {
 mod tests {
     use super::*;
     use crate::mocking::{Scorer, ScorerKind};
-    use crate::providers::braintrust::mocking::compile;
+    use crate::providers::agent::compile;
     use bts_lang::Value;
 
     fn render(source: &str) -> Result<String, Error> {

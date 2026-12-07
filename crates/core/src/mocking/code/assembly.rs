@@ -438,8 +438,8 @@ const RUNTIME: &str = "agent_runtime";
 #[cfg(test)]
 mod agent_tests {
     use super::*;
+    use crate::providers::agent::compile;
     use crate::providers::braintrust::mocking::code::CodeTarget;
-    use crate::providers::braintrust::mocking::compile;
 
     #[test]
     fn agents_share_one_runtime_whichever_of_them_are_built() {

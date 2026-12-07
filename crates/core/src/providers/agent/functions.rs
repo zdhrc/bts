@@ -1,4 +1,4 @@
-//! The functions Braintrust contributes to expressions.
+//! The functions the agent provider contributes to expressions.
 //!
 //! [`DESCRIPTORS`] is what the language checks a call against. [`FUNCTIONS`] is
 //! what runs: an evaluator for data generation and the helper a generated agent

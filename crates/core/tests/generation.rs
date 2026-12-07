@@ -1,5 +1,5 @@
 use bts_core::mocking::data::{self, Distribution, Value};
-use bts_core::providers::braintrust::Bundle;
+use bts_core::providers::agent::Bundle;
 use bts_core::providers::{Contributor, Provider};
 use bts_lang::semantics::{Source, compile_module_with_provider};
 

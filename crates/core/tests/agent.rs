@@ -1,5 +1,6 @@
 use bts_core::mocking::{ScorerLang, code, data};
-use bts_core::providers::braintrust::{Bundle, mocking::code::CodeTarget};
+use bts_core::providers::agent::Bundle;
+use bts_core::providers::braintrust::{self, mocking::code::CodeTarget};
 use bts_core::providers::{Contributor, Provider, With, world};
 use bts_lang::semantics::{Source, compile_module_with_provider};
 use serde_json::{Value, json};
@@ -32,7 +33,7 @@ const SOURCE: &str = r#"# shared mock data and mock code case
 "#;
 
 // the providers a host selects: braintrust lowers, world adds its kinds and functions
-const SELECTED: With<Bundle, world::Bundle> = With(Bundle, world::Bundle);
+const SELECTED: With<braintrust::Provider, world::Bundle> = With(braintrust::PROVIDER, world::Bundle);
 
 fn lower(source: &str) -> Result<bts_core::mocking::Model, String> {
     let graph = compile_module_with_provider(
@@ -1578,12 +1579,12 @@ fn consumer_rejections_point_at_the_offending_element() {
         (
             format!("{SOURCE}\n(request)-|:depends|->(lookup);"),
             ":depends",
-            "edge kind `depends` is not supported by Braintrust mocking",
+            "edge kind `depends` is not supported by Agent",
         ),
         (
             split.to_owned(),
             "=|:split|=>[-|:calls|->(answer:tool)]",
-            "split kind `split` is not supported by Braintrust mocking",
+            "split kind `split` is not supported by Agent",
         ),
     ] {
         let errors = Bundle.compile_module(&source, false).unwrap_err();
@@ -1951,7 +1952,7 @@ fn definitions_supply_context_values_to_data_and_code() {
     let unsupplied = source.replace(", value: self.props.tenant", "");
     assert_eq!(
         lower(&unsupplied).unwrap_err(),
-        "context key `tenant` is not supplied by Braintrust mocking"
+        "context key `tenant` is not supplied by Agent"
     );
     // two suppliers on two paths leave the reader without one value
     let ambiguous = r#"

@@ -3,7 +3,6 @@ use crate::mocking::data::Format as _;
 use crate::mocking::data::{self, EventBatch};
 use crate::mocking::{self, Dataset, DatasetSource, Model};
 use crate::providers::braintrust::config::Config as Braintrust;
-use crate::providers::braintrust::mocking as braintrust_mocking;
 use crate::providers::braintrust::mocking::data as braintrust_data;
 use crate::selection::filter::WriteFilter;
 use crate::{
@@ -248,7 +247,7 @@ fn located(model: &Model, step: bts_lang::VertexId) -> Option<(&mocking::WalkedA
         if agent.entry == step {
             return Some((agent, Vec::new()));
         }
-        braintrust_mocking::fixed(graph, &agent.plan, step).map(|path| (agent, path))
+        crate::providers::agent::lowering::fixed(graph, &agent.plan, step).map(|path| (agent, path))
     })
 }
 

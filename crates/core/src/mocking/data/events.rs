@@ -238,7 +238,7 @@ pub struct Event {
 mod tests {
     use super::*;
     use crate::mocking::data::{Distribution, generate};
-    use crate::providers::braintrust::mocking::compile;
+    use crate::providers::agent::compile;
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]

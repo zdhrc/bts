@@ -5,7 +5,7 @@ use wasm_bindgen::prelude::*;
 
 // the one place this crate names its providers, operations reach them through the provider traits
 // braintrust lowers and delivers, world adds its kinds and functions
-const PROVIDER: With<braintrust::Bundle, world::Bundle> = With(braintrust::Bundle, world::Bundle);
+const PROVIDER: With<braintrust::Provider, world::Bundle> = With(braintrust::PROVIDER, world::Bundle);
 
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"

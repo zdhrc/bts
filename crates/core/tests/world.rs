@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::{Duration, UNIX_EPOCH};
 
-const SELECTED: With<braintrust::Bundle, world::Bundle> = With(braintrust::Bundle, world::Bundle);
+const SELECTED: With<braintrust::Provider, world::Bundle> = With(braintrust::PROVIDER, world::Bundle);
 
 // an agent of one step whose output reads the world
 fn shape(world: &str, read: &str) -> String {
@@ -84,7 +84,7 @@ fn the_world_provider_walks_its_own_elements_and_conforms() {
     assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Vertex(_))), 7);
     assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Edge(_))), 6);
     assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Split(_))), 2);
-    let agent = braintrust::Bundle.elements(&model);
+    let agent = braintrust::PROVIDER.elements(&model);
     assert!(walked.iter().all(|element| !agent.contains(element)));
     assert_eq!(SELECTED.elements(&model).len(), walked.len() + agent.len());
     // it supplies the steps of the walk
@@ -1142,11 +1142,11 @@ fn a_world_graph_rejects_what_a_walk_cannot_take() {
     );
     let found = rejected(&on_path);
     assert!(
-        found.contains("this belongs to Braintrust mocking and to World, and an element belongs to one of them"),
+        found.contains("this belongs to Agent and to World, and an element belongs to one of them"),
         "{found}"
     );
     // without the world provider nothing walks the graph, so the read is still refused
-    let alone = braintrust::Bundle
+    let alone = braintrust::PROVIDER
         .compile_module(&shape("(w:vars {text: hex(4)});", "w.text"), false)
         .unwrap_err();
     assert_eq!(

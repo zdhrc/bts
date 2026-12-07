@@ -1315,7 +1315,7 @@ pub(crate) fn data(lang: ScorerLang) -> (&'static str, String) {
 mod tests {
     use super::*;
     use crate::mocking::data::{self, Distribution};
-    use crate::providers::{Provider, With, braintrust, world};
+    use crate::providers::{Provider, With, agent, world};
     use serde_json::{Value, json};
     use std::{
         io::Write,
@@ -1370,7 +1370,7 @@ mod tests {
             "(language_root:task{{name: \"language\"}} {{output: {operation} ({}), input: language.input}});\n(language:agent {{input: null, output: language_root.output}});\n(language)-|:control|->(language_root);",
             args.iter().map(literal).collect::<Vec<_>>().join(", ")
         );
-        let model = With(braintrust::Bundle, Open)
+        let model = With(agent::Bundle, Open)
             .compile(&source)
             .unwrap_or_else(|error| panic!("{source}: {error:?}"));
         match data::generate(

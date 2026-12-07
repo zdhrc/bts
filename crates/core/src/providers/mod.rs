@@ -6,13 +6,16 @@
 //! also says which elements of a model it walks and lowers a model for its consumers.
 //! [`With`] puts a provider and a contributor together, so a shape can use the kinds
 //! and functions of both. A contributor may walk elements of its own, and what it
-//! makes of them reaches the provider as [`Supplied`] values. [`conformance::check`]
-//! verifies that an implementer is consistent.
+//! makes of them reaches the provider as [`Supplied`] values. [`On`] builds one
+//! provider on another: the one beneath lowers a model, and the one above adds what
+//! is its own to it and delivers. [`conformance::check`] verifies that an
+//! implementer is consistent.
 //!
 //! [`DataProvider`] and [`CodeProvider`] are the delivery side. Providers implement
 //! only the workflows they support. Applications supply configuration and choose
 //! their providers in one place, and reach them through these traits everywhere else.
 
+pub mod agent;
 pub mod braintrust;
 pub mod conformance;
 pub mod world;
@@ -142,6 +145,11 @@ pub trait Contributor: Bundle {
     /// A failure is located at the graph element it concerns.
     fn supply(&self, _model: &Model) -> Result<Supplied, Diag> {
         Ok(Supplied::default())
+    }
+
+    /// The name of the contributor that walks an element, which for a pairing is the half that does.
+    fn walker(&self, model: &Model, element: ElementId) -> Option<&'static str> {
+        (self.elements(model).contains(&element)).then(|| self.schema().name)
     }
 
     /// Reports every walked element the contributor gives no meaning to.
@@ -282,45 +290,90 @@ struct Joined {
     internal: &'static [&'static str],
 }
 
+// Joins the schemas and functions of two contributors once for each pairing. Definitions compile in
+// the order given, and the pairing goes by the identity of `lead`.
+fn joined<T: 'static>(lead: ProviderSchema<'static>, first: &impl Contributor, second: &impl Contributor) -> &'static Joined {
+    static JOINED: Mutex<Vec<(TypeId, &'static Joined)>> = Mutex::new(Vec::new());
+    let id = TypeId::of::<T>();
+    let known = |joined: &[(TypeId, &'static Joined)]| joined.iter().find(|(known, _)| *known == id).map(|(_, known)| *known);
+    if let Some(known) = known(&JOINED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())) {
+        return known;
+    }
+    // a side may be a pairing itself, which joins its own halves here, so nothing is asked of one while the list is held
+    let (base, added) = (first.schema(), second.schema());
+    let (functions, internal) = (
+        both(first.functions(), second.functions()),
+        both(first.internal(), second.internal()),
+    );
+    fn both<T: Clone>(first: &[T], second: &[T]) -> &'static [T] {
+        Box::leak([first, second].concat().into_boxed_slice())
+    }
+    // each provider keeps its own name for its kinds, however many are joined
+    fn parts(schema: &ProviderSchema<'static>) -> Vec<(&'static str, usize, usize)> {
+        if schema.joined.is_empty() {
+            vec![(schema.id, schema.definitions.len(), schema.kinds.len())]
+        } else {
+            schema.joined.to_vec()
+        }
+    }
+    let built: &'static Joined = Box::leak(Box::new(Joined {
+        schema: ProviderSchema {
+            definitions: both(base.definitions, added.definitions),
+            vertices: both(base.vertices, added.vertices),
+            edges: both(base.edges, added.edges),
+            splits: both(base.splits, added.splits),
+            joins: both(base.joins, added.joins),
+            transitions: both(base.transitions, added.transitions),
+            context: both(base.context, added.context),
+            functions: both(base.functions, added.functions),
+            kinds: both(base.kinds, added.kinds),
+            joined: both(&parts(&base), &parts(&added)),
+            ..lead
+        },
+        functions,
+        internal,
+    }));
+    let mut joined = JOINED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // another thread may have joined the same pairing meanwhile, and its result stands
+    if let Some(known) = known(&joined) {
+        return known;
+    }
+    joined.push((id, built));
+    built
+}
+
+// Each side answers for its own elements, and an element both walk is reported once.
+fn walked_together(first: &impl Contributor, second: &impl Contributor, model: &Model) -> Diags {
+    let mut diags = first.walked(model);
+    diags.extend(second.walked(model));
+    let added = second.elements(model);
+    for element in first.elements(model) {
+        if !added.contains(&element) {
+            continue;
+        }
+        let range = match element {
+            ElementId::Vertex(id) => model.vertices[id.0].range,
+            ElementId::Connection(id, _) | ElementId::Edge(id) => model.edges[id.0].range,
+            ElementId::Split(id) => model.splits[id.0].range,
+            ElementId::Join(id) => model.joins[id.0].range,
+        };
+        diags.push(Diag {
+            when: DiagPhase::Validation,
+            what: format!(
+                "this belongs to {} and to {}, and an element belongs to one of them",
+                first.walker(model, element).unwrap_or(first.schema().name),
+                second.walker(model, element).unwrap_or(second.schema().name)
+            ),
+            r#where: range,
+        });
+    }
+    diags.sort_by_key(|diag| (diag.r#where.source, diag.r#where.start));
+    diags
+}
+
 impl<P: Provider + 'static, C: Contributor + 'static> With<P, C> {
     fn joined(&self) -> &'static Joined {
-        static JOINED: Mutex<Vec<(TypeId, &'static Joined)>> = Mutex::new(Vec::new());
-        let id = TypeId::of::<Self>();
-        let mut joined = JOINED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, known)) = joined.iter().find(|(known, _)| *known == id) {
-            return known;
-        }
-        fn both<T: Clone>(first: &[T], second: &[T]) -> &'static [T] {
-            Box::leak([first, second].concat().into_boxed_slice())
-        }
-        // each provider keeps its own name for its kinds, however many are joined
-        fn parts(schema: &ProviderSchema<'static>) -> Vec<(&'static str, usize, usize)> {
-            if schema.joined.is_empty() {
-                vec![(schema.id, schema.definitions.len(), schema.kinds.len())]
-            } else {
-                schema.joined.to_vec()
-            }
-        }
-        let (base, added) = (self.0.schema(), self.1.schema());
-        let built: &'static Joined = Box::leak(Box::new(Joined {
-            schema: ProviderSchema {
-                definitions: both(base.definitions, added.definitions),
-                vertices: both(base.vertices, added.vertices),
-                edges: both(base.edges, added.edges),
-                splits: both(base.splits, added.splits),
-                joins: both(base.joins, added.joins),
-                transitions: both(base.transitions, added.transitions),
-                context: both(base.context, added.context),
-                functions: both(base.functions, added.functions),
-                kinds: both(base.kinds, added.kinds),
-                joined: both(&parts(&base), &parts(&added)),
-                ..base
-            },
-            functions: both(self.0.functions(), self.1.functions()),
-            internal: both(self.0.internal(), self.1.internal()),
-        }));
-        joined.push((id, built));
-        built
+        joined::<Self>(self.0.schema(), &self.0, &self.1)
     }
 }
 
@@ -364,33 +417,12 @@ impl<P: Provider + 'static, C: Contributor + 'static> Contributor for With<P, C>
         Ok(supplied)
     }
 
-    /// Each side answers for its own elements, and an element both walk is reported once.
+    fn walker(&self, model: &Model, element: ElementId) -> Option<&'static str> {
+        (self.0.walker(model, element)).or_else(|| self.1.walker(model, element))
+    }
+
     fn walked(&self, model: &Model) -> Diags {
-        let mut diags = self.0.walked(model);
-        diags.extend(self.1.walked(model));
-        let added = self.1.elements(model);
-        for element in self.0.elements(model) {
-            if !added.contains(&element) {
-                continue;
-            }
-            let range = match element {
-                ElementId::Vertex(id) => model.vertices[id.0].range,
-                ElementId::Connection(id, _) | ElementId::Edge(id) => model.edges[id.0].range,
-                ElementId::Split(id) => model.splits[id.0].range,
-                ElementId::Join(id) => model.joins[id.0].range,
-            };
-            diags.push(Diag {
-                when: DiagPhase::Validation,
-                what: format!(
-                    "this belongs to {} and to {}, and an element belongs to one of them",
-                    self.0.schema().name,
-                    self.1.schema().name
-                ),
-                r#where: range,
-            });
-        }
-        diags.sort_by_key(|diag| (diag.r#where.source, diag.r#where.start));
-        diags
+        walked_together(&self.0, &self.1, model)
     }
 }
 
@@ -442,6 +474,142 @@ impl<P: CodeProvider, C> CodeProvider for With<P, C> {
     type CodeConfig = P::CodeConfig;
     type Emitter = P::Emitter;
     type Target = P::Target;
+
+    fn emitter(&self) -> Self::Emitter {
+        self.0.emitter()
+    }
+
+    fn code(&self, config: &Self::CodeConfig) -> Self::Target {
+        self.0.code(config)
+    }
+}
+
+/// Adds what is its own to the model another provider lowers.
+///
+/// A provider of resources that refer to agents implements this for the model the
+/// agent provider lowers, and is put on it with [`On`].
+pub trait Extends<L>: Contributor {
+    /// Adds to the lowered model. A failure is located at the graph element it concerns.
+    fn extend(&self, model: &Model, functions: &'static [Function], lowered: &mut L) -> Result<(), Diag>;
+
+    /// Whether the model declares anything this adds.
+    fn adds(&self, _model: &Model) -> bool {
+        false
+    }
+}
+
+/// A provider built on another.
+///
+/// The one beneath lowers the model. The one above adds what is its own to the
+/// lowered model, and delivers what it produces. Definitions compile in order, those
+/// beneath first, so the kinds above may extend them. The identity is that of the one
+/// above.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct On<E, B>(pub E, pub B);
+
+impl<E: Extends<B::Lowered> + 'static, B: Provider + 'static> On<E, B> {
+    fn joined(&self) -> &'static Joined {
+        joined::<Self>(self.0.schema(), &self.1, &self.0)
+    }
+}
+
+impl<E: Bundle, B> Bundle for On<E, B> {
+    const ID: &'static str = E::ID;
+}
+
+impl<E: Extends<B::Lowered> + 'static, B: Provider + 'static> Contributor for On<E, B> {
+    /// The identity of the one above with the definitions and functions of both.
+    fn schema(&self) -> ProviderSchema<'static> {
+        self.joined().schema
+    }
+
+    fn functions(&self) -> &'static [Function] {
+        self.joined().functions
+    }
+
+    fn internal(&self) -> &'static [&'static str] {
+        self.joined().internal
+    }
+
+    fn guidance(&self) -> Guidance {
+        self.0.guidance()
+    }
+
+    fn parts(&self) -> Vec<Part> {
+        let mut parts = self.1.parts();
+        parts.extend(self.0.parts());
+        parts
+    }
+
+    fn elements(&self, model: &Model) -> Vec<ElementId> {
+        let mut elements = self.1.elements(model);
+        elements.extend(self.0.elements(model));
+        elements
+    }
+
+    fn supply(&self, model: &Model) -> Result<Supplied, Diag> {
+        let mut supplied = self.1.supply(model)?;
+        supplied.extend(self.0.supply(model)?);
+        Ok(supplied)
+    }
+
+    fn walker(&self, model: &Model, element: ElementId) -> Option<&'static str> {
+        (self.1.walker(model, element)).or_else(|| self.0.walker(model, element))
+    }
+
+    fn walked(&self, model: &Model) -> Diags {
+        walked_together(&self.1, &self.0, model)
+    }
+}
+
+impl<E: Extends<B::Lowered> + 'static, B: Provider + 'static> Provider for On<E, B> {
+    type Lowered = B::Lowered;
+
+    fn lower(&self, model: &Model, functions: &'static [Function]) -> Result<Self::Lowered, Diag> {
+        self.lower_with(model, functions, &Supplied::default())
+    }
+
+    fn lower_with(&self, model: &Model, functions: &'static [Function], supplied: &Supplied) -> Result<Self::Lowered, Diag> {
+        let mut lowered = self.1.lower_with(model, functions, supplied)?;
+        self.0.extend(model, functions, &mut lowered)?;
+        Ok(lowered)
+    }
+
+    fn lowers(&self, model: &Model) -> bool {
+        self.1.lowers(model) || self.0.adds(model)
+    }
+}
+
+impl<E: DataProvider, B> DataProvider for On<E, B> {
+    type Config = E::Config;
+    type Client = E::Client;
+    type ClientError = E::ClientError;
+    type Format = E::Format;
+    type Receipt = E::Receipt;
+    type SendError = E::SendError;
+    type Sink<'a>
+        = E::Sink<'a>
+    where
+        Self: 'a,
+        Self::Client: 'a;
+
+    fn format(&self) -> Self::Format {
+        self.0.format()
+    }
+
+    fn client(&self, config: &Self::Config) -> Result<Self::Client, Self::ClientError> {
+        self.0.client(config)
+    }
+
+    fn sink<'a>(&'a self, client: &'a Self::Client) -> Self::Sink<'a> {
+        self.0.sink(client)
+    }
+}
+
+impl<E: CodeProvider, B> CodeProvider for On<E, B> {
+    type CodeConfig = E::CodeConfig;
+    type Emitter = E::Emitter;
+    type Target = E::Target;
 
     fn emitter(&self) -> Self::Emitter {
         self.0.emitter()

@@ -2,7 +2,7 @@ use bts_core::mocking::data::{
     self, Attachment, AttachmentFormat, Distribution, EventBatch, Format, Request, RunError, Sink, UnsupportedAttachment,
     Value, WriteError,
 };
-use bts_core::providers::braintrust::Bundle;
+use bts_core::providers::agent::Bundle;
 use bts_core::providers::{Contributor, Provider};
 use bts_core::selection::filter::WriteFilter;
 use bts_lang::semantics::{Source, compile_module_with_provider};

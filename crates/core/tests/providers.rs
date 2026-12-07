@@ -174,14 +174,14 @@ fn one_data_workflow_accepts_braintrust_and_a_data_only_bundle() {
         (request, serde_json::from_slice::<serde_json::Value>(&body).unwrap())
     });
 
-    let bundle = braintrust::Bundle;
+    let bundle = braintrust::PROVIDER;
     let client = bundle.client(&config).unwrap();
     assert_eq!(generate_and_send(&bundle, &client).unwrap().receipt.row_count(), 1);
     let (request, payload) = server.join().unwrap();
     assert!(request.starts_with("POST /v1/project_logs/"));
     assert_eq!(payload["events"][0]["output"], "ok");
     assert_eq!(Archive::ID, "archive");
-    assert_eq!(braintrust::Bundle::ID, "braintrust");
+    assert_eq!(braintrust::Provider::ID, "braintrust");
 }
 
 #[test]
@@ -281,14 +281,14 @@ fn one_code_workflow_accepts_braintrust_and_a_code_only_bundle() {
     assert_eq!(local.files[0].name, "quality.py");
     assert!(local.files[0].contents.contains("\"score\": 0.5"));
 
-    let braintrust = assemble(&braintrust::Bundle, &"test-project".to_owned());
+    let braintrust = assemble(&braintrust::PROVIDER, &"test-project".to_owned());
     assert!(braintrust.files[1].contents.contains("test-project"));
     assert!(braintrust.files[1].contents.contains("handler=scorer_quality,"));
 }
 
 #[test]
 fn braintrust_conforms_to_the_provider_contract() {
-    assert_eq!(conformance::check(&braintrust::Bundle), Vec::<String>::new());
+    assert_eq!(conformance::check(&braintrust::PROVIDER), Vec::<String>::new());
 }
 
 #[test]
@@ -337,18 +337,19 @@ fn world_conforms_to_the_provider_contract() {
 
 #[test]
 fn a_provider_joined_by_a_contributor_has_the_kinds_and_functions_of_both() {
-    let joined = With(braintrust::Bundle, world::Bundle);
+    let joined = With(braintrust::PROVIDER, world::Bundle);
     assert_eq!(conformance::check(&joined), Vec::<String>::new());
     // the provider keeps its identity, and its definitions compile first
     let schema = joined.schema();
-    assert_eq!((schema.id, schema.name), ("braintrust", "Braintrust mocking"));
+    assert_eq!((schema.id, schema.name), ("braintrust", "Braintrust"));
     let sources: Vec<_> = schema.definitions.iter().map(|source| source.name).collect();
     assert_eq!(sources, ["world.bt", "saying.bt"]);
     assert_eq!(schema.functions.len(), 18);
     assert_eq!(joined.functions().len(), 24);
     assert_eq!(joined.internal().len(), 6);
     let parts: Vec<_> = joined.parts().iter().map(|part| part.schema.id).collect();
-    assert_eq!(parts, ["braintrust", "world"]);
+    // braintrust stands on the agent provider, whose definitions compile before its own
+    assert_eq!(parts, ["agent", "braintrust", "world"]);
 
     // a shape uses the kinds of both, and a call finds what runs it whichever declared it
     let source = r#"(a:agent {input: "hi", output: t.output});
@@ -369,9 +370,9 @@ fn a_provider_joined_by_a_contributor_has_the_kinds_and_functions_of_both() {
     assert!(output["counted"].as_i64().unwrap() > 0);
 
     // alone, the provider knows neither the kind nor the function
-    let errors = braintrust::Bundle.compile_module(source, false).unwrap_err();
+    let errors = braintrust::PROVIDER.compile_module(source, false).unwrap_err();
     assert!(errors.iter().any(|error| error.what.contains("statement")), "{errors:?}");
-    let errors = (braintrust::Bundle)
+    let errors = (braintrust::PROVIDER)
         .compile_module(r#"(v:vars {value: realize({})});"#, false)
         .unwrap_err();
     assert!(errors[0].what.starts_with("unknown function `realize`"), "{errors:?}");
@@ -421,7 +422,7 @@ fn a_function_two_providers_declare_fails_the_conformance_check() {
         }
     }
     assert_eq!(conformance::check(&Clashing), Vec::<String>::new());
-    let problems = conformance::check(&With(braintrust::Bundle, Clashing));
+    let problems = conformance::check(&With(braintrust::PROVIDER, Clashing));
     assert_eq!(
         problems,
         [
@@ -431,7 +432,7 @@ fn a_function_two_providers_declare_fails_the_conformance_check() {
         ]
     );
     // and a call to it is ambiguous, whatever the order
-    let errors = With(braintrust::Bundle, Clashing)
+    let errors = With(braintrust::PROVIDER, Clashing)
         .compile_module(r#"(v:vars {value: tokens("a")});"#, false)
         .unwrap_err();
     assert!(
@@ -628,14 +629,14 @@ fn a_provider_compiles_source_against_its_own_definitions() {
     assert!(errors[0].what.contains("span"), "{errors:?}");
     assert!(Inconsistent.compile_module("(a:widget);", false).is_ok());
     assert!(
-        braintrust::Bundle
+        braintrust::PROVIDER
             .schema()
             .definition(1)
             .unwrap()
             .text
             .contains("tokens(self.input)")
     );
-    assert!(braintrust::Bundle.schema().definition(0).is_none());
+    assert!(braintrust::PROVIDER.schema().definition(0).is_none());
 }
 
 const TWO_AGENTS: &str = r#"(files:agent {input: null, output: work.output});
@@ -657,7 +658,7 @@ fn located<'a>(source: &'a str, diag: &bts_lang::Diag) -> &'a str {
 
 #[test]
 fn braintrust_declares_and_implements_the_functions_that_left_the_language() {
-    let declared: Vec<&str> = (braintrust::Bundle.schema().functions.iter())
+    let declared: Vec<&str> = (braintrust::PROVIDER.schema().functions.iter())
         .map(|function| function.doc.name)
         .collect();
     assert_eq!(declared, ["tokens", "attachment", "noise", "json", "decimal"]);
@@ -666,7 +667,7 @@ fn braintrust_declares_and_implements_the_functions_that_left_the_language() {
         assert!(bts_lang::semantics::compile(&format!("(v:vars {{value: {name}()}});")).is_err());
     }
     let runs = |name: &str, consumer| {
-        let functions = braintrust::Bundle.functions();
+        let functions = braintrust::PROVIDER.functions();
         functions
             .iter()
             .find(|function| function.name == name)
@@ -727,8 +728,8 @@ fn a_function_a_consumer_cannot_run_is_reported_where_it_is_called() {
     }
 
     // a scorer build reports the call in the scorer it generates
-    let emitter = braintrust::Bundle.emitter();
-    let target = braintrust::Bundle.code(&"local-test".to_owned());
+    let emitter = braintrust::PROVIDER.emitter();
+    let target = braintrust::PROVIDER.code(&"local-test".to_owned());
     let Err(code::AssemblyError::Unsupported(diags)) = code::assemble(&model, &model.scorers, None, &emitter, &target) else {
         panic!("expected located diagnostics")
     };
@@ -765,7 +766,7 @@ fn a_computed_field_a_consumer_cannot_run_is_reported_at_its_call() {
 
 #[test]
 fn an_llm_span_counts_its_own_tokens() {
-    use braintrust::functions::count_tokens;
+    use bts_core::providers::agent::functions::count_tokens;
     // no step writes a token count: the llm kind computes them, and an object in metrics is merged over them
     let source = r#"(chat:agent {input: "How do I rotate API keys?", output: full.output});
 (chat)-|:control|->(request:task{name: "request"} {input: chat.input, output: full.output});
@@ -838,13 +839,13 @@ fn a_provider_checks_the_arguments_its_descriptor_cannot_declare() {
         ),
     ] {
         let source = format!("(v:vars {{value: {call}}});");
-        let errors = braintrust::Bundle.compile_module(&source, false).unwrap_err();
+        let errors = braintrust::PROVIDER.compile_module(&source, false).unwrap_err();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!((errors[0].what.as_str(), located(&source, &errors[0])), (message, call));
     }
     // what the descriptor declares is checked by the language, at the argument
     let source = "(v:vars {value: noise(8388609)});";
-    let errors = braintrust::Bundle.compile_module(source, false).unwrap_err();
+    let errors = braintrust::PROVIDER.compile_module(source, false).unwrap_err();
     assert!(
         errors[0]
             .what
@@ -855,10 +856,10 @@ fn a_provider_checks_the_arguments_its_descriptor_cannot_declare() {
 
 #[test]
 fn the_skill_lists_the_functions_a_provider_contributes() {
-    let skill = bts_core::skill::render(&bts_lang::spec::SPEC, &braintrust::Bundle);
-    let heading = skill.find("## Braintrust mocking functions").unwrap();
+    let skill = bts_core::skill::render(&bts_lang::spec::SPEC, &braintrust::PROVIDER);
+    let heading = skill.find("## Agent functions").unwrap();
     assert!(heading > skill.find("## Global rules").unwrap());
-    for function in braintrust::Bundle.schema().functions {
+    for function in braintrust::PROVIDER.schema().functions {
         let entry = skill[heading..].find(&format!("### `{}`", function.doc.name)).unwrap();
         assert!(skill[heading + entry..].contains(function.doc.summary));
         assert!(skill[heading + entry..].contains(function.doc.syntax));
@@ -868,7 +869,7 @@ fn the_skill_lists_the_functions_a_provider_contributes() {
 #[test]
 fn the_examples_of_a_provider_function_compile_against_the_provider() {
     let settings = r#"(settings:vars {prompt: "hello"});"#;
-    for function in braintrust::Bundle.schema().functions {
+    for function in braintrust::PROVIDER.schema().functions {
         assert!(!function.doc.examples.is_empty(), "{}", function.doc.name);
         for example in function.doc.examples {
             let text = format!("{settings} (example:vars {{value: {example}}});");
@@ -876,10 +877,10 @@ fn the_examples_of_a_provider_function_compile_against_the_provider() {
                 name: "example.bt",
                 text: &text,
             };
-            let schema = braintrust::Bundle.schema();
+            let schema = braintrust::PROVIDER.schema();
             let model = bts_lang::semantics::compile_module_with_provider(source, &schema, false);
             let model = model.unwrap_or_else(|errors| panic!("{example}: {errors:?}"));
-            assert_eq!(braintrust::Bundle.unsupported(&model), [], "{example}");
+            assert_eq!(braintrust::PROVIDER.unsupported(&model), [], "{example}");
         }
     }
 }

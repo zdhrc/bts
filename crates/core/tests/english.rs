@@ -5,7 +5,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 // the functions belong to the world provider, which joins the provider that lowers a model
 fn compile(source: &str) -> Result<bts_core::mocking::Model, String> {
     use bts_core::providers::{Provider, With, braintrust, world};
-    With(braintrust::Bundle, world::Bundle).compile(source)
+    With(braintrust::PROVIDER, world::Bundle).compile(source)
 }
 
 fn subject(text: &str, person: Person, number: Number) -> Subject {

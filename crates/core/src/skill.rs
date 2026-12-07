@@ -335,7 +335,7 @@ fn fenced_code(language: &str, value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::braintrust::Bundle as Braintrust;
+    use crate::providers::braintrust::PROVIDER as Braintrust;
     use bts_lang::spec::SPEC as DSL_SPEC;
     #[test]
     fn renders_the_language_spec_without_interface_dependencies() {
