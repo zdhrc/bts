@@ -344,15 +344,15 @@ fn codebase_paths_are_checked_before_any_file_is_written() {
 }
 
 impl code::AgentTarget for PlainTarget {
-    fn tracing(&self, lang: ScorerLang) -> &str {
-        match lang {
+    fn tracing(&self, lang: ScorerLang) -> Option<&str> {
+        Some(match lang {
             ScorerLang::Python => {
                 "def start_trace(events, name, kind):\n    events.append({'name': name, 'kind': kind})\n    return events\ndef log_trace(events, fields):\n    events.append(fields)\ndef end_trace(events):\n    pass\n"
             }
             ScorerLang::Typescript => {
                 "function startTrace(events: unknown[], name: string, kind: string): unknown[] { events.push({name, kind}); return events; }\nfunction logTrace(events: unknown[], fields: Record<string, unknown>): void { events.push(fields); }\nfunction endTrace(events: unknown[]): void {}\n"
             }
-        }
+        })
     }
 
     fn agent_codebase(

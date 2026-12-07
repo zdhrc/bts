@@ -194,6 +194,26 @@ console.log(JSON.stringify({default: runDetails(), supplied: run(value), traced:
             ),
         };
         let result = execute_generated(&model, lang, program, file, runner);
+        // the agent provider's own target builds the same agent with no logger, and it runs the same
+        let plain = match lang {
+            ScorerLang::Python => {
+                r#"
+import json, intake_agent
+from intake_agent import run, run_details
+print(json.dumps({"default": run_details(), "supplied": run({"patient_id": "p-456"}), "traced": hasattr(intake_agent, "run_traced")}))
+"#
+            }
+            ScorerLang::Typescript => {
+                r#"
+import * as agent from "./intake_agent.mts";
+console.log(JSON.stringify({default: agent.runDetails(), supplied: agent.run({patient_id: "p-456"}), traced: "runTraced" in agent}));
+"#
+            }
+        };
+        let plain = execute_built(&model, lang, program, file, plain, &bts_core::providers::agent::CodeTarget);
+        assert_eq!(plain["default"], result["default"]);
+        assert_eq!(plain["supplied"], result["supplied"]);
+        assert_eq!(plain["traced"], json!(false));
         assert_eq!(
             result["default"]["output"],
             parent.output.as_ref().unwrap().project(&()).unwrap()
@@ -219,6 +239,17 @@ console.log(JSON.stringify({default: runDetails(), supplied: run(value), traced:
 }
 
 fn execute_generated(model: &bts_core::mocking::Model, lang: ScorerLang, program: &str, file: &str, runner: &str) -> Value {
+    execute_built(model, lang, program, file, runner, &CodeTarget::new("local-test"))
+}
+
+fn execute_built(
+    model: &bts_core::mocking::Model,
+    lang: ScorerLang,
+    program: &str,
+    file: &str,
+    runner: &str,
+    target: &impl code::AgentTarget,
+) -> Value {
     let directory = std::env::temp_dir().join(format!("bts-agent-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&directory).unwrap();
     struct Cleanup(std::path::PathBuf);
@@ -228,7 +259,7 @@ fn execute_generated(model: &bts_core::mocking::Model, lang: ScorerLang, program
         }
     }
     let _cleanup = Cleanup(directory.clone());
-    let assembly = code::assemble_agents(model, lang, &CodeTarget::new("local-test")).unwrap();
+    let assembly = code::assemble_agents(model, lang, target).unwrap();
     for file in &assembly.files {
         let path = directory.join(&file.name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -263,8 +263,9 @@ pub fn assemble_agents(
     // every agent is lowered before a call it cannot run stops the build, so all of them are reported
     let unsupported = lowering::Unsupported::default();
     let mut lowered = Vec::new();
+    let tracing = target.tracing(lang);
     for agent in planning::agents(model, lang)? {
-        let function = lowering::agent(model, agent.walked, lang, &unsupported);
+        let function = lowering::agent(model, agent.walked, lang, tracing.is_some(), &unsupported);
         lowered.push((function.map_err(|e| format!("agent {:?}: {e}", agent.name)), agent.file));
     }
     let mut unsupported = unsupported.into_inner();
@@ -279,7 +280,7 @@ pub fn assemble_agents(
             helpers.push(*helper);
         }
     }
-    let runtime = super::languages::rendering::runtime(lang, target.tracing(lang), &helpers);
+    let runtime = super::languages::rendering::runtime(lang, tracing, &helpers);
     // what a module defines, which another imports by name where it reads it
     fn defined(text: &str) -> Vec<&str> {
         (text.lines())
@@ -438,8 +439,7 @@ const RUNTIME: &str = "agent_runtime";
 #[cfg(test)]
 mod agent_tests {
     use super::*;
-    use crate::providers::agent::compile;
-    use crate::providers::braintrust::mocking::code::CodeTarget;
+    use crate::providers::agent::{CodeTarget, compile};
 
     #[test]
     fn agents_share_one_runtime_whichever_of_them_are_built() {
@@ -452,7 +452,7 @@ mod agent_tests {
 (plain)-|:control|->(plain_root);"#,
         )
         .unwrap();
-        let target = CodeTarget::new("");
+        let target = CodeTarget;
         for lang in [ScorerLang::Python, ScorerLang::Typescript] {
             let extension = if lang == ScorerLang::Python { "py" } else { "mts" };
             let mut combined = std::collections::BTreeMap::new();
@@ -472,6 +472,12 @@ mod agent_tests {
                 let source = named(&format!("{name}_agent")).unwrap();
                 assert!(source.contents.contains("agent_runtime"));
                 assert_eq!(source.contents.contains("token_count"), name == "count");
+                for file in &built.files {
+                    // a target that keeps no trace builds agents that take no logger
+                    assert!(!file.contents.contains("logger"), "{}", file.name);
+                    assert!(!file.contents.to_lowercase().contains("traced"), "{}", file.name);
+                    assert!(!file.contents.contains(".close"), "{}", file.name);
+                }
                 for file in built.files {
                     // what both builds write is the same text, so neither build undoes the other
                     if let Some(known) = combined.insert(file.name.clone(), file.contents.clone()) {
@@ -489,7 +495,7 @@ mod agent_tests {
 
     #[test]
     fn validates_agent_names_and_language_integer_limits() {
-        let target = CodeTarget::new("");
+        let target = CodeTarget;
         for source in [
             r#"(first:agent{name: "a-b"} {input: null, output: "ok"});
 (first)-|:control|->(first_root:task {input: first.input});

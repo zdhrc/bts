@@ -789,8 +789,13 @@ def divide(left, right): return _arithmetic("/", left, right)
 
 
 class ExecutionContext:
+%traced
     def __init__(self, logger, random_source):
         self.logger, self.random = logger, random_source
+%plain
+    def __init__(self, random_source):
+        self.random = random_source
+%end
         self.current = None
         self.records = []
 
@@ -802,7 +807,11 @@ class ExecutionContext:
     def sample(self, distribution, parameters): return _sample(distribution, parameters, self.random)
 
     def trace(self, name, kind, key=None):
+%traced
         span = Span(name, kind, self.current, self.logger, key)
+%plain
+        span = Span(name, kind, self.current, key)
+%end
         span.context, span.parent = self, self.current
         self.records.append(span)
         return span
@@ -826,11 +835,16 @@ class ExecutionContext:
 
 
 class Span:
+%traced
     def __init__(self, name, kind, parent=None, logger=None, key=None):
+%plain
+    def __init__(self, name, kind, parent=None, key=None):
+%end
         self.name, self.kind = name, kind
         self.parent, self.key = parent, key
         if parent is not None and key is not None: parent.children[key] = self
         self.fields, self.children = {}, {}
+%traced
         self.opened = parent.opened if parent is not None else []
         self.span = parent.span if parent is not None else logger
         self.owns_span = self.span is not None
@@ -838,16 +852,21 @@ class Span:
         if self.owns_span:
             self.span = start_trace(self.span, name, kind)
             self.opened.append(self)
+%end
 
     def __enter__(self):
         if getattr(self, "context", None) is not None: self.context.current = self
         return self
     def __exit__(self, kind, error, traceback):
+%traced
         try:
             if error is not None: self.fail(error)
         finally:
             self.close()
             if getattr(self, "context", None) is not None: self.context.current = self.parent
+%plain
+        if getattr(self, "context", None) is not None: self.context.current = self.parent
+%end
         return False
 
     def __getattr__(self, key):
@@ -861,6 +880,7 @@ class Span:
         for key in ("metadata", "metrics"):
             if key in fields and not isinstance(fields[key], dict): raise TypeError(key + " must be an object")
         if "tags" in fields and (not isinstance(fields["tags"], list) or any(type(tag) is not str for tag in fields["tags"])): raise TypeError("tags must be strings")
+%traced
         if self.owns_span and not self.ended:
             log_trace(self.span, {k: v for k, v in fields.items() if k != "duration"})
 
@@ -874,6 +894,7 @@ class Span:
 
     def close_all(self):
         for scope in reversed(self.opened): scope.close()
+%end
 
 
 
@@ -889,12 +910,16 @@ def _value(value):
 
 
 def _read(scope, key):
+%traced
     try:
         value = _force(scope.fields.get(key))
         return value
     except Exception as error:
         scope.fail(error)
         raise
+%plain
+    return _force(scope.fields.get(key))
+%end
 
 
 def _child(scope, key):
@@ -1055,11 +1080,15 @@ def _agent_result(details, output):
 def _details(root):
     spans = []
     def visit(scope, parent):
+%traced
         try:
             fields = {key: _value(_read(scope, key)) for key in scope.fields}
         except Exception as error:
             scope.fail(error)
             raise
+%plain
+        fields = {key: _value(_read(scope, key)) for key in scope.fields}
+%end
         scope.log(**fields)
         for key in ("metadata", "metrics"):
             if key in fields and not isinstance(fields[key], dict): raise TypeError(key + " must be an object")
@@ -1070,6 +1099,7 @@ def _details(root):
         spans.append(span)
         children_duration = sum(visit(_force(child), index) for child in scope.children.values())
         span["duration"] = max(fields.get("duration", 0.1), children_duration)
+%traced
         scope.close()
         return span["duration"]
     try:
@@ -1080,6 +1110,11 @@ def _details(root):
         raise
     finally:
         root.close_all()
+%plain
+        return span["duration"]
+    visit(root, None)
+    return {"output": _value(_read(root, "output")), "spans": spans}
+%end
 "#;
 
     pub(in crate::mocking::code) const TS_RUNTIME: &str = r#"
@@ -1109,9 +1144,14 @@ function divide(left: unknown, right: unknown): number { return _arithmetic("/",
 class ExecutionContext {
     current: Span | null = null;
     records: Span[] = [];
+%traced
     logger: any;
     random: () => number;
     constructor(logger: any, random: () => number) { this.logger = logger; this.random = random; }
+%plain
+    random: () => number;
+    constructor(random: () => number) { this.random = random; }
+%end
     choose<T>(options: T[]): T { return options[_pick(options.length, this.random)]; }
     weightedChoice<T>(options: T[], weights: number[]): T { return _weighted(weights, options.map(value => () => value), this.random) as T; }
     pick(count: number): number { return _pick(count, this.random); }
@@ -1119,7 +1159,11 @@ class ExecutionContext {
     randomText(alphabet: string, length: number): string { return _random_text(alphabet, length, this.random); }
     sample(distribution: string, parameters: number[]): number { return _sample(distribution, parameters, this.random); }
     trace(name: string, kind: string, key: string | null = null): Span {
+%traced
         const span = new Span(name, kind, this.current, this.logger, key);
+%plain
+        const span = new Span(name, kind, this.current, key);
+%end
         span.context = this; span.parent = this.current;
         this.records.push(span);
         return span;
@@ -1149,6 +1193,7 @@ class Span {
     children: Record<string, Span | (() => Span)> = Object.create(null);
     name: string;
     kind: string;
+%traced
     span: any;
     ownsSpan: boolean;
     ended = false;
@@ -1170,6 +1215,18 @@ class Span {
             this.close(); if (this.context !== null) this.context.current = this.parent;
         }
     }
+%plain
+    constructor(name: string, kind: string, parent: Span | null = null, key: string | null = null) {
+        this.name = name; this.kind = kind; this.parent = parent; this.key = key;
+        if (parent !== null && key !== null) parent.children[key] = this;
+    }
+    run<T>(work: () => T): T {
+        if (this.context !== null) this.context.current = this;
+        try {return work();} finally {
+            if (this.context !== null) this.context.current = this.parent;
+        }
+    }
+%end
     get input(): any {return _read(this,"input");}
     get output(): any {return _read(this,"output");}
     get expected(): any {return _read(this,"expected");}
@@ -1182,11 +1239,15 @@ class Span {
         Object.assign(this.fields, fields);
         for(const key of ["metadata", "metrics"]) if(key in fields && (fields[key]===null || typeof fields[key]!=="object" || Array.isArray(fields[key]))) throw new TypeError(key+" must be an object");
         if("tags" in fields && (!Array.isArray(fields.tags) || fields.tags.some((tag:unknown)=>typeof tag!=="string"))) throw new TypeError("tags must be strings");
+%traced
         if (this.ownsSpan && !this.ended) logTrace(this.span, _serialize(Object.fromEntries(Object.entries(fields).filter(([key])=>key!=="duration"))));
     }
     fail(error: unknown): void {if(this.ownsSpan && !this.ended) logTrace(this.span, {error: error instanceof Error ? error.message : String(error)});}
     close(): void {if(this.ownsSpan && !this.ended){this.ended=true; endTrace(this.span);}}
     closeAll(): void {for(const scope of [...this.opened].reverse())scope.close();}
+%plain
+    }
+%end
 }
 function _force(value: unknown): any { return typeof value === "function" ? value() : value; }
 function _value(value: unknown): any {
@@ -1204,7 +1265,11 @@ function _serialize(value: unknown): any {
     return value;
 }
 function _read(scope: Span, key: string): any {
+%traced
     try {return _force(scope.fields[key] ?? null);} catch(error) {scope.fail(error); throw error;}
+%plain
+    return _force(scope.fields[key] ?? null);
+%end
 }
 function _child(scope: Span | null, key: string): Span | null { return scope === null ? null : (_force(scope.children[key]) ?? null); }
 function _at(scope: Span | null, read: (scope: Span) => unknown): unknown { return scope === null ? null : read(scope); }
@@ -1404,9 +1469,13 @@ function _agent_result(details: any, output: unknown): any {
 function _details(root: Span): {output: unknown, spans: Record<string, unknown>[]} {
     const spans: Record<string, unknown>[] = [];
     function visit(scope: Span, parent: number | null): number {
+%traced
         let fields: Record<string, any>;
         try {fields = Object.fromEntries(Object.keys(scope.fields).map(key => [key, _value(_read(scope, key))]));}
         catch(error){scope.fail(error);throw error;}
+%plain
+        const fields: Record<string, any> = Object.fromEntries(Object.keys(scope.fields).map(key => [key, _value(_read(scope, key))]));
+%end
         scope.log(fields);
         for (const key of ["metadata", "metrics"]) {
             if (key in fields && (fields[key] === null || typeof fields[key] !== "object" || Array.isArray(fields[key]))) throw new TypeError(key + " must be an object");
@@ -1417,6 +1486,7 @@ function _details(root: Span): {output: unknown, spans: Record<string, unknown>[
         const childrenDuration = Object.values(scope.children).reduce((sum, child) => sum + visit(_force(child), index), 0);
         const duration = Math.max(fields.duration ?? 0.1, childrenDuration);
         spans[index].duration = duration;
+%traced
         scope.close();
         return duration;
     }
@@ -1425,6 +1495,12 @@ function _details(root: Span): {output: unknown, spans: Record<string, unknown>[
         return {output: _serialize(_read(root, "output")), spans};
     } catch(error) {root.fail(error);throw error;}
     finally {root.closeAll();}
+%plain
+        return duration;
+    }
+    visit(root, null);
+    return {output: _serialize(_read(root, "output")), spans};
+%end
 }
 "#;
 
@@ -2214,10 +2290,29 @@ fn renamed(source: &str, names: &[(&str, &str)]) -> String {
 ///
 /// It is whole whichever agents are built, so that building one agent leaves the module
 /// the others import as it was. `helpers` are those of every function the providers have.
-pub(in crate::mocking::code) fn runtime(lang: ScorerLang, tracing: &str, helpers: &[Helper]) -> String {
+pub(in crate::mocking::code) fn runtime(lang: ScorerLang, tracing: Option<&str>, helpers: &[Helper]) -> String {
+    // a template keeps the lines from `%traced` only for a target that traces, and those from `%plain` only for one that does not
+    let kept = |template: &str| -> String {
+        let mut keep = true;
+        let mut text = String::new();
+        for line in template.lines() {
+            match line {
+                "%traced" => keep = tracing.is_some(),
+                "%plain" => keep = tracing.is_none(),
+                "%end" => keep = true,
+                _ if keep => {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+                _ => {}
+            }
+        }
+        text
+    };
+    let tracing = tracing.unwrap_or_default();
     let base = match lang {
-        ScorerLang::Python => format!("{PYTHON_HELPERS}\n{PY_RUNTIME}\n{tracing}"),
-        ScorerLang::Typescript => format!("{TYPESCRIPT_HELPERS}\n{TS_RUNTIME}\n{tracing}"),
+        ScorerLang::Python => format!("{PYTHON_HELPERS}\n{}\n{tracing}", kept(PY_RUNTIME)),
+        ScorerLang::Typescript => format!("{TYPESCRIPT_HELPERS}\n{}\n{tracing}", kept(TS_RUNTIME)),
     };
     let names = library_names(lang, helpers);
     // a helper that stands in a module of its own is not part of the runtime every agent shares

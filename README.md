@@ -18,9 +18,9 @@ Use the CLI for authoring and generation workflows, embed the Rust libraries in 
 | [CLI](crates/cli/) | Commands to validate shapes, preview data, build code, synchronize resources, and generate authoring skills. |
 | [WebAssembly API](#browser-wasm) | Validation, generation, code builds, and trace delivery for applications that supply their own UI, storage, and transport. |
 
-Providers bundle the definitions and capabilities needed for a particular use. Their kind definitions participate in compilation, and their integration code interprets the resulting graph for supported workflows. The Braintrust provider supplies kinds such as `agent`, `span`, `tool`, `llm`, and `scorer`, along with trace formatting, generated-code integration, and workflows for datasets, experiments, and automations. These build on the language's constructs, keeping domain-specific contracts and behavior in the provider.
+Providers bundle the definitions and capabilities needed for a particular use. Their kind definitions participate in compilation, and their integration code interprets the resulting graph for supported workflows. The agent provider supplies kinds such as `agent`, `span`, `tool`, `llm`, and `scorer`, and builds an agent as plain code that runs by itself. The Braintrust provider stands on it and adds datasets, experiments, and automations, along with trace formatting, generated code that logs to Braintrust, and the workflows that manage those resources. These build on the language's constructs, keeping domain-specific contracts and behavior in the provider.
 
-With the Braintrust provider, an agent's behavior model can produce synthetic traces or callable mock code. Dataset and scorer definitions can stand on their own or join an agent in an evaluation workflow. You can validate the graph, preview generated data locally, build code, or deliver results as separate operations. The examples below use this provider to show how these pieces fit together.
+With these providers, an agent's behavior model can produce synthetic traces or callable mock code. Dataset and scorer definitions can stand on their own or join an agent in an evaluation workflow. You can validate the graph, preview generated data locally, build code, or deliver results as separate operations. The examples below use this provider to show how these pieces fit together.
 
 ## Install
 
@@ -96,7 +96,7 @@ This graph models a support agent that looks up an article and uses it in a resp
 
 `search.output` gives an object through an anonymous `data` wire. The braces after the space are the wire's body, the object it gives. Wire properties would hug the kind, as in `data{key: value}`. On `reply.input`, the header `handoff:data` names the wire and `(search).output` selects the giving field. A take ends in `|~`. A relay, such as `input: <~|output|~>`, takes the upstream field and gives its value onward. See [warehouse returns](examples/warehouse_returns.bt), where a lookup gives an authorization number that later tools take and relay.
 
-The Braintrust provider interprets the `agent` `vertex` and every step its entry leads to as a behavior model. During trace generation, the agent does not emit a span itself. Its entry task becomes the trace root. Here `search` is a child of `request` because a `calls` edge reaches it, and `reply` follows `search` along `control`, so it is a child of `request` too.
+The agent provider interprets the `agent` `vertex` and every step its entry leads to as a behavior model. During trace generation, the agent does not emit a span itself. Its entry task becomes the trace root. Here `search` is a child of `request` because a `calls` edge reaches it, and `reply` follows `search` along `control`, so it is a child of `request` too.
 
 `tool`, `llm`, and `task` are Braintrust kinds built on the language's `vertex` construct. In mock generation they describe data and spans, not real tool or model calls. The `reply` reads the lookup's actual article, keeping the response consistent with the evidence in the trace.
 

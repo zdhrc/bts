@@ -93,7 +93,9 @@ pub fn arg_name(arg: ScorerArg) -> &'static str {
 /// Adds agent instrumentation and package conventions without requiring scorer-only targets to implement them.
 pub trait AgentTarget: Target {
     /// Source implementing the generated runtime's span hooks in the selected language.
-    fn tracing(&self, lang: ScorerLang) -> &str;
+    ///
+    /// A target that returns `None` keeps no trace, and its agents take no logger.
+    fn tracing(&self, lang: ScorerLang) -> Option<&str>;
 
     /// Plans agent, evaluation, and supporting source files against caller-supplied existing files.
     /// Source names are paths relative to the codebase root.

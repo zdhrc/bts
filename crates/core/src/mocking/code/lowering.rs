@@ -614,11 +614,33 @@ pub(crate) fn agent(
     model: &Model,
     agent: &crate::mocking::WalkedAgent,
     lang: ScorerLang,
+    traced: bool,
     unsupported: &Unsupported,
 ) -> Result<Agent, String> {
-    assemble(model, lang, true, false, &|ordered, told| {
+    let mut agent = assemble(model, lang, true, false, &|ordered, told| {
         planned::body(model, agent, lang, ordered, told, unsupported)
-    })
+    })?;
+    if !traced {
+        untraced(&mut agent.functions);
+    }
+    Ok(agent)
+}
+
+/// Takes the logger out of an agent's functions, for a target that keeps no trace.
+fn untraced(functions: &mut Vec<code::Function>) {
+    functions.retain(|function| !matches!(function.name.as_str(), "run_traced" | "runTraced"));
+    let logger = |value: &Expr| matches!(value, Expr::Name(name) if name == "logger");
+    for function in functions {
+        function.parameters.retain(|parameter| parameter.name != "logger");
+        code::rewrite(&mut function.body, &mut |value| match value {
+            Expr::Call { args, keywords, .. } => {
+                args.retain(|arg| !logger(arg));
+                keywords.retain(|(_, value)| !logger(value));
+            }
+            Expr::New { args, .. } => args.retain(|arg| !logger(arg)),
+            _ => {}
+        });
+    }
 }
 
 fn read_field(frame: Expr, key: &str, direct: bool) -> Expr {
