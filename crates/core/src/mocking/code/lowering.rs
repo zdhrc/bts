@@ -8401,7 +8401,8 @@ pub(crate) mod scoring {
 
 pub(crate) fn cases(
     model: &Model,
-    dataset: &crate::mocking::Dataset,
+    name: &str,
+    cases: &[crate::mocking::Case],
     seed: u64,
     lang: ScorerLang,
 ) -> Result<Vec<Json>, String> {
@@ -8420,9 +8421,9 @@ pub(crate) fn cases(
     }
 
     let mut rows = Vec::new();
-    for case in &dataset.cases {
-        let context = |message: String| format!("generated eval dataset {:?}, case {:?}: {message}", dataset.name, case.name);
-        let key = json!([dataset.name, case.name]).to_string();
+    for case in cases {
+        let context = |message: String| format!("generated eval dataset {:?}, case {:?}: {message}", name, case.name);
+        let key = json!([name, case.name]).to_string();
         let hash = crate::mocking::data::stable_uuid(&key);
         let case_seed = seed ^ u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
         let row = crate::mocking::data::case_snapshot(model, case, case_seed)
@@ -8444,7 +8445,7 @@ pub(crate) fn cases(
         rows.push(row);
     }
     if rows.is_empty() {
-        return Err(format!("generated eval dataset {:?} has no cases", dataset.name));
+        return Err(format!("generated eval dataset {:?} has no cases", name));
     }
     Ok(rows)
 }

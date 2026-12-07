@@ -6,7 +6,7 @@
 //! holds values and emits nothing.
 use super::super::{Attachment, EventKind, Value as JsonValue};
 use super::walk::{Mocking, json};
-use crate::mocking::{DatasetCase, DatasetSource, Model, SrcRange, Walked, WalkedAgent};
+use crate::mocking::{Case, CaseSource, Model, SrcRange, Walked, WalkedAgent};
 use crate::selection::filter::WriteFilter;
 use bts_lang::walking::{Datum, Failure, FailureKind, Occurred, Outcome, Part, Plan as Walk, run, unfold};
 use bts_lang::{ArrayElem, BindingId, ElementId, Object, ObjectField, Value, VertexId};
@@ -585,7 +585,7 @@ fn reads(graph: &bts_lang::Model, vertex: VertexId, name: &str) -> Option<Value>
 /// the same draws.
 pub(super) fn case_fields(
     model: &Model,
-    case: &DatasetCase,
+    case: &Case,
     sources: bool,
     seed: u64,
 ) -> Result<(JsonMap<String, JsonValue>, Vec<Attachment>), Error> {
@@ -614,9 +614,9 @@ pub(super) fn case_fields(
         Value::Object(Object { elem: fields })
     };
     let source = match &case.source {
-        DatasetSource::Inline => None,
-        DatasetSource::Trace(id) | DatasetSource::Span(id) => Some(("source", step(id))),
-        DatasetSource::Group(ids) => Some((
+        CaseSource::Inline => None,
+        CaseSource::Trace(id) | CaseSource::Span(id) => Some(("source", step(id))),
+        CaseSource::Group(ids) => Some((
             "traces",
             Value::Array(bts_lang::Array {
                 elem: ids.iter().map(|id| ArrayElem::Item(step(id))).collect(),
@@ -676,7 +676,7 @@ pub(super) fn case_fields(
 }
 
 /// The fields of a dataset case as the one event of a trace, with the fields in its input.
-pub(super) fn plan_case_data(model: &Model, case: &DatasetCase, seed: u64) -> Result<Plan, Error> {
+pub(super) fn plan_case_data(model: &Model, case: &Case, seed: u64) -> Result<Plan, Error> {
     let (fields, attachments) = case_fields(model, case, false, seed)?;
     let event = EventPlan {
         root: EventRef(0),

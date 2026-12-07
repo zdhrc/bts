@@ -1,6 +1,7 @@
 //! Reconciles online scoring automations with a shape.
+use crate::mocking;
 use crate::mocking::code;
-use crate::mocking::{self, Automation};
+use crate::providers::braintrust::Automation;
 use crate::providers::braintrust::client::{ApiError, checked as check_response, get_objects, single};
 use crate::selection;
 use crate::{
@@ -106,7 +107,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
     let names: HashSet<_> = automations
         .iter()
         .flat_map(|automation| match &automation.kind {
-            mocking::AutomationKind::Scorer { scorers, .. } => scorers.iter(),
+            crate::providers::braintrust::AutomationKind::Scorer { scorers, .. } => scorers.iter(),
             _ => unreachable!(),
         })
         .collect();
@@ -124,7 +125,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
     // check that all the scorers are pushed before writing
     let mut function_ids = HashMap::new();
     for scorer in automations.iter().flat_map(|automation| match &automation.kind {
-        mocking::AutomationKind::Scorer { scorers, .. } => scorers.as_slice(),
+        crate::providers::braintrust::AutomationKind::Scorer { scorers, .. } => scorers.as_slice(),
         _ => unreachable!(),
     }) {
         if function_ids.contains_key(scorer) {
@@ -212,7 +213,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
             }
         }
         let dependencies = match &automation.kind {
-            mocking::AutomationKind::Scorer { scorers, .. } => scorers.clone(),
+            crate::providers::braintrust::AutomationKind::Scorer { scorers, .. } => scorers.clone(),
             _ => unreachable!(),
         };
         state.stage(TrackedResource {
@@ -275,7 +276,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
 }
 
 fn desired_online(automation: &Automation, ids: &HashMap<String, String>) -> Value {
-    let mocking::AutomationKind::Scorer {
+    let crate::providers::braintrust::AutomationKind::Scorer {
         scorers,
         root,
         span_names,

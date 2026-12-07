@@ -14,7 +14,9 @@ use crate::providers::agent::kinds::Role;
 use crate::providers::agent::lowering::{
     At, Called, Error, field, located, resolved, task, vertex_name, vertex_of, vertex_ref, vertex_refs,
 };
+use crate::selection;
 use bts_lang as graph;
+use std::collections::BTreeSet;
 
 /// Compiles source with the agent and Braintrust definitions for the mocking consumers.
 pub fn compile(source: &str) -> Result<execution::Model, String> {
@@ -37,6 +39,99 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     joined: &[],
 };
 
+/// A named topic extraction definition.
+#[derive(Debug, Clone)]
+pub struct Facet {
+    /// The name written in source.
+    pub name: String,
+    /// The instructions used by the model-based operation.
+    pub prompt: String,
+    /// Optional descriptive text supplied in source.
+    pub description: Option<String>,
+    /// An optional pattern identifying responses that contain no matching topic.
+    pub no_match_pattern: Option<String>,
+}
+
+/// A named rule describing when a scorer or topic extraction should run.
+#[derive(Debug, Clone)]
+pub struct Automation {
+    /// The name written in source.
+    pub name: String,
+    /// The kind of operation represented by this definition.
+    pub kind: AutomationKind,
+    /// The fraction of eligible events selected for the automation.
+    pub sampling_rate: f64,
+    /// Whether the automation is enabled.
+    pub enabled: bool,
+}
+
+/// The operation requested by an automation definition.
+#[derive(Debug, Clone)]
+pub enum AutomationKind {
+    /// A scorer definition or authored score.
+    Scorer {
+        /// Names of the scorers bound to this automation.
+        scorers: Vec<String>,
+        /// Whether the rule targets root spans.
+        root: bool,
+        /// Names of spans targeted by the rule.
+        span_names: Vec<String>,
+    },
+    /// Topic extraction using named facets.
+    Topics {
+        /// Names of the facets used by this automation.
+        facets: Vec<String>,
+    },
+}
+
+/// A named collection of cases and their source definitions.
+#[derive(Debug, Clone)]
+pub struct Dataset {
+    /// The name written in source.
+    pub name: String,
+    /// Optional descriptive text supplied in source.
+    pub description: Option<String>,
+    /// Dataset cases in declaration order.
+    pub cases: Vec<execution::Case>,
+}
+
+/// A dataset evaluation definition linking a task, scorers, and optional baseline.
+#[derive(Debug, Clone)]
+pub struct Experiment {
+    /// The name written in source.
+    pub name: String,
+    /// Optional descriptive text supplied in source.
+    pub description: Option<String>,
+    /// The name of the referenced dataset.
+    pub dataset: String,
+    /// The step that is the experiment's task: an agent's entry, or a span the agent always arrives at.
+    pub task: bts_lang::VertexId,
+    /// Names of the scorers to invoke for each result.
+    pub scorers: Vec<String>,
+    /// The name of a baseline experiment, if provided.
+    pub baseline: Option<String>,
+}
+
+/// The resources of a Braintrust project that a graph declares, each in declaration order.
+#[derive(Debug, Clone, Default)]
+pub struct Resources {
+    pub datasets: Vec<Dataset>,
+    pub experiments: Vec<Experiment>,
+    pub facets: Vec<Facet>,
+    pub automations: Vec<Automation>,
+}
+
+/// The Braintrust resources of a lowered model, which are none when it was lowered without Braintrust.
+pub fn resources(model: &execution::Model) -> &Resources {
+    static NONE: Resources = Resources {
+        datasets: Vec::new(),
+        experiments: Vec::new(),
+        facets: Vec::new(),
+        automations: Vec::new(),
+    };
+    model.added::<Resources>().unwrap_or(&NONE)
+}
+
 /// Adds the resources a graph declares to the model lowered from its agents and scorers.
 ///
 /// A dataset case and an experiment name steps of the agents, so they are read against
@@ -44,21 +139,23 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
 pub fn extend(functions: &[execution::Function], lowered: &mut execution::Model) -> Result<(), graph::Diag> {
     let walked = lowered.walked.clone();
     let model = &walked.graph;
+    let mut result = Resources::default();
     for (index, vertex) in model.vertices.iter().enumerate() {
-        resource(model, graph::VertexId(index), &walked.agents, functions, lowered)
+        resource(model, graph::VertexId(index), &walked.agents, functions, &mut result)
             .at(vertex.range)
             .map_err(Error::diag)?;
     }
     if !model.vertices.is_empty()
         && lowered.agents.is_empty()
         && lowered.scorers.is_empty()
-        && lowered.datasets.is_empty()
-        && lowered.experiments.is_empty()
-        && lowered.facets.is_empty()
-        && lowered.automations.is_empty()
+        && result.datasets.is_empty()
+        && result.experiments.is_empty()
+        && result.facets.is_empty()
+        && result.automations.is_empty()
     {
         return Err(located(model.vertices[0].range, "the graph declares no agent or resource to lower").diag());
     }
+    lowered.add(result);
     Ok(())
 }
 
@@ -68,7 +165,7 @@ fn resource(
     id: graph::VertexId,
     agents: &[execution::WalkedAgent],
     functions: &[crate::mocking::Function],
-    result: &mut execution::Model,
+    result: &mut Resources,
 ) -> Result<(), Error> {
     let vertex = &graph.vertices[id.0];
     // a case is read with the dataset that holds it
@@ -118,7 +215,7 @@ fn resource(
             .collect()
     };
     if *resource == Resource::Facet {
-        result.facets.push(execution::Facet {
+        result.facets.push(Facet {
             prompt: string("prompt")?.ok_or_else(|| format!("{name} needs prompt"))?,
             no_match_pattern: string("no_match_pattern")?,
             name,
@@ -137,7 +234,7 @@ fn resource(
                 if string("scope")?.as_deref().is_some_and(|scope| scope != "span") {
                     return Err(format!("{name} scorer scope must be span").into());
                 }
-                execution::AutomationKind::Scorer {
+                AutomationKind::Scorer {
                     scorers,
                     root: boolean("root", false)?,
                     span_names: strings("span_names")?,
@@ -157,7 +254,7 @@ fn resource(
                 if string("scope")?.as_deref().is_some_and(|scope| scope != "trace") {
                     return Err(format!("{name} topics scope must be trace").into());
                 }
-                execution::AutomationKind::Topics { facets }
+                AutomationKind::Topics { facets }
             }
             _ => return Err(format!("{name} type must be scorer or topics").into()),
         };
@@ -171,7 +268,7 @@ fn resource(
             return Err(format!("{name} sampling_rate must be between zero and one").into());
         }
         let enabled = boolean("enabled", true)?;
-        result.automations.push(execution::Automation {
+        result.automations.push(Automation {
             name,
             kind,
             sampling_rate,
@@ -186,14 +283,14 @@ fn resource(
                 if stated("source") || stated("traces") {
                     return Err(located(range, "case needs exactly one input source"));
                 }
-                execution::DatasetSource::Inline
+                execution::CaseSource::Inline
             } else if let Some(value) = field(graph, case, "source") {
                 if stated("traces") {
                     return Err(located(range, "case needs exactly one input source"));
                 }
                 match task(graph, vertex_ref(graph, value).at(range)?, agents)? {
-                    (entry, true) => execution::DatasetSource::Trace(entry),
-                    (span, false) => execution::DatasetSource::Span(span),
+                    (entry, true) => execution::CaseSource::Trace(entry),
+                    (span, false) => execution::CaseSource::Span(span),
                 }
             } else if let Some(value) = field(graph, case, "traces") {
                 let steps = (vertex_refs(graph, value, |value| vertex_ref(graph, value))
@@ -201,7 +298,7 @@ fn resource(
                     .into_iter())
                 .map(|vertex| task(graph, vertex, agents).map(|(step, _)| step))
                 .collect::<Result<_, _>>()?;
-                execution::DatasetSource::Group(steps)
+                execution::CaseSource::Group(steps)
             } else {
                 return Err(located(range, "case needs input, source or traces"));
             };
@@ -213,13 +310,13 @@ fn resource(
                     called.value(&graph.bindings[binding.0].value).at(range)?;
                 }
             }
-            cases.push(execution::DatasetCase {
+            cases.push(execution::Case {
                 vertex: case,
                 name: vertex_name(graph, case)?,
                 source,
             });
         }
-        result.datasets.push(execution::Dataset {
+        result.datasets.push(Dataset {
             name,
             description,
             cases,
@@ -234,7 +331,7 @@ fn resource(
         let baseline = field(graph, id, "baseline")
             .map(|value| vertex_of(graph, value, Resource::Experiment).and_then(|id| vertex_name(graph, id)))
             .transpose()?;
-        result.experiments.push(execution::Experiment {
+        result.experiments.push(Experiment {
             name,
             description,
             dataset,
@@ -244,4 +341,596 @@ fn resource(
         });
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomationType {
+    Scorers,
+    Topics,
+}
+
+impl AutomationType {
+    fn matches(self, automation: &Automation) -> bool {
+        matches!(
+            (self, &automation.kind),
+            (Self::Scorers, AutomationKind::Scorer { .. }) | (Self::Topics, AutomationKind::Topics { .. })
+        )
+    }
+}
+
+/// Selects agents and their evaluation dependencies while preserving resolved trace references.
+///
+/// Agent selectors include evaluations of their entrypoints. Experiment selectors
+/// include their agents and baseline chains, without adding unrelated evaluations.
+/// An explicitly selected agent can disambiguate an entrypoint shared by several agents.
+/// Empty selectors retain the full model. The shared language model and plans let generation resolve source traces
+/// and preserve scorers packed into the same output module.
+pub fn select_agents(
+    model: &execution::Model,
+    selectors: &[selection::ResourceSelector],
+) -> Result<execution::Model, selection::Error> {
+    let resources = resources(model);
+    if selectors.is_empty() {
+        return Ok(model.clone());
+    }
+    let mut selected_agents = BTreeSet::new();
+    let mut selected_experiments = BTreeSet::new();
+    for selector in selectors {
+        let selected = match selector.kind.as_str() {
+            "agent" => (
+                model.agents.iter().position(|agent| agent.name == selector.name),
+                &mut selected_agents,
+            ),
+            "experiment" => (
+                resources
+                    .experiments
+                    .iter()
+                    .position(|experiment| experiment.name == selector.name),
+                &mut selected_experiments,
+            ),
+            _ => {
+                return Err(selection::Error::Incompatible {
+                    kind: selector.kind.clone(),
+                    target: "agent builds",
+                });
+            }
+        };
+        let index = selected.0.ok_or_else(|| selection::Error::Unknown {
+            kind: selector.kind.clone(),
+            name: selector.name.clone(),
+        })?;
+        selected.1.insert(index);
+    }
+    let matches = |experiment: &Experiment, agent: &execution::Agent| agent.entry == experiment.task;
+    for (index, experiment) in resources.experiments.iter().enumerate() {
+        if selected_agents.iter().any(|&agent| matches(experiment, &model.agents[agent])) {
+            selected_experiments.insert(index);
+        }
+    }
+    let explicit_agents = selected_agents.clone();
+    let mut pending = selected_experiments.iter().copied().collect::<Vec<_>>();
+    while let Some(index) = pending.pop() {
+        let experiment = &resources.experiments[index];
+        let candidates = (0..model.agents.len())
+            .filter(|agent| matches(experiment, &model.agents[*agent]))
+            .collect::<Vec<_>>();
+        let explicit = candidates
+            .iter()
+            .copied()
+            .filter(|index| explicit_agents.contains(index))
+            .collect::<Vec<_>>();
+        let candidates = if explicit.is_empty() { &candidates } else { &explicit };
+        match candidates.as_slice() {
+            [agent] => {
+                selected_agents.insert(*agent);
+            }
+            [] => {
+                return Err(selection::Error::NoAgent {
+                    experiment: experiment.name.clone(),
+                });
+            }
+            _ => {
+                return Err(selection::Error::AmbiguousAgents {
+                    experiment: experiment.name.clone(),
+                    agents: candidates.iter().map(|&index| model.agents[index].name.clone()).collect(),
+                });
+            }
+        }
+        if let Some(baseline) = &experiment.baseline {
+            let index = resources
+                .experiments
+                .iter()
+                .position(|experiment| &experiment.name == baseline)
+                .ok_or_else(|| selection::Error::Unknown {
+                    kind: "experiment".into(),
+                    name: baseline.clone(),
+                })?;
+            if selected_experiments.insert(index) {
+                pending.push(index);
+            }
+        }
+    }
+    let agent_names = model.agents.iter().map(|agent| agent.name.as_str()).collect::<Vec<_>>();
+    let experiment_names = resources
+        .experiments
+        .iter()
+        .map(|experiment| experiment.name.as_str())
+        .collect::<Vec<_>>();
+    selection::collisions(
+        "agent",
+        &agent_names,
+        &selected_agents,
+        crate::mocking::code::planning::agent_stem,
+    )?;
+    selection::collisions(
+        "experiment",
+        &experiment_names,
+        &selected_experiments,
+        crate::mocking::code::planning::module_stem,
+    )?;
+    let mut selected = model.clone();
+    selected.agents = selected_agents.into_iter().map(|index| model.agents[index].clone()).collect();
+    let mut kept = resources.clone();
+    kept.experiments = (selected_experiments.into_iter())
+        .map(|index| resources.experiments[index].clone())
+        .collect();
+    let datasets = (kept.experiments.iter())
+        .map(|experiment| experiment.dataset.clone())
+        .collect::<BTreeSet<_>>();
+    kept.datasets.retain(|dataset| datasets.contains(&dataset.name));
+    selected.add(kept);
+    Ok(selected)
+}
+
+pub fn select_automations<'a>(
+    model: &'a execution::Model,
+    kind: AutomationType,
+    selectors: &[selection::ResourceSelector],
+) -> Result<Vec<&'a Automation>, selection::Error> {
+    let resources = resources(model);
+    let applicable = || resources.automations.iter().filter(|automation| kind.matches(automation));
+    if selectors.is_empty() {
+        return Ok(applicable().collect());
+    }
+    let mut selected = BTreeSet::new();
+    for selector in selectors {
+        let exists = match selector.kind.as_str() {
+            "automation" => resources
+                .automations
+                .iter()
+                .any(|automation| automation.name == selector.name),
+            "scorer" if kind == AutomationType::Scorers => model.scorers.iter().any(|scorer| scorer.name == selector.name),
+            "facet" if kind == AutomationType::Topics => resources.facets.iter().any(|facet| facet.name == selector.name),
+            _ => {
+                return Err(selection::Error::Incompatible {
+                    kind: selector.kind.clone(),
+                    target: "this automation type",
+                });
+            }
+        };
+        if !exists {
+            return Err(selection::Error::Unknown {
+                kind: selector.kind.clone(),
+                name: selector.name.clone(),
+            });
+        }
+        let mut matched = false;
+        for (index, automation) in resources
+            .automations
+            .iter()
+            .enumerate()
+            .filter(|(_, automation)| kind.matches(automation))
+        {
+            let matches = match (&automation.kind, selector.kind.as_str()) {
+                (_, "automation") => automation.name == selector.name,
+                (AutomationKind::Scorer { scorers, .. }, "scorer") => scorers.contains(&selector.name),
+                (AutomationKind::Topics { facets }, "facet") => facets.contains(&selector.name),
+                _ => false,
+            };
+            if matches {
+                selected.insert(index);
+                matched = true;
+            }
+        }
+        if !matched {
+            return Err(selection::Error::NoAutomations {
+                kind: selector.kind.clone(),
+                name: selector.name.clone(),
+                include_saved: false,
+            });
+        }
+    }
+    Ok(selected.into_iter().map(|index| &resources.automations[index]).collect())
+}
+
+pub fn select_datasets<'a>(
+    model: &'a execution::Model,
+    selectors: &[selection::ResourceSelector],
+) -> Result<Vec<&'a Dataset>, selection::Error> {
+    let resources = resources(model);
+    if selectors.is_empty() {
+        return Ok(resources.datasets.iter().collect());
+    }
+    let mut selected = BTreeSet::new();
+    for selector in selectors {
+        if selector.kind != "dataset" {
+            return Err(selection::Error::Incompatible {
+                kind: selector.kind.clone(),
+                target: "dataset sync",
+            });
+        }
+        let index = resources
+            .datasets
+            .iter()
+            .position(|dataset| dataset.name == selector.name)
+            .ok_or_else(|| selection::Error::Unknown {
+                kind: "dataset".to_owned(),
+                name: selector.name.clone(),
+            })?;
+        selected.insert(index);
+    }
+    Ok(selected.into_iter().map(|index| &resources.datasets[index]).collect())
+}
+
+// old names still work when selecting something to remove
+pub fn automation_names(
+    kind: AutomationType,
+    known: &[(String, Vec<String>)],
+    selectors: &[selection::ResourceSelector],
+) -> Result<BTreeSet<String>, selection::Error> {
+    let mut names = BTreeSet::new();
+    if selectors.is_empty() {
+        names.extend(known.iter().map(|(name, _)| name.clone()));
+    }
+    for selector in selectors {
+        let dependency = match kind {
+            AutomationType::Topics => "facet",
+            AutomationType::Scorers => "scorer",
+        };
+        if selector.kind != "automation" && selector.kind != dependency {
+            return Err(selection::Error::Incompatible {
+                kind: selector.kind.clone(),
+                target: "this automation type",
+            });
+        }
+        let matched: Vec<_> = known
+            .iter()
+            .filter(|(name, deps)| {
+                if selector.kind == "automation" {
+                    *name == selector.name
+                } else {
+                    deps.contains(&selector.name)
+                }
+            })
+            .collect();
+        if matched.is_empty() {
+            return Err(selection::Error::NoAutomations {
+                kind: selector.kind.clone(),
+                name: selector.name.clone(),
+                include_saved: true,
+            });
+        }
+        names.extend(matched.iter().map(|(name, _)| name.clone()));
+    }
+    Ok(names)
+}
+
+pub fn dataset_names(
+    known: &BTreeSet<String>,
+    selectors: &[selection::ResourceSelector],
+) -> Result<BTreeSet<String>, selection::Error> {
+    if selectors.is_empty() {
+        return Ok(known.clone());
+    }
+    let mut names = BTreeSet::new();
+    for selector in selectors {
+        if selector.kind != "dataset" {
+            return Err(selection::Error::Incompatible {
+                kind: selector.kind.clone(),
+                target: "dataset sync",
+            });
+        }
+        if !known.contains(&selector.name) {
+            return Err(selection::Error::Unknown {
+                kind: "dataset".to_owned(),
+                name: selector.name.clone(),
+            });
+        }
+        names.insert(selector.name.clone());
+    }
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> execution::Model {
+        let mut model = compile(
+            r#"
+(brand:scorer {score: 1});
+(quality:scorer {score: 1});
+(one:case {input: "hello"});
+(two:case {input: "world"});
+(first:dataset {cases: [(one)]});
+(second:dataset {cases: [(two)]});
+"#,
+        )
+        .unwrap();
+        let mut added = resources(&model).clone();
+        added.facets = ["Churn risk", "Intent"]
+            .into_iter()
+            .map(|name| Facet {
+                name: name.into(),
+                prompt: "Extract.".into(),
+                description: None,
+                no_match_pattern: None,
+            })
+            .collect();
+        added.automations = vec![
+            Automation {
+                name: "shared".into(),
+                kind: AutomationKind::Scorer {
+                    scorers: vec!["brand".into(), "quality".into()],
+                    root: true,
+                    span_names: vec![],
+                },
+                sampling_rate: 1.0,
+                enabled: true,
+            },
+            Automation {
+                name: "other".into(),
+                kind: AutomationKind::Scorer {
+                    scorers: vec!["quality".into()],
+                    root: true,
+                    span_names: vec![],
+                },
+                sampling_rate: 1.0,
+                enabled: true,
+            },
+            Automation {
+                name: "topics".into(),
+                kind: AutomationKind::Topics {
+                    facets: vec!["Churn risk".into(), "Intent".into()],
+                },
+                sampling_rate: 1.0,
+                enabled: true,
+            },
+        ];
+        model.add(added);
+        model
+    }
+
+    const AGENTS: &str = r#"(source_root:task{name: "source"} {input: source_node.input, output: "answer", local: {identifier: range (1 , 100)}});
+(source_node:agent {input: {id: source_root.local.identifier}, output: source_root.output});
+(source_node)-|:control|->(source_root);
+(oldest_root:task{name: "oldest"} {input: oldest.input, output: self.input, local: {identifier: range (1 , 100)}});
+(oldest:agent {input: "oldest", output: oldest_root.output});
+(oldest)-|:control|->(oldest_root);
+(baseline_root:task{name: "baseline"} {input: baseline.input, output: self.input, local: {identifier: range (1 , 100)}});
+(baseline:agent {input: "baseline", output: baseline_root.output});
+(baseline)-|:control|->(baseline_root);
+(candidate_root:task{name: "candidate"} {input: candidate.input, output: self.input, local: {identifier: range (1 , 100)}});
+(candidate:agent {input: "candidate", output: candidate_root.output});
+(candidate)-|:control|->(candidate_root);
+(other_root:task{name: "other"} {input: other.input, output: self.input, local: {identifier: range (1 , 100)}});
+(other:agent {input: "other", output: other_root.output});
+(other)-|:control|->(other_root);
+("quality":scorer {score: 1});
+("unrelated":scorer {score: 0});
+(dataset_shared_trace_source:case{name: "trace-source"} {source: (source_root)});
+(dataset_shared:dataset{name: "shared"} {cases: [(dataset_shared_trace_source)]});
+(dataset_other_inline:case{name: "inline"} {input: "other"});
+(dataset_other:dataset{name: "other"} {cases: [(dataset_other_inline)]});
+(experiment_oldest:experiment{name: "oldest"} {task: (oldest_root), dataset: (dataset_shared), scorers: [("quality")]});
+(experiment_baseline:experiment{name: "baseline"} {task: (baseline_root), dataset: (dataset_shared), scorers: [("quality")], baseline: (experiment_oldest)});
+(experiment_candidate:experiment{name: "candidate"} {task: (candidate_root), dataset: (dataset_shared), scorers: [("quality")], baseline: (experiment_baseline)});
+(experiment_candidate_extra:experiment{name: "candidate-extra"} {task: (candidate_root), dataset: (dataset_shared), scorers: [("quality")]});
+(experiment_sibling:experiment{name: "sibling"} {task: (baseline_root), dataset: (dataset_other), scorers: [("unrelated")]});
+(experiment_other:experiment{name: "other"} {task: (other_root), dataset: (dataset_other), scorers: [("unrelated")]});"#;
+
+    #[test]
+    fn experiment_selection_keeps_baseline_dependencies_and_source_plans() {
+        let model = compile(AGENTS).unwrap();
+        let selected = select_agents(&model, &["experiment.candidate".parse().unwrap()]).unwrap();
+        assert_eq!(
+            selected.agents.iter().map(|agent| agent.name.as_str()).collect::<Vec<_>>(),
+            ["oldest", "baseline", "candidate"]
+        );
+        assert_eq!(
+            resources(&selected)
+                .experiments
+                .iter()
+                .map(|experiment| experiment.name.as_str())
+                .collect::<Vec<_>>(),
+            ["oldest", "baseline", "candidate"]
+        );
+        assert_eq!(resources(&selected).datasets.len(), 1);
+        assert_eq!(resources(&selected).datasets[0].name, "shared");
+        assert_eq!(
+            selected.scorers.iter().map(|scorer| scorer.name.as_str()).collect::<Vec<_>>(),
+            ["quality", "unrelated"]
+        );
+        assert!(std::sync::Arc::ptr_eq(&selected.walked, &model.walked));
+        assert_eq!(
+            selected.agents[2].entry,
+            model.agents.iter().find(|agent| agent.name == "candidate").unwrap().entry
+        );
+    }
+
+    #[test]
+    fn agent_selection_includes_entrypoint_evals_and_preserves_source_order() {
+        let model = compile(AGENTS).unwrap();
+        let selected = select_agents(
+            &model,
+            &[
+                "agent.candidate".parse().unwrap(),
+                "experiment.candidate".parse().unwrap(),
+                "agent.candidate".parse().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            resources(&selected)
+                .experiments
+                .iter()
+                .map(|experiment| experiment.name.as_str())
+                .collect::<Vec<_>>(),
+            ["oldest", "baseline", "candidate", "candidate-extra"]
+        );
+        let unchanged = select_agents(&model, &[]).unwrap();
+        assert_eq!(unchanged.agents.len(), model.agents.len());
+        assert_eq!(resources(&unchanged).experiments.len(), resources(&model).experiments.len());
+        assert_eq!(unchanged.scorers.len(), model.scorers.len());
+        assert_eq!(resources(&unchanged).datasets.len(), resources(&model).datasets.len());
+    }
+
+    #[test]
+    fn agent_selection_rejects_unknown_incompatible_and_unbound_evals() {
+        let model = compile(AGENTS).unwrap();
+        for selector in ["agent.missing", "experiment.missing"] {
+            assert!(matches!(
+                select_agents(&model, &[selector.parse().unwrap()]),
+                Err(selection::Error::Unknown { .. })
+            ));
+        }
+        for selector in ["scorer.quality", "dataset.shared"] {
+            assert!(matches!(
+                select_agents(&model, &[selector.parse().unwrap()]),
+                Err(selection::Error::Incompatible { .. })
+            ));
+        }
+        let mut model = model;
+        model.agents.clear();
+        assert!(matches!(
+            select_agents(&model, &["experiment.candidate".parse().unwrap()]),
+            Err(selection::Error::NoAgent { .. })
+        ));
+    }
+
+    #[test]
+    fn explicit_agent_selection_resolves_a_shared_entrypoint() {
+        let mut model = compile(
+            r#"(shared_root:task{name: "shared"} {output: "answer", input: second.input});
+(second:agent {input: null, output: shared_root.output});
+(second)-|:control|->(shared_root);
+("quality":scorer {score: 1});
+(dataset_cases_one:case{name: "one"} {input: "question"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});
+(experiment_check:experiment{name: "check"} {task: (shared_root), dataset: (dataset_cases), scorers: [("quality")]});"#,
+        )
+        .unwrap();
+        let mut first = model.agents[0].clone();
+        first.name = "first".into();
+        model.agents.insert(0, first);
+        assert!(matches!(
+            select_agents(&model, &["experiment.check".parse().unwrap()]),
+            Err(selection::Error::AmbiguousAgents { .. })
+        ));
+        let selected = select_agents(&model, &["agent.second".parse().unwrap()]).unwrap();
+        assert_eq!(selected.agents.len(), 1);
+        assert_eq!(selected.agents[0].name, "second");
+        assert_eq!(resources(&selected).experiments.len(), 1);
+        assert!(matches!(
+            select_agents(&model, &["agent.first".parse().unwrap(), "agent.second".parse().unwrap()]),
+            Err(selection::Error::AmbiguousAgents { .. })
+        ));
+    }
+
+    #[test]
+    fn selection_rejects_artifact_collisions_with_unselected_resources() {
+        let model = compile(
+            r#"(first_root:task{name: "first"} {output: "first", input: a_b.input});
+(a_b:agent{name: "a-b"} {input: null, output: first_root.output});
+(a_b)-|:control|->(first_root);
+(second_root:task{name: "second"} {output: "second", input: a_b_1.input});
+(a_b_1:agent{name: "a_b"} {input: null, output: second_root.output});
+(a_b_1)-|:control|->(second_root);
+(safe_root:task{name: "safe"} {output: "safe", input: safe.input});
+(safe:agent {input: null, output: safe_root.output});
+(safe)-|:control|->(safe_root);
+("quality":scorer {score: 1});
+(dataset_cases_one:case{name: "one"} {input: "hello"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});
+(experiment_check_a:experiment{name: "check-a"} {task: (safe_root), dataset: (dataset_cases), scorers: [("quality")]});
+(experiment_check_b:experiment{name: "check_a"} {task: (safe_root), dataset: (dataset_cases), scorers: [("quality")]});
+(experiment_safe:experiment{name: "safe"} {task: (safe_root), dataset: (dataset_cases), scorers: [("quality")]});"#,
+        )
+        .unwrap();
+        for selector in [
+            r#"agent["a-b"]"#,
+            "agent.a_b",
+            r#"experiment["check-a"]"#,
+            "experiment.check_a",
+        ] {
+            let error = select_agents(&model, &[selector.parse().unwrap()]).unwrap_err();
+            assert!(matches!(error, selection::Error::ArtifactCollision { .. }));
+            assert!(error.to_string().contains("both generate module"));
+        }
+        let selected = select_agents(&model, &["experiment.safe".parse().unwrap()]).unwrap();
+        assert_eq!(selected.agents[0].name, "safe");
+        assert_eq!(resources(&selected).experiments.len(), 1);
+    }
+
+    #[test]
+    fn selection_preserves_whole_rules_and_deduplicates_in_source_order() {
+        let model = source();
+        let selectors = ["scorer.brand".parse().unwrap(), "automation.shared".parse().unwrap()];
+        let rules = select_automations(&model, AutomationType::Scorers, &selectors).unwrap();
+        assert_eq!(rules.len(), 1);
+        let AutomationKind::Scorer { scorers, .. } = &rules[0].kind else {
+            panic!("scorer rule")
+        };
+        assert_eq!(scorers, &["brand", "quality"]);
+        let rules = select_automations(&model, AutomationType::Topics, &["facet[\"Churn risk\"]".parse().unwrap()]).unwrap();
+        assert_eq!(rules[0].name, "topics");
+        assert!(matches!(&rules[0].kind, AutomationKind::Topics { facets } if facets.len() == 2));
+        let rules = select_automations(
+            &model,
+            AutomationType::Scorers,
+            &["automation.other".parse().unwrap(), "automation.shared".parse().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            rules.iter().map(|rule| rule.name.as_str()).collect::<Vec<_>>(),
+            ["shared", "other"]
+        );
+        let selected = select_datasets(
+            &model,
+            &[
+                "dataset.second".parse().unwrap(),
+                "dataset.first".parse().unwrap(),
+                "dataset.second".parse().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            selected.iter().map(|dataset| dataset.name.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(
+            select_datasets(&model, &["dataset.second".parse().unwrap()]).unwrap()[0].name,
+            "second"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_unknown_and_incompatible_selections() {
+        for source in [
+            "scorer.brand.prompt",
+            "dataset[0]",
+            "dataset",
+            "dataset.first + 1",
+            "trace.first",
+            "facet[\"\"]",
+        ] {
+            assert!(source.parse::<selection::ResourceSelector>().is_err(), "{source}");
+        }
+        let model = source();
+        for selector in ["scorer.missing", "facet[\"Churn risk\"]", "automation.topics"] {
+            assert!(select_automations(&model, AutomationType::Scorers, &[selector.parse().unwrap()]).is_err());
+        }
+        assert!(select_datasets(&model, &["dataset.missing".parse().unwrap()]).is_err());
+        assert!(select_datasets(&model, &["automation.shared".parse().unwrap()]).is_err());
+    }
 }

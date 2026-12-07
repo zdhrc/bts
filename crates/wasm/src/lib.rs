@@ -645,9 +645,10 @@ fn build_module(source: &Module, build_options: JsValue) -> Result<JsValue, JsVa
                     .map(|value| value.parse::<bts_core::selection::ResourceSelector>())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|error| OperationError::new("options", error))?;
-                let model =
-                    bts_core::selection::agents(&model, &selectors).map_err(|error| OperationError::new("build", error))?;
-                if !model.experiments.is_empty() && build_options.project.is_none() {
+                let model = bts_core::providers::braintrust::mocking::select_agents(&model, &selectors)
+                    .map_err(|error| OperationError::new("build", error))?;
+                if !bts_core::providers::braintrust::resources(&model).experiments.is_empty() && build_options.project.is_none()
+                {
                     return Err(OperationError::new("options", "project is required for agent evals"));
                 }
                 let language = language.unwrap_or(bts_core::mocking::ScorerLang::Python);

@@ -120,7 +120,8 @@ impl Args {
         <A::Provider as CodeProvider>::Target: code::AgentTarget,
     {
         let (model, source) = self.compile::<A>()?;
-        let model = selection::agents(&model, &self.select).map_err(BuildError::Selection)?;
+        let model =
+            bts_core::providers::braintrust::mocking::select_agents(&model, &self.select).map_err(BuildError::Selection)?;
         let lang = self
             .lang
             .map(Lang::into_model)
@@ -366,7 +367,7 @@ mod tests {
             ) -> Result<bts_core::providers::braintrust::mocking::code::CodeTarget, Self::Error> {
                 assert_eq!(model.agents.len(), 1);
                 assert_eq!(model.agents[0].name, "standalone");
-                assert!(model.experiments.is_empty());
+                assert!(bts_core::providers::braintrust::resources(model).experiments.is_empty());
                 assert_eq!(model.scorers.len(), 1);
                 assert_eq!(model.scorers[0].name, "quality");
                 Err(std::io::Error::other(format!("selected seed {seed}")))

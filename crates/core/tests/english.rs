@@ -1357,7 +1357,7 @@ mod parity {
         // the arguments reach the task as the row of an experiment, so they are values and not source text
         let batch = data::experiment_result(
             &model,
-            model.experiments[0].task,
+            bts_core::providers::braintrust::resources(&model).experiments[0].task,
             &json!({"input": {"args": case.args}}),
             0,
             seed,

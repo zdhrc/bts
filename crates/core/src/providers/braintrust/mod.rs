@@ -12,6 +12,8 @@ pub mod skill;
 #[cfg(feature = "native")]
 pub mod state;
 
+pub use mocking::{Automation, AutomationKind, Dataset, Experiment, Facet, Resources, resources};
+
 use mocking::code;
 #[cfg(feature = "native")]
 use mocking::data;

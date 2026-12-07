@@ -42,7 +42,7 @@ pub trait Sink {
 
 use crate::mocking::Scorer;
 
-/// The compiled language model, its agent plans and the resources selected for generation.
+/// The compiled language model, its agent plans and scorers, and what providers added.
 #[derive(Debug, Clone, Default)]
 pub struct Model {
     /// Whether consumers must preserve the lowered progression order.
@@ -51,18 +51,38 @@ pub struct Model {
     pub agents: Vec<Agent>,
     /// Reusable scorer definitions in declaration order.
     pub scorers: Vec<Scorer>,
-    /// Automation definitions in declaration order.
-    pub automations: Vec<Automation>,
-    /// Facet definitions in declaration order.
-    pub facets: Vec<Facet>,
-    /// Dataset definitions in declaration order.
-    pub datasets: Vec<Dataset>,
-    /// Experiment definitions in declaration order.
-    pub experiments: Vec<Experiment>,
+    /// What a provider standing on the one that lowered the model added to it.
+    pub added: Added,
     /// The functions the provider supplies, which calls in the model refer to.
     pub functions: &'static [crate::mocking::Function],
     /// The language's own model with the plan of each agent, which data generation runs.
     pub walked: std::sync::Arc<Walked>,
+}
+
+/// What providers add to a lowered model, one value of each type.
+///
+/// The provider that lowers a model knows its agents and scorers. A provider standing
+/// on it keeps what is its own here, under a type only it names.
+#[derive(Clone, Default)]
+pub struct Added(Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>);
+
+impl std::fmt::Debug for Added {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Added({})", self.0.len())
+    }
+}
+
+impl Model {
+    /// What a provider added under a type of its own.
+    pub fn added<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.added.0.iter().find_map(|value| value.downcast_ref())
+    }
+
+    /// Keeps a value a provider adds, in place of any of the same type.
+    pub fn add<T: Send + Sync + 'static>(&mut self, value: T) {
+        self.added.0.retain(|known| !known.is::<T>());
+        self.added.0.push(std::sync::Arc::new(value));
+    }
 }
 
 /// The model as the language compiled it, and what a walk of it needs.
@@ -135,95 +155,22 @@ pub struct Agent {
     pub entry: bts_lang::VertexId,
 }
 
-/// A named topic extraction definition.
-#[derive(Debug, Clone)]
-pub struct Facet {
-    /// The name written in source.
-    pub name: String,
-    /// The instructions used by the model-based operation.
-    pub prompt: String,
-    /// Optional descriptive text supplied in source.
-    pub description: Option<String>,
-    /// An optional pattern identifying responses that contain no matching topic.
-    pub no_match_pattern: Option<String>,
-}
-
-/// A named rule describing when a scorer or topic extraction should run.
-#[derive(Debug, Clone)]
-pub struct Automation {
-    /// The name written in source.
-    pub name: String,
-    /// The kind of operation represented by this definition.
-    pub kind: AutomationKind,
-    /// The fraction of eligible events selected for the automation.
-    pub sampling_rate: f64,
-    /// Whether the automation is enabled.
-    pub enabled: bool,
-}
-
-/// The operation requested by an automation definition.
-#[derive(Debug, Clone)]
-pub enum AutomationKind {
-    /// A scorer definition or authored score.
-    Scorer {
-        /// Names of the scorers bound to this automation.
-        scorers: Vec<String>,
-        /// Whether the rule targets root spans.
-        root: bool,
-        /// Names of spans targeted by the rule.
-        span_names: Vec<String>,
-    },
-    /// Topic extraction using named facets.
-    Topics {
-        /// Names of the facets used by this automation.
-        facets: Vec<String>,
-    },
-}
-
-/// A named collection of cases and their source definitions.
-#[derive(Debug, Clone)]
-pub struct Dataset {
-    /// The name written in source.
-    pub name: String,
-    /// Optional descriptive text supplied in source.
-    pub description: Option<String>,
-    /// Dataset cases in declaration order.
-    pub cases: Vec<DatasetCase>,
-}
-
-/// A dataset evaluation definition linking a task, scorers, and optional baseline.
-#[derive(Debug, Clone)]
-pub struct Experiment {
-    /// The name written in source.
-    pub name: String,
-    /// Optional descriptive text supplied in source.
-    pub description: Option<String>,
-    /// The name of the referenced dataset.
-    pub dataset: String,
-    /// The step that is the experiment's task: an agent's entry, or a span the agent always arrives at.
-    pub task: bts_lang::VertexId,
-    /// Names of the scorers to invoke for each result.
-    pub scorers: Vec<String>,
-    /// The name of a baseline experiment, if provided.
-    pub baseline: Option<String>,
-}
-
 /// One named input case, optionally derived from modeled traces or spans.
 ///
 /// Its input, and what is expected, its metadata and its tags, are the fields of its vertex.
 #[derive(Debug, Clone)]
-pub struct DatasetCase {
+pub struct Case {
     /// The case vertex in the compiled model.
     pub vertex: bts_lang::VertexId,
     /// The name written in source.
     pub name: String,
     /// The source used to create the case.
-    pub source: DatasetSource,
+    pub source: CaseSource,
 }
 
-/// The authored source from which a consumer creates a dataset case.
+/// The authored source from which a consumer creates a case.
 #[derive(Debug, Clone)]
-pub enum DatasetSource {
+pub enum CaseSource {
     /// Input supplied directly by the case, in the `input` field of its vertex.
     Inline,
     /// An entire trace, named by the step its agent enters.

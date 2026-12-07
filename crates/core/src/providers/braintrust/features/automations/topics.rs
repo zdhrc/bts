@@ -2,8 +2,8 @@
 use crate::mocking;
 use crate::providers::braintrust::client::{ApiError, checked as check_response, get_objects, single};
 use crate::providers::braintrust::state::{PendingOperation, ResourceKind, SyncState, TrackedResource};
+use crate::providers::braintrust::{AutomationKind, client::Client};
 use crate::selection;
-use crate::{mocking::AutomationKind, providers::braintrust::client::Client};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::{fmt, path::Path};
@@ -143,7 +143,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
             if ids.contains_key(name) {
                 continue;
             }
-            let facet = model
+            let facet = crate::providers::braintrust::resources(model)
                 .facets
                 .iter()
                 .find(|facet| facet.name == *name)

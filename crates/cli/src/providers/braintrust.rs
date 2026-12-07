@@ -152,7 +152,7 @@ impl AgentAdapter for Adapter {
         model: &bts_core::mocking::Model,
         seed: u64,
     ) -> Result<braintrust::mocking::code::CodeTarget, Error> {
-        let project = if model.experiments.is_empty() {
+        let project = if braintrust::resources(model).experiments.is_empty() {
             String::new()
         } else {
             <Self as CodeAdapter>::config(self)?

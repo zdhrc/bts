@@ -1,6 +1,6 @@
 //! Select generation targets and resolve their names and dependencies.
 
-use crate::mocking::{Model, Scorer, ScorerLang};
+use crate::mocking::{Model, ScorerLang};
 use std::collections::HashSet;
 
 // Normalize names consistently before constructing language identifiers.
@@ -102,74 +102,6 @@ pub(crate) fn module_stem(name: &str) -> Result<String, String> {
     } else {
         stem
     })
-}
-
-pub(crate) struct Evaluation<'m> {
-    pub experiment: &'m crate::mocking::Experiment,
-    pub dataset: &'m crate::mocking::Dataset,
-    pub agent: String,
-    pub module: String,
-    pub scorers: Vec<&'m Scorer>,
-}
-
-pub(crate) fn evals(model: &Model) -> Result<Vec<Evaluation<'_>>, String> {
-    let mut plans = Vec::new();
-    let mut names = HashSet::new();
-    for experiment in &model.experiments {
-        let matches = (model.agents.iter())
-            .filter(|agent| agent.entry == experiment.task)
-            .collect::<Vec<_>>();
-        if matches.len() != 1 {
-            return Err(format!(
-                "experiment {:?} must target exactly one agent's trace entrypoint",
-                experiment.name
-            ));
-        }
-        let stem = module_stem(&matches[0].name)?;
-        let stem = if stem.ends_with("_agent") {
-            stem
-        } else {
-            format!("{stem}_agent")
-        };
-        let eval_stem = module_stem(&experiment.name)?;
-        if !names.insert(eval_stem.clone()) {
-            return Err(format!("multiple experiments generate {eval_stem}"));
-        }
-        let dataset = model
-            .datasets
-            .iter()
-            .find(|d| d.name == experiment.dataset)
-            .expect("validated dataset");
-        let scorers = experiment
-            .scorers
-            .iter()
-            .map(|name| model.scorers.iter().find(|s| &s.name == name).expect("validated scorer"))
-            .collect();
-        plans.push(Evaluation {
-            experiment,
-            dataset,
-            agent: stem,
-            module: eval_stem,
-            scorers,
-        });
-    }
-    let mut ordered = Vec::with_capacity(plans.len());
-    let mut completed = HashSet::new();
-    while !plans.is_empty() {
-        let next = plans.iter().position(|plan| {
-            plan.experiment
-                .baseline
-                .as_ref()
-                .is_none_or(|baseline| completed.contains(baseline.as_str()))
-        });
-        let Some(index) = next else {
-            return Err("generated eval baselines must be present and have no dependency cycles".into());
-        };
-        let plan = plans.remove(index);
-        completed.insert(plan.experiment.name.as_str());
-        ordered.push(plan);
-    }
-    Ok(ordered)
 }
 
 pub(crate) struct Operation {

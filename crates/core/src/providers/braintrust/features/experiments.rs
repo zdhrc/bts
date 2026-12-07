@@ -1,7 +1,8 @@
 //! Generates the results of experiments from synced datasets, scores them with deployed scorers and writes them.
+use crate::mocking::Model;
 use crate::mocking::data::Format as _;
-use crate::mocking::{Experiment, Model};
 use crate::mocking::{code, data};
+use crate::providers::braintrust::Experiment;
 use crate::providers::braintrust::features::datasets;
 use crate::providers::braintrust::mocking::data as braintrust_data;
 use crate::{
@@ -156,7 +157,7 @@ pub fn preview(request: Request<'_>, client: Option<&Client>) -> Result<Value, E
             let mut snapshots = HashMap::new();
             for experiment in &selected {
                 if !snapshots.contains_key(&experiment.dataset) {
-                    let dataset = model
+                    let dataset = crate::providers::braintrust::resources(model)
                         .datasets
                         .iter()
                         .find(|dataset| dataset.name == experiment.dataset)
@@ -283,18 +284,27 @@ pub fn run(request: Request<'_>, client: &Client, report: &mut dyn FnMut(Progres
 }
 
 fn select<'a>(model: &'a Model, selectors: &[ResourceSelector]) -> Result<Vec<&'a Experiment>, Error> {
-    if model.experiments.is_empty() {
+    if crate::providers::braintrust::resources(model).experiments.is_empty() {
         return Err(invalid("the shape declares no experiment"));
     }
     let mut names = Vec::new();
     if selectors.is_empty() {
-        names.extend(model.experiments.iter().map(|experiment| experiment.name.as_str()));
+        names.extend(
+            crate::providers::braintrust::resources(model)
+                .experiments
+                .iter()
+                .map(|experiment| experiment.name.as_str()),
+        );
     } else {
         for selector in selectors {
             if selector.kind != "experiment" {
                 return Err(Error::Selection("expected an experiment traversal".to_owned()));
             }
-            if !model.experiments.iter().any(|experiment| experiment.name == selector.name) {
+            if !crate::providers::braintrust::resources(model)
+                .experiments
+                .iter()
+                .any(|experiment| experiment.name == selector.name)
+            {
                 return Err(Error::Selection(format!("unknown experiment {:?}", selector.name)));
             }
             names.push(selector.name.as_str());
@@ -310,7 +320,11 @@ fn select<'a>(model: &'a Model, selectors: &[ResourceSelector]) -> Result<Vec<&'
         if !seen.insert(name.to_owned()) {
             return Ok(());
         }
-        let experiment = model.experiments.iter().find(|experiment| experiment.name == name).unwrap();
+        let experiment = crate::providers::braintrust::resources(model)
+            .experiments
+            .iter()
+            .find(|experiment| experiment.name == name)
+            .unwrap();
         if let Some(baseline) = &experiment.baseline {
             if !names.contains(&baseline.as_str()) {
                 return Err(Error::MissingBaseline {
@@ -440,7 +454,7 @@ fn prepare<'a>(
                 return Err(invalid(format!("dataset {:?} has no cases", experiment.dataset)));
             }
             // a row is the case that syncs to its id, and a row no case syncs to was added to the dataset by hand
-            let declared = (model.datasets.iter())
+            let declared = (crate::providers::braintrust::resources(model).datasets.iter())
                 .find(|dataset| dataset.name == experiment.dataset)
                 .map(|dataset| {
                     (dataset.cases.iter().enumerate())
@@ -936,7 +950,7 @@ mod tests {
         .unwrap();
         let previewed = preview["experiments"][0]["results"].as_array().unwrap();
         // the rows as a project holds them: under its own ids, in the order of those ids, with one added by hand
-        let dataset = &model.datasets[0];
+        let dataset = &crate::providers::braintrust::resources(&model).datasets[0];
         let mut rows = datasets::preview_rows(dataset, &model, path, now).unwrap();
         for (row, case) in rows.iter_mut().zip(&dataset.cases) {
             row["id"] = json!(datasets::row_id("project-1", &dataset.name, &case.name));
@@ -1028,5 +1042,217 @@ mod tests {
         assert_eq!(encoded[1]["status"], "incomplete");
         assert!(encoded[1].get("results").is_none());
         assert_eq!(requests.into_iter().count(), 4);
+    }
+}
+
+#[cfg(test)]
+mod experiment_tests {
+    use crate::mocking::data::Value;
+    use crate::mocking::data::{case_data, experiment_result, *};
+    use crate::providers::braintrust::resources;
+    use serde_json::json;
+    use std::time::{Duration, SystemTime};
+
+    fn text(value: &Option<Value>) -> Option<&str> {
+        value.as_ref()?.as_str()
+    }
+
+    #[test]
+    fn materializes_fields_from_a_resolved_case_source() {
+        let model = crate::providers::braintrust::mocking::compile(
+            r#"+(support_task:vertex {source: {type: "any"}})-|:extends|->(task);
+(support_root:support_task{name: "support"} {input: support.input, source: (support_root)});
+(lookup:task{name: "lookup"} {output: "answer"});
+(support:agent {input: "question", output: null});
+(support)-|:control|->(support_root)-|:calls|->(lookup);
+(dataset_cases_whole:case{name: "whole"} {source: support_root.source});
+(dataset_cases_span:case{name: "span"} {source: (lookup)});
+(dataset_cases_fields:case{name: "fields"} {input: support_root.source.input, expected: lookup.output});
+(dataset_cases_group:case{name: "group"} {traces: [support_root.source , (support_root)]});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_whole), (dataset_cases_span), (dataset_cases_fields), (dataset_cases_group)]});"#,
+        )
+        .unwrap();
+        let batch = case_data(&model, &resources(&model).datasets[0].cases[2], 3).unwrap();
+        assert_eq!(
+            batch.events[0].input,
+            Some(json!({"input":"question","expected":"answer"}).into())
+        );
+    }
+
+    #[test]
+    fn selected_task_evaluates_only_used_dependencies() {
+        let model = crate::providers::braintrust::mocking::compile(
+            r#"
+(workflow:agent {input: "outer", output: null});
+(workflow)-|:control|->(root:task {input: workflow.input});
+(root)=|:each{items: 0..1 / range(0, 0)}|=>[-|:calls|->(unused:tool {output: "unused"})];
+(root)-|:calls|->(selected:task{name: "answer"} {
+ input: "fallback", output: self.input == "use" ? details.output : "no dependency"
+})-|:calls|->(first:llm {output: second.output})-|:control|->(second:llm {output: "reply"});
+(context_agent:agent {input: null, output: null});
+(context_agent)-|:control|->(details:task {input: context_agent.input, output: "support context"});
+(details)=|:each{items: 0..1 / range(0, 0)}|=>[-|:calls|->(context_unused:tool {output: "unused"})];
+
+(one:case {input: "question"});
+(cases:dataset {cases: [(one)]});
+(s:scorer {score: 1});
+(e:experiment {dataset: (cases), task: (selected), scorers: [(s)]});
+"#,
+        )
+        .unwrap();
+        for (input, expected) in [("use", "support context"), ("skip", "no dependency")] {
+            let batch = experiment_result(
+                &model,
+                resources(&model).experiments[0].task,
+                &json!({"input":input}),
+                0,
+                42,
+                SystemTime::now(),
+            )
+            .unwrap();
+            let events = &batch.events;
+            assert_eq!(events.len(), 3);
+            assert_eq!(text(&events[0].output), Some(expected));
+            assert_eq!(events[1].name, "first");
+            assert_eq!(events[2].name, "second");
+            assert_eq!(events[1].output, events[2].output);
+        }
+    }
+
+    #[test]
+    fn selected_trace_skips_unrelated_errors_but_reports_used_dependency_errors() {
+        let source = r#"
+(good:agent {input: "fallback", output: selected.output});
+(good)-|:control|->(selected:task {input: good.input, output: "ok"});
+(bad:agent {input: null, output: bad_root.output});
+(bad)-|:control|->(bad_root:task {input: bad.input, output: 1 / range(0, 0)});
+
+(one:case {input: "question"});
+(cases:dataset {cases: [(one)]});
+(s:scorer {score: 1});
+(e:experiment {dataset: (cases), task: (selected), scorers: [(s)]});
+"#;
+        let model = crate::providers::braintrust::mocking::compile(source).unwrap();
+        assert!(
+            experiment_result(
+                &model,
+                resources(&model).experiments[0].task,
+                &json!({"input":"question"}),
+                0,
+                42,
+                SystemTime::now(),
+            )
+            .is_ok()
+        );
+        let model =
+            crate::providers::braintrust::mocking::compile(&source.replace("output: \"ok\"", "output: bad_root.output"))
+                .unwrap();
+        let error = experiment_result(
+            &model,
+            resources(&model).experiments[0].task,
+            &json!({"input":"question"}),
+            0,
+            42,
+            SystemTime::now(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Plan(error) if error.kind() == EvaluationErrorKind::DivisionByZero));
+    }
+
+    #[test]
+    fn a_task_longer_than_a_second_is_an_experiment_result_that_ends_now() {
+        let source = r#"
+(slow:agent {input: "fallback", output: answer.output});
+(slow)-|:control|->(answer:task {input: slow.input, output: "ok", duration: 0.2})
+    -|:calls|->(first:tool{name: "first"} {output: 1, duration: 1.5})
+        -|:control|->(second:tool{name: "second"} {output: 2, duration: 1.5});
+
+(one:case {input: "question"});
+(cases:dataset {cases: [(one)]});
+(s:scorer {score: 1});
+(e:experiment {dataset: (cases), task: (answer), scorers: [(s)]});
+"#;
+        let model = crate::providers::braintrust::mocking::compile(source).unwrap();
+        let now = SystemTime::now();
+        let batch = experiment_result(
+            &model,
+            resources(&model).experiments[0].task,
+            &json!({"input":"question"}),
+            0,
+            42,
+            now,
+        )
+        .unwrap();
+        let root = batch.events.iter().find(|event| event.span_parents.is_empty()).unwrap();
+        let length = root.end.duration_since(root.start).unwrap();
+        assert!(length > Duration::from_secs(3), "{length:?}");
+        assert!(now.duration_since(root.end).unwrap() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn dataset_fields_drive_selected_subtree_and_preserve_original_scopes() {
+        let model = crate::providers::braintrust::mocking::compile(
+            r#"+(text_task:vertex {input: {type: "string"}})-|:extends|->(task);
++(text_tool:vertex {output: {type: "string"}})-|:extends|->(tool);
+(workflow_root:task{name: "workflow"} {input: workflow.input, local: {context: "root variable"}});
+(context_node:text_tool{name: "context"} {output: workflow_root.local.context});
+(answer:text_task{name: "answer"} {input: "task fallback", expected: "task expectation", metadata: {tier: "free", channel: "chat"}, output: "${self.input}/${trim(self.expected)}/${trim(self.metadata.tier)}/${context_node.output}"});
+(reply:llm{name: "reply"} {input: answer.input, output: answer.output});
+(quality:scorer{name: "quality"} {score: 0});
+(workflow:agent {input: "outer fallback", output: null});
+(workflow)-|:control|->(workflow_root)-|:calls|->(context_node)-|:control|->(answer)-|:calls|->(reply)-|:control|->(quality);
+(dataset_cases_one:case{name: "one"} {input: "dataset input"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});
+(quality_function:scorer{name: "quality"} {score: 1});
+(experiment_e:experiment{name: "e"} {dataset: (dataset_cases), task: (answer), scorers: [(quality_function)]});"#,
+        )
+        .unwrap();
+        let row = json!({"input":"dataset input", "expected":"dataset expectation", "metadata":{"tier":"enterprise"}, "tags":["regression"]});
+        let batch = experiment_result(&model, resources(&model).experiments[0].task, &row, 0, 42, SystemTime::now()).unwrap();
+        let events = &batch.events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(text(&events[0].input), Some("dataset input"));
+        assert_eq!(
+            text(&events[0].output),
+            Some("dataset input/dataset expectation/enterprise/root variable")
+        );
+        assert_eq!(events[0].metadata.as_ref().unwrap()["channel"].as_str(), Some("chat"));
+        assert_eq!(events[0].tags.as_ref(), ["regression"]);
+        assert_eq!(text(&events[1].input), Some("dataset input"));
+        assert_eq!(events[1].output, events[0].output);
+        assert!(events[0].span_parents.is_empty());
+        assert_eq!(events[1].span_parents.as_ref(), std::slice::from_ref(&events[0].span_id));
+        assert!(events.iter().all(|event| event.scores.is_none()));
+    }
+
+    #[test]
+    fn whole_trace_generation_uses_dataset_input_and_dynamic_children() {
+        let model = crate::providers::braintrust::mocking::compile(
+            r#"
+(t:agent {input: "fallback", output: selected.output});
+(t)-|:control|->(selected:task {input: t.input, output: self.input});
+(selected)=|:each{items: 0..1}|=>[-|:calls|->(lookup:tool {input: selected.input, output: context.index})];
+
+(one:case {input: "question"});
+(cases:dataset {cases: [(one)]});
+(s:scorer {score: 1});
+(e:experiment {dataset: (cases), task: (selected), scorers: [(s)]});
+"#,
+        )
+        .unwrap();
+        let batch = experiment_result(
+            &model,
+            resources(&model).experiments[0].task,
+            &json!({"input":"question"}),
+            0,
+            1,
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(batch.events.len(), 3);
+        assert_eq!(text(&batch.events[0].output), Some("question"));
+        assert_eq!(text(&batch.events[1].input), Some("question"));
+        assert_eq!(text(&batch.events[2].input), Some("question"));
+        assert_eq!(batch.events[0].expected, Some(Value::Null));
     }
 }

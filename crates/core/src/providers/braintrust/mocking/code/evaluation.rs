@@ -6,14 +6,84 @@ use crate::mocking::code::{
 };
 use crate::mocking::{Model, Scorer, ScorerKind, ScorerLang};
 use crate::providers::braintrust::naming::slugify;
+use crate::providers::braintrust::{Dataset, Experiment, resources};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
 };
 
+struct Evaluation<'m> {
+    pub experiment: &'m Experiment,
+    pub dataset: &'m Dataset,
+    pub agent: String,
+    pub module: String,
+    pub scorers: Vec<&'m Scorer>,
+}
+
+fn evals(model: &Model) -> Result<Vec<Evaluation<'_>>, String> {
+    let mut plans = Vec::new();
+    let mut names = HashSet::new();
+    let resources = resources(model);
+    for experiment in &resources.experiments {
+        let matches = (model.agents.iter())
+            .filter(|agent| agent.entry == experiment.task)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(format!(
+                "experiment {:?} must target exactly one agent's trace entrypoint",
+                experiment.name
+            ));
+        }
+        let stem = planning::module_stem(&matches[0].name)?;
+        let stem = if stem.ends_with("_agent") {
+            stem
+        } else {
+            format!("{stem}_agent")
+        };
+        let eval_stem = planning::module_stem(&experiment.name)?;
+        if !names.insert(eval_stem.clone()) {
+            return Err(format!("multiple experiments generate {eval_stem}"));
+        }
+        let dataset = resources
+            .datasets
+            .iter()
+            .find(|d| d.name == experiment.dataset)
+            .expect("validated dataset");
+        let scorers = experiment
+            .scorers
+            .iter()
+            .map(|name| model.scorers.iter().find(|s| &s.name == name).expect("validated scorer"))
+            .collect();
+        plans.push(Evaluation {
+            experiment,
+            dataset,
+            agent: stem,
+            module: eval_stem,
+            scorers,
+        });
+    }
+    let mut ordered = Vec::with_capacity(plans.len());
+    let mut completed = HashSet::new();
+    while !plans.is_empty() {
+        let next = plans.iter().position(|plan| {
+            plan.experiment
+                .baseline
+                .as_ref()
+                .is_none_or(|baseline| completed.contains(baseline.as_str()))
+        });
+        let Some(index) = next else {
+            return Err("generated eval baselines must be present and have no dependency cycles".into());
+        };
+        let plan = plans.remove(index);
+        completed.insert(plan.experiment.name.as_str());
+        ordered.push(plan);
+    }
+    Ok(ordered)
+}
+
 pub(super) fn assemble(model: &Model, lang: ScorerLang, project: &str, seed: u64) -> Result<Vec<SourceFile>, Error> {
-    let plans = planning::evals(model).map_err(Error::Agent)?;
-    if model.experiments.is_empty() {
+    let plans = evals(model).map_err(Error::Agent)?;
+    if plans.is_empty() {
         return Ok(Vec::new());
     }
     let target = EvaluationTarget {
@@ -58,7 +128,7 @@ pub(super) fn assemble(model: &Model, lang: ScorerLang, project: &str, seed: u64
     let exports = target.exports.into_inner();
     let mut files = Vec::new();
     for plan in &plans {
-        let rows = lowering::cases(model, plan.dataset, seed, lang).map_err(Error::Agent)?;
+        let rows = lowering::cases(model, &plan.dataset.name, &plan.dataset.cases, seed, lang).map_err(Error::Agent)?;
         files.extend(evaluation(plan, &rows, lang, project, &exports));
     }
     files.push(runner(&plans, lang, project));
@@ -144,7 +214,7 @@ impl Target for EvaluationTarget {
 }
 
 fn evaluation(
-    plan: &planning::Evaluation<'_>,
+    plan: &Evaluation<'_>,
     rows: &[serde_json::Value],
     lang: ScorerLang,
     project: &str,
@@ -223,7 +293,7 @@ fn evaluation(
     ]
 }
 
-fn runner(plans: &[planning::Evaluation<'_>], lang: ScorerLang, project: &str) -> SourceFile {
+fn runner(plans: &[Evaluation<'_>], lang: ScorerLang, project: &str) -> SourceFile {
     let project = serde_json::to_string(project).unwrap();
     let mut imports = String::new();
     let mut steps = Vec::new();
@@ -360,7 +430,10 @@ mod tests {
         )
         .unwrap();
         for lang in [ScorerLang::Python, ScorerLang::Typescript] {
-            let select = |name| crate::selection::agents(&model, &[format!("experiment.{name}").parse().unwrap()]).unwrap();
+            let select = |name| {
+                crate::providers::braintrust::mocking::select_agents(&model, &[format!("experiment.{name}").parse().unwrap()])
+                    .unwrap()
+            };
             let error = assemble(&select("judge"), lang, "test", 42).err().unwrap();
             assert!(error.to_string().contains("both generate"));
             assert!(error.to_string().contains("judge-a"));
@@ -396,7 +469,11 @@ mod tests {
             let mut existing = BTreeMap::new();
             let mut previous = None;
             for name in ["first", "second"] {
-                let selected = crate::selection::agents(&model, &[format!("experiment.{name}").parse().unwrap()]).unwrap();
+                let selected = crate::providers::braintrust::mocking::select_agents(
+                    &model,
+                    &[format!("experiment.{name}").parse().unwrap()],
+                )
+                .unwrap();
                 let built = assemble(&selected, lang, "test", 42).unwrap();
                 assert!(built.iter().all(|file| !file.name.contains("unrelated")));
                 let source = &built.iter().find(|file| file.name == callable).unwrap().contents;
