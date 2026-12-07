@@ -1957,17 +1957,66 @@ function _language_sample(items: unknown, count: unknown, randomSource: () => nu
 
 use runtime::*;
 
+// The order the fields of each object are written in, wherever the agent writes one out.
+fn written_orders(agent: &crate::mocking::code::lowering::Agent) -> Vec<Vec<String>> {
+    use crate::mocking::code::lowering::code;
+    let mut orders: Vec<Vec<String>> = Vec::new();
+    let mut note = |value: &mut code::Expr| {
+        if let code::Expr::Object(fields) = value {
+            let keys: Vec<String> = fields.iter().map(|(key, _)| key.clone()).collect();
+            if keys.len() > 1 && !orders.contains(&keys) {
+                orders.push(keys);
+            }
+        }
+    };
+    for function in &agent.functions {
+        code::rewrite(&mut function.body.clone(), &mut note);
+    }
+    for (_, value) in &agent.constants {
+        code::rewrite_expr(&mut value.clone(), &mut note);
+    }
+    orders
+}
+
+// The fields of a type in the order the agent writes them: as an object with just these fields is
+// written, and failing that by where each field first stands in any object.
+fn written_order<'k>(keys: impl Iterator<Item = &'k String>, orders: &[Vec<String>]) -> Vec<&'k String> {
+    let mut keys: Vec<&String> = keys.collect();
+    let whole = (orders.iter()).find(|order| order.len() == keys.len() && keys.iter().all(|key| order.contains(key)));
+    let place = |key: &String| match whole {
+        Some(order) => order.iter().position(|written| written == key),
+        None => orders
+            .iter()
+            .filter_map(|order| order.iter().position(|written| written == key))
+            .min(),
+    };
+    keys.sort_by_key(|key| place(key).unwrap_or(usize::MAX));
+    keys
+}
+
 fn contract_type(
     schema: &serde_json::Value,
     lang: ScorerLang,
     name: &str,
+    orders: &[Vec<String>],
     declarations: &mut Vec<String>,
     known: &mut Vec<(serde_json::Value, String)>,
 ) -> String {
     if let Some((_, name)) = known.iter().find(|(existing, _)| existing == schema) {
         return name.clone();
     }
-    let base = name.to_string();
+    // a message is the same thing wherever it is held, so it is named for what it is
+    let message = (schema["properties"].as_object()).is_some_and(|fields| {
+        fields.len() == 2
+            && ["role", "content"]
+                .iter()
+                .all(|key| fields.get(*key) == Some(&serde_json::json!({"type":"string"})))
+    });
+    let base = if message {
+        "ChatMessage".to_string()
+    } else {
+        name.to_string()
+    };
     let mut name = base.clone();
     let mut suffix = 2;
     while known.iter().any(|(_, existing)| existing == &name) {
@@ -1979,17 +2028,18 @@ fn contract_type(
     if let Some(items) = schema.get("anyOf").and_then(serde_json::Value::as_array) {
         return format!(
             "{} | {}",
-            contract_type(&items[0], lang, name, declarations, known),
+            contract_type(&items[0], lang, name, orders, declarations, known),
             if python { "None" } else { "null" }
         );
     }
     match schema["type"].as_str() {
         Some("string") => if python { "str" } else { "string" }.into(),
+        Some("integer") => if python { "int" } else { "number" }.into(),
         Some("number") => if python { "int | float" } else { "number" }.into(),
         Some("boolean") => if python { "bool" } else { "boolean" }.into(),
         Some("null") => if python { "None" } else { "null" }.into(),
         Some("array") => {
-            let item = contract_type(&schema["items"], lang, &format!("{name}Item"), declarations, known);
+            let item = contract_type(&schema["items"], lang, &format!("{name}Item"), orders, declarations, known);
             if python {
                 format!("list[{item}]")
             } else {
@@ -1998,11 +2048,12 @@ fn contract_type(
         }
         Some("object") => {
             let fields = schema["properties"].as_object().unwrap();
-            let members: Vec<_> = fields
+            let keys = written_order(fields.keys(), orders);
+            let members: Vec<_> = keys
                 .iter()
-                .map(|(key, value)| {
+                .map(|key| {
                     let field_type = contract_type(
-                        value,
+                        &fields[*key],
                         lang,
                         &key.split('_')
                             .map(|part| {
@@ -2013,6 +2064,7 @@ fn contract_type(
                                     .unwrap_or_default()
                             })
                             .collect::<String>(),
+                        orders,
                         declarations,
                         known,
                     );
@@ -2036,7 +2088,7 @@ fn contract_type(
                 } else {
                     members
                         .iter()
-                        .zip(fields.keys())
+                        .zip(&keys)
                         .map(|(member, key)| format!("    {key}: {}", member.split_once(": ").unwrap().1))
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -2065,8 +2117,9 @@ pub(in crate::mocking::code) fn agent(
         declarations.push("from typing import Any, TypedDict".into());
     }
     let mut known = Vec::new();
+    let orders = written_orders(agent);
     for (name, schema) in &agent.contracts {
-        let kind = contract_type(schema, lang, name, &mut declarations, &mut known);
+        let kind = contract_type(schema, lang, name, &orders, &mut declarations, &mut known);
         if &kind != name {
             declarations.push(if lang == ScorerLang::Python {
                 format!("{name} = {kind}")

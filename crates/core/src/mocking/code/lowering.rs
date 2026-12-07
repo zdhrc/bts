@@ -1678,6 +1678,7 @@ mod native {
         match schema["type"].as_str() {
             Some("string") => Type::String,
             Some("number") => Type::Number,
+            Some("integer") => Type::Integer(i128::from(i64::MIN), i128::from(i64::MAX)),
             Some("boolean") => Type::Bool,
             Some("null") => Type::Null,
             Some("array") => Type::List(Box::new(schema_type(&schema["items"]))),
@@ -2365,7 +2366,8 @@ mod native {
             Type::Null => json!({"type":"null"}),
             Type::Bool => json!({"type":"boolean"}),
             Type::String => json!({"type":"string"}),
-            Type::Integer(..) | Type::Real(..) | Type::Number => json!({"type":"number"}),
+            Type::Integer(..) => json!({"type":"integer"}),
+            Type::Real(..) | Type::Number => json!({"type":"number"}),
             Type::Optional(inner) => json!({"anyOf":[type_schema(inner),{"type":"null"}]}),
             Type::Object(fields) => {
                 json!({"type":"object", "properties": fields.iter().map(|(k,v)|(k.clone(),type_schema(v))).collect::<serde_json::Map<_,_>>()})
@@ -2446,7 +2448,14 @@ mod native {
             {
                 return format!("{name}Item");
             }
-            let base = name(label);
+            // a message is the same thing whichever step writes it, so it is named for what it is
+            let message = (schema["properties"].as_object()).is_some_and(|fields| {
+                fields.len() == 2
+                    && ["role", "content"]
+                        .iter()
+                        .all(|key| fields.get(*key) == Some(&json!({"type":"string"})))
+            });
+            let base = if message { "ChatMessage".into() } else { name(label) };
             let mut label = base.clone();
             let mut n = 2;
             while contracts.iter().any(|(name, _)| name == &label) {

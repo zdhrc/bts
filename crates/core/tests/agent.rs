@@ -3261,6 +3261,51 @@ fn a_result_that_may_be_null_has_one_named_type() {
     }
 }
 
+#[test]
+fn types_are_named_for_what_they_are_and_written_as_their_fields_are() {
+    let source = r#"(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "turn"} {input: a.input, output: second.output.content})
+    -|:calls|->(first:llm{name: "draft"} {
+        input: [{role: "user", content: t.input}],
+        output: {role: "assistant", content: "a draft"},
+    })
+        -|:control|->(count:tool{name: "count_words"} {
+            input: {text: first.output.content},
+            output: {words: 2, ratio: 0.5, label: "short"},
+        })
+        -|:control|->(second:llm{name: "revise"} {
+            input: [{role: "user", content: count.output.label}],
+            output: {role: "assistant", content: "a revision"},
+        });
+"#;
+    let model = lower(source).unwrap();
+    for (lang, message, counted) in [
+        (
+            ScorerLang::Python,
+            "class ChatMessage(TypedDict):\n    role: str\n    content: str\n",
+            "class CountWordsResult(TypedDict):\n    words: int\n    ratio: int | float\n    label: str\n",
+        ),
+        (
+            ScorerLang::Typescript,
+            "export type ChatMessage = {\"role\": string; \"content\": string};",
+            "export type CountWordsResult = {\"words\": number; \"ratio\": number; \"label\": string};",
+        ),
+    ] {
+        let (agent, types) = agent_module(&model, lang);
+        // a message is one type whichever step writes it, with its fields in the order they are written
+        assert_eq!(types.matches(message).count(), 1, "{types}");
+        // a whole number is an integer, and the fields of a result stand as its step writes them
+        assert!(types.contains(counted), "{types}");
+        // neither model step lends the other the name of what it returns
+        for borrowed in ["DraftResult", "ReviseResult"] {
+            assert!(
+                !agent.contains(borrowed) && !types.contains(borrowed),
+                "{borrowed} in {agent}\n{types}"
+            );
+        }
+    }
+}
+
 // the agent module of an assembly and the types it declares, which is empty when it declares none
 fn agent_module(model: &bts_core::mocking::Model, lang: ScorerLang) -> (String, String) {
     let assembly = code::assemble_agents(model, lang, &CodeTarget::new("local-test")).unwrap();
