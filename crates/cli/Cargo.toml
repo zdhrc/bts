@@ -5,6 +5,7 @@ version = "0.5.0"
 edition = "2024"
 description = "A framework for turning graph definitions into behavior models"
 license = "AGPL-3.0-only"
+publish = false
 
 [dependencies]
 bts-core = { path = "../core" }
@@ -17,7 +18,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-uuid = { version = "1.24.0", features = ["v4"] }
 
 [dev-dependencies]
+uuid = { version = "1.24.0", features = ["v4"] }
 toml = "0.9"

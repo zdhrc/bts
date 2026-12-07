@@ -3,6 +3,7 @@ name = "bts-core"
 repository = "https://github.com/zdhrc/bts"
 version = "0.5.0"
 edition = "2024"
+description = "Providers and mock generation over a compiled bts model"
 license = "AGPL-3.0-only"
 publish = false
 
