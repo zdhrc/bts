@@ -1,3 +1,4 @@
+//! Renders the agent skill from the language spec and what a provider contributes.
 use crate::providers::Contributor;
 use bts_lang::spec::{FuncDesc, RuleDesc, Spec as DslSpec};
 use std::fmt::Write as _;

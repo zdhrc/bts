@@ -1,3 +1,4 @@
+//! The `write traces` command.
 use crate::config::{Settings, parse_duration};
 use crate::data;
 use crate::diag::SourceDiags;

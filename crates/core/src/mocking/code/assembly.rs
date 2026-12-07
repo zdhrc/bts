@@ -1,3 +1,4 @@
+//! Assembles the modules of the scorers and agents of a model, ready for a target to place.
 use super::contracts::{Assembly, CodeGroup, Emitter, Item, Judge, Target};
 use crate::mocking::{Model, Scorer, ScorerKind, ScorerLang};
 use std::collections::{HashMap, HashSet};

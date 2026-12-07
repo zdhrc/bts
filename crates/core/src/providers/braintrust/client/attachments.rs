@@ -1,3 +1,4 @@
+//! Compares local attachments with the ones Braintrust already stores.
 use super::{Client, checked};
 use crate::mocking::data::Attachment;
 use ring::digest::{Context, SHA256};

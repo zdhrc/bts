@@ -1,3 +1,4 @@
+//! The `setup skill` command: renders the agent skill and installs it for a coding agent.
 use crate::cmd::Cli;
 use crate::spec::{SPEC as CLI_SPEC, Spec as CliSpec};
 use bts_lang::spec::{SPEC as DSL_SPEC, Spec as DslSpec};

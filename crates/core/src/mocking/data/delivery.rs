@@ -1,3 +1,4 @@
+//! Encodes a batch of events with a format and sends it through a sink.
 use super::{EventBatch, Format, PrepareError, Request, Sink};
 use std::{error::Error, fmt};
 

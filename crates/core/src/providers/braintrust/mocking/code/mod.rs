@@ -1,3 +1,4 @@
+//! How Braintrust places generated code: scorer registrations, tracing, evals and manifests.
 mod evaluation;
 mod manifests;
 mod registrations;

@@ -1,3 +1,4 @@
+//! The `sync automations scorers` command.
 use super::{Error, Options};
 use crate::config::Settings;
 use bts_core::providers::DataProvider;

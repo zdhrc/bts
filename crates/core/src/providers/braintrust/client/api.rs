@@ -1,3 +1,4 @@
+//! Reads Braintrust API responses and the errors they carry.
 use super::{Client, Error, Response};
 use reqwest::StatusCode;
 use serde_json::Value;

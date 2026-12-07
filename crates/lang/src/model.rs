@@ -1,3 +1,4 @@
+//! The resolved graph a source compiles into.
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

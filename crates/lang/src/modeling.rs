@@ -1,3 +1,4 @@
+//! Builds the model from the syntax tree: kinds, elements, bindings and the checks between them.
 use crate::{
     Diag, DiagPhase, Diags, SrcRange, ast,
     expr::{self, ReferenceValue},

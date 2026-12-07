@@ -1,3 +1,4 @@
+//! The slug Braintrust knows a named resource by.
 // braintrust function slugs: lowercase alphanumeric runs joined by hyphens
 pub(crate) fn slugify(name: &str) -> Option<String> {
     let mut slug = String::with_capacity(name.len());

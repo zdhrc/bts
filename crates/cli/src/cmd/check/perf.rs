@@ -1,3 +1,4 @@
+//! The `check perf` command: runs generation without writing and reports phase timings.
 use crate::config::parse_duration;
 use crate::data;
 use crate::diag::SourceDiags;

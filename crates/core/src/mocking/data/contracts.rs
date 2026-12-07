@@ -1,3 +1,4 @@
+//! What data generation reads and what delivery asks: the lowered model, a format and a sink.
 use super::{Attachment, EventBatch, EventKind};
 use serde_json::Value as JsonValue;
 use std::error::Error;

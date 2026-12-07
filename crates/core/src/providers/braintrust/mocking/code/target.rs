@@ -1,3 +1,4 @@
+//! The Braintrust build target: where each file goes and what a project needs beside it.
 use super::{ManifestError, evaluation, manifests, registrations, tracing};
 use crate::mocking::code::{
     self, AgentTarget, Assembly, CodeGroup, CodebaseContext, CodebaseFile, CodebasePlan, CodebaseRemoval, Judge, Module,

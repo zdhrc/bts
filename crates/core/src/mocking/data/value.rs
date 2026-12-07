@@ -1,3 +1,4 @@
+//! A generated value, which keeps an attachment apart from how a format writes it.
 use super::contracts::AttachmentFormat;
 use serde_json::{Number, Value as JsonValue};
 use std::{collections::BTreeMap, fmt, ops::Index};

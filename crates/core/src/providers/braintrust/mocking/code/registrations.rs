@@ -1,3 +1,4 @@
+//! The code that registers a scorer or a judge with Braintrust.
 use crate::mocking::ScorerLang;
 use crate::mocking::code::{Item, Judge, Module, arg_name, lowering::scoring::argument};
 use bts_lang::{Model as Graph, Part, Value};

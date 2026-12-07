@@ -1,3 +1,4 @@
+//! The syntax tree a source parses into.
 use crate::diag::SrcRange;
 use std::fmt;
 

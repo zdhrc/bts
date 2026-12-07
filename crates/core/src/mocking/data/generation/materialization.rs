@@ -1,3 +1,4 @@
+//! Places generated traces in time: the window, the rate over it and how long each event takes.
 use super::super::{Event, EventBatch, EventKind};
 use super::output::{EventFields, EventPlan, EventRef, Plan};
 use bts_lang::syntax::{BinOp, Expr, ExprKind, UnaryOp, parse_expression};

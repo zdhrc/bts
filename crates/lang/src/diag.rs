@@ -1,3 +1,4 @@
+//! Diagnostics: what is wrong, in which phase and where in the source.
 use std::fmt;
 
 /// A diagnostic describing a failure and its location in source.

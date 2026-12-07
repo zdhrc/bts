@@ -1,3 +1,4 @@
+//! The `check logs` command: lists recent run logs, or renders one to read.
 use crate::logging;
 use serde_json::Value as JsonValue;
 use std::path::{Path, PathBuf};

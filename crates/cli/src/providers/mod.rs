@@ -1,3 +1,4 @@
+//! The providers the cli compiles with, and what a command asks of one to write data or code.
 pub mod braintrust;
 
 use crate::{code, config::Settings, data};

@@ -1,3 +1,4 @@
+//! The `check syntax` command: checks that a shape compiles and that traces can be generated from it.
 use crate::diag::SourceDiags;
 use bts_core::providers::Provider;
 use std::fmt;

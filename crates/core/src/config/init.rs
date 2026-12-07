@@ -1,3 +1,4 @@
+//! Writes the default config file of a project.
 use std::{
     fmt, fs,
     path::{Path, PathBuf},

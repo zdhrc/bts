@@ -1,3 +1,4 @@
+//! Scorer modules in TypeScript.
 use super::{Error as EmitError, Item as EmitItem, Module, fn_name};
 use crate::mocking::code::lowering::scoring;
 

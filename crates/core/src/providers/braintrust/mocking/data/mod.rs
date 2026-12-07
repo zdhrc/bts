@@ -1,3 +1,4 @@
+//! Generated events as Braintrust reads them, and their delivery.
 mod format;
 #[cfg(feature = "native")]
 mod sink;

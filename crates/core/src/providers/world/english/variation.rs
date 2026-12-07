@@ -426,7 +426,7 @@ pub struct PhraseAlternatives {
     pub to: Vec<String>,
 }
 
-/// Opt-in variation controls. These do not change the legacy VariationOptions API.
+/// Opt-in variation controls, beside what [`VariationOptions`] turns on.
 ///
 /// Probability gates wording, tone and presentation once per message. After that
 /// gate, eligible nonoverlapping edits are selected up to max_changes. Casing and

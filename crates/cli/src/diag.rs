@@ -1,3 +1,4 @@
+//! How the cli prints what is wrong with a source, and the advice it adds to a provider error.
 use bts_core::providers::Contributor as _;
 use bts_lang::Diags;
 use std::fmt;

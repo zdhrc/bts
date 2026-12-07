@@ -1,3 +1,4 @@
+//! Writes a planned codebase into a directory.
 mod diff;
 
 use super::{CodebasePlan, ExistingFiles};

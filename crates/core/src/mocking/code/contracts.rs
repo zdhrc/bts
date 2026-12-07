@@ -1,3 +1,4 @@
+//! What code emission asks of a language and of a target.
 use super::codebase::{CodebaseContext, CodebasePlan};
 use crate::mocking::Function;
 use bts_lang::{Model as Graph, Value, VertexId};

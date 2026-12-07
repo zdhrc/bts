@@ -1,3 +1,4 @@
+//! The `sync` commands, which reconcile named Braintrust resources with a shape.
 mod automations;
 pub(crate) mod datasets;
 

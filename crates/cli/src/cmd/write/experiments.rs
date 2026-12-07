@@ -1,3 +1,4 @@
+//! The `write experiments` command.
 use crate::config::Settings;
 use crate::diag::SourceDiags;
 use crate::logging;

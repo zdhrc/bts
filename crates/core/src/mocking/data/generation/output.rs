@@ -1015,7 +1015,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_repeat_refs_against_the_innermost_repeat() {
+    fn resolves_context_reads_against_the_innermost_each() {
         let model = compile(
             r#"
 (t:agent {input: null, output: null});
@@ -1933,7 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_instance_index_per_iteration_with_the_innermost_repeat_winning() {
+    fn resolves_the_index_per_instance_with_the_innermost_each_winning() {
         let source = r#"(t_root:task{name: "t"} {input: t.input});
 (outer:task{name: "outer"} {input: "o ${context.index}"});
 (inner:task{name: "inner"} {input: "i ${context.index}"});
@@ -2132,7 +2132,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluates_repeat_bindings_once_per_iteration() {
+    fn evaluates_the_bindings_of_an_each_once_per_instance() {
         let model = compile(
             r#"(t_root:task{name: "t"} {input: t.input});
 (turn:task{name: "turn"} {input: turn.local.r, output: turn.local.r, local: {r: range (0 , 1000000)}});

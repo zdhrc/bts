@@ -1,3 +1,4 @@
+//! Reconciles datasets, their cases and the traces a case is captured from.
 use crate::mocking::data::Format as _;
 use crate::mocking::data::{self, EventBatch};
 use crate::mocking::{self, Dataset, DatasetSource, Model};

@@ -1,3 +1,4 @@
+//! The `sync automations` commands and the options and errors they share.
 mod scorers;
 mod topics;
 

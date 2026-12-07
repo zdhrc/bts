@@ -1,3 +1,4 @@
+//! The run log of a command, kept under `.bt/bts/logs`.
 use crate::config::{self, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

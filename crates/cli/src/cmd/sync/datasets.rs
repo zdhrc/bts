@@ -1,3 +1,4 @@
+//! The `sync datasets` command.
 use crate::config::Settings;
 use crate::diag::SourceDiags;
 use crate::selection;

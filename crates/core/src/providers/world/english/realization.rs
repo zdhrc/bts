@@ -1,3 +1,4 @@
+//! Turns a sentence written as its parts into text.
 use super::model::{
     Asks, Aspect, Clause, Condition, ConditionPosition, Error, Form, Modal, NegationStyle, Number, Person, Polarity, Predicate,
     RealizeOptions, Sentence, Subject, Tense,

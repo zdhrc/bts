@@ -1,3 +1,4 @@
+//! Turns source text into tokens.
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
 use std::{fmt, iter::Peekable, str::CharIndices};
 
@@ -1622,34 +1623,3 @@ mod tests {
         assert_eq!(errors[0].range(), SrcRange::new(3, 4));
     }
 }
-
-// - lexes_empty_input_as_eof
-// - lexes_whitespace_as_eof
-// - lexes_ident
-// - lexes_ident_with_digits
-// - lexes_ident_with_underscore
-// - lexes_string_literal
-// - lexes_empty_string_literal
-// - lexes_number_literal
-// - lexes_decimal_number_literal
-// - lexes_lbrace
-// - lexes_rbrace
-// - lexes_lbrack
-// - lexes_rbrack
-// - lexes_equals
-// - lexes_comma
-// - lexes_simple_attr
-// - lexes_simple_block
-// - lexes_array
-// - lexes_object_attr
-// - lexes_fixture
-// - tracks_single_char_token_ranges
-// - tracks_ident_token_range
-// - tracks_string_literal_range
-// - tracks_number_literal_range
-// - tracks_eof_range
-// - rejects_unknown_token
-// - rejects_unterminated_string_literal
-// - rejects_number_with_multiple_decimal_points
-// - stops_number_before_identifier
-// - stops_ident_before_punctuation

@@ -1,3 +1,4 @@
+//! The HTTP client for Braintrust, with its retries and its limit on concurrent requests.
 mod api;
 pub use api::{ApiError, checked};
 pub(crate) use api::{get_objects, single};

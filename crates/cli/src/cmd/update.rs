@@ -1,3 +1,4 @@
+//! The `update` command: replaces bts with its latest release.
 use std::fmt;
 
 #[derive(Debug, clap::Args)]

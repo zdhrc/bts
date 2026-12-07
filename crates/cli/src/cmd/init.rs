@@ -1,3 +1,4 @@
+//! The `init` command: writes a default config under `.bt/bts`.
 use std::{env, fmt};
 
 #[derive(Debug, clap::Args)]

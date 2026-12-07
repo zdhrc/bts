@@ -1,3 +1,4 @@
+//! Writes events and uploads attachments to Braintrust.
 use super::attachments::Error as AttachmentError;
 use super::{Client, Response};
 pub use crate::providers::braintrust::mocking::data::traces::InsertResponse;

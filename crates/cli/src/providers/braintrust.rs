@@ -1,3 +1,4 @@
+//! What the commands ask of Braintrust: its config, its client, and how a run is previewed and summarised.
 use super::{AgentAdapter, CodeAdapter, DataAdapter, TraceRun};
 use crate::{code, config::Settings};
 use bts_core::providers::braintrust;

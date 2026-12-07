@@ -1,3 +1,4 @@
+//! Selects the agents and resources of a model by traversal.
 pub mod filter;
 
 use crate::mocking::{self, Automation, AutomationKind, Dataset, Model};

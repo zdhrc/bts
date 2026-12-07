@@ -1,3 +1,4 @@
+//! The package manifests of a build, merged with the ones already in the directory.
 use crate::mocking::ScorerLang;
 use crate::mocking::code::{Assembly, CodebaseContext, CodebaseFile};
 use serde::Deserialize;

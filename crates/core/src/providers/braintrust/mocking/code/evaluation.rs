@@ -1,3 +1,4 @@
+//! The eval entrypoints of a built agent, one for each experiment.
 use super::{CodeTarget, Error, registrations};
 use crate::mocking::code::{
     self, Assembly, CodeGroup, CodebaseContext, CodebasePlan, Judge, Module, SourceFile, Target, languages::Languages,

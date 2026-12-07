@@ -1380,7 +1380,7 @@ fn assemble(
         }
         let mut functions = vec![function, details, run, traced];
         let contracts = if matches!(functions[0].body.get(1), Some(Statement::TraceScope { .. })) {
-            match native::functions(&mut functions, lang, &numbered, &helpers) {
+            match typing::functions(&mut functions, lang, &numbered, &helpers) {
                 Some(contracts) => contracts,
                 None => return assemble(model, lang, false, told, build),
             }
@@ -1435,8 +1435,8 @@ fn scope_expr(name: &str, kind: &str, parent: Expr) -> Expr {
     }
 }
 
-// Prefer native values after dependency ordering has established execution order.
-mod native {
+// The types of the values an agent holds, settled once dependency ordering has established execution order.
+mod typing {
     use super::*;
     use std::collections::HashMap;
     #[derive(Clone, Debug)]

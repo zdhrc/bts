@@ -1,3 +1,4 @@
+//! The `build` command: scorer files or a callable mock agent, written from a shape.
 use crate::config::Settings;
 use crate::diag::SourceDiags;
 use crate::logging;

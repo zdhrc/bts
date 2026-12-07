@@ -1,3 +1,4 @@
+//! The `--filter` expression, which keeps the generated traces it holds for.
 use bts_lang::syntax::{BinOp, Expr, ExprKind, UnaryOp, parse_expression};
 use bts_lang::{Diag, DiagPhase, SrcRange};
 use std::str::FromStr;

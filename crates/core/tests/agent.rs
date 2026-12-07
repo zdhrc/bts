@@ -581,7 +581,7 @@ fn scorer_vertex_supports_span_and_callable_behaviors() {
 }
 
 #[test]
-fn accumulate_groups_results_and_rejects_missing_inputs() {
+fn a_join_groups_results_and_rejects_missing_inputs() {
     let source = r#"
 (joined:agent {input: true, output: finish.output});
 (joined)-|:control|->(root:task {input: joined.input});
@@ -700,7 +700,7 @@ fn each_materializes_distinct_occurrences() {
 }
 
 #[test]
-fn repeat_preserves_iteration_scope_and_empty_groups() {
+fn each_preserves_instance_scope_and_empty_groups() {
     let source = r#"
 (batch:agent {input: 3, output: "done"});
 (batch)-|:control|->(root:task {input: batch.input});
@@ -761,7 +761,7 @@ fn repeat_preserves_iteration_scope_and_empty_groups() {
 }
 
 #[test]
-fn repeat_history_contains_only_completed_earlier_occurrences() {
+fn the_history_of_an_each_contains_only_completed_earlier_instances() {
     let source = r#"
 (history_agent:agent {input: 3, output: "done"});
 (history_agent)-|:control|->(root:task {input: history_agent.input});

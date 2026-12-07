@@ -1,3 +1,4 @@
+//! The browser interface of bts: checking, generating, writing and building from a shape.
 use bts_core::providers::{CodeProvider as _, Contributor as _, Provider as _, With, braintrust, world};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 use wasm_bindgen::prelude::*;

@@ -1,3 +1,4 @@
+//! The bts command line.
 use bts_core::providers::braintrust::client;
 mod cmd;
 mod diag;

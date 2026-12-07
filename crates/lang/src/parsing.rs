@@ -1,3 +1,4 @@
+//! Parses tokens into the syntax tree.
 use crate::ast::{Attr, BinOp, Expr, ExprKind, ObjectItem, TemplatePart, UnaryOp};
 use crate::ast::{
     GraphDocument, GraphEdgeStep, GraphHeader, GraphJoin, GraphJoinTarget, GraphOrigin, GraphPath, GraphReferenceKind,

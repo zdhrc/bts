@@ -1,3 +1,4 @@
+//! The Braintrust provider: its kinds and functions, mocking for its traces and code, and its resources.
 #[cfg(feature = "native")]
 pub mod client;
 #[cfg(feature = "native")]

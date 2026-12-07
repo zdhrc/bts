@@ -429,7 +429,7 @@ fn write_filter_omits_synthetic_scorers_without_changing_application_values() {
 }
 
 #[test]
-fn dry_run_varies_trace_shapes_through_dynamic_blocks() {
+fn dry_run_varies_trace_shapes_through_drawn_counts() {
     let shape = write_shape(
         r#"(session_agent:agent{name: "session"} {input: null, output: session.output});
 (session_agent)-|:control|->(session);
@@ -1971,7 +1971,7 @@ fn dataset_sync_command(root: &std::path::Path, shape: &std::path::Path, api: &s
 }
 
 #[test]
-fn sync_commands_share_one_state_file_and_remove_dataset_blocks() {
+fn sync_commands_share_one_state_file_and_remove_datasets() {
     let project = Uuid::new_v4();
     let root = write_project_context(project);
     let shape = root.join("shape.bt");

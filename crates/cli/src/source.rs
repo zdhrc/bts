@@ -1,3 +1,4 @@
+//! The files of a shape, read from one file or from a directory.
 use bts_lang::semantics::Source;
 use std::{fs, io, path::Path};
 

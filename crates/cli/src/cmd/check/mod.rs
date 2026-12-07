@@ -1,3 +1,4 @@
+//! The `check` commands: a shape before it is generated from, and runs after they finish.
 mod logs;
 mod perf;
 mod syntax;

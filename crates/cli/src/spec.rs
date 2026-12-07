@@ -1,3 +1,4 @@
+//! The guidance the agent skill gives for each command.
 pub(crate) struct Spec {
     pub(crate) summary: &'static str,
     pub(crate) commands: &'static [CommandDesc],

@@ -1,3 +1,4 @@
+//! Generates the results of experiments from synced datasets, scores them with deployed scorers and writes them.
 use crate::mocking::data::Format as _;
 use crate::mocking::{Experiment, Model};
 use crate::mocking::{code, data};

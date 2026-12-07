@@ -1,3 +1,4 @@
+//! Reconciles facets, topic maps and Topics automations with a shape.
 use crate::mocking;
 use crate::providers::braintrust::client::{ApiError, checked as check_response, get_objects, single};
 use crate::providers::braintrust::state::{PendingOperation, ResourceKind, SyncState, TrackedResource};

@@ -1,3 +1,4 @@
+//! Generates events from a model: traces over a window, the rows of a dataset and the results of an experiment.
 mod materialization;
 mod output;
 pub mod walk;
@@ -75,7 +76,7 @@ pub fn generate(
     generate_filtered(model, count, over, distribution, now, seed, &WriteFilter::default())
 }
 
-/// Generates events from selected blocks while preserving their reference scopes.
+/// Generates events from the selected agents and spans while preserving their reference scopes.
 ///
 /// Native and WebAssembly builds use the same seeded random generator. Floating-point
 /// calculations can still differ slightly between platforms. Row and span IDs follow

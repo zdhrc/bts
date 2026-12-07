@@ -1,3 +1,4 @@
+//! Types and folds expressions, and resolves what each one reads.
 use crate::{
     ast,
     diag::{Diag, DiagPhase, Diags, SrcRange},

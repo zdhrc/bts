@@ -1,3 +1,4 @@
+//! The commands of the cli, the parsers their flags share and the error each returns.
 mod build;
 mod check;
 mod init;

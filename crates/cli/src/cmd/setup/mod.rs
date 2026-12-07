@@ -1,3 +1,4 @@
+//! The `setup` commands, which install what works beside bts.
 mod skill;
 
 pub use skill::Error;

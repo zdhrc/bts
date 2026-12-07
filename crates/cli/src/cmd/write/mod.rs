@@ -1,3 +1,4 @@
+//! The `write` commands, which generate data from a shape and send it to Braintrust.
 mod experiments;
 mod traces;
 

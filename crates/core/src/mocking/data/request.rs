@@ -1,3 +1,4 @@
+//! A request to generate traces, and how its window and volume resolve to a count and a span of time.
 use super::Distribution;
 use crate::mocking::Model;
 use crate::selection::filter::WriteFilter;

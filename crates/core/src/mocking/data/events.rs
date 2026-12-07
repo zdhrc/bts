@@ -1,3 +1,4 @@
+//! The events generation produces, before any format writes them.
 use super::{Attachment, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

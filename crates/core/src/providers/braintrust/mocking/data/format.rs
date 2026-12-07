@@ -1,3 +1,4 @@
+//! Braintrust's representation of generated events and attachment references.
 use crate::mocking::data::{self, Attachment, AttachmentFormat, EventKind, Value};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;

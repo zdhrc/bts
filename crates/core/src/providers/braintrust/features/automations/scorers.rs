@@ -1,3 +1,4 @@
+//! Reconciles online scoring automations with a shape.
 use crate::mocking::code;
 use crate::mocking::{self, Automation};
 use crate::providers::braintrust::client::{ApiError, checked as check_response, get_objects, single};

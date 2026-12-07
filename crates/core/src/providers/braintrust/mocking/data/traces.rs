@@ -1,3 +1,4 @@
+//! Generates traces and writes them to the logs of a project.
 use super::Batch;
 use serde::{Deserialize, Serialize};
 use std::{
