@@ -38,6 +38,7 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     ],
     functions: super::functions::DESCRIPTORS,
     kinds: super::kinds::KINDS,
+    requires: &[],
     joined: &[],
 };
 

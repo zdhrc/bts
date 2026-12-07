@@ -2049,6 +2049,11 @@ pub struct ProviderSchema<'a> {
     /// kind is, or extends, the kind the definition extends. Each function returns
     /// the same kind every time it is called.
     pub kinds: &'a [fn() -> KindDef],
+    /// The identifiers of the providers this one is built on.
+    ///
+    /// A module that declares this provider gets those as well, so an author writes
+    /// one declaration. A host joins each of them beneath this one.
+    pub requires: &'a [&'a str],
     /// The providers joined into this one, each with its identifier and how many of
     /// `definitions` and of `kinds` are its own, in the order they are listed.
     ///

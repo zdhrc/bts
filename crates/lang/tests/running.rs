@@ -50,6 +50,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     context: &[],
     functions: FUNCTIONS,
     kinds: &[],
+    requires: &[],
     joined: &[],
 };
 

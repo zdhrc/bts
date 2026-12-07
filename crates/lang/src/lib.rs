@@ -139,7 +139,7 @@ pub mod semantics {
             definitions: provider.definitions.len(),
             kinds: provider.kinds.len(),
             functions: provider.functions.len(),
-            requires: &[],
+            requires: provider.requires,
         }];
         let owners = if provider.joined.is_empty() {
             &whole[..]

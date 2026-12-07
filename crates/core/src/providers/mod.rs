@@ -316,13 +316,8 @@ struct Joined {
 
 // Joins the schemas and functions of two contributors once for each pairing. Definitions compile in
 // the order given, and the pairing goes by the identity of `lead`.
-// When the second stands on the first, a module that declares the second gets the first as well.
-fn joined<T: 'static>(
-    lead: ProviderSchema<'static>,
-    first: &impl Contributor,
-    second: &impl Contributor,
-    stands: bool,
-) -> &'static Joined {
+// Each provider says in its own schema which providers it is built on, and keeps that here.
+fn joined<T: 'static>(lead: ProviderSchema<'static>, first: &impl Contributor, second: &impl Contributor) -> &'static Joined {
     static JOINED: Mutex<Vec<(TypeId, &'static Joined)>> = Mutex::new(Vec::new());
     let id = TypeId::of::<T>();
     let known = |joined: &[(TypeId, &'static Joined)]| joined.iter().find(|(known, _)| *known == id).map(|(_, known)| *known);
@@ -346,20 +341,13 @@ fn joined<T: 'static>(
                 definitions: schema.definitions.len(),
                 kinds: schema.kinds.len(),
                 functions: schema.functions.len(),
-                requires: &[],
+                requires: schema.requires,
             }]
         } else {
             schema.joined.to_vec()
         }
     }
-    let beneath = parts(&base);
-    let mut above = parts(&added);
-    if stands {
-        let ids: Vec<&'static str> = beneath.iter().map(|part| part.id).collect();
-        for part in &mut above {
-            part.requires = both(part.requires, &ids);
-        }
-    }
+    let (beneath, above) = (parts(&base), parts(&added));
     let built: &'static Joined = Box::leak(Box::new(Joined {
         schema: ProviderSchema {
             definitions: both(base.definitions, added.definitions),
@@ -417,7 +405,7 @@ fn walked_together(first: &impl Contributor, second: &impl Contributor, model: &
 
 impl<P: Provider + 'static, C: Contributor + 'static> With<P, C> {
     fn joined(&self) -> &'static Joined {
-        joined::<Self>(self.0.schema(), &self.0, &self.1, false)
+        joined::<Self>(self.0.schema(), &self.0, &self.1)
     }
 }
 
@@ -553,7 +541,7 @@ pub struct On<E, B>(pub E, pub B);
 
 impl<E: Extends<B::Lowered> + 'static, B: Provider + 'static> On<E, B> {
     fn joined(&self) -> &'static Joined {
-        joined::<Self>(self.0.schema(), &self.1, &self.0, true)
+        joined::<Self>(self.0.schema(), &self.1, &self.0)
     }
 }
 

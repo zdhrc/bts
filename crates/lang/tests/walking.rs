@@ -15,6 +15,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     context: &[],
     functions: &[],
     kinds: &[],
+    requires: &[],
     joined: &[],
 };
 
@@ -419,6 +420,7 @@ fn a_method_a_kind_leaves_out_is_answered_by_the_kind_above_it() {
 "#,
         }],
         kinds: &[several, all],
+        requires: &[],
         joined: &[],
         ..PROVIDER
     };
@@ -473,6 +475,7 @@ fn a_built_kind_must_extend_what_its_definition_extends() {
             text: "+(several:split)-|:extends|->(parallel);",
         }],
         kinds: &[several],
+        requires: &[],
         joined: &[],
         ..PROVIDER
     };

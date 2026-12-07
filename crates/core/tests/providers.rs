@@ -289,6 +289,13 @@ fn one_code_workflow_accepts_braintrust_and_a_code_only_bundle() {
 #[test]
 fn braintrust_conforms_to_the_provider_contract() {
     assert_eq!(conformance::check(&braintrust::PROVIDER), Vec::<String>::new());
+    // it says itself that it is built on the agent provider, and alone it has nothing beneath
+    assert_eq!(braintrust::Bundle.schema().requires, ["agent"]);
+    let alone = conformance::check(&braintrust::Bundle);
+    assert!(
+        alone.contains(&"provider `braintrust` requires the provider `agent`, which is not joined beneath it".to_owned()),
+        "{alone:?}"
+    );
 }
 
 #[test]
@@ -400,6 +407,7 @@ fn a_function_two_providers_declare_fails_the_conformance_check() {
                 context: &[],
                 functions: DECLARED,
                 kinds: &[],
+                requires: &[],
                 joined: &[],
             }
         }
@@ -542,6 +550,7 @@ impl Contributor for Inconsistent {
             context: &[],
             functions: INCONSISTENT_DESCRIPTORS,
             kinds: &[],
+            requires: &[],
             joined: &[],
         }
     }
@@ -611,6 +620,7 @@ fn the_conformance_check_locates_definitions_that_do_not_compile() {
                 context: &[],
                 functions: &[],
                 kinds: &[],
+                requires: &[],
                 joined: &[],
             }
         }

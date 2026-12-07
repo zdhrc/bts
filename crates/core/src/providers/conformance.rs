@@ -39,6 +39,20 @@ pub fn check<P: Contributor>(provider: &P) -> Vec<String> {
         }
     }
 
+    // a provider built on another has it joined beneath, so its kinds are there to extend
+    let own = [(schema.id, schema.requires)];
+    let joined: Vec<(&str, &[&str])> = (schema.joined.iter()).map(|part| (part.id, part.requires)).collect();
+    let parts = if joined.is_empty() { &own[..] } else { &joined[..] };
+    for (index, (id, requires)) in parts.iter().enumerate() {
+        for required in *requires {
+            if !parts[..index].iter().any(|(earlier, _)| earlier == required) {
+                problems.push(format!(
+                    "provider `{id}` requires the provider `{required}`, which is not joined beneath it"
+                ));
+            }
+        }
+    }
+
     let empty = Source {
         name: "<conformance>",
         text: "",

@@ -53,6 +53,7 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     ],
     functions: functions::DESCRIPTORS,
     kinds: kinds::KINDS,
+    requires: &[],
     joined: &[],
 };
 

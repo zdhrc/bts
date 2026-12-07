@@ -168,6 +168,7 @@ const PROVIDER: ProviderSchema<'static> = ProviderSchema {
     context: &[],
     functions: PROVIDER_FUNCTIONS,
     kinds: &[],
+    requires: &[],
     joined: &[],
 };
 
@@ -339,6 +340,7 @@ fn unknown_and_ambiguous_function_names_are_located_at_the_call() {
     let provider = ProviderSchema {
         functions: &clashing,
         kinds: &[],
+        requires: &[],
         joined: &[],
         ..PROVIDER
     };

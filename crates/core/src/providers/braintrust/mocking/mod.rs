@@ -36,6 +36,8 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
     context: &[],
     functions: &[],
     kinds: super::kinds::KINDS,
+    // the resources here refer to agents, so a shape that declares this gets the agent provider too
+    requires: &[crate::providers::agent::lowering::SCHEMA.id],
     joined: &[],
 };
 
