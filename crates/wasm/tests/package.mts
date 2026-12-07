@@ -75,7 +75,7 @@ export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     const agent = build(agentSource, agentOptions);
     if (!agent.ok) throw new Error(`${agent.error.stage}: ${agent.error.message}`);
     assert(agent.value.files.some(file => file.path === "src/agents/hello_agent.mts" && file.contents.includes("export function run(")), "missing callable agent");
-    assert(agent.value.files.some(file => file.path === "src/agents/hello_agent_runtime.mts"), "missing agent runtime");
+    assert(agent.value.files.some(file => file.path === "src/agents/agent_runtime.mts"), "missing agent runtime");
     assert(agent.value.removals.length === 1 && agent.value.removals[0].path === "hello_agent.mts"
         && agent.value.removals[0].expected === previous, "missing guarded removal");
     const evaluationSource = `${agentSource}

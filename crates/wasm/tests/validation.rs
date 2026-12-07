@@ -201,7 +201,7 @@ fn builds_callable_agents_without_a_project_in_both_languages() {
         assert!(
             files
                 .iter()
-                .any(|file| file["path"] == format!("src/agents/hello_agent_runtime.{extension}"))
+                .any(|file| file["path"] == format!("src/agents/agent_runtime.{extension}"))
         );
         let model = bts_core::providers::Provider::compile(&bts_core::providers::braintrust::Bundle, source).unwrap();
         let target = bts_core::providers::braintrust::mocking::code::CodeTarget::new("");
@@ -290,8 +290,8 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
         .collect::<serde_json::Map<_, _>>();
     let helper_runtime = files
         .iter()
-        .find(|file| file["path"].as_str().unwrap().ends_with("_runtime.py"))
-        .unwrap()["path"]
+        .find(|file| file["path"] == "src/agents/agent_runtime.py")
+        .unwrap()
         .clone();
     for (lang, extension, eval_path, definition_path) in [
         ("python", "py", "src/evals/first_eval.py", "src/evals/first_definition.py"),
@@ -309,7 +309,12 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
         seeded["seed"] = "42".into();
         assert_eq!(default, build_result(AGENT_EVALS, &seeded));
         let files = default["value"]["files"].as_array().unwrap();
-        assert!(!files.iter().any(|file| file["path"] == helper_runtime));
+        // the other agent's module is left alone, and the runtime the two share is written as it was
+        assert!(!files.iter().any(|file| file["path"] == "src/agents/helper_agent.py"));
+        if lang == "python" {
+            let runtime = files.iter().find(|file| file["path"] == helper_runtime["path"]).unwrap();
+            assert_eq!(runtime["contents"], helper_runtime["contents"]);
+        }
         assert!(
             files
                 .iter()
