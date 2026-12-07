@@ -1,6 +1,6 @@
-use crate::dsl::{self, Dataset, DatasetSource, Model};
 use crate::mocking::data::Format as _;
 use crate::mocking::data::{self, EventBatch};
+use crate::mocking::{self, Dataset, DatasetSource, Model};
 use crate::providers::braintrust::config::Config as Braintrust;
 use crate::providers::braintrust::mocking as braintrust_mocking;
 use crate::providers::braintrust::mocking::data as braintrust_data;
@@ -240,7 +240,7 @@ fn prepare_for_project(
         .collect()
 }
 // the agent whose plan arrives at a step, and the spans the step runs inside below the entry
-fn located(model: &Model, step: bts_lang::VertexId) -> Option<(&dsl::WalkedAgent, Vec<bts_lang::VertexId>)> {
+fn located(model: &Model, step: bts_lang::VertexId) -> Option<(&mocking::WalkedAgent, Vec<bts_lang::VertexId>)> {
     let graph = &model.walked.graph;
     (model.walked.agents.iter()).find_map(|agent| {
         if agent.entry == step {
@@ -257,10 +257,10 @@ fn span_path(model: &Model, step: bts_lang::VertexId) -> Result<Vec<(String, Str
     (path.into_iter())
         .map(|vertex| {
             let kind = match braintrust_mocking::span_kind(graph, vertex) {
-                dsl::SpanKind::Task => "task",
-                dsl::SpanKind::Llm => "llm",
-                dsl::SpanKind::Tool => "tool",
-                dsl::SpanKind::Function => "function",
+                mocking::SpanKind::Task => "task",
+                mocking::SpanKind::Llm => "llm",
+                mocking::SpanKind::Tool => "tool",
+                mocking::SpanKind::Function => "function",
             };
             let name =
                 braintrust_mocking::emitted(graph, vertex).ok_or_else(|| invalid("span source requires a static span path"))?;

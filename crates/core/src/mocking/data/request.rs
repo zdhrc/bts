@@ -1,5 +1,5 @@
 use super::Distribution;
-use crate::dsl::Model;
+use crate::mocking::Model;
 use crate::selection::filter::WriteFilter;
 use std::{
     fmt,

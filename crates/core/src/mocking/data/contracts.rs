@@ -40,7 +40,7 @@ pub trait Sink {
     fn send(&self, input: &Self::Input) -> Result<Self::Receipt, Self::Error>;
 }
 
-use crate::dsl::{Automation, Dataset, Experiment, Facet, Scorer};
+use crate::mocking::{Automation, Dataset, Experiment, Facet, Scorer};
 
 /// The compiled language model, its agent plans and the resources selected for generation.
 #[derive(Debug, Clone, Default)]

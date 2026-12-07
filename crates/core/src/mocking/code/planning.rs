@@ -1,6 +1,6 @@
 //! Select generation targets and resolve their names and dependencies.
 
-use crate::dsl::{Model, Scorer, ScorerLang};
+use crate::mocking::{Model, Scorer, ScorerLang};
 use std::collections::HashSet;
 
 // Normalize names consistently before constructing language identifiers.
@@ -56,7 +56,7 @@ pub(crate) struct Agent<'m> {
     pub name: &'m str,
     pub file: String,
     // the agent as the language unfolds it
-    pub walked: &'m crate::dsl::WalkedAgent,
+    pub walked: &'m crate::mocking::WalkedAgent,
 }
 
 pub(crate) fn agents(model: &Model, lang: ScorerLang) -> Result<Vec<Agent<'_>>, String> {
@@ -105,8 +105,8 @@ pub(crate) fn module_stem(name: &str) -> Result<String, String> {
 }
 
 pub(crate) struct Evaluation<'m> {
-    pub experiment: &'m crate::dsl::Experiment,
-    pub dataset: &'m crate::dsl::Dataset,
+    pub experiment: &'m crate::mocking::Experiment,
+    pub dataset: &'m crate::mocking::Dataset,
     pub agent: String,
     pub module: String,
     pub scorers: Vec<&'m Scorer>,

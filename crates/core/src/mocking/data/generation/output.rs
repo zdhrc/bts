@@ -5,7 +5,7 @@
 //! span it ran inside, a scorer step scores that span, and a step of any other kind
 //! holds values and emits nothing.
 use super::super::{Attachment, AttachmentFormat, EventKind, Value as JsonValue};
-use crate::dsl::{DatasetCase, DatasetSource, Model, SrcRange, Walked, WalkedAgent};
+use crate::mocking::{DatasetCase, DatasetSource, Model, SrcRange, Walked, WalkedAgent};
 use crate::providers::braintrust::mocking::walk::{Mocking, json};
 use crate::selection::filter::WriteFilter;
 use bts_lang::walking::{Datum, Failure, FailureKind, Occurred, Outcome, Part, Plan as Walk, run, unfold};
@@ -857,10 +857,10 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-impl From<Error> for crate::dsl::Diag {
+impl From<Error> for crate::mocking::Diag {
     fn from(error: Error) -> Self {
         Self {
-            when: crate::dsl::DiagPhase::Generation,
+            when: crate::mocking::DiagPhase::Generation,
             what: error.to_string(),
             r#where: error.range,
         }
@@ -1644,8 +1644,8 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::InvalidCall);
             assert_eq!(&source[error.range.start..error.range.end], expression);
             assert!(error.to_string().contains(detail), "{error}");
-            let diagnostic: crate::dsl::Diag = error.into();
-            assert_eq!(diagnostic.when, crate::dsl::DiagPhase::Generation);
+            let diagnostic: crate::mocking::Diag = error.into();
+            assert_eq!(diagnostic.when, crate::mocking::DiagPhase::Generation);
             assert!(diagnostic.what.contains(detail));
         }
     }

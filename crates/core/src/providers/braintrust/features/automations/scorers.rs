@@ -1,5 +1,5 @@
-use crate::dsl::{self, Automation};
 use crate::mocking::code;
+use crate::mocking::{self, Automation};
 use crate::providers::braintrust::client::{ApiError, checked as check_response, get_objects, single};
 use crate::selection;
 use crate::{
@@ -12,7 +12,7 @@ use std::{fmt, path::Path};
 
 /// A compiled model, source path, and state root for scorer automation reconciliation.
 pub struct Request<'a> {
-    pub model: &'a dsl::Model,
+    pub model: &'a mocking::Model,
     pub from: &'a Path,
     pub root: &'a Path,
     pub dry_run: bool,
@@ -105,7 +105,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
     let names: HashSet<_> = automations
         .iter()
         .flat_map(|automation| match &automation.kind {
-            dsl::AutomationKind::Scorer { scorers, .. } => scorers.iter(),
+            mocking::AutomationKind::Scorer { scorers, .. } => scorers.iter(),
             _ => unreachable!(),
         })
         .collect();
@@ -123,7 +123,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
     // check that all the scorers are pushed before writing
     let mut function_ids = HashMap::new();
     for scorer in automations.iter().flat_map(|automation| match &automation.kind {
-        dsl::AutomationKind::Scorer { scorers, .. } => scorers.as_slice(),
+        mocking::AutomationKind::Scorer { scorers, .. } => scorers.as_slice(),
         _ => unreachable!(),
     }) {
         if function_ids.contains_key(scorer) {
@@ -211,7 +211,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
             }
         }
         let dependencies = match &automation.kind {
-            dsl::AutomationKind::Scorer { scorers, .. } => scorers.clone(),
+            mocking::AutomationKind::Scorer { scorers, .. } => scorers.clone(),
             _ => unreachable!(),
         };
         state.stage(TrackedResource {
@@ -274,7 +274,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
 }
 
 fn desired_online(automation: &Automation, ids: &HashMap<String, String>) -> Value {
-    let dsl::AutomationKind::Scorer {
+    let mocking::AutomationKind::Scorer {
         scorers,
         root,
         span_names,

@@ -1,5 +1,5 @@
 use super::contracts::{Assembly, CodeGroup, Emitter, Item, Judge, Target};
-use crate::dsl::{Model, Scorer, ScorerKind, ScorerLang};
+use crate::mocking::{Model, Scorer, ScorerKind, ScorerLang};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -253,7 +253,7 @@ impl std::error::Error for Error {}
 use super::{lowering, planning};
 
 pub fn assemble_agents(
-    model: &crate::dsl::Model,
+    model: &crate::mocking::Model,
     lang: ScorerLang,
     target: &(impl super::AgentTarget + ?Sized),
 ) -> Result<Assembly, AgentError> {

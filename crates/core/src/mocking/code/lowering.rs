@@ -1,6 +1,6 @@
 //! Lower domain expressions and execution scopes into generated functions.
 
-use crate::dsl::{BinOp, Model, ScorerLang, UnaryOp};
+use crate::mocking::{BinOp, Model, ScorerLang, UnaryOp};
 use code::{Dependency, Expr, Statement, Variable};
 use serde_json::{Value as Json, json};
 use std::collections::HashSet;
@@ -16,7 +16,7 @@ pub(crate) struct Agent {
 
 /// Code structure shared by the target emitters.
 pub(crate) mod code {
-    use crate::dsl::{BinOp, UnaryOp};
+    use crate::mocking::{BinOp, UnaryOp};
     use std::collections::HashSet;
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -612,7 +612,7 @@ mod planned;
 /// The functions of an agent, printed from its plan.
 pub(crate) fn agent(
     model: &Model,
-    agent: &crate::dsl::WalkedAgent,
+    agent: &crate::mocking::WalkedAgent,
     lang: ScorerLang,
     unsupported: &Unsupported,
 ) -> Result<Agent, String> {
@@ -7304,7 +7304,7 @@ mod native {
 }
 
 pub(crate) mod scoring {
-    use crate::dsl::{ScorerArg, ScorerLang, ScorerStep};
+    use crate::mocking::{ScorerArg, ScorerLang, ScorerStep};
     use bts_lang::{ArrayElem, BinOp, Func, Number, Part, Range, UnaryOp, Value};
     use std::fmt;
 
@@ -8402,7 +8402,12 @@ pub(crate) mod scoring {
     impl std::error::Error for Error {}
 }
 
-pub(crate) fn cases(model: &Model, dataset: &crate::dsl::Dataset, seed: u64, lang: ScorerLang) -> Result<Vec<Json>, String> {
+pub(crate) fn cases(
+    model: &Model,
+    dataset: &crate::mocking::Dataset,
+    seed: u64,
+    lang: ScorerLang,
+) -> Result<Vec<Json>, String> {
     fn safe_numbers(value: &Json) -> bool {
         match value {
             Json::Number(number) => {
@@ -8449,7 +8454,7 @@ pub(crate) fn cases(model: &Model, dataset: &crate::dsl::Dataset, seed: u64, lan
 
 #[cfg(test)]
 mod tests {
-    use crate::dsl::ScorerLang;
+    use crate::mocking::ScorerLang;
     use crate::mocking::code::{
         languages::rendering as emission,
         lowering::code::{Expr, Function, Parameter, Statement, Variable},
@@ -8521,7 +8526,7 @@ mod tests {
     }
     #[test]
     fn expression_precedence_preserves_grouping_and_short_circuiting() {
-        use crate::dsl::{BinOp, UnaryOp};
+        use crate::mocking::{BinOp, UnaryOp};
         let subtraction = Expr::from("a").binary(BinOp::Sub, Expr::from("b").binary(BinOp::Sub, "c".into()));
         let comparison = Expr::from("a").binary(BinOp::Lt, "b".into()).binary(BinOp::Eq, "c".into());
         let conditional = Expr::Conditional {

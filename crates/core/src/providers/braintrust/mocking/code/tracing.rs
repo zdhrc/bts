@@ -1,6 +1,6 @@
 //! Generated adapters between agent execution scopes and Braintrust spans.
 
-use crate::dsl::ScorerLang;
+use crate::mocking::ScorerLang;
 
 pub(super) fn runtime(lang: ScorerLang) -> &'static str {
     match lang {

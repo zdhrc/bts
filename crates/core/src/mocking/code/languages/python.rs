@@ -2,7 +2,7 @@ use super::{Error as EmitError, Item as EmitItem, Module, fn_name};
 use crate::mocking::code::lowering::scoring;
 
 pub(super) fn module(items: &[EmitItem<'_>]) -> Result<Module, EmitError> {
-    let source = scoring::module(crate::dsl::ScorerLang::Python, items).map_err(|error| match error {
+    let source = scoring::module(crate::mocking::ScorerLang::Python, items).map_err(|error| match error {
         scoring::Error::Unsupported { what } => EmitError::Unsupported { what },
     })?;
     Ok(Module {
@@ -11,7 +11,7 @@ pub(super) fn module(items: &[EmitItem<'_>]) -> Result<Module, EmitError> {
     })
 }
 
-use crate::dsl::ScorerLang;
+use crate::mocking::ScorerLang;
 use crate::mocking::code::lowering::scoring::{Compiler, Error, Helper, Item, escape};
 use std::fmt::Write;
 pub(in crate::mocking::code) fn source(items: &[Item]) -> Result<String, Error> {
@@ -29,10 +29,11 @@ pub(in crate::mocking::code) fn source(items: &[Item]) -> Result<String, Error> 
                 what: "a provider function",
             });
         }
-        let function = crate::mocking::code::lowering::scoring::function(item, body, fallback, crate::dsl::ScorerLang::Python);
+        let function =
+            crate::mocking::code::lowering::scoring::function(item, body, fallback, crate::mocking::ScorerLang::Python);
         functions.push(format!(
             "# scorer \"{name}\"\n{}",
-            super::rendering::function(&function, crate::dsl::ScorerLang::Python, 4)
+            super::rendering::function(&function, crate::mocking::ScorerLang::Python, 4)
         ));
     }
 
@@ -71,7 +72,7 @@ fn helper_snippet(helper: Helper) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::{Scorer, ScorerKind};
+    use crate::mocking::{Scorer, ScorerKind};
     use crate::providers::braintrust::mocking::compile;
     use bts_lang::Value;
 
@@ -247,7 +248,7 @@ def scorer_response_length(output, input=None, expected=None, metadata=None):
 
     #[test]
     fn escapes_string_literals() {
-        // the dsl has no backslash escapes, so probe the emitter directly
+        // the language has no backslash escapes, so probe the emitter directly
         let mut emitter = Compiler::new(ScorerLang::Python);
         let rendered = emitter.expr(&Value::Str("say \"hi\"\n\t\\".to_owned()), 0).unwrap();
         assert_eq!(rendered, r#""say \"hi\"\n\t\\""#);

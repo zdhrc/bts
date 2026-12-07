@@ -1,7 +1,7 @@
 //! Render functions, expressions, and runtime support into target-language source.
 
-use crate::dsl::ScorerLang;
 use crate::mocking::Helper;
+use crate::mocking::ScorerLang;
 
 use crate::mocking::code::lowering::code::{Expr, Function, Statement, Variable};
 
@@ -10,7 +10,7 @@ pub(in crate::mocking::code) fn expression(value: &Expr, lang: ScorerLang) -> St
 }
 
 fn expression_at(value: &Expr, lang: ScorerLang, context: u8) -> String {
-    use crate::dsl::{BinOp, UnaryOp};
+    use crate::mocking::{BinOp, UnaryOp};
     let python = lang == ScorerLang::Python;
     let render = |value: &Expr| expression(value, lang);
     let at = |value: &Expr, context| expression_at(value, lang, context);

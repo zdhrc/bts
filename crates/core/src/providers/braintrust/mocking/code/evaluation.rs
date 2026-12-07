@@ -1,9 +1,9 @@
 use super::{CodeTarget, Error, registrations};
-use crate::dsl::{Model, Scorer, ScorerKind, ScorerLang};
 use crate::mocking::code::{
     self, Assembly, CodeGroup, CodebaseContext, CodebasePlan, Judge, Module, SourceFile, Target, languages::Languages,
     lowering, planning,
 };
+use crate::mocking::{Model, Scorer, ScorerKind, ScorerLang};
 use crate::providers::braintrust::naming::slugify;
 use std::{
     cell::RefCell,
@@ -23,7 +23,7 @@ pub(super) fn assemble(model: &Model, lang: ScorerLang, project: &str, seed: u64
         .iter()
         .flat_map(|plan| plan.scorers.iter().map(|scorer| &scorer.name))
         .collect::<BTreeSet<_>>();
-    let group = |scorer: &crate::dsl::Scorer| {
+    let group = |scorer: &crate::mocking::Scorer| {
         matches!(scorer.kind, ScorerKind::Code { .. })
             .then(|| scorer.file.clone().or_else(|| target.slug(&scorer.name)))
             .flatten()

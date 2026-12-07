@@ -1,6 +1,6 @@
 pub mod filter;
 
-use crate::dsl::{self, Automation, AutomationKind, Dataset, Model};
+use crate::mocking::{self, Automation, AutomationKind, Dataset, Model};
 use std::{collections::BTreeSet, str::FromStr};
 
 #[derive(Debug, Clone)]
@@ -27,7 +27,7 @@ impl AutomationType {
 /// A selector that could not be parsed or does not name a supported resource.
 #[derive(Debug)]
 pub enum ParseError {
-    Syntax(dsl::Diags),
+    Syntax(mocking::Diags),
     Expected(&'static str),
 }
 impl std::fmt::Display for ParseError {
@@ -44,7 +44,7 @@ impl FromStr for ResourceSelector {
     type Err = ParseError;
 
     fn from_str(source: &str) -> Result<Self, Self::Err> {
-        let mut path = dsl::syntax::parse_traversal(source).map_err(ParseError::Syntax)?;
+        let mut path = mocking::syntax::parse_traversal(source).map_err(ParseError::Syntax)?;
         if path.len() != 2 {
             return Err(ParseError::Expected("a named resource traversal without field access"));
         }
@@ -171,7 +171,7 @@ pub fn agents(model: &Model, selectors: &[ResourceSelector]) -> Result<Model, Er
         })?;
         selected.1.insert(index);
     }
-    let matches = |experiment: &dsl::Experiment, agent: &dsl::Agent| agent.entry == experiment.task;
+    let matches = |experiment: &mocking::Experiment, agent: &mocking::Agent| agent.entry == experiment.task;
     for (index, experiment) in model.experiments.iter().enumerate() {
         if selected_agents.iter().any(|&agent| matches(experiment, &model.agents[agent])) {
             selected_experiments.insert(index);
@@ -439,7 +439,7 @@ mod tests {
         .unwrap();
         model.facets = ["Churn risk", "Intent"]
             .into_iter()
-            .map(|name| crate::dsl::Facet {
+            .map(|name| crate::mocking::Facet {
                 name: name.into(),
                 prompt: "Extract.".into(),
                 description: None,
@@ -447,7 +447,7 @@ mod tests {
             })
             .collect();
         model.automations = vec![
-            crate::dsl::Automation {
+            crate::mocking::Automation {
                 name: "shared".into(),
                 kind: AutomationKind::Scorer {
                     scorers: vec!["brand".into(), "quality".into()],
@@ -457,7 +457,7 @@ mod tests {
                 sampling_rate: 1.0,
                 enabled: true,
             },
-            crate::dsl::Automation {
+            crate::mocking::Automation {
                 name: "other".into(),
                 kind: AutomationKind::Scorer {
                     scorers: vec!["quality".into()],
@@ -467,7 +467,7 @@ mod tests {
                 sampling_rate: 1.0,
                 enabled: true,
             },
-            crate::dsl::Automation {
+            crate::mocking::Automation {
                 name: "topics".into(),
                 kind: AutomationKind::Topics {
                     facets: vec!["Churn risk".into(), "Intent".into()],

@@ -2,7 +2,7 @@ use super::{Error as EmitError, Item as EmitItem, Module, fn_name};
 use crate::mocking::code::lowering::scoring;
 
 pub(super) fn module(items: &[EmitItem<'_>]) -> Result<Module, EmitError> {
-    let source = scoring::module(crate::dsl::ScorerLang::Typescript, items).map_err(|error| match error {
+    let source = scoring::module(crate::mocking::ScorerLang::Typescript, items).map_err(|error| match error {
         scoring::Error::Unsupported { what } => EmitError::Unsupported { what },
     })?;
     Ok(Module {
@@ -11,7 +11,7 @@ pub(super) fn module(items: &[EmitItem<'_>]) -> Result<Module, EmitError> {
     })
 }
 
-use crate::dsl::ScorerLang;
+use crate::mocking::ScorerLang;
 use crate::mocking::code::lowering::scoring::{Compiler, Error, Helper, Item, escape};
 pub(in crate::mocking::code) fn source(items: &[Item]) -> Result<String, Error> {
     let mut emitter = Compiler::new(ScorerLang::Typescript);
@@ -29,10 +29,10 @@ pub(in crate::mocking::code) fn source(items: &[Item]) -> Result<String, Error> 
             });
         }
         let function =
-            crate::mocking::code::lowering::scoring::function(item, body, fallback, crate::dsl::ScorerLang::Typescript);
+            crate::mocking::code::lowering::scoring::function(item, body, fallback, crate::mocking::ScorerLang::Typescript);
         functions.push(format!(
             "// scorer \"{name}\"\n{}",
-            super::rendering::function(&function, crate::dsl::ScorerLang::Typescript, 2)
+            super::rendering::function(&function, crate::mocking::ScorerLang::Typescript, 2)
         ));
     }
 
@@ -99,7 +99,7 @@ fn helper_snippet(helper: Helper) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::{Scorer, ScorerKind};
+    use crate::mocking::{Scorer, ScorerKind};
     use crate::providers::braintrust::mocking::compile;
 
     fn render(source: &str) -> Result<String, Error> {

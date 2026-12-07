@@ -1,15 +1,15 @@
-use crate::dsl;
+use crate::mocking;
 use crate::providers::braintrust::client::{ApiError, checked as check_response, get_objects, single};
 use crate::providers::braintrust::state::{PendingOperation, ResourceKind, SyncState, TrackedResource};
 use crate::selection;
-use crate::{dsl::AutomationKind, providers::braintrust::client::Client};
+use crate::{mocking::AutomationKind, providers::braintrust::client::Client};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::{fmt, path::Path};
 
 /// A compiled model, source path, and state root for Topics reconciliation.
 pub struct Request<'a> {
-    pub model: &'a dsl::Model,
+    pub model: &'a mocking::Model,
     pub from: &'a Path,
     pub root: &'a Path,
     pub dry_run: bool,

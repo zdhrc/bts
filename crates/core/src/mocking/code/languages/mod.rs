@@ -3,7 +3,7 @@ pub(crate) mod rendering;
 pub(in crate::mocking::code) mod typescript;
 
 use super::{Emitter, Item, Module};
-use crate::dsl::ScorerLang;
+use crate::mocking::ScorerLang;
 use std::{collections::HashSet, fmt};
 
 /// The built-in Python and TypeScript function emitters.
@@ -52,7 +52,7 @@ pub enum Error {
     InvalidSlug { slug: String },
     DuplicateSlug { slug: String },
     // the modeler rejects everything untranspilable, so this only fires on a
-    // contract break between the dsl and code generation
+    // contract break between the language and code generation
     Unsupported { what: &'static str },
 }
 

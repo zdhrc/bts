@@ -1,9 +1,9 @@
 use super::{ManifestError, evaluation, manifests, registrations, tracing};
-use crate::dsl::{Model, Scorer, ScorerLang};
 use crate::mocking::code::{
     self, AgentTarget, Assembly, CodeGroup, CodebaseContext, CodebaseFile, CodebasePlan, CodebaseRemoval, Judge, Module,
     SourceFile, Target, planning,
 };
+use crate::mocking::{Model, Scorer, ScorerLang};
 use crate::providers::braintrust::naming::slugify;
 use std::fmt;
 
@@ -283,7 +283,7 @@ mod writing_tests {
     };
 
     fn assemble(
-        model: &crate::dsl::Model,
+        model: &crate::mocking::Model,
         lang: Option<ScorerLang>,
         project: &str,
     ) -> Result<Assembly, code::AssemblyError<code::EmitError, Error>> {

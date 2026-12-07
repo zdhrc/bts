@@ -7,7 +7,7 @@ pub use materialization::{
 pub use output::{Error as EvaluationError, ErrorKind as EvaluationErrorKind};
 
 use super::{AttachmentFormat, EventBatch, Request};
-use crate::dsl::Model;
+use crate::mocking::Model;
 use crate::selection::filter::WriteFilter;
 use std::fmt;
 use std::time::{Duration, SystemTime};
@@ -173,7 +173,7 @@ impl std::error::Error for Error {
 /// the current clock, and its attachment paths have not been resolved.
 pub fn case_data(
     model: &Model,
-    case: &crate::dsl::DatasetCase,
+    case: &crate::mocking::DatasetCase,
     seed: u64,
     format: &dyn AttachmentFormat,
 ) -> Result<EventBatch, Error> {
@@ -187,7 +187,7 @@ pub fn case_data(
 /// Trace and span sources supply their input and, unless overridden, output as
 /// expected. Groups preserve source order as arrays. References within one case
 /// share one reading, so sampled inputs and expected values stay consistent.
-pub fn case_snapshot(model: &Model, case: &crate::dsl::DatasetCase, seed: u64) -> Result<super::Value, Error> {
+pub fn case_snapshot(model: &Model, case: &crate::mocking::DatasetCase, seed: u64) -> Result<super::Value, Error> {
     let (fields, _) = output::case_fields(model, case, true, seed, &()).map_err(Error::Plan)?;
     Ok(super::Value::Object(fields))
 }

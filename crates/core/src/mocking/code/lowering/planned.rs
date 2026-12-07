@@ -7,8 +7,8 @@
 
 use super::code::{self, Dependency, Expr, Statement, Variable};
 use super::{Body, Unsupported, allocate, random_name, read_field, reserved, scope_expr, unsupported_call};
-use crate::dsl::{BinOp, Model, ScorerLang, SpanKind, UnaryOp, Walked, WalkedAgent};
 use crate::mocking::code::planning::{Operation, identifier_stem, order};
+use crate::mocking::{BinOp, Model, ScorerLang, SpanKind, UnaryOp, Walked, WalkedAgent};
 use crate::providers::braintrust::mocking::{emitted, span_kind};
 use bts_lang as graph;
 use graph::walking::{

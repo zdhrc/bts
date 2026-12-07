@@ -1,4 +1,4 @@
-use crate::dsl::ScorerLang;
+use crate::mocking::ScorerLang;
 use crate::mocking::code::{Item, Judge, Module, arg_name, lowering::scoring::argument};
 use bts_lang::{Model as Graph, Part, Value};
 use std::fmt::Write;

@@ -6,7 +6,7 @@
 use crate::providers::braintrust::client;
 use crate::providers::braintrust::client::{ApiError, checked as check_response, get_objects, single};
 use crate::{
-    dsl::{Automation, AutomationKind, Dataset, Model},
+    mocking::{Automation, AutomationKind, Dataset, Model},
     providers::braintrust::client::Client,
     selection::{self, ResourceSelector},
 };
@@ -666,16 +666,16 @@ mod tests {
 
     #[test]
     fn selected_sync_keeps_unselected_removed_rules_and_facets() {
-        let model = crate::dsl::Model {
-            facets: vec![crate::dsl::Facet {
+        let model = crate::mocking::Model {
+            facets: vec![crate::mocking::Facet {
                 name: "new".into(),
                 prompt: "Extract.".into(),
                 description: None,
                 no_match_pattern: None,
             }],
-            automations: vec![crate::dsl::Automation {
+            automations: vec![crate::mocking::Automation {
                 name: "new-rule".into(),
-                kind: crate::dsl::AutomationKind::Topics {
+                kind: crate::mocking::AutomationKind::Topics {
                     facets: vec!["new".into()],
                 },
                 sampling_rate: 1.0,
@@ -711,16 +711,16 @@ mod tests {
 
     #[test]
     fn changing_bindings_keeps_old_dependencies_until_cleanup_succeeds() {
-        let model = crate::dsl::Model {
-            facets: vec![crate::dsl::Facet {
+        let model = crate::mocking::Model {
+            facets: vec![crate::mocking::Facet {
                 name: "new".into(),
                 prompt: "Extract.".into(),
                 description: None,
                 no_match_pattern: None,
             }],
-            automations: vec![crate::dsl::Automation {
+            automations: vec![crate::mocking::Automation {
                 name: "rule".into(),
-                kind: crate::dsl::AutomationKind::Topics {
+                kind: crate::mocking::AutomationKind::Topics {
                     facets: vec!["new".into()],
                 },
                 sampling_rate: 1.0,
