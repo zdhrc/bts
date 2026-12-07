@@ -5,7 +5,7 @@ mod syntax;
 use std::fmt;
 
 #[derive(Debug, clap::Args)]
-#[command(about = "check a bts shape before generating from it, or inspect past runs")]
+#[command(about = "Check a bts shape before generating from it, or inspect past runs.")]
 pub struct Args {
     #[command(subcommand)]
     command: Cmd,

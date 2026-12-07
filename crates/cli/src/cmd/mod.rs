@@ -20,7 +20,12 @@ fn parse_distribution(value: &str) -> Result<crate::data::Distribution, String> 
 }
 
 #[derive(Debug, clap::Parser)]
-#[command(name = "bts", version, about = "another synthetics generator", propagate_version = true)]
+#[command(
+    name = "bts",
+    version,
+    about = "A framework for turning graph definitions into behavior models.",
+    propagate_version = true
+)]
 pub struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -72,6 +77,14 @@ fn render_diags(source_name: &str, src: &str, diags: &bts_lang::Diags) -> String
         .map(|diag| diag.render(source_name, src))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// a count that says what it wants, where the number type would say what it is
+fn parse_count(value: &str) -> Result<std::num::NonZeroUsize, String> {
+    match value.parse::<usize>() {
+        Ok(count) => std::num::NonZeroUsize::new(count).ok_or_else(|| "write a whole number of 1 or more".to_owned()),
+        Err(_) => Err(format!("`{value}` is not a whole number of 1 or more")),
+    }
 }
 
 fn parse_selector(source: &str) -> Result<crate::selection::ResourceSelector, String> {

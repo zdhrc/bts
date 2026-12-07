@@ -14,7 +14,7 @@ use std::{
 };
 
 #[derive(Debug, clap::Args)]
-#[command(about = "generate synthetic traces from a bts shape and write them to Braintrust")]
+#[command(about = "Generate synthetic traces from a bts shape and write them to Braintrust.")]
 #[command(group = clap::ArgGroup::new("window").required(true).args(["over", "start"]))]
 #[command(group = clap::ArgGroup::new("volume").required(true).args(["count", "rate"]))]
 pub struct Args {
@@ -23,7 +23,7 @@ pub struct Args {
     from: PathBuf,
 
     /// The number of top-level traces to generate.
-    #[arg(long, value_name = "TRACES")]
+    #[arg(long, value_name = "TRACES", value_parser = crate::cmd::parse_count)]
     count: Option<NonZeroUsize>,
 
     /// The trace rate over the window, such as `20/h` or `0.5/m`.
@@ -59,11 +59,11 @@ pub struct Args {
     #[arg(long, value_name = "EXPR", value_parser = crate::cmd::parse_filter)]
     filter: Option<bts_core::selection::filter::WriteFilter>,
 
-    /// Print the Braintrust payload without writing it.
+    /// Print the Braintrust payload without writing it. Cannot be used with --json.
     #[arg(long)]
     dry_run: bool,
 
-    /// Print the final run summary as JSON on standard output.
+    /// Print the final run summary as JSON on standard output. Cannot be used with --dry-run.
     #[arg(long, conflicts_with = "dry_run")]
     json: bool,
 

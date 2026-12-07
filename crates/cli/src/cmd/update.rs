@@ -1,7 +1,7 @@
 use std::fmt;
 
 #[derive(Debug, clap::Args)]
-#[command(about = "update bts to the latest released version")]
+#[command(about = "Update bts to the latest released version.")]
 pub struct Args {}
 
 impl Args {

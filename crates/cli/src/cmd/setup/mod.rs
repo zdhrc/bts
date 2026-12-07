@@ -3,7 +3,7 @@ mod skill;
 pub use skill::Error;
 
 #[derive(Debug, clap::Args)]
-#[command(about = "set up integrations for bts")]
+#[command(about = "Set up integrations for bts.")]
 pub struct Args {
     #[command(subcommand)]
     command: Cmd,

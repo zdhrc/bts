@@ -1,7 +1,7 @@
 use std::{env, fmt};
 
 #[derive(Debug, clap::Args)]
-#[command(about = "initialize .bt/bts in the current directory with a default config")]
+#[command(about = "Initialize .bt/bts in the current directory with a default config.")]
 pub struct Args {}
 
 impl Args {

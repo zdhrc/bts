@@ -9,7 +9,7 @@ use code::AgentTarget as _;
 use std::{env, fmt, path::PathBuf};
 
 #[derive(Debug, clap::Args)]
-#[command(about = "build scorer files or a callable mock agent")]
+#[command(about = "Build scorer files or a callable mock agent.")]
 pub struct Args {
     /// The artifact to generate; defaults to scorers.
     #[arg(value_enum, default_value = "scorers")]

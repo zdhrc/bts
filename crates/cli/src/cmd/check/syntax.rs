@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, clap::Args)]
-#[command(about = "check that bts source is valid and that traces can be generated from it")]
+#[command(about = "Check that bts source is valid and that traces can be generated from it.")]
 pub struct Args {
     /// The source file or module directory to check. Use `-` to read standard input.
     #[arg(value_name = "PATH")]

@@ -16,14 +16,14 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 
 #[derive(Debug, clap::Args)]
-#[command(about = "run the generation pipeline without writing and report phase timings")]
+#[command(about = "Run the generation pipeline without writing and report phase timings.")]
 pub struct Args {
     /// The source file or module directory to check. Use `-` to read standard input.
     #[arg(value_name = "PATH")]
     path: PathBuf,
 
     /// The number of top-level traces to generate.
-    #[arg(long, value_name = "TRACES")]
+    #[arg(long, value_name = "TRACES", value_parser = crate::cmd::parse_count)]
     count: NonZeroUsize,
 
     /// The time window over which to spread traces, such as `1h` or `30m`.
@@ -40,7 +40,7 @@ pub struct Args {
     seed: Option<u64>,
 
     /// How many times to run generation. More runs reduce timing variation.
-    #[arg(long, value_name = "N", default_value_t = NonZeroUsize::MIN)]
+    #[arg(long, value_name = "N", value_parser = crate::cmd::parse_count, default_value_t = NonZeroUsize::MIN)]
     iterations: NonZeroUsize,
 }
 

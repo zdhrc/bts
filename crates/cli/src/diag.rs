@@ -26,9 +26,12 @@ impl SourceDiags {
     }
 }
 
+// a source with more wrong than this is read from the top, so the rest are counted
+const SHOWN: usize = 20;
+
 impl fmt::Display for SourceDiags {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, diag) in self.diags.iter().enumerate() {
+        for (index, diag) in self.diags.iter().take(SHOWN).enumerate() {
             if index > 0 {
                 formatter.write_str("\n")?;
             }
@@ -44,6 +47,10 @@ impl fmt::Display for SourceDiags {
                 ("<source>", "")
             };
             formatter.write_str(&diag.render(name, source))?;
+        }
+        let rest = self.diags.len().saturating_sub(SHOWN);
+        if rest > 0 {
+            write!(formatter, "\nand {rest} more, shown once these are fixed")?;
         }
         Ok(())
     }
@@ -74,6 +81,17 @@ pub fn build_error(error: &crate::code::Error) -> String {
 mod tests {
     use super::*;
     use bts_core::providers::Provider as _;
+
+    #[test]
+    fn a_long_list_of_diagnostics_is_cut_and_counted() {
+        let source = "(a)-|:missing|->(b);\n".repeat(30);
+        let diags = bts_lang::semantics::compile(&source).unwrap_err();
+        let total = diags.len();
+        assert!(total > SHOWN);
+        let report = SourceDiags::new("many.bt", &source, diags).to_string();
+        assert_eq!(report.matches("many.bt:").count(), SHOWN);
+        assert!(report.ends_with(&format!("and {} more, shown once these are fixed", total - SHOWN)));
+    }
 
     #[test]
     fn preserves_language_diagnostics_until_rendering() {
