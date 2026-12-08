@@ -3129,6 +3129,28 @@ impl Emitter<'_> {
             code.push(mutable(&composed.members[index], Expr::string(label(member.start))));
             code.extend(arrivals.get(&member.start).cloned().unwrap_or_default());
         }
+        // how many seconds a component whose rate is timed takes to move, on average
+        let pace = |member: &graph::Member| {
+            (graph.vertices[member.graph.0].props.iter())
+                .map(|id| &graph.bindings[id.0])
+                .find(|binding| binding.path == ["rate"])
+                .and_then(|binding| match resolved(graph, &binding.value) {
+                    Value::Str(rate) => crate::providers::time::rate(rate).ok(),
+                    _ => None,
+                })
+                .filter(|_| at.direct)
+                .map(|pace| (1_000.0 / pace).round() / 1_000.0)
+        };
+        // the first timed move takes no time, so the clock of the composition starts there
+        if layout.members.iter().any(|member| pace(member).is_some()) {
+            code.push(Statement::Evaluate(Expr::call(
+                Expr::from("context").member(match self.lang {
+                    ScorerLang::Python => "first_move",
+                    ScorerLang::Typescript => "firstMove",
+                }),
+                vec![],
+            )));
+        }
         code.push(mutable(&composed.moving, Expr::Bool(true)));
         // the states a member has a step of its own from, each with what taking it does
         let mut states = Vec::new();
@@ -3235,6 +3257,12 @@ impl Emitter<'_> {
                     }
                     first_of(alternatives, vec![stuck])
                 };
+                // a component whose rate is timed takes time before it moves
+                let mut body = body;
+                if let Some(mean) = pace(member) {
+                    let pause = Expr::call(Expr::from("context").member("pause"), vec![Expr::number(mean)]);
+                    body.insert(0, Statement::Evaluate(pause));
+                }
                 states.push((Some(is_in(index, *state)), body));
             }
         }

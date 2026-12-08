@@ -800,8 +800,16 @@ class ExecutionContext:
         self.records = []
         # seconds into the run, as the spans report it
         self.clock = 0.0
+        self.opening = False
 
     def parallel(self, lanes=None): return Parallel(self, lanes)
+    # the next pause is the first of its composition, and its clock starts there
+    def first_move(self): self.opening = True
+    # the time a component takes before it moves, drawn around a mean number of seconds
+    def pause(self, mean):
+        took = _sample("exponential", [mean], self.random)
+        if not self.opening: self.clock += took
+        self.opening = False
     def choose(self, options): return options[_pick(len(options), self.random)]
     def weighted_choice(self, options, weights): return _weighted(weights, [lambda value=value: value for value in options], self.random)
     def pick(self, count): return _pick(count, self.random)
@@ -1210,6 +1218,15 @@ class ExecutionContext {
     // seconds into the run, as the spans report it
     clock = 0;
     parallel(lanes: number | null = null): Parallel { return new Parallel(this, lanes); }
+    opening = false;
+    // the next pause is the first of its composition, and its clock starts there
+    firstMove(): void { this.opening = true; }
+    // the time a component takes before it moves, drawn around a mean number of seconds
+    pause(mean: number): void {
+        const took = _num(_sample("exponential", [mean], this.random));
+        if (!this.opening) this.clock += took;
+        this.opening = false;
+    }
 %traced
     logger: any;
     random: () => number;
@@ -1294,7 +1311,7 @@ class Span {
     }
     lasts(): number {
         if (this.took !== null) return this.took;
-        const own = typeof this.fields.duration === "number" ? this.fields.duration : 0.1;
+        const own = this.fields.duration == null ? 0.1 : _num(this.fields.duration);
         return Math.max((this.context?.clock ?? this.start) - this.start, this.latest - this.start, own);
     }
 %traced

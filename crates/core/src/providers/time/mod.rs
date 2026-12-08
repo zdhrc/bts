@@ -1,7 +1,8 @@
-//! The time provider: when a shape's traces begin.
+//! The time provider: when a shape's traces begin, and how long its components take to move.
 //!
 //! An [`arrivals`](SCHEMA) vertex stands beside an agent and says how often its
-//! traces arrive and how that varies over the clock. The provider lowers nothing.
+//! traces arrive and how that varies over the clock. A `clock` vertex in a
+//! composition lets its components state a rate in time. The provider lowers nothing.
 //! It joins a provider that lowers a model through [`With`](super::With), and a
 //! host reads what a shape states with [`arrivals`].
 
@@ -28,7 +29,7 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     id: "time",
     name: "Time",
     definitions: &[],
-    vertices: &["arrivals"],
+    vertices: &["arrivals", "clock"],
     // the edge from arrivals to the agent they start
     edges: &["control"],
     splits: &[],
@@ -59,8 +60,21 @@ static ARRIVALS: LazyLock<VertexKind> = LazyLock::new(|| {
         .build()
 });
 
+// marks the clock of a composition
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ticking;
+
+static CLOCK: LazyLock<VertexKind> = LazyLock::new(|| {
+    ext::vertex("clock")
+        .extends(kinds::Vertex)
+        .describes(Ticking)
+        .closed()
+        .summary("The clock of the composition it is written in, and of the compositions inside that one. With a clock, a component whose `rate` is text such as \"2/m\" takes time to move: a number over ms, s, m, h or d. A rate that is a number stays a weight and takes no time.")
+        .build()
+});
+
 /// The kinds of the time provider.
-pub const KINDS: &[fn() -> KindDef] = &[|| ARRIVALS.clone().into()];
+pub const KINDS: &[fn() -> KindDef] = &[|| ARRIVALS.clone().into(), || CLOCK.clone().into()];
 
 /// How often the traces of one agent begin, as a shape states it.
 #[derive(Debug, Clone)]
@@ -165,9 +179,12 @@ impl super::Contributor for Bundle {
         SCHEMA
     }
 
-    /// The arrivals of a shape and the edge from each to its agent.
+    /// The arrivals of a shape, the edge from each to its agent, and its clocks.
     fn elements(&self, model: &Model) -> Vec<ElementId> {
-        let mut elements = Vec::new();
+        let mut elements: Vec<ElementId> = (model.vertices.iter().enumerate())
+            .filter(|(_, vertex)| vertex.def.detail::<Ticking>().is_some())
+            .map(|(index, _)| ElementId::Vertex(VertexId(index)))
+            .collect();
         for vertex in stated(model) {
             elements.push(ElementId::Vertex(vertex));
             elements.extend(leads(model, vertex).map(|(edge, _)| ElementId::Edge(edge)));
@@ -187,6 +204,33 @@ impl super::Contributor for Bundle {
                     "this agent already has arrivals, and an agent is started by one of them",
                 )),
                 Ok(read) => started.push(read.agent),
+            }
+        }
+        // a rate written as text is timed, and takes a clock in the composition or in one around it
+        for (index, vertex) in model.vertices.iter().enumerate() {
+            let timed = (vertex.props.iter())
+                .map(|id| &model.bindings[id.0])
+                .find(|binding| binding.path == ["rate"] && vertex.def.detail::<Arriving>().is_none());
+            let Some((at, Value::Str(text))) = timed.map(|binding| (binding.range, &binding.value)) else {
+                continue;
+            };
+            if let Err(what) = rate(text) {
+                diags.push(fail(at, what));
+            }
+            let mut around = model.containers.get(&ElementId::Vertex(VertexId(index)));
+            let mut kept = false;
+            while let Some(holder) = around {
+                kept |= (model.vertices.iter().enumerate()).any(|(inside, vertex)| {
+                    vertex.def.detail::<Ticking>().is_some()
+                        && model.containers.get(&ElementId::Vertex(VertexId(inside))) == Some(holder)
+                });
+                around = model.containers.get(&ElementId::Vertex(*holder));
+            }
+            if !kept {
+                diags.push(fail(
+                    at,
+                    "a rate written as text is timed, and takes a `(clock:clock)` in the composition or in one around it",
+                ));
             }
         }
         diags

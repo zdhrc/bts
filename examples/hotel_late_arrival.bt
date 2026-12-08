@@ -10,6 +10,7 @@
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
@@ -122,7 +123,6 @@
 +(reply:vertex{name: {default: "compose_reply"}, rules: {type: "string", required: true}} {
     input: {value: [{role: "system", content: self.props.rules}, ...context.actions]},
     metadata: {value: {model: "claude-sonnet-4-5"}},
-    wait: {value: len(context.actions) == 1 ? 0 : range(10, 70)},
     duration: {value: range(0.6, 1.5)},
 })
     -|:extends|->(llm);
@@ -222,6 +222,8 @@
                 -|:control{weight: 3}|->(:given{value: {desk: "overnight", closes: "never"}}),
                 -|:control{weight: 2}|->(:given{value: {desk: "evening", closes: "11 pm"}}),
             ],
-        (traveler:guest),
+        # the time the conversation keeps, which a rate written as text is counted in
+        (clock:clock),
+        (traveler:guest{rate: "90/h"}),
         (desk:concierge),
     );

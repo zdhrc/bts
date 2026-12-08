@@ -236,6 +236,10 @@ fn datum(value: &Json) -> Datum {
 }
 
 impl Environment for Mocking<'_> {
+    fn pace(&self, rate: &str) -> Result<f64, String> {
+        crate::providers::time::rate(rate)
+    }
+
     fn draw(&self, at: &Position, draw: Draw<'_>) -> Result<Datum, String> {
         let mut rng = self.generator(at);
         Ok(match draw {

@@ -54,6 +54,8 @@ pub(super) enum Moment {
     Ended(EventRef),
     // a number of these have passed, counted from the earliest
     Passed(usize, Box<[Moment]>),
+    // a time after a moment
+    Later(Box<Moment>, Duration),
 }
 
 impl Moment {
@@ -317,7 +319,12 @@ impl Reader<'_> {
             return Ok(after);
         };
         let spanned = self.events.len() > event.0;
-        let from = if spanned { Moment::Opened } else { after.clone() };
+        let from = match (&happened.what, spanned) {
+            (_, true) => Moment::Opened,
+            // a component that took time to move arrives that much later
+            (Occurred::Move { waited, .. }, _) if !waited.is_zero() => Moment::Later(Box::new(after.clone()), *waited),
+            _ => after.clone(),
+        };
         let over = match &happened.what {
             Occurred::Instances => {
                 // an instance begins when the one that many places before it is over
@@ -335,16 +342,8 @@ impl Reader<'_> {
             }
             Occurred::Join => self.join(occurrence, inside, from)?,
             _ => {
-                // A split's branches are read where they ran, since a sibling can run between two of them.
-                let mut ran: Vec<(usize, Option<usize>)> = Vec::with_capacity(happened.children.len());
-                for child in &happened.children {
-                    if !matches!(outcome.occurrences[*child].what, Occurred::Split) {
-                        ran.push((*child, None));
-                    } else if self.emit_one(*child, inside, &from)?.is_some() {
-                        let branches = &outcome.occurrences[*child].children;
-                        ran.extend(branches.iter().map(|branch| (*branch, Some(*child))));
-                    }
-                }
+                let mut ran = Vec::with_capacity(happened.children.len());
+                self.ran(&happened.children, inside, &from, &mut ran)?;
                 ran.sort();
                 let mut at = from;
                 let mut next = 0;
@@ -371,6 +370,51 @@ impl Reader<'_> {
         };
         self.times[occurrence] = Some(over.clone());
         Ok(over)
+    }
+
+    // What ran inside an occurrence, to be read in the order it ran. The branches of a split and the
+    // moves of the components of a composition are read where they ran, since a sibling can run
+    // between two branches and the components take turns. A branch is given with its split.
+    fn ran(
+        &mut self,
+        children: &[usize],
+        inside: Option<EventRef>,
+        from: &Moment,
+        found: &mut Vec<(usize, Option<usize>)>,
+    ) -> Result<(), Error> {
+        let outcome = self.outcome;
+        // a component, or a composition that is one: a step that holds only moves and components
+        fn component(outcome: &Outcome, index: usize) -> bool {
+            let there = &outcome.occurrences[index];
+            matches!(there.what, Occurred::Step { .. })
+                && !there.children.is_empty()
+                && (there.children.iter()).all(|child| {
+                    matches!(outcome.occurrences[*child].what, Occurred::Move { .. }) || component(outcome, *child)
+                })
+        }
+        let graph = self.graph;
+        let spans = |index: usize| match outcome.occurrences[index].what {
+            Occurred::Step {
+                element: ElementId::Vertex(vertex),
+                ..
+            } => crate::mocking::data::emits(graph, vertex).is_some(),
+            _ => false,
+        };
+        for child in children {
+            let there = &outcome.occurrences[*child];
+            if matches!(there.what, Occurred::Split) {
+                if self.emit_one(*child, inside, from)?.is_some() {
+                    found.extend(there.children.iter().map(|branch| (*branch, Some(*child))));
+                }
+            } else if component(outcome, *child) && !spans(*child) {
+                if let Some(within) = self.emit_one(*child, inside, from)? {
+                    self.ran(&there.children, within, from, found)?;
+                }
+            } else {
+                found.push((*child, None));
+            }
+        }
+        Ok(())
     }
 
     // How many of the instances at an address run at once.

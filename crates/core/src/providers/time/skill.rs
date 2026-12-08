@@ -19,9 +19,29 @@ Declare the provider with `(time:provider);`. Write one `arrivals` vertex for ea
 `rate` is a number over a unit, with `ms`, `s`, `m`, `h` or `d`. It is the average over the window a run covers. `dist` says how busy each moment is. Left out it is `uniform`. `daily` rises and falls over a day, `weekly` is quieter at the weekend, and `business` is busiest in weekday working hours. It also takes an expression over `hour`, `weekday`, `day` and `t`, as in `"1 + 0.8 * sin(2 * pi * hour / 24)"`. The clock is UTC.
 
 A run that states its own count or rate uses that for every agent and leaves the shape's arrivals aside. An agent with no arrivals needs the run to state one.
+
+## Time inside a composition
+
+The components of a composition take turns, and by themselves they take no time to do it. Write a `clock` in the composition and give a component a `rate` in time, and that component takes time before each move:
+
+```
+(talk:composition
+    (clock:clock),
+    (caller:customer{rate: "2/m"}),
+    (desk:assistant),
+);
+```
+
+The caller above speaks twice a minute on average, so about half a minute passes before each thing it says. The time is drawn for each move, short more often than long. The desk has no rate in time, so it answers at once and takes only as long as its spans last. The first timed move of a composition takes no time, so a conversation opens when its trace does.
+
+A `rate` that is a number stays a weight: it says which component moves when several can, and takes no time. When several timed components can move, they all run at once and the first to finish moves. A clock also keeps time for the compositions inside its own. A rate in time with no clock around it is an error.
+
+Use this for the time a person takes to read and reply in a conversation held in one trace.
 "#;
 
 pub const DEFINITIONS: &str = r#"## Time graph definitions
 
 An `arrivals` vertex is no step of an agent and emits nothing. It leads to one agent, and an agent is started by one of them at most.
+
+A `clock` vertex is written in a composition. It is no component and takes no action.
 "#;

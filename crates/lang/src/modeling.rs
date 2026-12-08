@@ -7663,7 +7663,7 @@ pub mod kinds {
         Graph: Endpoint => VertexKind,
         graph_kind("graph")
             .summary("A vertex containing locally named paths and exposing fields in its body.")
-            .property("rate", FieldType::Number)
+            .property("rate", FieldType::Any)
             .container(Graph)
             .element(Graph)
             .build()

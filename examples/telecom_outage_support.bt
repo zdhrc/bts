@@ -9,6 +9,7 @@
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
@@ -133,7 +134,6 @@
 } {
     input: {value: [{role: "system", content: self.props.system}, ...context.actions]},
     metadata: {value: {model: "claude-sonnet-4-5"}},
-    wait: {value: len(context.actions) == 1 ? 0 : range(10, 60)},
     duration: {value: range(0.6, 1.6)},
 })
     -|:extends|->(llm);
@@ -212,6 +212,8 @@
                 -|:control{weight: 2}|->(:given{value: {status: "outage", signal: -61, restored: "6 pm"}}),
                 -|:control{weight: 1}|->(:given{value: {status: "clean", signal: -14}}),
             ],
-        (caller:subscriber),
+        # the time the conversation keeps, which a rate written as text is counted in
+        (clock:clock),
+        (caller:subscriber{rate: "100/h"}),
         (desk:assistant),
     );

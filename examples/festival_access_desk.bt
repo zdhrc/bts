@@ -8,6 +8,7 @@
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
@@ -126,7 +127,6 @@
         ...context.actions,
     ]},
     metadata: {value: {model: "gpt-4o-mini", provider: "openai"}},
-    wait: {value: len(context.actions) == 1 ? 0 : range(7, 52)},
     duration: {value: range(0.7, 1.9)},
 })
     -|:extends|->(llm);
@@ -290,6 +290,8 @@
             -|:control|->(:policy{subject: "the rush line", verb: "admit", complement: "guests in order when seats are released"})
             -|:control|->(:policy{subject: "the door lead", verb: "decide", complement: "admission without a ticket"})
             -|:control|->(:policy{subject: "a day pass", verb: "cover", complement: "the day printed on it"}),
-        (visitor:guest),
+        # the time the conversation keeps, which a rate written as text is counted in
+        (clock:clock),
+        (visitor:guest{rate: "2/m"}),
         (counter:assistant),
     );

@@ -8,6 +8,7 @@
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the messages the two sides exchange. An ask also carries the day it is about, as a parsed request would
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
@@ -88,7 +89,6 @@
 # one reply of the agent: a model call, paced like a person reading and a model writing
 +(reply:vertex{name: {default: "compose_reply"}} {
     metadata: {value: {model: "gpt-4o-mini", provider: "openai"}},
-    wait: {value: len(context.actions) == 1 ? 0 : range(8, 45)},
     duration: {value: range(0.5, 1.4)},
 })
     -|:extends|->(llm);
@@ -253,6 +253,8 @@
                 -|:control{weight: 1}|->(:given{value: {fare_difference: 95}}),
                 -|:control{weight: 1}|->(:given{value: {fare_difference: 180}}),
             ],
-        (flyer:traveler),
+        # the time the conversation keeps, which a rate written as text is counted in
+        (clock:clock),
+        (flyer:traveler{rate: "2/m"}),
         (desk:airline),
     );

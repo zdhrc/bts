@@ -582,6 +582,7 @@ fn reached(moment: &Moment, opened: Duration, places: &[u64], ends: &[Duration])
             times.sort();
             times.get(count.checked_sub(1)?).copied()
         }
+        Moment::Later(moment, after) => reached(moment, opened, places, ends)?.checked_add(*after),
     }
 }
 

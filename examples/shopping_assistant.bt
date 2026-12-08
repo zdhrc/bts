@@ -9,6 +9,7 @@
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the messages the two sides exchange
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
@@ -92,7 +93,6 @@
 } {
     input: {value: [{role: "system", content: self.props.system}, ...context.actions]},
     metadata: {value: {model: "claude-sonnet-4-5"}},
-    wait: {value: len(context.actions) == 1 ? 0 : range(6, 40)},
     duration: {value: range(0.6, 1.6)},
 })
     -|:extends|->(llm);
@@ -199,6 +199,8 @@
                 -|:control{guard: need.value.kind == "pack"}|->(:given{value: {sku: "PK-1180", label: "the Harbor 18 daypack", price: 59}}),
                 -|:control{guard: need.value.kind != "pack"}|->(:given{value: {sku: "TN-0377", label: "the Sparrow two-person tent", price: 65}}),
             ],
-        (visitor:shopper),
+        # the time the conversation keeps, which a rate written as text is counted in
+        (clock:clock),
+        (visitor:shopper{rate: "3/m"}),
         (clerk:assistant),
     );

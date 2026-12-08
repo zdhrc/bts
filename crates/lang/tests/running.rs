@@ -1670,6 +1670,68 @@ mod composition {
     }
 
     #[test]
+    fn members_with_a_timed_rate_run_at_once_and_the_first_to_finish_moves() {
+        // two members that never meet, each with two steps of its own
+        let source = r#"
++(walker:graph
+    -|:entry|->(here:vertex)
+        -|:control|->(halfway:vertex)
+            -|:control|->(there:vertex)
+                -|:exit|->,
+);
+(race:composition
+    (slow:walker{rate: "5"}),
+    (fast:walker{rate: "2"}),
+);
+"#;
+        // a provider that keeps time: the rate says how many seconds a move takes, with nothing drawn about it
+        struct Steady;
+        impl Environment for Steady {
+            fn pace(&self, rate: &str) -> Result<f64, String> {
+                rate.parse::<f64>()
+                    .map(|seconds| 1.0 / seconds)
+                    .map_err(|error| error.to_string())
+            }
+            fn draw(&self, _: &Position, draw: Draw<'_>) -> Result<Datum, String> {
+                match draw {
+                    Draw::Exponential { mean } => Ok(Datum::Float(mean)),
+                    _ => Err("only a time to move is drawn".to_owned()),
+                }
+            }
+        }
+        let (model, outcome) = ran_with(source, "race", &Steady);
+        assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+        assert_eq!(
+            states(&model, &outcome),
+            [
+                "slow.here",
+                "fast.here",
+                "fast.halfway",
+                "fast.there",
+                "slow.halfway",
+                "slow.there"
+            ]
+        );
+        let mut waited: Vec<(usize, f64)> = (outcome.occurrences.iter())
+            .filter_map(|occurrence| match &occurrence.what {
+                Occurred::Move { index, waited, .. } if *index > 0 => Some((*index, waited.as_secs_f64())),
+                _ => None,
+            })
+            .collect();
+        waited.sort_by_key(|(index, _)| *index);
+        // The clock starts with the first move. The fast member takes two seconds for its second, the
+        // slow one has had five to go since the start and moves a second later, then takes five more.
+        assert_eq!(waited, [(1, 0.0), (2, 2.0), (3, 1.0), (4, 5.0)]);
+        // a rate written as text needs a provider that keeps time
+        let (_, outcome) = ran(source, "race");
+        assert!(
+            outcome.failures[0].to_string().contains("no provider here keeps time"),
+            "{:#?}",
+            outcome.failures
+        );
+    }
+
+    #[test]
     fn a_condition_that_leaves_an_action_unaccepted_is_an_illegal_state_of_the_run() {
         let source = ORDER.replace(
             "-|:thank|->(closing:vertex)",

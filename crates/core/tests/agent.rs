@@ -1,7 +1,7 @@
 use bts_core::mocking::{ScorerLang, code, data};
 use bts_core::providers::agent::Bundle;
 use bts_core::providers::braintrust::{self, mocking::code::CodeTarget};
-use bts_core::providers::{Contributor, Provider, With, world};
+use bts_core::providers::{Contributor, Provider, With, time, world};
 use bts_lang::semantics::{Source, compile_module_with_provider};
 use serde_json::{Value, json};
 use std::{
@@ -33,7 +33,8 @@ const SOURCE: &str = r#"# shared mock data and mock code case
 "#;
 
 // the providers a host selects: braintrust lowers, world adds its kinds and functions
-const SELECTED: With<braintrust::Provider, world::Bundle> = With(braintrust::PROVIDER, world::Bundle);
+const SELECTED: With<With<braintrust::Provider, world::Bundle>, time::Bundle> =
+    With(With(braintrust::PROVIDER, world::Bundle), time::Bundle);
 
 fn lower(source: &str) -> Result<bts_core::mocking::Model, String> {
     let graph = compile_module_with_provider(
@@ -4487,6 +4488,71 @@ fn a_composition_gives_a_span_for_each_state_of_a_member_that_emits_one() {
     // the spans follow one another in the order the states were reached
     for pair in batch.events[1..].windows(2) {
         assert!(pair[0].end <= pair[1].start);
+    }
+}
+
+#[test]
+fn a_component_with_a_timed_rate_takes_time_to_move() {
+    // the desk's steps take a second and a half each, and the caller takes half a minute or so to speak
+    let timed = COMPOSED
+        .replace(
+            "output: {open: true, until: \"six\"}}",
+            "output: {open: true, until: \"six\"}, duration: 1.5}",
+        )
+        .replace(
+            "content: \"Yes, until ${hours.output.until}.\"},",
+            "content: \"Yes, until ${hours.output.until}.\"}, duration: 1.5,",
+        )
+        .replace("content: \"Goodbye.\"},", "content: \"Goodbye.\"}, duration: 1.5,")
+        .replace(
+            "(visitor:caller),",
+            "(clock:clock),\n        (visitor:caller{rate: \"2/m\"}),",
+        );
+    let batch = one_trace(&timed);
+    let seconds = |from: std::time::SystemTime, to: std::time::SystemTime| to.duration_since(from).unwrap().as_secs_f64();
+    let [call, hours, first, second] = &batch.events[..] else {
+        panic!("four spans")
+    };
+    // the conversation opens at once, the caller takes time before the next thing it says, and the desk answers at once
+    let opening = seconds(call.start, hours.start);
+    let thanks = seconds(first.end, second.start);
+    assert!(opening < 0.1 && thanks > 0.1, "{opening} {thanks}");
+    assert!(seconds(hours.end, first.start) < 0.1);
+    // the time is drawn, and is the same in every run of one seed
+    let again = one_trace(&timed);
+    assert_eq!(seconds(again.events[2].end, again.events[3].start), thanks);
+    // the call lasts through the wait
+    assert!(seconds(call.start, call.end) > thanks + 4.5);
+    for details in generated_runs(&lower(&timed).unwrap(), "shop") {
+        let spans = details["spans"].as_array().unwrap();
+        let start = |index: usize| spans[index]["start"].as_f64().unwrap();
+        let took = |index: usize| spans[index]["duration"].as_f64().unwrap();
+        // a duration that is no whole number is reported as written
+        assert_eq!([took(1), took(2), took(3)], [1.5, 1.5, 1.5]);
+        assert_eq!([start(1), start(2)], [0.0, 1.5]);
+        assert!(start(3) > 3.0, "{details}");
+        assert!(took(0) >= start(3) + 1.5, "{details}");
+    }
+    // a rate that is a number is a weight and takes no time, with a clock or without one
+    let weighed = timed.replace("rate: \"2/m\"", "rate: 2");
+    let batch = one_trace(&weighed);
+    assert!(seconds(batch.events[0].start, batch.events[1].start) < 0.1);
+    // a timed rate takes a clock, and a rate that is no rate is refused where it is written
+    for (source, message) in [
+        (timed.replace("(clock:clock),\n", ""), "takes a `(clock:clock)`"),
+        (timed.replace("2/m", "2/w"), "rate must end in"),
+    ] {
+        let errors = compile_module_with_provider(
+            Source {
+                name: "agent.bt",
+                text: &source,
+            },
+            &SELECTED.schema(),
+            false,
+        )
+        .map(|graph| SELECTED.walked(&graph))
+        .unwrap_or_else(|errors| errors);
+        assert!(errors.iter().any(|diag| diag.what.contains(message)), "{errors:#?}");
     }
 }
 

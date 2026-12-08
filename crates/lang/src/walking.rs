@@ -2712,6 +2712,13 @@ pub trait Environment {
         None
     }
 
+    /// How many times a second a component moves, from a rate written as text such as `2/m`.
+    ///
+    /// A rate written as a number is a weight and is not asked about. A provider that keeps time answers.
+    fn pace(&self, _rate: &str) -> Result<f64, String> {
+        Err("a rate written as text is timed, and no provider here keeps time".to_owned())
+    }
+
     /// Makes one draw. The answer is fixed by the position.
     fn draw(&self, at: &Position, draw: Draw<'_>) -> Result<Datum, String>;
 
@@ -2958,6 +2965,8 @@ pub enum Occurred {
         via: EdgeId,
         /// The action, for a member that emits or accepts one: an object with `kind`, `member` and the action's fields.
         action: Option<Datum>,
+        /// The time the member took before it moved, for one whose rate is timed.
+        waited: Duration,
     },
     /// A join was reached. Each time it went on is a child.
     Join,
@@ -3412,14 +3421,13 @@ impl<'a> Runner<'a> {
         // where each member is: its state, and the occurrence of its arrival there
         let mut current: Vec<(VertexId, usize)> = Vec::new();
         for (index, member) in layout.members.iter().enumerate() {
-            let arrived = self.arrive(
-                homes[index],
-                &address,
-                0,
-                member.entry,
-                None,
-                states.get(&member.start).copied(),
-            );
+            let entered = Occurred::Move {
+                index: 0,
+                via: member.entry,
+                action: None,
+                waited: Duration::ZERO,
+            };
+            let arrived = self.arrive(homes[index], &address, entered, states.get(&member.start).copied());
             current.push((member.start, arrived));
         }
         let position = |this: &Self, index: usize, draw: usize| {
@@ -3434,6 +3442,9 @@ impl<'a> Runner<'a> {
             }
         };
         let mut index = 0;
+        // the time each member with a timed rate has left before it moves, once it is able to
+        let mut pending: Vec<Option<f64>> = vec![None; layout.members.len()];
+        let mut started = false;
         loop {
             // the steps each member can take by itself, with their weights
             let mut movers: Vec<(usize, Vec<(&Move, f64)>)> = Vec::new();
@@ -3470,28 +3481,101 @@ impl<'a> Runner<'a> {
                 stop(self, FailureKind::LoopBudget, at, None);
                 return count;
             }
-            // the member that moves is drawn by rate, and it chooses its own step by weight
-            let mut rates = Vec::new();
+            // A rate written as a number is a weight, and one written as text is timed. Among members
+            // that can move, those with a weight go first, drawn in proportion to it, and take no time.
+            let mut weights = Vec::new();
+            let mut paces = Vec::new();
             for (member, _) in &movers {
                 let graph = layout.members[*member].graph;
+                let at = range(self.model, graph.into());
                 let rate = match Site::new(self.model, graph.into()).property("rate") {
-                    Some(binding) => self.force(homes[*member], binding).map(|rate| rate.number()),
-                    None => Ok(Some(1.0)),
+                    Some(binding) => self.force(homes[*member], binding),
+                    None => Ok(Datum::Int(1)),
                 };
-                match rate {
-                    Ok(Some(rate)) if rate.is_finite() && rate >= 0.0 => rates.push(rate),
-                    Ok(_) => {
-                        stop(self, FailureKind::InvalidWeight, range(self.model, graph.into()), None);
-                        return count;
-                    }
+                let (weight, pace) = match rate {
+                    Ok(Datum::Str(text)) => match self.environment.pace(&text) {
+                        Ok(pace) if pace.is_finite() && pace > 0.0 => (0.0, Some(pace)),
+                        Ok(_) => {
+                            stop(self, FailureKind::InvalidWeight, at, None);
+                            return count;
+                        }
+                        Err(detail) => {
+                            let refused = self.refused(detail, at);
+                            self.record(refused);
+                            return count;
+                        }
+                    },
+                    Ok(rate) => match rate.number() {
+                        Some(rate) if rate.is_finite() && rate >= 0.0 => (rate, None),
+                        _ => {
+                            stop(self, FailureKind::InvalidWeight, at, None);
+                            return count;
+                        }
+                    },
                     Err(failure) => {
                         self.record(failure);
                         return count;
                     }
+                };
+                weights.push(weight);
+                paces.push(pace);
+            }
+            // a member that cannot move is not on its way anywhere
+            for (member, left) in pending.iter_mut().enumerate() {
+                if !movers.iter().any(|(mover, _)| *mover == member) {
+                    *left = None;
                 }
             }
-            let drawn = (self.pick(&rates, position(self, index, 0), at))
-                .and_then(|mover| Ok((mover, self.pick_step(&movers[mover].1, position(self, index, 1), at)?)));
+            let mut waited = Duration::ZERO;
+            let mover = if paces.iter().any(Option::is_none) {
+                self.pick(&weights, position(self, index, 0), at)
+            } else {
+                // Every member that can move is timed. Each takes a time of its own to move, drawn when
+                // it became able to. They all run at once, the first to finish moves, and the others
+                // keep what they have left.
+                let mut first: Result<Option<(usize, f64)>, Failure> = Ok(None);
+                for (place, (member, _)) in movers.iter().enumerate() {
+                    let left = match pending[*member] {
+                        Some(left) => left,
+                        None => {
+                            let mean = 1.0 / paces[place].expect("every mover is timed");
+                            let drawn = (self.environment)
+                                .draw(&position(self, index, 3 + *member), Draw::Exponential { mean })
+                                .map_err(|detail| self.refused(detail, at));
+                            match drawn.map(|drawn| drawn.number()) {
+                                Ok(Some(left)) if left.is_finite() && left >= 0.0 => left,
+                                Ok(_) => {
+                                    first = Err(self.refused("a time to move is a number of seconds".to_owned(), at));
+                                    break;
+                                }
+                                Err(failure) => {
+                                    first = Err(failure);
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    pending[*member] = Some(left);
+                    if let Ok(soonest) = &mut first
+                        && soonest.is_none_or(|(_, least)| left < least)
+                    {
+                        *soonest = Some((place, left));
+                    }
+                }
+                first.map(|first| {
+                    let (place, least) = first.expect("a member can move");
+                    for (member, _) in &movers {
+                        pending[*member] = pending[*member].map(|left| left - least);
+                    }
+                    pending[movers[place].0] = None;
+                    // the clock starts with the first timed move, so nothing waits for it
+                    if std::mem::replace(&mut started, true) {
+                        waited = Duration::try_from_secs_f64(least).unwrap_or(Duration::MAX);
+                    }
+                    place
+                })
+            };
+            let drawn = mover.and_then(|mover| Ok((mover, self.pick_step(&movers[mover].1, position(self, index, 1), at)?)));
             let (member, step) = match drawn {
                 Ok((mover, step)) => (movers[mover].0, step),
                 Err(failure) => {
@@ -3502,7 +3586,14 @@ impl<'a> Runner<'a> {
             let (from, site) = current[member];
             let edge = &self.model.edges[step.edge.0];
             if step.role == Role::Internal {
-                let arrived = self.arrive(homes[member], &address, index, step.edge, None, states.get(&step.to).copied());
+                let state = states.get(&step.to).copied();
+                let moved = Occurred::Move {
+                    index,
+                    via: step.edge,
+                    action: None,
+                    waited,
+                };
+                let arrived = self.arrive(homes[member], &address, moved, state);
                 current[member] = (step.to, arrived);
                 continue;
             }
@@ -3559,45 +3650,31 @@ impl<'a> Runner<'a> {
                 (self.actions.entry(holders[&witness]).or_default()).push((index, entry(emitter)));
             }
             let action = entry(layout.members[member].graph);
-            let arrived = self.arrive(
-                homes[member],
-                &address,
+            let emitted = Occurred::Move {
                 index,
-                step.edge,
-                Some(action.clone()),
-                states.get(&step.to).copied(),
-            );
+                via: step.edge,
+                action: Some(action.clone()),
+                waited,
+            };
+            let arrived = self.arrive(homes[member], &address, emitted, states.get(&step.to).copied());
             current[member] = (step.to, arrived);
             if let Some((partner, accept)) = accepted {
-                let arrived = self.arrive(
-                    homes[partner],
-                    &address,
+                // the two move at once, so the time the emitter took is the only time that passes
+                let accepted = Occurred::Move {
                     index,
-                    accept.edge,
-                    Some(action),
-                    states.get(&accept.to).copied(),
-                );
+                    via: accept.edge,
+                    action: Some(action),
+                    waited: Duration::ZERO,
+                };
+                let arrived = self.arrive(homes[partner], &address, accepted, states.get(&accept.to).copied());
                 current[partner] = (accept.to, arrived);
             }
         }
     }
 
     // one move of a member: the move, and inside it the state arrived at
-    fn arrive(
-        &mut self,
-        home: usize,
-        address: &Address,
-        index: usize,
-        via: EdgeId,
-        action: Option<Datum>,
-        state: Option<&'a Step>,
-    ) -> usize {
-        let moved = self.add(
-            Some(home),
-            address.clone(),
-            Occurred::Move { index, via, action },
-            Held::Nothing,
-        );
+    fn arrive(&mut self, home: usize, address: &Address, moved: Occurred, state: Option<&'a Step>) -> usize {
+        let moved = self.add(Some(home), address.clone(), moved, Held::Nothing);
         let arrived = self.occurrences.len();
         match state {
             Some(step) => self.step(step, moved),
