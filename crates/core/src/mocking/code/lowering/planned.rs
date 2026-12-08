@@ -164,6 +164,8 @@ struct Composed {
     // The steps whose earlier times are read with `context.history`, each with the list its records
     // are kept in. A record is added each time the step has run.
     histories: Vec<(Address, String)>,
+    // the clock it keeps and the name of when it started, when how long it has run is read
+    began: Option<(graph::VertexId, String)>,
 }
 
 struct Emitter<'a> {
@@ -525,10 +527,35 @@ pub(super) fn body(
                 }
             }
         }
+        // a composition whose clock is asked how long it has run notes when it started
+        let began = (0..graph.vertices.len())
+            .map(graph::VertexId)
+            .find(|clock| {
+                crate::providers::time::clock(graph, *clock)
+                    && graph.containers.get(&ElementId::Vertex(*clock)) == Some(&vertex)
+            })
+            .filter(|clock| {
+                let elapsed = (graph.vertices[clock.0].fields.iter())
+                    .find(|id| graph.bindings[id.0].path == [crate::providers::time::ELAPSED]);
+                fn reads(value: &Value, field: BindingId) -> bool {
+                    match value {
+                        Value::BindingRef(id, _) => *id == field,
+                        Value::Template(template) => (template.parts.iter()).any(|part| match part {
+                            graph::Part::BindingRef(id) => *id == field,
+                            graph::Part::Dynamic(value) => reads(value, field),
+                            _ => false,
+                        }),
+                        value => value.operands().into_iter().any(|operand| reads(operand, field)),
+                    }
+                }
+                elapsed.is_some_and(|field| graph.bindings.iter().any(|binding| reads(&binding.value, *field)))
+            })
+            .map(|clock| (clock, allocate("began", "", lang, &mut used)));
         composed.push(Composed {
             address: step.address.clone(),
             layout,
             members,
+            began,
             actions: allocate("actions", "", lang, &mut used),
             moving: allocate("moving", "", lang, &mut used),
             choice: allocate("choice", "", lang, &mut used),
@@ -1297,6 +1324,8 @@ impl Emitter<'_> {
     fn sort(&self, id: BindingId) -> Read {
         let binding = &self.graph.bindings[id.0];
         match binding.owner {
+            // a clock holds nothing, and the time is what it is where the clock is read
+            ElementId::Vertex(vertex) if crate::providers::time::clock(self.graph, vertex) => Read::Written,
             ElementId::Vertex(vertex) if self.walked.supplied.walks(vertex) => {
                 if binding.property {
                     Read::Written
@@ -2350,6 +2379,24 @@ impl Emitter<'_> {
                     Expr::Name(composed.actions.clone()).read(Dependency::Variable(format!("step {}", composed.address)));
                 index(actions, &path[1..])
             }
+            Value::Context {
+                owner: ElementId::Vertex(vertex),
+                path,
+            } if let [key] = path.as_slice()
+                && let Some(reading) = crate::providers::time::reading(self.graph, *vertex, key) =>
+            {
+                use crate::providers::time::Reading;
+                match reading {
+                    Reading::Now => Expr::call(Expr::from("context").member("now"), vec![]),
+                    Reading::Elapsed(clock) => {
+                        // a clock outside every composition counts from the start of the run
+                        let since = (self.composed.iter())
+                            .find_map(|composed| composed.began.as_ref().filter(|(kept, _)| *kept == clock))
+                            .map_or_else(|| Expr::number(0), |(_, began)| Expr::Name(began.clone()));
+                        Expr::call(Expr::from("context").member("elapsed"), vec![since])
+                    }
+                }
+            }
             Value::Context { path, .. } if path == &["trace_index"] => {
                 // an agent that cannot be told is the first trace
                 self.trace_index.clone().unwrap_or_else(|| Expr::number(0))
@@ -3150,6 +3197,14 @@ impl Emitter<'_> {
                 }),
                 vec![],
             )));
+        }
+        if let Some((_, began)) = &composed.began {
+            code.push(Statement::Variable(Variable::Declare {
+                name: began.clone(),
+                value: Expr::from("context").member("clock"),
+                mutable: false,
+                annotation: None,
+            }));
         }
         code.push(mutable(&composed.moving, Expr::Bool(true)));
         // the states a member has a step of its own from, each with what taking it does

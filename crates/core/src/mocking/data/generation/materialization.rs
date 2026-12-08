@@ -1,6 +1,6 @@
 //! Places generated traces in time: the window, the rate over it and how long each event takes.
 use super::super::{Event, EventBatch, EventKind, Value as JsonValue};
-use super::output::{EventFields, EventPlan, EventRef, Moment, Plan};
+use super::output::{Began, EventFields, EventPlan, EventRef, Mark, Moment, Plan, Reads};
 use bts_lang::syntax::{BinOp, Expr, ExprKind, UnaryOp, parse_expression};
 use rand::{Rng, RngCore, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -285,6 +285,10 @@ struct Materializer {
     starts: Box<[Duration]>,
     ends: Box<[Duration]>,
     anchors: Box<[SystemTime]>,
+    // when each span has run what is inside it, which is its start for a span with nothing inside
+    worked: Box<[Duration]>,
+    // each time a composition that keeps a clock started: its trace, the composition, and when, from the trace anchor
+    epochs: Box<[(EventRef, bts_lang::VertexId, Duration)]>,
 }
 
 impl Materializer {
@@ -338,6 +342,29 @@ impl Materializer {
                 &mut ends,
             )?;
         }
+
+        let overflow = || Error::new(ErrorKind::TimestampOutOfRange, EventRef(0));
+        let mut worked = starts.clone();
+        for (index, event) in plan.events.iter().enumerate() {
+            if let Some(parent) = event.parent.filter(|_| event.kind != EventKind::Scorer) {
+                let over = (ends[index].checked_add(pause(places[index], 2, 1, 8))).ok_or_else(overflow)?;
+                worked[parent.0] = worked[parent.0].max(over);
+            }
+        }
+        let epochs = (plan.epochs.iter())
+            .map(|epoch| {
+                let began = match &epoch.began {
+                    Began::Span(event) => starts[event.0],
+                    Began::Reached(None, moment) => reached(moment, Duration::ZERO, &places, &ends)?,
+                    Began::Reached(Some(inside), moment) => {
+                        let opened = starts[inside.0].checked_add(pause(places[inside.0], 0, 5, 45))?;
+                        reached(moment, opened, &places, &ends)?
+                    }
+                };
+                Some((epoch.trace, epoch.holder, began))
+            })
+            .collect::<Option<Box<[_]>>>()
+            .ok_or_else(overflow)?;
 
         // leave room after the trace for scorer spans, even when filtered out
         let max_extent = plan.traces.iter().map(|trace| ends[trace.start]).max().unwrap_or_default();
@@ -400,7 +427,46 @@ impl Materializer {
             starts: starts.into_boxed_slice(),
             ends: ends.into_boxed_slice(),
             anchors: anchors.into_boxed_slice(),
+            worked: worked.into_boxed_slice(),
+            epochs,
         })
+    }
+
+    // Fills in each read of a clock a value holds. The time is when the span it landed in takes the
+    // field: when what runs inside it is over for what it gives back, and its start for the rest.
+    // It is told as a timestamp, or as the seconds since the composition last started in the trace,
+    // which is none before it has.
+    fn fill(&self, value: &mut JsonValue, root: EventRef) -> Result<(), Error> {
+        match value {
+            JsonValue::Array(values) => values.iter_mut().try_for_each(|value| self.fill(value, root)),
+            JsonValue::Object(entries) => entries.values_mut().try_for_each(|value| self.fill(value, root)),
+            JsonValue::String(text) => {
+                let Some(Mark { event, after, reads }) = Mark::read(text) else {
+                    return Ok(());
+                };
+                let at = if after { self.worked[event.0] } else { self.starts[event.0] };
+                *value = match reads {
+                    Reads::Now => {
+                        let time = self.timestamp(event, self.anchors[event.0], at)?;
+                        let time = chrono::DateTime::<chrono::Utc>::from(time);
+                        JsonValue::String(time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                    }
+                    Reads::Elapsed(holder) => {
+                        let since = match holder {
+                            None => Duration::ZERO,
+                            Some(holder) => (self.epochs.iter())
+                                .filter(|(trace, kept, began)| *trace == root && *kept == holder && *began <= at)
+                                .map(|(_, _, began)| *began)
+                                .max()
+                                .unwrap_or(at),
+                        };
+                        JsonValue::from((at - since).as_millis() as f64 / 1000.0)
+                    }
+                };
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn materialize(mut self) -> Result<EventBatch, Error> {
@@ -416,15 +482,21 @@ impl Materializer {
                 let start = self.timestamp(event_ref, anchor, self.starts[index])?;
                 let end = self.timestamp(event_ref, anchor, self.ends[index])?;
                 let EventFields {
-                    input,
-                    output,
-                    expected,
-                    error,
-                    metadata,
+                    mut input,
+                    mut output,
+                    mut expected,
+                    mut error,
+                    mut metadata,
                     metrics,
                     tags,
                 } = event.fields;
                 let mut metrics = metrics.unwrap_or_default();
+                if event.timed {
+                    (input.iter_mut().chain(&mut output).chain(&mut expected).chain(&mut error))
+                        .chain(metadata.iter_mut().flat_map(|keys| keys.values_mut()))
+                        .chain(metrics.values_mut())
+                        .try_for_each(|value| self.fill(value, event.root))?;
+                }
                 if event.kind == EventKind::Llm {
                     model_usage(input.as_ref(), &mut metrics, event.duration);
                 }
@@ -833,10 +905,12 @@ mod tests {
                 duration: None,
                 wait: None,
                 begins: Moment::Opened,
+                timed: false,
             }]),
             traces: Box::new([0..1]),
             scorer_postlude: false,
             groups: Box::default(),
+            epochs: Box::default(),
         };
         let error = materialize(plan, Duration::from_secs(3_600), Distribution::Even, SystemTime::now()).unwrap_err();
 

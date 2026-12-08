@@ -801,8 +801,20 @@ class ExecutionContext:
         # seconds into the run, as the spans report it
         self.clock = 0.0
         self.opening = False
+        import time
+
+        # when the run began, by the clock on the wall
+        self.began = time.time()
 
     def parallel(self, lanes=None): return Parallel(self, lanes)
+    # the time of day where the run has got to, in UTC
+    def now(self):
+        import datetime
+
+        at = datetime.datetime.fromtimestamp(self.began + self.clock, datetime.timezone.utc)
+        return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    # the seconds the run has taken since a reading of its clock
+    def elapsed(self, since): return round(self.clock - since, 3)
     # the next pause is the first of its composition, and its clock starts there
     def first_move(self): self.opening = True
     # the time a component takes before it moves, drawn around a mean number of seconds
@@ -1219,6 +1231,12 @@ class ExecutionContext {
     clock = 0;
     parallel(lanes: number | null = null): Parallel { return new Parallel(this, lanes); }
     opening = false;
+    // when the run began, by the clock on the wall
+    began = Date.now();
+    // the time of day where the run has got to, in UTC
+    now(): string { return new Date(this.began + this.clock * 1000).toISOString(); }
+    // the seconds the run has taken since a reading of its clock
+    elapsed(since: number): number { return _float(Math.round((this.clock - since) * 1000) / 1000); }
     // the next pause is the first of its composition, and its clock starts there
     firstMove(): void { this.opening = true; }
     // the time a component takes before it moves, drawn around a mean number of seconds

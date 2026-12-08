@@ -6907,11 +6907,21 @@ mod typing {
                     };
                     (call, kind)
                 } else {
-                    let kind = if matches!(&call, Expr::Call {function,..} if matches!(&**function, Expr::Member(_,method) if ["upper","lower","toUpperCase","toLowerCase"].contains(&method.as_str())))
-                    {
-                        Type::String
-                    } else {
-                        unknown
+                    let method = match &call {
+                        Expr::Call { function, .. } => match &**function {
+                            Expr::Member(target, method) => {
+                                Some((matches!(&**target, Expr::Name(name) if name == "context"), method.as_str()))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let kind = match method {
+                        Some((_, "upper" | "lower" | "toUpperCase" | "toLowerCase")) => Type::String,
+                        // the runtime tells the time of day as text, and how long the run has taken in seconds
+                        Some((true, "now")) => Type::String,
+                        Some((true, "elapsed")) => Type::Number,
+                        _ => unknown,
                     };
                     (call, kind)
                 }
@@ -7032,6 +7042,8 @@ mod typing {
                     Type::Object(fields) | Type::Span(fields, _) => fields.get(&key).cloned().unwrap_or(unknown),
                     // the length of a list or a string
                     _ if key == "length" => Type::Integer(0, 9_007_199_254_740_991),
+                    // the seconds the run has taken
+                    _ if key == "clock" && matches!(&value, Expr::Name(name) if name == "context") => Type::Number,
                     _ => unknown,
                 };
                 (value.member(key), t)

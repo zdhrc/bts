@@ -8,6 +8,7 @@
 use crate::mocking::data::{Attachment, Value as Json};
 use crate::mocking::{EvaluateError, Evaluation, Function};
 use crate::providers::Supplied;
+use crate::providers::time::Reading;
 use bts_lang::walking::{Answer, Datum, Draw, Environment, Foreign, Part, Plan, Position};
 use bts_lang::{BindingId, ElementId, Model, Range, Value, VertexId};
 use rand::{Rng, SeedableRng};
@@ -161,20 +162,31 @@ fn finite(value: f64) -> Result<Datum, String> {
     }
 }
 
-/// A run value as the JSON the mocking consumers carry.
+/// A run value as the JSON the mocking consumers carry. A read of a clock is null, since no time is known here.
 pub fn json(value: &Datum) -> Json {
+    timed(value, &mut |_| Json::Null)
+}
+
+/// A run value as JSON, with each read of a clock as `clock` says.
+pub(super) fn timed(value: &Datum, clock: &mut impl FnMut(Reading) -> Json) -> Json {
     match value {
         Datum::Null => Json::Null,
         Datum::Bool(value) => Json::Bool(*value),
         Datum::Int(value) => Json::Number((*value).into()),
         Datum::Float(value) => serde_json::Number::from_f64(*value).map_or(Json::Null, Json::Number),
         Datum::Str(value) => Json::String(value.clone()),
-        Datum::Array(values) => Json::Array(values.iter().map(json).collect()),
-        Datum::Object(entries) => Json::Object(entries.iter().map(|(key, value)| (key.clone(), json(value))).collect()),
-        // the one value of its own a run is handed is a file to attach
-        Datum::Foreign(foreign) => foreign
-            .get::<Attachment>()
-            .map_or(Json::Null, |attachment| Json::Attachment(attachment.clone())),
+        Datum::Array(values) => Json::Array(values.iter().map(|value| timed(value, clock)).collect()),
+        Datum::Object(entries) => Json::Object(
+            (entries.iter())
+                .map(|(key, value)| (key.clone(), timed(value, clock)))
+                .collect(),
+        ),
+        // the values of its own a run is handed are a file to attach and a read of a clock
+        Datum::Foreign(foreign) => match (foreign.get::<Attachment>(), foreign.get::<Reading>()) {
+            (Some(attachment), _) => Json::Attachment(attachment.clone()),
+            (_, Some(reading)) => clock(*reading),
+            _ => Json::Null,
+        },
     }
 }
 
@@ -329,6 +341,10 @@ impl Environment for Mocking<'_> {
             return Some(Answer::Is(Datum::Int(at.run as i64)));
         }
         let ElementId::Vertex(vertex) = owner else { return None };
+        // a clock is read as a mark, and the time is filled in where the value lands in a span
+        if let Some(reading) = crate::providers::time::reading(self.model, vertex, key) {
+            return Some(Answer::Is(Datum::Foreign(Foreign::new(reading))));
+        }
         // a contributor that walks the vertex says what the key holds
         if let Some(value) = self.supplied.value(vertex, key) {
             return Some(Answer::Reads(value.clone()));

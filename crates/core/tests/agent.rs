@@ -4556,6 +4556,93 @@ fn a_component_with_a_timed_rate_takes_time_to_move() {
     }
 }
 
+#[test]
+fn a_clock_tells_the_time_where_the_value_lands() {
+    let read = COMPOSED
+        .replace(
+            "(visitor:caller),",
+            "(clock:clock),\n        (visitor:caller{rate: \"2/m\"}),",
+        )
+        .replace(
+            "output: {open: true, until: \"six\"}}",
+            "output: {open: true, until: \"six\", at: clock.now, since: clock.elapsed}}",
+        )
+        .replace(
+            "content: \"Goodbye.\"},",
+            "content: \"Goodbye.\"}, metadata: {at: clock.now, since: clock.elapsed},",
+        )
+        // what is outside the composition reads the clock through a field of the composition
+        .replace("(talk:composition {", "(talk:composition {took: clock.elapsed, ")
+        .replace("output: {turns: talk.turns,", "output: {took: talk.took, turns: talk.turns,");
+    let batch = one_trace(&read);
+    let [call, hours, _, second] = &batch.events[..] else {
+        panic!("four spans")
+    };
+    let json = |value: &data::Value| value.project(&()).unwrap();
+    let opened = json(hours.output.as_ref().unwrap());
+    let closed = serde_json::Value::Object(
+        (second.metadata.as_ref().unwrap().iter())
+            .map(|(key, value)| (key.clone(), json(value)))
+            .collect(),
+    );
+    // the time of day is when the span that holds it starts, to the millisecond
+    for (told, span) in [(&opened, hours), (&closed, second)] {
+        let at = chrono::DateTime::parse_from_rfc3339(told["at"].as_str().unwrap()).unwrap();
+        let start = chrono::DateTime::<chrono::Utc>::from(span.start);
+        assert_eq!(at.timestamp_millis(), start.timestamp_millis());
+        assert!(told["at"].as_str().unwrap().ends_with('Z'));
+    }
+    // the composition starts with its first span, and the second reply comes that long after
+    let between = second.start.duration_since(hours.start).unwrap().as_secs_f64();
+    assert_eq!(opened["since"], json!(0.0));
+    assert!(
+        (closed["since"].as_f64().unwrap() - between).abs() < 0.002,
+        "{closed} {between}"
+    );
+    assert!(between > 0.1);
+    // a span works out what it gives back when what ran inside it is over, so the call tells how long the talk took
+    let took = json(call.output.as_ref().unwrap())["took"].as_f64().unwrap();
+    let whole = call.end.duration_since(hours.start).unwrap().as_secs_f64();
+    assert!(took > between && took <= whole, "{took} {between} {whole}");
+    // a generated agent tells the time its run has reached
+    for details in generated_runs(&lower(&read).unwrap(), "shop") {
+        let spans = details["spans"].as_array().unwrap();
+        let (opened, closed) = (&spans[1]["output"], &spans[3]["metadata"]);
+        assert_eq!(opened["since"].as_f64(), Some(0.0), "{details}");
+        let since = closed["since"].as_f64().unwrap();
+        assert!((since - spans[3]["start"].as_f64().unwrap()).abs() < 0.001, "{details}");
+        let at = |told: &serde_json::Value| chrono::DateTime::parse_from_rfc3339(told["at"].as_str().unwrap()).unwrap();
+        let apart = (at(closed) - at(opened)).num_milliseconds() as f64 / 1000.0;
+        assert!((apart - since).abs() < 0.002, "{details}");
+        assert!(spans[0]["output"]["took"].as_f64().unwrap() >= since, "{details}");
+    }
+    // the time is filled in when the spans are laid out, so it stands by itself and nothing is worked out from it
+    // and a clock is read inside its composition
+    let alone = |written: &str| (read.replace("since: clock.elapsed}}", written), "stands by itself");
+    for (source, message) in [
+        alone("since: clock.elapsed + 1}}"),
+        alone("since: clock.elapsed, late: clock.elapsed > 60}}"),
+        alone("since: clock.elapsed, said: \"at ${clock.now}\"}}"),
+        alone("since: clock.elapsed, twice: hours.output.since * 2}}"),
+        (
+            read.replace("took: talk.took,", "took: (talk).(clock).elapsed,"),
+            "read inside its composition",
+        ),
+    ] {
+        let errors = compile_module_with_provider(
+            Source {
+                name: "agent.bt",
+                text: &source,
+            },
+            &SELECTED.schema(),
+            false,
+        )
+        .map(|graph| SELECTED.walked(&graph))
+        .unwrap_or_else(|errors| errors);
+        assert!(errors.iter().any(|diag| diag.what.contains(message)), "{message} {errors:#?}");
+    }
+}
+
 // a customer and an assistant whose turns depend on who the customer is
 const CONVERSED: &str = r#"
 +(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})-|:extends|->(action);

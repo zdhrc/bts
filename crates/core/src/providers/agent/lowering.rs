@@ -2528,6 +2528,12 @@ impl<'a> AgentCheck<'a> {
 
     fn reference(&mut self, id: graph::BindingId) -> Result<Written, Error> {
         let binding = &self.graph.bindings[id.0];
+        // a clock holds nothing of its own, and the time is what it is where the clock is read
+        if let graph::ElementId::Vertex(vertex) = binding.owner
+            && crate::providers::time::clock(self.graph, vertex)
+        {
+            return Ok(Written::Computed);
+        }
         if let graph::ElementId::Vertex(vertex) = binding.owner
             && self.beside.walks(vertex)
         {

@@ -5,12 +5,14 @@
 //! span it ran inside, a scorer step scores that span, and a step of any other kind
 //! holds values and emits nothing.
 use super::super::{Attachment, EventKind, Value as JsonValue};
-use super::walk::{Mocking, json};
+use super::walk::{Mocking, json, timed};
 use crate::mocking::{Case, CaseSource, Model, SrcRange, Walked, WalkedAgent};
+use crate::providers::time::{self, Reading};
 use crate::selection::filter::WriteFilter;
 use bts_lang::walking::{Datum, Enabling, Failure, FailureKind, Instances, Occurred, Outcome, Part, Plan as Walk, run, unfold};
 use bts_lang::{ArrayElem, BindingId, ElementId, Object, ObjectField, Value, VertexId};
 use std::collections::BTreeMap as JsonMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 use std::time::Duration;
@@ -24,6 +26,8 @@ pub(super) struct Plan {
     pub(super) scorer_postlude: bool,
     // how many traces each stream of arrivals has, in order, and empty when all arrive as one
     pub(super) groups: Box<[usize]>,
+    // each time a composition that keeps a clock started, with the trace it was in, for the reads of how long it has run
+    pub(super) epochs: Box<[Epoch]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,6 +47,75 @@ pub(super) struct EventPlan {
     pub(super) wait: Option<Duration>,
     // what the span begins after
     pub(super) begins: Moment,
+    // whether a field holds a read of a clock, which is filled in when the times are known
+    pub(super) timed: bool,
+}
+
+// One time a composition that keeps a clock started.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Epoch {
+    // the root span of the trace it was in
+    pub(super) trace: EventRef,
+    pub(super) holder: VertexId,
+    pub(super) began: Began,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Began {
+    // when its own span began
+    Span(EventRef),
+    // a moment among what runs inside a span
+    Reached(Option<EventRef>, Moment),
+}
+
+// A read of a clock as it stands in a field until the times of the spans are known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Mark {
+    // the span the value landed in
+    pub(super) event: EventRef,
+    // whether the span works the field out after what runs inside it, as it does what it gives back
+    pub(super) after: bool,
+    pub(super) reads: Reads,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reads {
+    // the time of day
+    Now,
+    // how long a composition has run, or the trace when the clock is in none
+    Elapsed(Option<VertexId>),
+}
+
+impl Mark {
+    // no text an author writes begins like this
+    const OPENS: &'static str = "\u{0}clock ";
+
+    fn text(self) -> String {
+        let when = if self.after { "after" } else { "at" };
+        let reads = match self.reads {
+            Reads::Now => "now".to_owned(),
+            Reads::Elapsed(None) => "elapsed".to_owned(),
+            Reads::Elapsed(Some(holder)) => format!("elapsed {}", holder.0),
+        };
+        format!("{}{when} {} {reads}", Self::OPENS, self.event.0)
+    }
+
+    pub(super) fn read(text: &str) -> Option<Self> {
+        let mut words = text.strip_prefix(Self::OPENS)?.split(' ');
+        let after = match words.next()? {
+            "after" => true,
+            "at" => false,
+            _ => return None,
+        };
+        let event = EventRef(words.next()?.parse().ok()?);
+        let reads = match (words.next()?, words.next()) {
+            ("now", None) => Reads::Now,
+            ("elapsed", None) => Reads::Elapsed(None),
+            ("elapsed", Some(holder)) => Reads::Elapsed(Some(VertexId(holder.parse().ok()?))),
+            _ => return None,
+        };
+        Some(Self { event, after, reads })
+    }
 }
 
 // A point in the time of a trace, told by what has happened by then. Spans that begin at one point overlap.
@@ -128,6 +201,15 @@ fn has_scorer(graph: &bts_lang::Model, plan: &Walk) -> bool {
     })
 }
 
+// the compositions of a model that keep a clock
+fn keeping(graph: &bts_lang::Model) -> Vec<VertexId> {
+    (0..graph.vertices.len())
+        .map(VertexId)
+        .filter(|vertex| time::clock(graph, *vertex))
+        .filter_map(|vertex| graph.containers.get(&ElementId::Vertex(vertex)).copied())
+        .collect()
+}
+
 // one run of one agent, read into events
 struct Reader<'a> {
     graph: &'a bts_lang::Model,
@@ -143,10 +225,52 @@ struct Reader<'a> {
     attachments: &'a mut Vec<Attachment>,
     // when each occurrence read so far was over
     times: Vec<Option<Moment>>,
+    // the compositions that keep a clock
+    keeping: &'a [VertexId],
+    epochs: &'a mut Vec<Epoch>,
+    // the occurrences of those compositions that have started
+    begun: HashSet<usize>,
+    // whether a read of a clock was placed in a field since this was last cleared
+    marked: bool,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(
+        graph: &'a bts_lang::Model,
+        plan: &'a Walk,
+        outcome: &'a Outcome,
+        filter: &'a WriteFilter,
+        entry: usize,
+        keeping: &'a [VertexId],
+        (events, attachments, epochs): (&'a mut Vec<EventPlan>, &'a mut Vec<Attachment>, &'a mut Vec<Epoch>),
+    ) -> Self {
+        Self {
+            graph,
+            plan,
+            outcome,
+            filter,
+            row: None,
+            entry,
+            root: EventRef(events.len()),
+            events,
+            attachments,
+            times: vec![None; outcome.occurrences.len()],
+            keeping,
+            epochs,
+            begun: HashSet::new(),
+            marked: false,
+        }
+    }
+
+    // a value with no span to land in, where a read of a clock is null
     fn json(&mut self, value: &Datum) -> JsonValue {
+        self.placed(value, None)
+    }
+
+    // A value as it stands in a field of a span. A read of a clock is marked with the span and with
+    // whether the field is worked out after what runs inside the span, and the time is filled in
+    // when the times of the spans are known.
+    fn placed(&mut self, value: &Datum, event: Option<(EventRef, bool)>) -> JsonValue {
         fn gather(value: &JsonValue, found: &mut Vec<Attachment>) {
             match value {
                 JsonValue::Attachment(attachment) => {
@@ -159,9 +283,52 @@ impl Reader<'_> {
                 _ => {}
             }
         }
-        let value = json(value);
+        let Some((event, after)) = event else {
+            let value = json(value);
+            gather(&value, self.attachments);
+            return value;
+        };
+        let graph = self.graph;
+        let mut marked = false;
+        let value = timed(value, &mut |reading| {
+            marked = true;
+            let reads = match reading {
+                Reading::Now => Reads::Now,
+                // a clock outside every composition counts from the start of the trace
+                Reading::Elapsed(clock) => Reads::Elapsed(graph.containers.get(&ElementId::Vertex(clock)).copied()),
+            };
+            JsonValue::String(Mark { event, after, reads }.text())
+        });
+        self.marked |= marked;
         gather(&value, self.attachments);
         value
+    }
+
+    // the composition that keeps a clock, when an occurrence is one
+    fn keeps(&self, occurrence: usize) -> Option<VertexId> {
+        match self.outcome.occurrences[occurrence].what {
+            Occurred::Step {
+                element: ElementId::Vertex(vertex),
+                ..
+            }
+            | Occurred::Scope {
+                holder: ElementId::Vertex(vertex),
+                ..
+            } if self.keeping.contains(&vertex) => Some(vertex),
+            _ => None,
+        }
+    }
+
+    fn begin(&mut self, occurrence: usize, began: Began) {
+        if let Some(holder) = self.keeps(occurrence)
+            && self.begun.insert(occurrence)
+        {
+            self.epochs.push(Epoch {
+                trace: self.root,
+                holder,
+                began,
+            });
+        }
     }
 
     fn range(&self, vertex: VertexId, name: &str) -> SrcRange {
@@ -194,7 +361,13 @@ impl Reader<'_> {
 
     fn fields(&mut self, occurrence: usize, vertex: VertexId) -> Result<EventFields, Error> {
         let outcome = self.outcome;
-        let scalar = |this: &mut Self, name: &str| outcome.yielded(occurrence, name).map(|value| this.json(value));
+        // the span these fields are of, which is the next one written
+        let event = EventRef(self.events.len());
+        // a span works out what it gives back once what is inside it has run, and the rest when it starts
+        let scalar = |this: &mut Self, name: &str| {
+            let after = matches!(name, "output" | "error");
+            (outcome.yielded(occurrence, name)).map(|value| this.placed(value, Some((event, after))))
+        };
         let input = scalar(self, "input");
         let output = scalar(self, "output");
         let expected = scalar(self, "expected");
@@ -203,7 +376,9 @@ impl Reader<'_> {
             match outcome.yielded(occurrence, name) {
                 None => Ok(None),
                 Some(Datum::Object(entries)) => Ok(Some(
-                    (entries.iter()).map(|(key, value)| (key.clone(), this.json(value))).collect(),
+                    (entries.iter())
+                        .map(|(key, value)| (key.clone(), this.placed(value, Some((event, false)))))
+                        .collect(),
                 )),
                 Some(_) => Err(Error::new(ErrorKind::RefShapeMismatch, this.range(vertex, name))),
             }
@@ -315,10 +490,21 @@ impl Reader<'_> {
         let outcome = self.outcome;
         let happened = &outcome.occurrences[occurrence];
         let event = EventRef(self.events.len());
+        // a composition that keeps a clock started at its first move, unless it has a span of its own
+        if !self.keeping.is_empty() && matches!(happened.what, Occurred::Move { .. }) {
+            let mut around = happened.parent;
+            while let Some(index) = around {
+                self.begin(index, Began::Reached(parent, after.clone()));
+                around = outcome.occurrences[index].parent;
+            }
+        }
         let Some(inside) = self.emit_one(occurrence, parent, &after)? else {
             return Ok(after);
         };
         let spanned = self.events.len() > event.0;
+        if spanned {
+            self.begin(occurrence, Began::Span(event));
+        }
         let from = match (&happened.what, spanned) {
             (_, true) => Moment::Opened,
             // a component that took time to move arrives that much later
@@ -523,6 +709,7 @@ impl Reader<'_> {
                             return Err(failed(self.graph, self.plan, &outcome.failures[*failure]));
                         }
                         let event = EventRef(self.events.len());
+                        self.marked = false;
                         let (fields, scores) = if kind == EventKind::Scorer {
                             let fields = self.scorer(occurrence, vertex, &name, parent)?;
                             let score = fields.output.as_ref().and_then(|output| match output {
@@ -545,6 +732,11 @@ impl Reader<'_> {
                             duration,
                             wait,
                             begins: after.clone(),
+                            // a scorer's input is what its span holds, marks and all
+                            timed: match (kind, parent) {
+                                (EventKind::Scorer, Some(scored)) => self.events[scored.0].timed,
+                                _ => self.marked,
+                            },
                         });
                         Some(event)
                     }
@@ -709,6 +901,8 @@ fn planned(
     let mut events = Vec::new();
     let mut traces = Vec::with_capacity(order.len());
     let mut attachments = Vec::new();
+    let mut epochs = Vec::new();
+    let keeping = keeping(graph);
     for (index, agent) in order.into_iter().enumerate() {
         // every draw is addressed by the seed, the trace index and its place in the plan,
         // so a trace's values depend on nothing generated before it
@@ -716,18 +910,8 @@ fn planned(
         let outcome = ran(model, &agent.plan, &environment, index)?;
         let start = events.len();
         if let Some(entry) = entry(&outcome, agent) {
-            let mut reader = Reader {
-                graph,
-                plan: &agent.plan,
-                outcome: &outcome,
-                filter,
-                row: None,
-                entry,
-                root: EventRef(start),
-                events: &mut events,
-                attachments: &mut attachments,
-                times: vec![None; outcome.occurrences.len()],
-            };
+            let into = (&mut events, &mut attachments, &mut epochs);
+            let mut reader = Reader::new(graph, &agent.plan, &outcome, filter, entry, &keeping, into);
             reader.emit(0, None, Moment::Opened)?;
         }
         traces.push(start..events.len());
@@ -738,6 +922,7 @@ fn planned(
         attachments: attachments.into_boxed_slice(),
         scorer_postlude,
         groups,
+        epochs: epochs.into_boxed_slice(),
     })
 }
 
@@ -763,6 +948,8 @@ pub(super) fn plan_experiment(
     let filter = "part.kind != \"scorer\"".parse().expect("valid scorer filter");
     let mut events = Vec::new();
     let mut attachments = Vec::new();
+    let mut epochs = Vec::new();
+    let keeping = keeping(graph);
     let from = (outcome.steps())
         .find(|(_, step)| matches!(step.what, Occurred::Step { element, .. } if element == ElementId::Vertex(task)))
         .map(|(index, _)| index);
@@ -778,18 +965,9 @@ pub(super) fn plan_experiment(
         return Err(failed(graph, &agent.plan, failure));
     }
     if let Some(from) = from {
-        let mut reader = Reader {
-            graph,
-            plan: &agent.plan,
-            outcome: &outcome,
-            filter: &filter,
-            row: Some((task, row)),
-            entry: from,
-            root: EventRef(0),
-            events: &mut events,
-            attachments: &mut attachments,
-            times: vec![None; outcome.occurrences.len()],
-        };
+        let into = (&mut events, &mut attachments, &mut epochs);
+        let mut reader = Reader::new(graph, &agent.plan, &outcome, &filter, from, &keeping, into);
+        reader.row = Some((task, row));
         reader.emit(from, None, Moment::Opened)?;
     }
     let traces = std::iter::once(0..events.len()).collect::<Vec<_>>();
@@ -799,6 +977,7 @@ pub(super) fn plan_experiment(
         attachments: attachments.into_boxed_slice(),
         scorer_postlude: false,
         groups: Box::default(),
+        epochs: epochs.into_boxed_slice(),
     })
 }
 
@@ -862,18 +1041,10 @@ pub(super) fn case_fields(
     let outcome = ran(model, &plan, &environment, 0)?;
     let mut events = Vec::new();
     let mut attachments = Vec::new();
-    let mut reader = Reader {
-        graph,
-        plan: &plan,
-        outcome: &outcome,
-        filter: &WriteFilter::default(),
-        row: None,
-        entry: 0,
-        root: EventRef(0),
-        events: &mut events,
-        attachments: &mut attachments,
-        times: vec![None; outcome.occurrences.len()],
-    };
+    // a case has no span, so a clock it reads tells it nothing
+    let (filter, mut epochs) = (WriteFilter::default(), Vec::new());
+    let into = (&mut events, &mut attachments, &mut epochs);
+    let mut reader = Reader::new(graph, &plan, &outcome, &filter, 0, &[], into);
     if let Some((_, failure)) = outcome.occurrences[0].failed.first() {
         return Err(failed(graph, &plan, &outcome.failures[*failure]));
     }
@@ -922,6 +1093,7 @@ pub(super) fn plan_case_data(model: &Model, case: &Case, seed: u64) -> Result<Pl
         duration: None,
         wait: None,
         begins: Moment::Opened,
+        timed: false,
     };
     Ok(Plan {
         events: vec![event].into_boxed_slice(),
@@ -929,6 +1101,7 @@ pub(super) fn plan_case_data(model: &Model, case: &Case, seed: u64) -> Result<Pl
         attachments: attachments.into_boxed_slice(),
         scorer_postlude: false,
         groups: Box::default(),
+        epochs: Box::default(),
     })
 }
 
