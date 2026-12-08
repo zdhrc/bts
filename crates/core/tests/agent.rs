@@ -2361,6 +2361,7 @@ fn the_world_example_agrees_in_data_and_code() {
         for details in run.as_array_mut().unwrap() {
             for span in details["spans"].as_array_mut().unwrap() {
                 span.as_object_mut().unwrap().remove("duration");
+                span.as_object_mut().unwrap().remove("start");
                 if let Some(metrics) = span.get_mut("metrics").and_then(Value::as_object_mut) {
                     metrics.remove("time_to_first_token");
                 }
@@ -4201,6 +4202,106 @@ fn span_names(source: &str, agent: &str) -> (Vec<String>, Vec<Vec<String>>) {
         })
         .collect();
     (data, code)
+}
+
+// when each span of one run starts and ends, in whole seconds into the run, in data and in each built agent
+fn span_times(source: &str, agent: &str) -> Vec<Vec<(String, u64, u64)>> {
+    let batch = one_trace(source);
+    let opened = batch.events[0].start;
+    let seconds = |at: f64| (at + 0.25).floor() as u64;
+    let offset = |at: std::time::SystemTime| seconds(at.duration_since(opened).unwrap().as_secs_f64());
+    let mut runs = vec![
+        (batch.events.iter())
+            .map(|event| (event.name.clone(), offset(event.start), offset(event.end)))
+            .collect::<Vec<_>>(),
+    ];
+    for details in generated_runs(&lower(source).unwrap(), agent) {
+        runs.push(
+            (details["spans"].as_array().unwrap().iter())
+                .map(|span| {
+                    let start = span["start"].as_f64().unwrap();
+                    let name = span["name"].as_str().unwrap().to_owned();
+                    (name, seconds(start), seconds(start + span["duration"].as_f64().unwrap()))
+                })
+                .collect(),
+        );
+    }
+    runs
+}
+
+#[test]
+fn branches_that_run_at_once_overlap_in_data_and_code() {
+    let split = r#"
+(racing:agent {input: true, output: "done"});
+(racing)-|:control|->(root:task {input: racing.input})
+    =|:parallel|=>[
+        -|fast_done:calls|->(fast:tool {output: "fast", duration: 2}),
+        -|slow_done:calls|->(slow:tool {output: "slow", duration: 5}),
+    ]
+        [|fast_done|, |slow_done|]=|:synchronize{observe: "result"}|=>(after:tool {duration: 1});
+"#;
+    let times = |spans: &[(&str, u64, u64)]| -> Vec<(String, u64, u64)> {
+        (spans.iter())
+            .map(|(name, start, end)| ((*name).to_owned(), *start, *end))
+            .collect()
+    };
+    // the branches begin together, and the step after them waits for the slower one
+    let expected = times(&[("root", 0, 6), ("fast", 0, 2), ("slow", 0, 5), ("after", 5, 6)]);
+    for run in span_times(split, "racing") {
+        assert_eq!(run, expected);
+    }
+    // a join that takes the first goes on when the faster one is over, and the run lasts through the slower
+    let expected = times(&[("root", 0, 5), ("fast", 0, 2), ("slow", 0, 5), ("after", 2, 3)]);
+    for run in span_times(&split.replace("synchronize", "discriminator"), "racing") {
+        assert_eq!(run, expected);
+    }
+
+    let each = r#"
+(batch:agent {input: [3, 1, 2, 4], output: "done"});
+(batch)-|:control|->(root:task {input: batch.input})
+    =|:each{items: source.input}|=>[
+        -|checked:calls|->(check:tool {output: {seconds: context.item}, duration: context.item}),
+    ]
+        [|checked|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(after:tool {duration: 1});
+"#;
+    // the instances of an each take turns
+    let expected = times(&[
+        ("root", 0, 11),
+        ("check", 0, 3),
+        ("check", 3, 4),
+        ("check", 4, 6),
+        ("check", 6, 10),
+        ("after", 10, 11),
+    ]);
+    for run in span_times(each, "batch") {
+        assert_eq!(run, expected);
+    }
+    // unless the split runs them at once
+    let expected = times(&[
+        ("root", 0, 5),
+        ("check", 0, 3),
+        ("check", 0, 1),
+        ("check", 0, 2),
+        ("check", 0, 4),
+        ("after", 4, 5),
+    ]);
+    let at_once = each.replace("items: source.input", "items: source.input, concurrency: \"all\"");
+    for run in span_times(&at_once, "batch") {
+        assert_eq!(run, expected);
+    }
+    // or so many at a time, each beginning when the one that many places before it is over
+    let expected = times(&[
+        ("root", 0, 6),
+        ("check", 0, 3),
+        ("check", 0, 1),
+        ("check", 3, 5),
+        ("check", 1, 5),
+        ("after", 5, 6),
+    ]);
+    let two = each.replace("items: source.input", "items: source.input, concurrency: 2");
+    for run in span_times(&two, "batch") {
+        assert_eq!(run, expected);
+    }
 }
 
 #[test]

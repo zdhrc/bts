@@ -8,7 +8,7 @@
 use super::code::{self, Dependency, Expr, Statement, Variable};
 use super::{Body, Unsupported, allocate, random_name, read_field, reserved, scope_expr, unsupported_call};
 use crate::mocking::code::planning::{Operation, identifier_stem, order};
-use crate::mocking::data::{EventKind, emits, span_kind, span_name};
+use crate::mocking::data::{EventKind, at_once, emits, span_kind, span_name};
 use crate::mocking::{BinOp, Model, ScorerLang, UnaryOp, Walked, WalkedAgent};
 use bts_lang as graph;
 use graph::walking::{
@@ -184,6 +184,8 @@ struct Emitter<'a> {
     rounds: Vec<(&'a Instances, String)>,
     // the joins that go on several times, each with the name its firings are counted under
     firings: Vec<(Address, String)>,
+    // the splits whose branches run at once and the instances that overlap, each with the name their times are kept under
+    forks: Vec<(Address, String)>,
     // the joins that keep their arrivals as they happen
     logs: Vec<Log>,
     // the steps whose earlier iterations are read
@@ -361,6 +363,27 @@ pub(super) fn body(
             .map(|frame| frame.function.clone());
         let stem = split.or(first).unwrap_or_else(|| "round".into());
         rounds.push((part, allocate(&stem, "index", lang, &mut used)));
+    }
+    // what runs at once keeps its times under the name of its split, or of the first step it runs
+    let mut forks = Vec::new();
+    if ordered {
+        let together = (splits(&plan.root.parts).into_iter())
+            .filter(|split| overlaps(split))
+            .map(|split| (&split.address, split.by));
+        let overlapping = (rounds.iter())
+            .filter(|(part, _)| matches!(part.by, ElementId::Split(split) if at_once(graph, split) > 1))
+            .map(|(part, _)| (&part.address, part.by));
+        for (address, by) in together.chain(overlapping).collect::<Vec<_>>() {
+            let split = match by {
+                ElementId::Split(split) => graph.splits[split.0].name.clone(),
+                _ => None,
+            };
+            let first = (frames.iter().skip(1))
+                .find(|frame| frame.address.within(address))
+                .map(|frame| frame.function.clone());
+            let stem = split.or(first).unwrap_or_else(|| "parallel".into());
+            forks.push((address.clone(), allocate(&stem, "branches", lang, &mut used)));
+        }
     }
     // the firings of a join are counted under the name of the step the join leads to
     let mut firings = Vec::new();
@@ -589,6 +612,7 @@ pub(super) fn body(
         places: Vec::new(),
         rounds,
         firings,
+        forks,
         logs,
         histories,
         cycles,
@@ -857,6 +881,16 @@ fn history_reads<'v>(value: &'v Value, found: &mut Vec<(graph::VertexId, &'v str
 }
 
 // the instances of a plan, in order
+// whether the branches a split takes run at once: more than one can be taken, and no sibling runs between them
+fn overlaps(split: &Split) -> bool {
+    split.branches.len() > 1
+        && match &split.routing {
+            Routing::All => true,
+            Routing::Where { disjoint, .. } => !disjoint,
+            _ => false,
+        }
+}
+
 fn instances(parts: &[Part]) -> Vec<&Instances> {
     let mut found = Vec::new();
     for part in parts {
@@ -3737,6 +3771,22 @@ impl Emitter<'_> {
                 _ => body,
             }
         };
+        // a join that goes on with fewer than all of its inputs goes on when that many are in
+        let mut code = code;
+        let enough = match join.enabled.rule {
+            Enabling::First => Some(Expr::number(1)),
+            Enabling::Count(count) => {
+                let mut own = at.clone();
+                own.reader = join.address.clone();
+                Some(self.binding(count, &own, &mut Vec::new())?)
+            }
+            _ => None,
+        };
+        if let (Some(enough), Some(fork)) = (enough, self.gathers(join).filter(|_| at.direct)) {
+            reads.extend(enough.references());
+            reads.insert(Dependency::Variable(fork.to_owned()));
+            code.insert(0, Self::told(fork, "wait", vec![enough]));
+        }
         reads.retain(|read| !provides.contains(read));
         Ok(Operation {
             // nothing reads a join by name
@@ -3754,6 +3804,15 @@ impl Emitter<'_> {
         let mut code = Vec::new();
         let mut reads = HashSet::new();
         let mut provides = Vec::new();
+        // branches that run at once each begin where the split is, and what follows waits for them all
+        let fork = self.fork(&split.address).filter(|_| at.direct);
+        if let Some(fork) = fork {
+            code.push(Statement::Variable(Variable::constant(
+                fork,
+                Expr::call(Expr::from("context").member("parallel"), vec![]),
+            )));
+            provides.push(Dependency::Variable(fork.to_owned()));
+        }
         for (index, branch) in split.branches.iter().enumerate() {
             let condition = self.taken(split, index, at)?;
             let mut body = self.held_by(&branch.address, &branch.parts, frame, at, moved, &mut reads, &mut provides)?;
@@ -3769,6 +3828,9 @@ impl Emitter<'_> {
                     }));
                 }
             }
+            if let Some(fork) = fork.filter(|_| !body.is_empty()) {
+                body.push(Self::told(fork, "done", vec![]));
+            }
             match condition {
                 // a branch that leads to nothing here, such as one that loops back, has nothing to run
                 Some(_) if body.is_empty() => {}
@@ -3783,6 +3845,11 @@ impl Emitter<'_> {
                 None => code.extend(body),
             }
         }
+        // a join that goes on with fewer than all of them says how many to wait for
+        let gathered = |join: &&Join| fork.is_some() && self.gathers(join) == fork;
+        if let Some(fork) = fork.filter(|_| !joins(&self.plan.root.parts).iter().any(gathered)) {
+            code.push(Self::told(fork, "wait", vec![]));
+        }
         // what one branch reads of an earlier one is read inside the split
         reads.retain(|read| !provides.contains(read));
         Ok(Operation {
@@ -3792,6 +3859,35 @@ impl Emitter<'_> {
             reads,
             code,
         })
+    }
+
+    // the name the times of what runs at once at an address are kept under
+    fn fork(&self, address: &Address) -> Option<&str> {
+        (self.forks.iter())
+            .find(|(known, _)| known == address)
+            .map(|(_, name)| name.as_str())
+    }
+
+    // The branches a join waits on, when it goes on with fewer than all of its inputs and they
+    // come through one split whose branches run at once.
+    fn gathers(&self, join: &Join) -> Option<&str> {
+        // a join that gathers from every iteration is outside what the iterations declare
+        if !matches!(join.enabled.rule, Enabling::First | Enabling::Count(_)) || !join.rounds(self.plan).is_empty() {
+            return None;
+        }
+        let mut through: Vec<&Address> = (join.inputs.iter())
+            .filter_map(|input| self.passed(join, input).last().map(|(split, _)| &split.address))
+            .collect();
+        through.dedup();
+        match through.as_slice() {
+            [split] => self.fork(split),
+            _ => None,
+        }
+    }
+
+    // a call that tells what runs at once that a branch is done, or to wait
+    fn told(fork: &str, what: &str, args: Vec<Expr>) -> Statement {
+        Statement::Evaluate(Expr::call(Expr::from(fork).member(what), args))
     }
 
     // The values the splits a frame holds decide by, in the order of the plan: the guards of
@@ -4088,12 +4184,32 @@ impl Emitter<'_> {
         reads.extend(code::references(&kept));
         body.extend(kept);
         reads.retain(|read| !provides.contains(read) && *read != Dependency::Variable(index.clone()));
+        // instances that overlap each begin when there is room, and what follows waits for them all
+        let code = match (self.fork(&part.address), part.by) {
+            (Some(fork), ElementId::Split(split)) => {
+                let lanes = match at_once(self.graph, split) {
+                    usize::MAX => vec![],
+                    lanes => vec![Expr::number(lanes)],
+                };
+                body.push(Self::told(fork, "done", vec![]));
+                provides.push(Dependency::Variable(fork.to_owned()));
+                vec![
+                    Statement::Variable(Variable::constant(
+                        fork,
+                        Expr::call(Expr::from("context").member("parallel"), lanes),
+                    )),
+                    Statement::ForRange { index, count, body },
+                    Self::told(fork, "wait", vec![]),
+                ]
+            }
+            _ => vec![Statement::ForRange { index, count, body }],
+        };
         Ok(Operation {
             // nothing reads instances by name
             key: Dependency::Variable(format!("instances {}", part.address)),
             provides,
             reads,
-            code: vec![Statement::ForRange { index, count, body }],
+            code,
         })
     }
 

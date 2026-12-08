@@ -8,7 +8,7 @@ use super::super::{Attachment, EventKind, Value as JsonValue};
 use super::walk::{Mocking, json};
 use crate::mocking::{Case, CaseSource, Model, SrcRange, Walked, WalkedAgent};
 use crate::selection::filter::WriteFilter;
-use bts_lang::walking::{Datum, Failure, FailureKind, Occurred, Outcome, Part, Plan as Walk, run, unfold};
+use bts_lang::walking::{Datum, Enabling, Failure, FailureKind, Instances, Occurred, Outcome, Part, Plan as Walk, run, unfold};
 use bts_lang::{ArrayElem, BindingId, ElementId, Object, ObjectField, Value, VertexId};
 use std::collections::BTreeMap as JsonMap;
 use std::fmt;
@@ -39,8 +39,32 @@ pub(super) struct EventPlan {
     pub(super) scores: Option<JsonMap<String, JsonValue>>,
     // total span duration; none takes the materializer's default slot
     pub(super) duration: Option<Duration>,
-    // the time that passes before the span starts, after the step before it
+    // the time that passes before the span starts, after what it begins after
     pub(super) wait: Option<Duration>,
+    // what the span begins after
+    pub(super) begins: Moment,
+}
+
+// A point in the time of a trace, told by what has happened by then. Spans that begin at one point overlap.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Moment {
+    // the parent span is open and ready for what is inside it
+    Opened,
+    // a span has ended
+    Ended(EventRef),
+    // a number of these have passed, counted from the earliest
+    Passed(usize, Box<[Moment]>),
+}
+
+impl Moment {
+    // every one of these has passed
+    fn all(mut moments: Vec<Moment>, otherwise: Moment) -> Moment {
+        match moments.len() {
+            0 => otherwise,
+            1 => moments.remove(0),
+            count => Moment::Passed(count, moments.into_boxed_slice()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -115,6 +139,8 @@ struct Reader<'a> {
     root: EventRef,
     events: &'a mut Vec<EventPlan>,
     attachments: &'a mut Vec<Attachment>,
+    // when each occurrence read so far was over
+    times: Vec<Option<Moment>>,
 }
 
 impl Reader<'_> {
@@ -278,22 +304,141 @@ impl Reader<'_> {
         Ok(fields)
     }
 
-    // Occurrences are appended as they run. A split can resume after a sibling.
-    fn emit(&mut self, start: usize) -> Result<(), Error> {
-        let mut parents = vec![None; self.outcome.occurrences.len()];
-        parents[start] = Some(None);
-        for index in start..parents.len() {
-            let Some(parent) = parents[index] else { continue };
-            if let Some(parent) = self.emit_one(index, parent)? {
-                for child in &self.outcome.occurrences[index].children {
-                    parents[*child] = Some(parent);
+    // Reads an occurrence and what is inside it, and gives back when it is over. `after` is when it may begin.
+    //
+    // What is inside runs tip to tail, except where the shape says otherwise: the branches a split
+    // takes begin together, and so do the instances of a split that runs them at once. A join goes on
+    // when enough of its inputs have arrived, which is all of them unless its rule takes fewer.
+    fn emit(&mut self, occurrence: usize, parent: Option<EventRef>, after: Moment) -> Result<Moment, Error> {
+        let outcome = self.outcome;
+        let happened = &outcome.occurrences[occurrence];
+        let event = EventRef(self.events.len());
+        let Some(inside) = self.emit_one(occurrence, parent, &after)? else {
+            return Ok(after);
+        };
+        let spanned = self.events.len() > event.0;
+        let from = if spanned { Moment::Opened } else { after.clone() };
+        let over = match &happened.what {
+            Occurred::Instances => {
+                // an instance begins when the one that many places before it is over
+                let width = self.at_once(happened.address.indexes());
+                let mut ends: Vec<Moment> = Vec::with_capacity(happened.children.len());
+                for (index, child) in happened.children.iter().enumerate() {
+                    let begins = match index.checked_sub(width) {
+                        Some(before) => ends[before].clone(),
+                        None => from.clone(),
+                    };
+                    ends.push(self.emit(*child, inside, begins)?);
                 }
+                let last = ends.len().saturating_sub(width);
+                Moment::all(ends.split_off(last), from)
             }
-        }
-        Ok(())
+            Occurred::Join => self.join(occurrence, inside, from)?,
+            _ => {
+                // A split's branches are read where they ran, since a sibling can run between two of them.
+                let mut ran: Vec<(usize, Option<usize>)> = Vec::with_capacity(happened.children.len());
+                for child in &happened.children {
+                    if !matches!(outcome.occurrences[*child].what, Occurred::Split) {
+                        ran.push((*child, None));
+                    } else if self.emit_one(*child, inside, &from)?.is_some() {
+                        let branches = &outcome.occurrences[*child].children;
+                        ran.extend(branches.iter().map(|branch| (*branch, Some(*child))));
+                    }
+                }
+                ran.sort();
+                let mut at = from;
+                let mut next = 0;
+                while let Some((first, split)) = ran.get(next).copied() {
+                    // the branches of one split that ran one after another began together
+                    let mut ends = vec![self.emit(first, inside, at.clone())?];
+                    next += 1;
+                    while split.is_some() && ran.get(next).is_some_and(|(_, other)| *other == split) {
+                        ends.push(self.emit(ran[next].0, inside, at.clone())?);
+                        next += 1;
+                    }
+                    at = Moment::all(ends, at);
+                }
+                at
+            }
+        };
+        // a span is over when it ends, and a scorer runs after its span without holding up what follows
+        let over = if !spanned {
+            over
+        } else if self.events[event.0].kind == EventKind::Scorer {
+            after.clone()
+        } else {
+            Moment::Ended(event)
+        };
+        self.times[occurrence] = Some(over.clone());
+        Ok(over)
     }
 
-    fn emit_one(&mut self, occurrence: usize, parent: Option<EventRef>) -> Result<Option<Option<EventRef>>, Error> {
+    // How many of the instances at an address run at once.
+    fn at_once(&self, address: &[usize]) -> usize {
+        match part(self.plan, address) {
+            Some(Part::Instances(Instances {
+                by: ElementId::Split(split),
+                ..
+            })) => crate::mocking::data::at_once(self.graph, *split),
+            _ => 1,
+        }
+    }
+
+    // A join: each time it goes on begins when the arrivals it waits for are in.
+    fn join(&mut self, occurrence: usize, parent: Option<EventRef>, after: Moment) -> Result<Moment, Error> {
+        let outcome = self.outcome;
+        let happened = &outcome.occurrences[occurrence];
+        let Some(Part::Join(join)) = part(self.plan, happened.address.indexes()) else {
+            unreachable!("a join occurrence has a plan part");
+        };
+        let frame = happened.parent.unwrap_or(0);
+        let inside = |mut index: usize| {
+            loop {
+                match outcome.occurrences[index].parent {
+                    Some(parent) if parent == frame => return true,
+                    Some(parent) => index = parent,
+                    None => return false,
+                }
+            }
+        };
+        // when each input arrived, in the order the arrivals happened
+        let mut arrived = Vec::new();
+        for (index, arrival) in outcome.occurrences.iter().enumerate().skip(frame + 1) {
+            if matches!(
+                arrival.what,
+                Occurred::Split | Occurred::Loop | Occurred::Instances | Occurred::Join
+            ) || !join.inputs.iter().any(|input| input.place == arrival.address)
+                || !inside(index)
+            {
+                continue;
+            }
+            // an input has arrived when what it leads to is over
+            if let Some(over) = &self.times[index] {
+                arrived.push(over.clone());
+            }
+        }
+        let mut ends = Vec::with_capacity(happened.children.len());
+        for (index, firing) in happened.children.iter().enumerate() {
+            let waits = match (&join.enabled.rule, &outcome.occurrences[*firing].what) {
+                // each arrival goes on by itself
+                (Enabling::Each, _) => arrived.get(index).cloned().unwrap_or_else(|| after.clone()),
+                // the first arrivals that are enough, and not the ones that come later
+                (Enabling::First | Enabling::Count(_), Occurred::Firing { arrivals, .. }) if !arrived.is_empty() => {
+                    Moment::Passed(arrivals.len().clamp(1, arrived.len()), arrived.clone().into_boxed_slice())
+                }
+                _ => Moment::all(arrived.clone(), after.clone()),
+            };
+            ends.push(self.emit(*firing, parent, waits)?);
+        }
+        Ok(Moment::all(ends, after))
+    }
+
+    fn emit_one(
+        &mut self,
+        occurrence: usize,
+        parent: Option<EventRef>,
+        after: &Moment,
+    ) -> Result<Option<Option<EventRef>>, Error> {
         let outcome = self.outcome;
         let happened = &outcome.occurrences[occurrence];
         let named = |vertex: VertexId, role: &str| {
@@ -355,6 +500,7 @@ impl Reader<'_> {
                             scores,
                             duration,
                             wait,
+                            begins: after.clone(),
                         });
                         Some(event)
                     }
@@ -536,8 +682,9 @@ fn planned(
                 root: EventRef(start),
                 events: &mut events,
                 attachments: &mut attachments,
+                times: vec![None; outcome.occurrences.len()],
             };
-            reader.emit(0)?;
+            reader.emit(0, None, Moment::Opened)?;
         }
         traces.push(start..events.len());
     }
@@ -597,8 +744,9 @@ pub(super) fn plan_experiment(
             root: EventRef(0),
             events: &mut events,
             attachments: &mut attachments,
+            times: vec![None; outcome.occurrences.len()],
         };
-        reader.emit(from)?;
+        reader.emit(from, None, Moment::Opened)?;
     }
     let traces = std::iter::once(0..events.len()).collect::<Vec<_>>();
     Ok(Plan {
@@ -680,6 +828,7 @@ pub(super) fn case_fields(
         root: EventRef(0),
         events: &mut events,
         attachments: &mut attachments,
+        times: vec![None; outcome.occurrences.len()],
     };
     if let Some((_, failure)) = outcome.occurrences[0].failed.first() {
         return Err(failed(graph, &plan, &outcome.failures[*failure]));
@@ -728,6 +877,7 @@ pub(super) fn plan_case_data(model: &Model, case: &Case, seed: u64) -> Result<Pl
         scores: None,
         duration: None,
         wait: None,
+        begins: Moment::Opened,
     };
     Ok(Plan {
         events: vec![event].into_boxed_slice(),

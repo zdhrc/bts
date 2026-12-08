@@ -2646,7 +2646,14 @@ fn weighted_each_and_reduce_validate_configuration_without_executing() {
             .any(|d| d.what.contains("exclusive split with branch weights"))
     );
     assert!(compile("(a:vertex) =|:exclusive|=>[-|:link{weight: 1}, :link{weight: 2}|-(b:vertex)];").is_err());
-    for props in ["", "{items: 1}", "{items: [], concurrency: 0}"] {
+    // an each runs a number of its instances at a time, or all of them
+    compiled("(a:vertex) =|:each{items: [], concurrency: \"all\"}|=>[-|:control|->(b:vertex)];");
+    for props in [
+        "",
+        "{items: 1}",
+        "{items: [], concurrency: 0}",
+        "{items: [], concurrency: \"some\"}",
+    ] {
         assert!(compile(&format!("(a:vertex) =|:each{props}|=>[-|:control|->(b:vertex)];")).is_err());
     }
     let source = &[

@@ -1,6 +1,6 @@
 //! Places generated traces in time: the window, the rate over it and how long each event takes.
 use super::super::{Event, EventBatch, EventKind, Value as JsonValue};
-use super::output::{EventFields, EventPlan, EventRef, Plan};
+use super::output::{EventFields, EventPlan, EventRef, Moment, Plan};
 use bts_lang::syntax::{BinOp, Expr, ExprKind, UnaryOp, parse_expression};
 use rand::{Rng, RngCore, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -544,7 +544,7 @@ fn layout(
 
     starts[index] = offset;
     // a span does a little work of its own before its first child, between children and after the last
-    let mut cursor = offset.checked_add(pause(places[index], 0, 5, 45)).ok_or_else(overflow)?;
+    let opened = offset.checked_add(pause(places[index], 0, 5, 45)).ok_or_else(overflow)?;
     let mut tail = offset;
     let mut scorers = Vec::new();
     let mut child = index + 1;
@@ -553,10 +553,11 @@ fn layout(
             scorers.push(child);
         } else {
             // a child that waits starts that much later, and its parent lasts through the wait
-            let start = (cursor.checked_add(events[child].wait.unwrap_or_default())).ok_or_else(overflow)?;
+            let after = reached(&events[child].begins, opened, places, ends).ok_or_else(overflow)?;
+            let start = (after.checked_add(events[child].wait.unwrap_or_default())).ok_or_else(overflow)?;
             layout(events, last_descendants, places, child, start, starts, ends)?;
-            cursor = (ends[child].checked_add(pause(places[child], 1, 1, 12))).ok_or_else(overflow)?;
-            tail = (ends[child].checked_add(pause(places[child], 2, 1, 8))).ok_or_else(overflow)?;
+            // children can overlap, so the parent lasts through whichever ends last
+            tail = tail.max((ends[child].checked_add(pause(places[child], 2, 1, 8))).ok_or_else(overflow)?);
         }
         child = last_descendants[child] + 1;
     }
@@ -567,6 +568,21 @@ fn layout(
         layout(events, last_descendants, places, scorer, ends[index], starts, ends)?;
     }
     Ok(())
+}
+
+// when a moment is reached, for the children of a span that opened at `opened`
+fn reached(moment: &Moment, opened: Duration, places: &[u64], ends: &[Duration]) -> Option<Duration> {
+    match moment {
+        Moment::Opened => Some(opened),
+        Moment::Ended(event) => ends[event.0].checked_add(pause(places[event.0], 1, 1, 12)),
+        Moment::Passed(count, moments) => {
+            let mut times = (moments.iter())
+                .map(|moment| reached(moment, opened, places, ends))
+                .collect::<Option<Vec<_>>>()?;
+            times.sort();
+            times.get(count.checked_sub(1)?).copied()
+        }
+    }
 }
 
 // where each span sits among the application spans of a run
@@ -815,6 +831,7 @@ mod tests {
                 scores: None,
                 duration: None,
                 wait: None,
+                begins: Moment::Opened,
             }]),
             traces: Box::new([0..1]),
             scorer_postlude: false,

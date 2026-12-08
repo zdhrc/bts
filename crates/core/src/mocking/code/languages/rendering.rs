@@ -798,7 +798,10 @@ class ExecutionContext:
 %end
         self.current = None
         self.records = []
+        # seconds into the run, as the spans report it
+        self.clock = 0.0
 
+    def parallel(self, lanes=None): return Parallel(self, lanes)
     def choose(self, options): return options[_pick(len(options), self.random)]
     def weighted_choice(self, options, weights): return _weighted(weights, [lambda value=value: value for value in options], self.random)
     def pick(self, count): return _pick(count, self.random)
@@ -825,13 +828,32 @@ class ExecutionContext:
                 parent = parent.parent
             rows.append({"name": span.name, "type": span.kind, "parent": indices.get(parent),
                          **{key: _value(value) for key, value in span.fields.items()}})
-        children = [0.0] * len(rows)
-        for index in reversed(range(len(rows))):
-            row = rows[index]
-            row["duration"] = max(row.get("duration", 0.1), children[index])
-            if row["parent"] is not None:
-                children[row["parent"]] += row["duration"]
+        for span, row in zip(self.records, rows):
+            row["start"], row["duration"] = span.start, span.lasts()
+            # a scorer runs once its span is over
+            if span.kind == "scorer" and row["parent"] is not None:
+                row["start"] = rows[row["parent"]]["start"] + rows[row["parent"]]["duration"]
         return {"output": _value(output), "spans": rows}
+
+
+class Parallel:
+    """Branches that run at once in the time a run reports. Each begins where the first did, or when a lane is free."""
+    def __init__(self, context, lanes=None):
+        self.context, self.lanes = context, lanes
+        self.began, self.ends = context.clock, []
+
+    def done(self):
+        self.ends.append(self.context.clock)
+        behind = len(self.ends) - self.lanes if self.lanes else -1
+        self.context.clock = self.ends[behind] if behind >= 0 else self.began
+
+    def wait(self, count=None):
+        if not self.ends: return
+        ends = sorted(self.ends)
+        self.context.clock = ends[-1] if count is None else ends[min(max(int(count), 1), len(ends)) - 1]
+        # the span these ran in lasts through the slowest of them
+        span = self.context.current
+        if span is not None: span.latest = max(span.latest, ends[-1])
 
 
 class Span:
@@ -844,6 +866,7 @@ class Span:
         self.parent, self.key = parent, key
         if parent is not None and key is not None: parent.children[key] = self
         self.fields, self.children = {}, {}
+        self.start, self.took, self.latest = 0.0, None, 0.0
 %traced
         self.opened = parent.opened if parent is not None else []
         self.span = parent.span if parent is not None else logger
@@ -855,7 +878,8 @@ class Span:
 %end
 
     def __enter__(self):
-        if getattr(self, "context", None) is not None: self.context.current = self
+        if getattr(self, "context", None) is not None:
+            self.context.current, self.start = self, self.context.clock
         return self
     def __exit__(self, kind, error, traceback):
 %traced
@@ -863,11 +887,22 @@ class Span:
             if error is not None: self.fail(error)
         finally:
             self.close()
-            if getattr(self, "context", None) is not None: self.context.current = self.parent
+            self.leave()
 %plain
-        if getattr(self, "context", None) is not None: self.context.current = self.parent
+        self.leave()
 %end
         return False
+
+    def leave(self):
+        context = getattr(self, "context", None)
+        if context is None: return
+        self.took = self.lasts()
+        # a scorer runs beside the run and takes none of its time
+        context.current, context.clock = self.parent, self.start if self.kind == "scorer" else self.start + self.took
+
+    def lasts(self):
+        if self.took is not None: return self.took
+        return max(self.context.clock - self.start, self.latest - self.start, self.fields.get("duration", 0.1))
 
     def __getattr__(self, key):
         if key in ("input", "output", "expected", "error", "metadata", "metrics", "tags"):
@@ -1104,7 +1139,7 @@ def _agent_result(details, output):
 
 def _details(root):
     spans = []
-    def visit(scope, parent):
+    def visit(scope, parent, start):
 %traced
         try:
             fields = {key: _value(_read(scope, key)) for key in scope.fields}
@@ -1121,15 +1156,17 @@ def _details(root):
         if "tags" in fields and (not isinstance(fields["tags"], list) or any(type(tag) is not str for tag in fields["tags"])):
             raise TypeError("tags must be strings")
         index = len(spans)
-        span = {"name": scope.name, "type": scope.kind, "parent": parent, **fields}
+        span = {"name": scope.name, "type": scope.kind, "parent": parent, **fields, "start": start}
         spans.append(span)
-        children_duration = sum(visit(_force(child), index) for child in scope.children.values())
+        children_duration = 0.0
+        for child in scope.children.values():
+            children_duration += visit(_force(child), index, start + children_duration)
         span["duration"] = max(fields.get("duration", 0.1), children_duration)
 %traced
         scope.close()
         return span["duration"]
     try:
-        visit(root, None)
+        visit(root, None, 0.0)
         return {"output": _value(_read(root, "output")), "spans": spans}
     except Exception as error:
         root.fail(error)
@@ -1138,7 +1175,7 @@ def _details(root):
         root.close_all()
 %plain
         return span["duration"]
-    visit(root, None)
+    visit(root, None, 0.0)
     return {"output": _value(_read(root, "output")), "spans": spans}
 %end
 "#;
@@ -1170,6 +1207,9 @@ function divide(left: unknown, right: unknown): number { return _arithmetic("/",
 class ExecutionContext {
     current: Span | null = null;
     records: Span[] = [];
+    // seconds into the run, as the spans report it
+    clock = 0;
+    parallel(lanes: number | null = null): Parallel { return new Parallel(this, lanes); }
 %traced
     logger: any;
     random: () => number;
@@ -1202,12 +1242,35 @@ class ExecutionContext {
             return {name: span.name, type: span.kind, parent: parent === null ? null : indices.get(parent),
                 ...Object.fromEntries(Object.entries(span.fields).map(([key, value]) => [key, _serialize(value)]))};
         });
-        const children = Array(rows.length).fill(0);
-        for (let index = rows.length - 1; index >= 0; index--) {
-            const row = rows[index]; row.duration = Math.max(row.duration ?? 0.1, children[index]);
-            if (row.parent !== null) children[row.parent] += row.duration;
-        }
+        this.records.forEach((span, index) => {
+            const row = rows[index]; row.start = span.start; row.duration = span.lasts();
+            // a scorer runs once its span is over
+            if (span.kind === "scorer" && row.parent !== null) row.start = rows[row.parent].start + rows[row.parent].duration;
+        });
         return {output: _serialize(output), spans: rows};
+    }
+}
+
+// Branches that run at once in the time a run reports. Each begins where the first did, or when a lane is free.
+class Parallel {
+    context: ExecutionContext;
+    lanes: number | null;
+    began: number;
+    ends: number[] = [];
+    constructor(context: ExecutionContext, lanes: number | null = null) { this.context = context; this.lanes = lanes; this.began = context.clock; }
+    done(): void {
+        this.ends.push(this.context.clock);
+        const behind = this.lanes ? this.ends.length - this.lanes : -1;
+        this.context.clock = behind >= 0 ? this.ends[behind] : this.began;
+    }
+    wait(count: unknown = null): void {
+        if (this.ends.length === 0) return;
+        const ends = [...this.ends].sort((left, right) => left - right);
+        const last = ends[ends.length - 1];
+        this.context.clock = count === null ? last : ends[Math.min(Math.max(Math.trunc(Number(count)), 1), ends.length) - 1];
+        // the span these ran in lasts through the slowest of them
+        const span = this.context.current;
+        if (span !== null) span.latest = Math.max(span.latest, last);
     }
 }
 
@@ -1219,6 +1282,21 @@ class Span {
     children: Record<string, Span | (() => Span)> = Object.create(null);
     name: string;
     kind: string;
+    start = 0;
+    took: number | null = null;
+    latest = 0;
+    enter(): void { if (this.context !== null) { this.context.current = this; this.start = this.context.clock; } }
+    leave(): void {
+        if (this.context === null) return;
+        this.took = this.lasts();
+        // a scorer runs beside the run and takes none of its time
+        this.context.current = this.parent; this.context.clock = this.kind === "scorer" ? this.start : this.start + this.took;
+    }
+    lasts(): number {
+        if (this.took !== null) return this.took;
+        const own = typeof this.fields.duration === "number" ? this.fields.duration : 0.1;
+        return Math.max((this.context?.clock ?? this.start) - this.start, this.latest - this.start, own);
+    }
 %traced
     span: any;
     ownsSpan: boolean;
@@ -1236,9 +1314,9 @@ class Span {
         }
     }
     run<T>(work: () => T): T {
-        if (this.context !== null) this.context.current = this;
+        this.enter();
         try {return work();} catch(error) {this.fail(error);throw error;} finally {
-            this.close(); if (this.context !== null) this.context.current = this.parent;
+            this.close(); this.leave();
         }
     }
 %plain
@@ -1247,9 +1325,9 @@ class Span {
         if (parent !== null && key !== null) parent.children[key] = this;
     }
     run<T>(work: () => T): T {
-        if (this.context !== null) this.context.current = this;
+        this.enter();
         try {return work();} finally {
-            if (this.context !== null) this.context.current = this.parent;
+            this.leave();
         }
     }
 %end
@@ -1518,7 +1596,7 @@ function _agent_result(details: any, output: unknown): any {
 }
 function _details(root: Span): {output: unknown, spans: Record<string, unknown>[]} {
     const spans: Record<string, unknown>[] = [];
-    function visit(scope: Span, parent: number | null): number {
+    function visit(scope: Span, parent: number | null, start: number): number {
 %traced
         let fields: Record<string, any>;
         try {fields = Object.fromEntries(Object.keys(scope.fields).map(key => [key, _value(_read(scope, key))]));}
@@ -1533,8 +1611,8 @@ function _details(root: Span): {output: unknown, spans: Record<string, unknown>[
         }
         if ("tags" in fields && (!Array.isArray(fields.tags) || fields.tags.some((tag: unknown) => typeof tag !== "string"))) throw new TypeError("tags must be strings");
         const index = spans.length;
-        spans.push({name: scope.name, type: scope.kind, parent, ..._serialize(fields)});
-        const childrenDuration = Object.values(scope.children).reduce((sum, child) => sum + visit(_force(child), index), 0);
+        spans.push({name: scope.name, type: scope.kind, parent, ..._serialize(fields), start});
+        const childrenDuration = Object.values(scope.children).reduce((sum, child) => sum + visit(_force(child), index, start + sum), 0);
         const duration = Math.max(fields.duration ?? 0.1, childrenDuration);
         spans[index].duration = duration;
 %traced
@@ -1542,14 +1620,14 @@ function _details(root: Span): {output: unknown, spans: Record<string, unknown>[
         return duration;
     }
     try {
-        visit(root, null);
+        visit(root, null, 0);
         return {output: _serialize(_read(root, "output")), spans};
     } catch(error) {root.fail(error);throw error;}
     finally {root.closeAll();}
 %plain
         return duration;
     }
-    visit(root, null);
+    visit(root, null, 0);
     return {output: _serialize(_read(root, "output")), spans};
 %end
 }

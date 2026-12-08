@@ -7753,7 +7753,7 @@ pub mod kinds {
             .summary("For each array item, instantiate every listed branch with a distinct target occurrence. Preserve definition identity separately from occurrence identity and group ancestry. The group closes after every contributing occurrence settles.")
             .property("items", FieldType::Array)
             .required()
-            .property("concurrency", FieldType::Number)
+            .property("concurrency", FieldType::Any)
             .provides("item", FieldType::Any)
             .provides("count", FieldType::Number)
             .provides("index", FieldType::Number)
@@ -8378,7 +8378,10 @@ pub mod kinds {
         fn check(&self, cx: &Check<'_>) -> Result<(), Diags> {
             let items = cx.required("items").and_then(|items| {
                 cx.typed(items, FieldType::Array)?;
-                cx.positive_count("concurrency", None)?;
+                // a number at a time, or all of them
+                if !matches!(cx.property("concurrency"), Some(Value::Str(all)) if all == "all") {
+                    cx.positive_count("concurrency", None)?;
+                }
                 Ok(())
             });
             every([items, unguarded(cx)])

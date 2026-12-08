@@ -119,6 +119,22 @@ pub fn emits(graph: &bts_lang::Model, vertex: bts_lang::VertexId) -> Option<Even
     graph.vertices[vertex.0].def.detail::<EventKind>().copied()
 }
 
+/// How many of the instances a split starts run at once.
+///
+/// They take turns unless the split says otherwise: `concurrency` gives how many
+/// run at a time, and `"all"` runs them all at once.
+pub fn at_once(graph: &bts_lang::Model, split: bts_lang::SplitId) -> usize {
+    let stated = (graph.splits[split.0].props.iter())
+        .map(|id| &graph.bindings[id.0])
+        .find(|binding| binding.path == ["concurrency"])
+        .map(|binding| &binding.value);
+    match stated {
+        Some(bts_lang::Value::Num(bts_lang::Number::Int(count))) if *count > 0 => *count as usize,
+        Some(bts_lang::Value::Str(all)) if all == "all" => usize::MAX,
+        _ => 1,
+    }
+}
+
 /// The kind of span a step emits, when it emits one of its own.
 pub fn span_kind(graph: &bts_lang::Model, vertex: bts_lang::VertexId) -> Option<EventKind> {
     emits(graph, vertex).filter(|kind| *kind != EventKind::Scorer)
