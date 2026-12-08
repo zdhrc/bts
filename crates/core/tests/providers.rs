@@ -128,6 +128,7 @@ fn generate_and_send<B: DataProvider>(bundle: &B, client: &B::Client) -> RunResu
         seed: 4,
         filter: &filter,
         source: Path::new("shape.bt"),
+        streams: Vec::new(),
     };
     data::run(request, &bundle.format(), &bundle.sink(client))
 }
@@ -296,6 +297,76 @@ fn braintrust_conforms_to_the_provider_contract() {
         alone.contains(&"provider `braintrust` requires the provider `agent`, which is not joined beneath it".to_owned()),
         "{alone:?}"
     );
+}
+
+#[test]
+fn a_shape_states_when_the_traces_of_each_agent_begin() {
+    use bts_core::providers::{Provider as _, time};
+    let joined = With(With(braintrust::PROVIDER, world::Bundle), time::Bundle);
+    assert_eq!(conformance::check(&joined), Vec::<String>::new());
+    // arrivals start an agent, so the provider says itself that it is built on the agent provider
+    assert_eq!(time::SCHEMA.requires, ["agent"]);
+    let agent = r#"
+(desk:agent{name: "desk"} {input: "hi", output: root.output})
+    -|:control|->(root:task{name: "handle"} {input: desk.input, output: "ok"});
+"#;
+    let compile = |arrivals: &str| {
+        let text = format!("(time:provider);\n{arrivals}{agent}");
+        let source = bts_lang::semantics::Source {
+            name: "shape.bt",
+            text: &text,
+        };
+        joined.compile_declared(&[source], false)
+    };
+    let model = compile(
+        r#"(traffic:arrivals{
+    rate: "30/m",
+    dist: "business",
+})
+    -|:control|->(desk);"#,
+    )
+    .unwrap();
+    let stated = time::arrivals(&model.walked.graph).unwrap();
+    let [arrivals] = stated.as_slice() else { panic!("{stated:?}") };
+    assert_eq!(arrivals.agent, model.walked.agents[0].vertex);
+    assert_eq!(arrivals.rate, 0.5);
+    assert!(matches!(arrivals.distribution, data::Distribution::Rate(_)));
+    // an arrivals vertex is no step, so the agent's traces are what they were
+    let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let streams = [data::Stream {
+        agent: arrivals.agent,
+        count: 4,
+        distribution: arrivals.distribution.clone(),
+    }];
+    let batch = data::generate_streams(model, &streams, Duration::from_secs(3_600), now, 7, &WriteFilter::default()).unwrap();
+    assert_eq!(batch.events.len(), 4);
+    assert!(batch.events.iter().all(|event| event.name == "handle"));
+
+    // a shape that does not declare the provider is told the line to add
+    let source = bts_lang::semantics::Source {
+        name: "shape.bt",
+        text: "(agent:provider);\n(traffic:arrivals{rate: \"2/s\"});",
+    };
+    let errors = joined.compile_declared(&[source], true).unwrap_err();
+    assert!(errors[0].what.contains("add `(time:provider);`"), "{errors:?}");
+    for (arrivals, message) in [
+        (r#"(traffic:arrivals{rate: "fast"})-|:control|->(desk);"#, "rate must end in"),
+        (r#"(traffic:arrivals{rate: "0/h"})-|:control|->(desk);"#, "greater than zero"),
+        (r#"(traffic:arrivals{rate: "2/s", dist: "busy +"})-|:control|->(desk);"#, ""),
+        (r#"(traffic:arrivals{rate: "2/s"});"#, "lead to one agent"),
+        (r#"(traffic:arrivals{rate: "2/s"})-|:control|->(root);"#, "lead to one agent"),
+        (
+            r#"(traffic:arrivals{rate: "2/s"})-|:control|->(desk);
+(more:arrivals{rate: "1/s"})-|:control|->(desk);"#,
+            "already has arrivals",
+        ),
+    ] {
+        let errors = compile(arrivals).unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.what.contains(message)),
+            "{arrivals}: {errors:?}"
+        );
+    }
 }
 
 #[test]

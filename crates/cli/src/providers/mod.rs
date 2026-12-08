@@ -5,11 +5,17 @@ use crate::{code, config::Settings, data};
 use bts_core::providers::{CodeProvider, DataProvider};
 use std::{error::Error, path::Path, time::Duration};
 
-// the providers every command compiles with: braintrust lowers and delivers, world adds its kinds and functions
+// the providers every command compiles with: braintrust lowers and delivers, world adds its kinds and functions,
+// and time says when traces begin
 // build and write reach them through the provider traits, and sync names braintrust for the resources that are its own
-pub type Selected = bts_core::providers::With<bts_core::providers::braintrust::Provider, bts_core::providers::world::Bundle>;
-pub const SELECTED: Selected =
-    bts_core::providers::With(bts_core::providers::braintrust::PROVIDER, bts_core::providers::world::Bundle);
+pub type Selected = bts_core::providers::With<
+    bts_core::providers::With<bts_core::providers::braintrust::Provider, bts_core::providers::world::Bundle>,
+    bts_core::providers::time::Bundle,
+>;
+pub const SELECTED: Selected = bts_core::providers::With(
+    bts_core::providers::With(bts_core::providers::braintrust::PROVIDER, bts_core::providers::world::Bundle),
+    bts_core::providers::time::Bundle,
+);
 
 pub type Encoded<P> = <<P as DataProvider>::Format as data::Format>::Output;
 

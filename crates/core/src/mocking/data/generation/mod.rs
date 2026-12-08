@@ -8,7 +8,7 @@ pub use materialization::{
 };
 pub use output::{Error as EvaluationError, ErrorKind as EvaluationErrorKind};
 
-use super::{EventBatch, Request};
+use super::{EventBatch, Request, Stream};
 use crate::mocking::Model;
 use crate::selection::filter::WriteFilter;
 use std::fmt;
@@ -21,6 +21,16 @@ use std::time::{Duration, SystemTime};
 pub fn prepare(request: Request<'_>) -> Result<EventBatch, PrepareError> {
     let mut events = tracing::info_span!("generate")
         .in_scope(|| {
+            if !request.streams.is_empty() {
+                return generate_streams(
+                    request.model,
+                    &request.streams,
+                    request.over,
+                    request.until,
+                    request.seed,
+                    request.filter,
+                );
+            }
             generate_filtered(
                 request.model,
                 request.count,
@@ -113,6 +123,34 @@ pub fn generate_filtered(
         .map_err(Error::Plan)?;
     tracing::info_span!("materialize")
         .in_scope(|| materialization::materialize(plan, over, &distribution, now, Some(seed)))
+        .map_err(Error::Materialize)
+}
+
+/// Generates the traces of several agents, each as many as its stream says and placed by its own distribution.
+///
+/// A stream whose agent the filter excludes has no traces. Returns the errors of
+/// [`generate_filtered`], with no matching traces when every stream is empty.
+pub fn generate_streams(
+    model: Model,
+    streams: &[Stream],
+    over: Duration,
+    now: SystemTime,
+    seed: u64,
+    filter: &WriteFilter,
+) -> Result<EventBatch, Error> {
+    if model.walked.agents.is_empty() {
+        return Err(Error::EmptyShape);
+    }
+    let counts: Vec<_> = streams.iter().map(|stream| (stream.agent, stream.count)).collect();
+    let plan = tracing::info_span!("plan")
+        .in_scope(|| output::plan_streams(&model, &counts, seed, filter))
+        .map_err(Error::Plan)?;
+    if plan.traces.is_empty() {
+        return Err(Error::NoMatchingTraces);
+    }
+    let distributions: Vec<_> = streams.iter().map(|stream| &stream.distribution).collect();
+    tracing::info_span!("materialize")
+        .in_scope(|| materialization::materialize_streams(plan, over, &distributions, now, Some(seed)))
         .map_err(Error::Materialize)
 }
 

@@ -83,6 +83,7 @@ fn prepares_preview_attachments_without_reading_or_uploading_files() {
         seed: 42,
         filter: &WriteFilter::default(),
         source: &source,
+        streams: Vec::new(),
     })
     .unwrap();
     assert_eq!(batch.trace_count(), 2);

@@ -407,6 +407,39 @@ fn explicit_trace_write_matches_legacy_write_generation() {
 }
 
 #[test]
+fn a_dry_run_takes_each_agent_at_the_rate_its_shape_states() {
+    let stated =
+        format!("(time:provider);\n(traffic:arrivals{{rate: \"30/h\"}})-|:control|->(\"hello-world\");\n{AGENT_HELLO_WORLD}");
+    let roots = |source: &str, flags: &[&str]| {
+        let shape = write_shape(source);
+        let output = bts()
+            .args(["write", "traces", "--from"])
+            .arg(&shape)
+            .args(["--over", "2h", "--seed", "42", "--dry-run"])
+            .args(flags)
+            .output()
+            .unwrap();
+        fs::remove_file(shape).unwrap();
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        let payload: JsonValue = serde_json::from_slice(&output.stdout).unwrap();
+        Ok(payload["events"].as_array().unwrap().len())
+    };
+    // thirty an hour over two hours
+    assert_eq!(roots(&stated, &[]), Ok(60));
+    // what the run states is used in place of what the shape does
+    assert_eq!(roots(&stated, &["--count", "3"]), Ok(3));
+    assert_eq!(roots(&stated, &["--rate", "2/h"]), Ok(4));
+    // a shape that states none needs the run to
+    let error = roots(AGENT_HELLO_WORLD, &[]).unwrap_err();
+    assert!(
+        error.contains("pass `--count` or `--rate`, or state arrivals in the shape for `hello-world`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn dry_run_expands_a_shape_into_the_requested_window() {
     let shape = write_shape(SIMPLE_SHAPE);
     let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
@@ -4416,7 +4449,7 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
         .skip(1)
         .map(|section| section.split_once("\n```").unwrap().0)
         .collect();
-    assert_eq!(blocks.len(), 6);
+    assert_eq!(blocks.len(), 7);
     for source in [
         blocks[0].to_owned(),
         blocks[1].to_owned(),
@@ -4427,6 +4460,7 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
         ),
         blocks[4].to_owned(),
         format!("{}\n{}", blocks[0], blocks[5]),
+        format!("{}\n{}", blocks[0], blocks[6]),
     ] {
         let shape = write_shape(&source);
         let generated = bts()

@@ -170,6 +170,7 @@ fn request<'a>(source: &str, filter: &'a WriteFilter) -> Request<'a> {
         seed: 4,
         filter,
         source: Path::new("archive.bt"),
+        streams: Vec::new(),
     }
 }
 

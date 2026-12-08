@@ -676,7 +676,10 @@ fn exposes_shared_reference_and_browser_authoring_guidance() {
     // the providers the browser interface selects
     assert!(skill.starts_with(&bts_core::skill::render(
         &bts_lang::spec::SPEC,
-        &bts_core::providers::With(bts_core::providers::braintrust::PROVIDER, bts_core::providers::world::Bundle)
+        &bts_core::providers::With(
+            bts_core::providers::With(bts_core::providers::braintrust::PROVIDER, bts_core::providers::world::Bundle),
+            bts_core::providers::time::Bundle
+        )
     )));
     assert!(skill.contains("## World functions"));
     assert!(skill.contains("validate(source)"));

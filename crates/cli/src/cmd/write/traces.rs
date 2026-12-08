@@ -17,18 +17,18 @@ use std::{
 #[derive(Debug, clap::Args)]
 #[command(about = "Generate synthetic traces from a bts shape and write them to Braintrust.")]
 #[command(group = clap::ArgGroup::new("window").required(true).args(["over", "start"]))]
-#[command(group = clap::ArgGroup::new("volume").required(true).args(["count", "rate"]))]
+#[command(group = clap::ArgGroup::new("volume").args(["count", "rate"]))]
 pub struct Args {
     /// The bts file or module directory to generate from.
     #[arg(long, value_name = "PATH")]
     from: PathBuf,
 
-    /// The number of top-level traces to generate.
+    /// The number of top-level traces to generate. With neither this nor `--rate`, each agent takes the arrivals the shape states.
     #[arg(long, value_name = "TRACES", value_parser = crate::cmd::parse_count)]
     count: Option<NonZeroUsize>,
 
     /// The trace rate over the window, such as `20/h` or `0.5/m`.
-    #[arg(long, value_name = "RATE", value_parser = parse_rate)]
+    #[arg(long, value_name = "RATE", value_parser = bts_core::providers::time::rate)]
     rate: Option<f64>,
 
     /// The time window ending now, such as `1h` or `30m`.
@@ -49,8 +49,9 @@ pub struct Args {
 
     /// How busy each moment of the window is: `uniform`, `daily`, `weekly`, `business`, or an expression
     /// over `hour`, `weekday`, `day` and `t`, such as `1 + 0.8 * sin(2 * pi * hour / 24)`. The clock is UTC.
-    #[arg(long, value_name = "RATE", value_parser = crate::cmd::parse_distribution, default_value = "uniform")]
-    dist: data::Distribution,
+    /// Left out it is `uniform`, or what the shape's arrivals state.
+    #[arg(long, value_name = "RATE", value_parser = crate::cmd::parse_distribution)]
+    dist: Option<data::Distribution>,
 
     /// The seed for random values. If omitted, a random seed is chosen and printed.
     #[arg(long, value_name = "SEED")]
@@ -94,8 +95,8 @@ impl Args {
         result
     }
 
-    // turn the flags into the count and time window used by core
-    fn resolve_run(&self) -> Result<(usize, Duration, SystemTime), data::request::Error> {
+    // turn the flags into the count and time window used by core, with no count when the shape is to say
+    fn resolve_run(&self) -> Result<(Option<usize>, Duration, SystemTime), data::request::Error> {
         use data::request::{self, Volume, Window};
         let window = match (self.over, self.start, self.end) {
             (Some(over), None, None) => Window::Relative {
@@ -105,12 +106,14 @@ impl Args {
             (None, Some(start), Some(end)) => Window::Absolute { start, end },
             _ => unreachable!("clap enforces exactly one window form"),
         };
+        let now = SystemTime::now();
         let volume = match (self.count, self.rate) {
             (Some(count), None) => Volume::Count(count),
             (None, Some(rate)) => Volume::Rate(rate),
-            _ => unreachable!("clap enforces exactly one volume form"),
+            (None, None) => return request::span(window, now).map(|(over, until)| (None, over, until)),
+            _ => unreachable!("clap enforces at most one volume form"),
         };
-        request::resolve(window, volume, SystemTime::now())
+        request::resolve(window, volume, now).map(|(count, over, until)| (Some(count), over, until))
     }
 
     fn execute<A: DataAdapter>(
@@ -138,6 +141,34 @@ impl Args {
             .map_err(|diags| TraceError::InvalidShape {
                 details: SourceDiags::module(&source, diags),
             })?;
+        // a run that states no volume takes each agent's from the shape
+        let streams = match count {
+            Some(_) => Vec::new(),
+            None => {
+                let stated = bts_core::providers::time::arrivals(&model.walked.graph).unwrap_or_default();
+                let missing: Vec<String> = (model.walked.agents.iter())
+                    .filter(|agent| !stated.iter().any(|arrivals| arrivals.agent == agent.vertex))
+                    .map(|agent| agent.name.clone())
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(TraceError::NoVolume { agents: missing });
+                }
+                let streams = (stated.into_iter())
+                    .map(|arrivals| {
+                        Ok(data::Stream {
+                            agent: arrivals.agent,
+                            count: data::request::count(arrivals.rate, over)?,
+                            distribution: self.dist.clone().unwrap_or(arrivals.distribution),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, data::request::Error>>()
+                    .map_err(TraceError::Request)?;
+                if streams.iter().all(|stream| stream.count == 0) {
+                    return Err(TraceError::NoTracesAtRate);
+                }
+                streams
+            }
+        };
         let seed = match self.seed {
             Some(seed) => seed,
             None => {
@@ -152,13 +183,14 @@ impl Args {
         let format = provider.format();
         let request = data::Request {
             model,
-            count,
+            count: count.unwrap_or_default(),
             over,
-            distribution: self.dist,
+            distribution: self.dist.clone().unwrap_or(data::Distribution::Even),
             until,
             seed,
             filter: self.filter.as_ref().unwrap_or(&default_filter),
             source: &self.from,
+            streams,
         };
         let prepare_error = |error| match error {
             data::PrepareError::Generate(data::Error::Plan(plan_error)) => TraceError::FailedGeneration {
@@ -207,31 +239,6 @@ fn parse_timestamp(value: &str) -> Result<SystemTime, String> {
         .map_err(|_| "timestamp must be RFC 3339 with an offset, like 2026-08-27T14:00:00Z".to_owned())
 }
 
-// traces per second from a <number>/<unit> literal like 20/h or 0.5/m
-fn parse_rate(value: &str) -> Result<f64, String> {
-    let (number, seconds) = if let Some(number) = value.strip_suffix("/ms") {
-        (number, 0.001)
-    } else if let Some(number) = value.strip_suffix("/s") {
-        (number, 1.0)
-    } else if let Some(number) = value.strip_suffix("/m") {
-        (number, 60.0)
-    } else if let Some(number) = value.strip_suffix("/h") {
-        (number, 3_600.0)
-    } else if let Some(number) = value.strip_suffix("/d") {
-        (number, 86_400.0)
-    } else {
-        return Err("rate must end in /ms, /s, /m, /h, or /d".to_owned());
-    };
-    let number = number
-        .parse::<f64>()
-        .map_err(|_| "rate must start with a number".to_owned())?;
-    if !number.is_finite() || number <= 0.0 {
-        return Err("rate must be greater than zero".to_owned());
-    }
-
-    Ok(number / seconds)
-}
-
 pub type Error = ExecutionError<braintrust::Adapter>;
 
 type ExecutionError<A> = TraceError<
@@ -247,6 +254,7 @@ pub enum TraceError<A, F, C, S> {
     EmptyWindow,
     OffsetOutOfRange,
     NoTracesAtRate,
+    NoVolume { agents: Vec<String> },
     ReadShape { path: PathBuf, source: std::io::Error },
     ResolveAttachmentPaths { path: PathBuf, source: std::io::Error },
     InvalidShape { details: SourceDiags },
@@ -266,6 +274,11 @@ impl<A: fmt::Display, F: fmt::Display, C: fmt::Display, S: fmt::Display> fmt::Di
             Self::EmptyWindow => formatter.write_str("window end must be after its start"),
             Self::OffsetOutOfRange => formatter.write_str("offset reaches further back than timestamps can represent"),
             Self::NoTracesAtRate => formatter.write_str("rate over this window rounds to zero traces"),
+            Self::NoVolume { agents } => write!(
+                formatter,
+                "nothing says how many traces to write: pass `--count` or `--rate`, or state arrivals in the shape for {}",
+                agents.iter().map(|agent| format!("`{agent}`")).collect::<Vec<_>>().join(", ")
+            ),
             Self::ReadShape { path, source } => {
                 write!(formatter, "could not read shape {}: {source}", path.display())
             }
@@ -321,6 +334,7 @@ impl<A, F, C, S> From<crate::config::Error> for TraceError<A, F, C, S> {
 mod tests {
     use super::*;
     use crate::cmd::{Cli, Cmd};
+    use bts_core::providers::time::rate as parse_rate;
     use clap::Parser as _;
 
     fn parse_write(argv: &[&str]) -> Result<Args, clap::Error> {
@@ -350,7 +364,8 @@ mod tests {
         assert_eq!(args.from, PathBuf::from("simple.bt"));
         assert_eq!(args.count.unwrap().get(), 25);
         assert_eq!(args.over, Some(Duration::from_secs(3_600)));
-        assert!(matches!(args.dist, data::Distribution::Rate(_)));
+        // left out, so the shape's arrivals may say
+        assert!(args.dist.is_none());
         assert_eq!(args.seed, None);
         assert!(!args.dry_run);
         assert!(!args.json);
@@ -380,7 +395,7 @@ mod tests {
         );
 
         let (count, over, until) = args.resolve_run().unwrap();
-        assert_eq!(count, 3_600);
+        assert_eq!(count, Some(3_600));
         assert_eq!(over, Duration::from_secs(7_200));
         assert_eq!(until, args.end.unwrap());
     }
@@ -410,9 +425,9 @@ mod tests {
 
     #[test]
     fn requires_exactly_one_window_and_volume_form() {
-        // a member of each group is required
+        // a window is required, and the volume may be left to the shape's arrivals
         assert!(parse_write(&["bts", "write", "traces", "--from", "simple.bt", "--count", "1"]).is_err());
-        assert!(parse_write(&["bts", "write", "traces", "--from", "simple.bt", "--over", "1h"]).is_err());
+        assert!(parse_write(&["bts", "write", "traces", "--from", "simple.bt", "--over", "1h"]).is_ok());
 
         // the forms are mutually exclusive
         assert!(
@@ -574,7 +589,7 @@ mod tests {
             "business",
         ])
         .unwrap();
-        assert!(matches!(args.dist, data::Distribution::Rate(_)));
+        assert!(matches!(args.dist, Some(data::Distribution::Rate(_))));
 
         let args = parse_write(&[
             "bts",
@@ -590,7 +605,7 @@ mod tests {
             "1 + 0.8 * sin(2 * pi * hour / 24)",
         ])
         .unwrap();
-        assert!(matches!(args.dist, data::Distribution::Rate(_)));
+        assert!(matches!(args.dist, Some(data::Distribution::Rate(_))));
     }
 
     #[test]

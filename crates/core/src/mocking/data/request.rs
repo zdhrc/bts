@@ -18,6 +18,19 @@ pub struct Request<'a> {
     pub seed: u64,
     pub filter: &'a WriteFilter,
     pub source: &'a std::path::Path,
+    /// The traces of each agent, when agents arrive on their own. With any, `count` and `distribution` are left aside.
+    pub streams: Vec<Stream>,
+}
+
+/// The traces of one agent across the window.
+#[derive(Debug, Clone)]
+pub struct Stream {
+    /// The agent vertex.
+    pub agent: bts_lang::VertexId,
+    /// How many traces it has.
+    pub count: usize,
+    /// How they are placed across the window.
+    pub distribution: Distribution,
 }
 
 pub enum Window {
@@ -51,6 +64,19 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub fn resolve(window: Window, volume: Volume, now: SystemTime) -> Result<(usize, Duration, SystemTime), Error> {
+    let (over, until) = span(window, now)?;
+    let count = match volume {
+        Volume::Count(count) => count.get(),
+        Volume::Rate(rate) => match count(rate, over)? {
+            0 => return Err(Error::NoTracesAtRate),
+            count => count,
+        },
+    };
+    Ok((count, over, until))
+}
+
+/// How long a window is and when it ends.
+pub fn span(window: Window, now: SystemTime) -> Result<(Duration, SystemTime), Error> {
     let (over, until) = match window {
         Window::Relative { over, offset } => (over, now.checked_sub(offset).ok_or(Error::OffsetOutOfRange)?),
         Window::Absolute { start, end } => (end.duration_since(start).map_err(|_| Error::EmptyWindow)?, end),
@@ -58,18 +84,14 @@ pub fn resolve(window: Window, volume: Volume, now: SystemTime) -> Result<(usize
     if over.is_zero() {
         return Err(Error::EmptyWindow);
     }
-    let count = match volume {
-        Volume::Count(count) => count.get(),
-        Volume::Rate(rate) => {
-            let count = (rate * over.as_secs_f64()).round();
-            if !rate.is_finite() || rate <= 0.0 || !count.is_finite() || count >= usize::MAX as f64 {
-                return Err(Error::InvalidRate);
-            }
-            if count < 1.0 {
-                return Err(Error::NoTracesAtRate);
-            }
-            count as usize
-        }
-    };
-    Ok((count, over, until))
+    Ok((over, until))
+}
+
+/// How many traces a rate in traces a second comes to over a window, which may be none.
+pub fn count(rate: f64, over: Duration) -> Result<usize, Error> {
+    let count = (rate * over.as_secs_f64()).round();
+    if !rate.is_finite() || rate <= 0.0 || !count.is_finite() || count >= usize::MAX as f64 {
+        return Err(Error::InvalidRate);
+    }
+    Ok(count as usize)
 }

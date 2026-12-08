@@ -579,6 +579,7 @@ mod tests {
                 seed: 42,
                 filter: &WriteFilter::default(),
                 source: Path::new("shape.bt"),
+                streams: Vec::new(),
             },
             &client,
         )

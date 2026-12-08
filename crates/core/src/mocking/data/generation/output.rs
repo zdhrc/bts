@@ -22,6 +22,8 @@ pub(super) struct Plan {
     pub(super) attachments: Box<[Attachment]>,
     // keep application times the same with or without scorer spans
     pub(super) scorer_postlude: bool,
+    // how many traces each stream of arrivals has, in order, and empty when all arrive as one
+    pub(super) groups: Box<[usize]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -478,14 +480,48 @@ pub(super) fn plan_with_filter(model: &Model, count: usize, seed: u64, filter: &
         .filter(|agent| filter.matches("entry", Some(&span_name(graph, agent.entry))))
         .collect();
     debug_assert!(!selected.is_empty());
+    // the selected agents take turns
+    let order = (0..count).map(|index| selected[index % selected.len()]).collect();
+    planned(model, order, Box::default(), seed, filter)
+}
+
+// Each stream is the traces of one agent, and the streams follow one another in the plan.
+pub(super) fn plan_streams(
+    model: &Model,
+    streams: &[(VertexId, usize)],
+    seed: u64,
+    filter: &WriteFilter,
+) -> Result<Plan, Error> {
+    let walked = walked(model);
+    let mut order = Vec::new();
+    let mut groups = Vec::new();
+    for (vertex, count) in streams {
+        let agent = (walked.agents.iter())
+            .find(|agent| agent.vertex == *vertex)
+            .filter(|agent| filter.matches("entry", Some(&span_name(&walked.graph, agent.entry))));
+        let before = order.len();
+        order.extend(agent.into_iter().flat_map(|agent| std::iter::repeat_n(agent, *count)));
+        groups.push(order.len() - before);
+    }
+    planned(model, order, groups.into(), seed, filter)
+}
+
+fn planned(
+    model: &Model,
+    order: Vec<&WalkedAgent>,
+    groups: Box<[usize]>,
+    seed: u64,
+    filter: &WriteFilter,
+) -> Result<Plan, Error> {
+    let walked = walked(model);
+    let graph = &walked.graph;
     let scorer_postlude = walked.agents.iter().any(|agent| has_scorer(graph, &agent.plan));
     let mut events = Vec::new();
-    let mut traces = Vec::with_capacity(count);
+    let mut traces = Vec::with_capacity(order.len());
     let mut attachments = Vec::new();
-    for index in 0..count {
+    for (index, agent) in order.into_iter().enumerate() {
         // every draw is addressed by the seed, the trace index and its place in the plan,
         // so a trace's values depend on nothing generated before it
-        let agent = selected[index % selected.len()];
         let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed);
         let outcome = ran(model, &agent.plan, &environment, index)?;
         let start = events.len();
@@ -510,6 +546,7 @@ pub(super) fn plan_with_filter(model: &Model, count: usize, seed: u64, filter: &
         traces: traces.into_boxed_slice(),
         attachments: attachments.into_boxed_slice(),
         scorer_postlude,
+        groups,
     })
 }
 
@@ -569,6 +606,7 @@ pub(super) fn plan_experiment(
         traces: traces.into_boxed_slice(),
         attachments: attachments.into_boxed_slice(),
         scorer_postlude: false,
+        groups: Box::default(),
     })
 }
 
@@ -696,6 +734,7 @@ pub(super) fn plan_case_data(model: &Model, case: &Case, seed: u64) -> Result<Pl
         traces: std::iter::once(0..1).collect(),
         attachments: attachments.into_boxed_slice(),
         scorer_postlude: false,
+        groups: Box::default(),
     })
 }
 

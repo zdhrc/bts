@@ -291,7 +291,14 @@ impl Materializer {
     // anchors spread traces across the past window, leaving room for the longest trace to finish by now
     // with a seed, the ids of a trace follow from the seed, the name of its root span and where the trace
     // comes in the run, so the same run writes the same rows again and no other run does
-    fn new(plan: Plan, over: Duration, distribution: &Distribution, now: SystemTime, seed: Option<u64>) -> Result<Self, Error> {
+    // each stream of arrivals is placed by its own distribution, and one distribution places a plan with no streams
+    fn new(
+        plan: Plan,
+        over: Duration,
+        distributions: &[&Distribution],
+        now: SystemTime,
+        seed: Option<u64>,
+    ) -> Result<Self, Error> {
         let mut span_ids = Vec::with_capacity(plan.events.len());
         let mut row_ids = Vec::with_capacity(plan.events.len());
         for (index, trace) in plan.traces.iter().enumerate() {
@@ -347,27 +354,43 @@ impl Materializer {
         let window_start = now
             .checked_sub(over)
             .ok_or_else(|| Error::new(ErrorKind::TimestampOutOfRange, EventRef(0)))?;
-        let last_index = plan.traces.len().saturating_sub(1);
         let mut anchors = Vec::with_capacity(plan.events.len());
-        let positions = match distribution {
-            Distribution::Even => None,
-            Distribution::Rate(rate) => Some(
-                rate.positions(plan.traces.len(), window_start, over, available, seed.unwrap_or_default())
-                    .ok_or_else(|| Error::new(ErrorKind::EmptyRate, EventRef(0)))?,
-            ),
+        let whole = [plan.traces.len()];
+        let groups = if plan.groups.is_empty() {
+            &whole[..]
+        } else {
+            &plan.groups[..]
         };
-
-        for (index, trace) in plan.traces.iter().enumerate() {
-            let position = match &positions {
-                Some(positions) => positions[index],
-                None if last_index == 0 => 1.0,
-                None => index as f64 / last_index as f64,
+        let mut first = 0;
+        for (group, (count, distribution)) in groups.iter().zip(distributions).enumerate() {
+            let last_index = count.saturating_sub(1);
+            let positions = match distribution {
+                Distribution::Even => None,
+                // each stream after the first draws its own arrivals
+                Distribution::Rate(rate) => Some(
+                    rate.positions(
+                        *count,
+                        window_start,
+                        over,
+                        available,
+                        seed.unwrap_or_default() ^ (group as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                    )
+                    .ok_or_else(|| Error::new(ErrorKind::EmptyRate, EventRef(0)))?,
+                ),
             };
-            let anchor = window_start
-                .checked_add(available.mul_f64(position))
-                .ok_or_else(|| Error::new(ErrorKind::TimestampOutOfRange, EventRef(trace.start)))?;
+            for (index, trace) in plan.traces[first..first + count].iter().enumerate() {
+                let position = match &positions {
+                    Some(positions) => positions[index],
+                    None if last_index == 0 => 1.0,
+                    None => index as f64 / last_index as f64,
+                };
+                let anchor = window_start
+                    .checked_add(available.mul_f64(position))
+                    .ok_or_else(|| Error::new(ErrorKind::TimestampOutOfRange, EventRef(trace.start)))?;
 
-            anchors.extend(std::iter::repeat_n(anchor, trace.len()));
+                anchors.extend(std::iter::repeat_n(anchor, trace.len()));
+            }
+            first += count;
         }
 
         Ok(Self {
@@ -586,7 +609,18 @@ pub(super) fn materialize(
     now: SystemTime,
     seed: Option<u64>,
 ) -> Result<EventBatch, Error> {
-    Materializer::new(plan, over, distribution, now, seed)?.materialize()
+    Materializer::new(plan, over, &[distribution], now, seed)?.materialize()
+}
+
+// places each stream of the plan by its own distribution, in the order the plan holds them
+pub(super) fn materialize_streams(
+    plan: Plan,
+    over: Duration,
+    distributions: &[&Distribution],
+    now: SystemTime,
+    seed: Option<u64>,
+) -> Result<EventBatch, Error> {
+    Materializer::new(plan, over, distributions, now, seed)?.materialize()
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -784,6 +818,7 @@ mod tests {
             }]),
             traces: Box::new([0..1]),
             scorer_postlude: false,
+            groups: Box::default(),
         };
         let error = materialize(plan, Duration::from_secs(3_600), Distribution::Even, SystemTime::now()).unwrap_err();
 

@@ -18,6 +18,7 @@
 pub mod agent;
 pub mod braintrust;
 pub mod conformance;
+pub mod time;
 pub mod world;
 
 use crate::mocking::{Function, code, data};

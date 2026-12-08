@@ -1,11 +1,12 @@
 //! The browser interface of bts: checking, generating, writing and building from a shape.
-use bts_core::providers::{CodeProvider as _, Contributor as _, Provider as _, With, braintrust, world};
+use bts_core::providers::{CodeProvider as _, Contributor as _, Provider as _, With, braintrust, time, world};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 use wasm_bindgen::prelude::*;
 
 // the one place this crate names its providers, operations reach them through the provider traits
-// braintrust lowers and delivers, world adds its kinds and functions
-const PROVIDER: With<braintrust::Provider, world::Bundle> = With(braintrust::PROVIDER, world::Bundle);
+// braintrust lowers and delivers, world adds its kinds and functions, and time says when traces begin
+const PROVIDER: With<With<braintrust::Provider, world::Bundle>, time::Bundle> =
+    With(With(braintrust::PROVIDER, world::Bundle), time::Bundle);
 
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
