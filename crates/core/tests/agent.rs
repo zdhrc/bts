@@ -2101,19 +2101,38 @@ fn generated_agents_count_the_tokens_of_their_llm_steps() {
 "#;
     let model = lower(source).unwrap();
     for details in generated_runs(&model, "chat") {
+        // a model call that states no time to its first token gets one, a share of how long the call took
         let metrics: Vec<_> = (details["spans"].as_array().unwrap().iter())
-            .map(|span| (span["name"].as_str().unwrap().to_owned(), span["metrics"].clone()))
+            .map(|span| {
+                let (name, mut metrics) = (span["name"].as_str().unwrap().to_owned(), span["metrics"].clone());
+                if span["type"] == "llm" && name != "timed" {
+                    let first = metrics.as_object_mut().unwrap().remove("time_to_first_token").unwrap();
+                    let (first, took) = (first.as_f64().unwrap(), span["duration"].as_f64().unwrap());
+                    assert!(first > 0.0 && first < took, "{name}: {first} of {took}");
+                }
+                (name, metrics)
+            })
             .collect();
         let expected = [
             ("request", Value::Null),
-            ("bare", json!({"prompt_tokens": 0, "completion_tokens": 0, "tokens": 0})),
+            (
+                "bare",
+                json!({"prompt_tokens": 0, "completion_tokens": 0, "tokens": 0, "prompt_cached_tokens": 0}),
+            ),
             (
                 "timed",
-                json!({"prompt_tokens": 3, "completion_tokens": 2, "tokens": 5, "time_to_first_token": 0.25}),
+                json!({"prompt_tokens": 3, "completion_tokens": 2, "tokens": 5, "time_to_first_token": 0.25, "prompt_cached_tokens": 0}),
             ),
-            ("cached", json!({"prompt_tokens": 0, "completion_tokens": 2, "tokens": 2})),
+            (
+                "cached",
+                json!({"prompt_tokens": 0, "completion_tokens": 2, "tokens": 2, "prompt_cached_tokens": 0}),
+            ),
             // a chat message counts its content, each message of a prompt 3 more, and the reply 3
-            ("chatty", json!({"prompt_tokens": 14, "completion_tokens": 2, "tokens": 16})),
+            // the system message it opens with is 8 of its 21 characters, so that share was read from a cache
+            (
+                "chatty",
+                json!({"prompt_tokens": 14, "completion_tokens": 2, "tokens": 16, "prompt_cached_tokens": 5}),
+            ),
         ]
         .map(|(name, metrics)| (name.to_owned(), metrics));
         assert_eq!(metrics, expected);
@@ -2336,7 +2355,20 @@ fn the_world_example_agrees_in_data_and_code() {
             assert_eq!(details["output"], trace[2].1["content"]);
         }
     }
-    assert_eq!(runs[0], runs[1]);
+    // the seed fixes the world and not how long a model call takes, which each run draws for itself
+    let untimed = |run: &Value| {
+        let mut run = run.clone();
+        for details in run.as_array_mut().unwrap() {
+            for span in details["spans"].as_array_mut().unwrap() {
+                span.as_object_mut().unwrap().remove("duration");
+                if let Some(metrics) = span.get_mut("metrics").and_then(Value::as_object_mut) {
+                    metrics.remove("time_to_first_token");
+                }
+            }
+        }
+        run
+    };
+    assert_eq!(untimed(&runs[0]), untimed(&runs[1]));
     // an agent given a trace as well builds the world of that trace
     let later = data::generate(
         model.clone(),

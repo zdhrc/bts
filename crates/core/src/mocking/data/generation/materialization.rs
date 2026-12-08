@@ -1,9 +1,10 @@
 //! Places generated traces in time: the window, the rate over it and how long each event takes.
-use super::super::{Event, EventBatch, EventKind};
+use super::super::{Event, EventBatch, EventKind, Value as JsonValue};
 use super::output::{EventFields, EventPlan, EventRef, Plan};
 use bts_lang::syntax::{BinOp, Expr, ExprKind, UnaryOp, parse_expression};
 use rand::{Rng, RngCore, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
+use std::collections::BTreeMap as JsonMap;
 use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -400,7 +401,10 @@ impl Materializer {
                     metrics,
                     tags,
                 } = event.fields;
-                let metrics = metrics.unwrap_or_default();
+                let mut metrics = metrics.unwrap_or_default();
+                if event.kind == EventKind::Llm {
+                    model_usage(input.as_ref(), &mut metrics, event.duration);
+                }
                 for key in ["start", "end"] {
                     if metrics.contains_key(key) {
                         return Err(Error::new(ErrorKind::ReservedMetric(key), event_ref));
@@ -469,6 +473,40 @@ fn last_descendants(events: &[EventPlan]) -> Box<[usize]> {
 }
 
 // application children run in order
+// What a model call reports besides its counts, where the author wrote neither: how much of the prompt
+// was read from a cache, and how long the first token took. The system messages a prompt opens with are
+// the part a provider caches, so they take their share of the prompt by length. The first token takes
+// most of a short reply and little of a long one. A generated agent's runtime works both out the same way.
+fn model_usage(input: Option<&JsonValue>, metrics: &mut JsonMap<String, JsonValue>, duration: Option<Duration>) {
+    let count = |metrics: &JsonMap<String, JsonValue>, key: &str| metrics.get(key).and_then(JsonValue::as_u64);
+    if !metrics.contains_key("prompt_cached_tokens")
+        && let Some(prompt) = count(metrics, "prompt_tokens")
+    {
+        let messages = input.and_then(JsonValue::as_array).map(Vec::as_slice).unwrap_or_default();
+        let size = |message: &JsonValue| {
+            message
+                .get("content")
+                .and_then(JsonValue::as_str)
+                .map_or(0, |text| text.chars().count() as u64)
+        };
+        let lead: u64 = (messages.iter())
+            .take_while(|message| message.get("role").and_then(JsonValue::as_str) == Some("system"))
+            .map(size)
+            .sum();
+        let all: u64 = messages.iter().map(size).sum();
+        let cached = if lead == 0 { 0 } else { prompt * lead / all };
+        metrics.insert("prompt_cached_tokens".to_owned(), JsonValue::from(cached));
+    }
+    if !metrics.contains_key("time_to_first_token")
+        && let Some(completion) = count(metrics, "completion_tokens")
+        && let Some(duration) = duration
+    {
+        let share = (12.0 / (12.0 + completion as f64)).clamp(0.08, 0.9);
+        let first = (duration.as_secs_f64() * share * 1000.0 + 0.5).floor() / 1000.0;
+        metrics.insert("time_to_first_token".to_owned(), JsonValue::from(first));
+    }
+}
+
 // scorer children start after their parent ends and do not change its timing
 fn layout(
     events: &[EventPlan],

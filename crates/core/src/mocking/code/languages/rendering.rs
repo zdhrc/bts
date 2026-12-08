@@ -877,6 +877,8 @@ class Span:
     def log(self, **fields):
         fields = {key: _value(value) for key, value in fields.items()}
         self.fields.update(fields)
+        usage = _model_usage(self.kind, self.fields)
+        if usage is not None: self.fields["metrics"] = fields["metrics"] = usage
         for key in ("metadata", "metrics"):
             if key in fields and not isinstance(fields[key], dict): raise TypeError(key + " must be an object")
         if "tags" in fields and (not isinstance(fields["tags"], list) or any(type(tag) is not str for tag in fields["tags"])): raise TypeError("tags must be strings")
@@ -901,6 +903,29 @@ class Span:
 def _force(value):
     return value() if callable(value) else value
 
+
+# What a model call reports besides its counts, where the step logged neither: how much of the prompt
+# was read from a cache, and how long the first token took.
+def _model_usage(kind, fields):
+    metrics = fields.get("metrics")
+    if kind != "llm" or not isinstance(metrics, dict): return None
+    usage = dict(metrics)
+    prompt, completion, duration = usage.get("prompt_tokens"), usage.get("completion_tokens"), fields.get("duration")
+    if "prompt_cached_tokens" not in usage and type(prompt) is int:
+        # the system messages a prompt opens with are the part a provider caches
+        messages = fields.get("input")
+        messages = [item if isinstance(item, dict) else {} for item in messages] if isinstance(messages, list) else []
+        sizes = [len(item["content"]) if isinstance(item.get("content"), str) else 0 for item in messages]
+        lead = 0
+        for item, size in zip(messages, sizes):
+            if item.get("role") != "system": break
+            lead += size
+        usage["prompt_cached_tokens"] = prompt * lead // sum(sizes) if lead else 0
+    if "time_to_first_token" not in usage and type(completion) is int and type(duration) in (int, float):
+        # the first token takes most of a short reply and little of a long one
+        share = min(max(12 / (12 + completion), 0.08), 0.9)
+        usage["time_to_first_token"] = int(duration * share * 1000 + 0.5) / 1000
+    return usage
 
 def _value(value):
     value = _force(value)
@@ -1090,6 +1115,7 @@ def _details(root):
         fields = {key: _value(_read(scope, key)) for key in scope.fields}
 %end
         scope.log(**fields)
+        if "metrics" in fields: fields["metrics"] = scope.fields["metrics"]
         for key in ("metadata", "metrics"):
             if key in fields and not isinstance(fields[key], dict): raise TypeError(key + " must be an object")
         if "tags" in fields and (not isinstance(fields["tags"], list) or any(type(tag) is not str for tag in fields["tags"])):
@@ -1237,6 +1263,8 @@ class Span {
     log(fields: Record<string, any>): void {
         fields = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, _value(value)]));
         Object.assign(this.fields, fields);
+        const usage = _modelUsage(this.kind, this.fields);
+        if (usage !== null) this.fields.metrics = fields.metrics = usage;
         for(const key of ["metadata", "metrics"]) if(key in fields && (fields[key]===null || typeof fields[key]!=="object" || Array.isArray(fields[key]))) throw new TypeError(key+" must be an object");
         if("tags" in fields && (!Array.isArray(fields.tags) || fields.tags.some((tag:unknown)=>typeof tag!=="string"))) throw new TypeError("tags must be strings");
 %traced
@@ -1250,6 +1278,28 @@ class Span {
 %end
 }
 function _force(value: unknown): any { return typeof value === "function" ? value() : value; }
+// What a model call reports besides its counts, where the step logged neither: how much of the prompt
+// was read from a cache, and how long the first token took.
+function _modelUsage(kind: string, fields: Record<string, any>): Record<string, any> | null {
+    const metrics = fields.metrics;
+    if (kind !== "llm" || metrics === null || typeof metrics !== "object" || Array.isArray(metrics)) return null;
+    const usage: Record<string, any> = {...metrics};
+    if (!("prompt_cached_tokens" in usage) && Number.isInteger(usage.prompt_tokens)) {
+        // the system messages a prompt opens with are the part a provider caches
+        const messages: any[] = (Array.isArray(fields.input) ? fields.input : []).map((item: any) => item !== null && typeof item === "object" ? item : {});
+        const sizes = messages.map(item => typeof item.content === "string" ? Array.from(item.content).length : 0);
+        let lead = 0;
+        for (let index = 0; index < messages.length && messages[index].role === "system"; index++) lead += sizes[index];
+        usage.prompt_cached_tokens = lead ? Math.floor(usage.prompt_tokens * lead / sizes.reduce((sum, size) => sum + size, 0)) : 0;
+    }
+    if (!("time_to_first_token" in usage) && Number.isInteger(usage.completion_tokens) && typeof fields.duration === "number") {
+        // the first token takes most of a short reply and little of a long one
+        const share = Math.min(Math.max(12 / (12 + usage.completion_tokens), 0.08), 0.9);
+        usage.time_to_first_token = Math.floor(fields.duration * share * 1000 + 0.5) / 1000;
+    }
+    return usage;
+}
+
 function _value(value: unknown): any {
     value = _force(value);
     if (value instanceof _Float) return value;
@@ -1477,6 +1527,7 @@ function _details(root: Span): {output: unknown, spans: Record<string, unknown>[
         const fields: Record<string, any> = Object.fromEntries(Object.keys(scope.fields).map(key => [key, _value(_read(scope, key))]));
 %end
         scope.log(fields);
+        if ("metrics" in fields) fields.metrics = scope.fields.metrics;
         for (const key of ["metadata", "metrics"]) {
             if (key in fields && (fields[key] === null || typeof fields[key] !== "object" || Array.isArray(fields[key]))) throw new TypeError(key + " must be an object");
         }

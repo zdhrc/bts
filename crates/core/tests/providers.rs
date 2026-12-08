@@ -641,7 +641,7 @@ fn a_provider_compiles_source_against_its_own_definitions() {
     assert!(
         braintrust::PROVIDER
             .schema()
-            .definition(1)
+            .definition(2)
             .unwrap()
             .text
             .contains("tokens(self.input)")
@@ -821,7 +821,21 @@ fn an_llm_span_counts_its_own_tokens() {
     assert_eq!(metric("chatty", "completion_tokens"), Some(data::Value::from(call)));
     // what a step adds sits beside the counts, and what it replaces feeds the total
     assert_eq!(metric("timed", "time_to_first_token"), Some(data::Value::from(0.25)));
-    assert_eq!(metric("full", "time_to_first_token"), None);
+    // a model call says how long its first token took, a share of how long the call took, and how much
+    // of its prompt was read from a cache, which is the share the system messages it opens with take by length
+    for span in ["full", "bare", "chatty"] {
+        let event = batch.events.iter().find(|event| event.name == span).unwrap();
+        let took = event.end.duration_since(event.start).unwrap().as_secs_f64();
+        let first = metric(span, "time_to_first_token").and_then(|first| first.as_f64()).unwrap();
+        assert!(first > 0.0 && first < took, "{span}: {first} of {took}");
+    }
+    assert_eq!(metric("full", "prompt_cached_tokens"), Some(data::Value::from(0)));
+    assert_eq!(
+        metric("chatty", "prompt_cached_tokens"),
+        Some(data::Value::from(messages * 15 / 40))
+    );
+    // a step that writes either one keeps what it wrote
+    assert_eq!(metric("timed", "prompt_cached_tokens"), Some(data::Value::from(0)));
     assert_eq!(metric("cached", "prompt_tokens"), Some(data::Value::from(0)));
     assert_eq!(metric("cached", "tokens"), Some(data::Value::from(completion)));
     // a step with no input or output has nothing to count

@@ -95,6 +95,9 @@ static LLM: LazyLock<VertexKind> = LazyLock::new(|| {
         .field("output", T::Any)
         .role("output")
         .default(Value::Null)
+        // a model call takes a second or two unless the author says how long
+        .field("duration", T::Number)
+        .value("range(0.5, 2.5)")
         .field("metrics", T::Object)
         .value(
             "{
@@ -163,7 +166,7 @@ mod tests {
         assert_eq!(agent.detail::<Role>(), Some(&Role::Agent));
         let task = &model.kinds[model.kind_names["task"].0].def;
         assert!(task.detail::<Entry>().unwrap().accepts(task));
-        assert_eq!(model.sources, ["user.bt", "<provider expression>"]);
+        assert_eq!(model.sources, ["user.bt", "<provider expression>", "<provider expression>"]);
         for name in ["tool", "task", "llm", "function", "scorer"] {
             let kind = model.kinds.iter().find(|kind| kind.name == name).unwrap();
             assert_eq!(kind.base, "span");
