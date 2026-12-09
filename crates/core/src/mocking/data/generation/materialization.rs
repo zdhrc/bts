@@ -499,6 +499,7 @@ impl Materializer {
                 }
                 if event.kind == EventKind::Llm {
                     model_usage(input.as_ref(), &mut metrics, event.duration);
+                    input.iter_mut().chain(&mut output).for_each(chat);
                 }
                 for key in ["start", "end"] {
                     if metrics.contains_key(key) {
@@ -568,6 +569,23 @@ fn last_descendants(events: &[EventPlan]) -> Box<[usize]> {
 }
 
 // application children run in order
+// A model call reports its messages as a chat API takes them: whatever else a graph keeps on a message,
+// such as what an action of a composition is called and who took it, stays in the graph. A generated
+// agent's runtime reports them the same way.
+fn chat(value: &mut JsonValue) {
+    fn message(item: &mut JsonValue) {
+        if let JsonValue::Object(fields) = item
+            && fields.get("role").is_some_and(|role| role.as_str().is_some())
+        {
+            fields.retain(|key, _| ["role", "content", "name", "tool_calls", "tool_call_id"].contains(&key.as_str()));
+        }
+    }
+    match value {
+        JsonValue::Array(items) => items.iter_mut().for_each(message),
+        other => message(other),
+    }
+}
+
 // What a model call reports besides its counts, where the author wrote neither: how much of the prompt
 // was read from a cache, and how long the first token took. The system messages a prompt opens with are
 // the part a provider caches, so they take their share of the prompt by length. The first token takes

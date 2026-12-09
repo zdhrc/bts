@@ -16,6 +16,9 @@ fn expression_at(value: &Expr, lang: ScorerLang, context: u8) -> String {
     let at = |value: &Expr, context| expression_at(value, lang, context);
     let (text, precedence) = match value {
         Expr::Name(name) => (name.clone(), 10),
+        Expr::Op(op) => (op_name(*op, lang).into(), 10),
+        // a hole stands only while functions are compared, and none is left to print
+        Expr::Hole => (String::new(), 10),
         Expr::Number(number) => (number.clone(), if number.starts_with('-') { 8 } else { 10 }),
         Expr::String(text) => (serde_json::to_string(text).unwrap(), 10),
         Expr::Bool(value) => (
@@ -844,6 +847,7 @@ class ExecutionContext:
                 parent = parent.parent
             rows.append({"name": span.name, "type": span.kind, "parent": indices.get(parent),
                          **{key: _value(value) for key, value in span.fields.items()}})
+            if span.kind == "llm": rows[-1].update({key: _chat(rows[-1][key]) for key in ("input", "output") if key in rows[-1]})
         for span, row in zip(self.records, rows):
             row["start"], row["duration"] = span.start, span.lasts()
             # a scorer runs once its span is over
@@ -930,6 +934,7 @@ class Span:
         self.fields.update(fields)
         usage = _model_usage(self.kind, self.fields)
         if usage is not None: self.fields["metrics"] = fields["metrics"] = usage
+        if self.kind == "llm": fields = {key: _chat(value) if key in ("input", "output") else value for key, value in fields.items()}
         for key in ("metadata", "metrics"):
             if key in fields and not isinstance(fields[key], dict): raise TypeError(key + " must be an object")
         if "tags" in fields and (not isinstance(fields["tags"], list) or any(type(tag) is not str for tag in fields["tags"])): raise TypeError("tags must be strings")
@@ -953,6 +958,16 @@ class Span:
 
 def _force(value):
     return value() if callable(value) else value
+
+
+# A model call reports its messages as a chat API takes them: whatever else the agent keeps on a
+# message stays with the agent.
+def _chat(value):
+    keys = ("role", "content", "name", "tool_calls", "tool_call_id")
+    def message(item):
+        if isinstance(item, dict) and type(item.get("role")) is str: return {key: item[key] for key in item if key in keys}
+        return item
+    return [message(item) for item in value] if isinstance(value, list) else message(value)
 
 
 # What a model call reports besides its counts, where the step logged neither: how much of the prompt
@@ -1265,8 +1280,9 @@ class ExecutionContext {
         const rows: Record<string, any>[] = this.records.map(span => {
             let parent = span.parent;
             while (parent !== null && !indices.has(parent)) parent = parent.parent;
+            const told = (key: string, value: unknown) => span.kind === "llm" && (key === "input" || key === "output") ? _chat(value) : value;
             return {name: span.name, type: span.kind, parent: parent === null ? null : indices.get(parent),
-                ...Object.fromEntries(Object.entries(span.fields).map(([key, value]) => [key, _serialize(value)]))};
+                ...Object.fromEntries(Object.entries(span.fields).map(([key, value]) => [key, told(key, _serialize(value))]))};
         });
         this.records.forEach((span, index) => {
             const row = rows[index]; row.start = span.start; row.duration = span.lasts();
@@ -1369,6 +1385,7 @@ class Span {
         Object.assign(this.fields, fields);
         const usage = _modelUsage(this.kind, this.fields);
         if (usage !== null) this.fields.metrics = fields.metrics = usage;
+        if (this.kind === "llm") fields = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, key === "input" || key === "output" ? _chat(value) : value]));
         for(const key of ["metadata", "metrics"]) if(key in fields && (fields[key]===null || typeof fields[key]!=="object" || Array.isArray(fields[key]))) throw new TypeError(key+" must be an object");
         if("tags" in fields && (!Array.isArray(fields.tags) || fields.tags.some((tag:unknown)=>typeof tag!=="string"))) throw new TypeError("tags must be strings");
 %traced
@@ -1382,6 +1399,14 @@ class Span {
 %end
 }
 function _force(value: unknown): any { return typeof value === "function" ? value() : value; }
+// A model call reports its messages as a chat API takes them: whatever else the agent keeps on a
+// message stays with the agent.
+function _chat(value: unknown): unknown {
+    const keys = ["role", "content", "name", "tool_calls", "tool_call_id"];
+    const message = (item: any) => item !== null && typeof item === "object" && !Array.isArray(item) && typeof item.role === "string"
+        ? Object.fromEntries(Object.entries(item).filter(([key]) => keys.includes(key))) : item;
+    return Array.isArray(value) ? value.map(message) : message(value);
+}
 // What a model call reports besides its counts, where the step logged neither: how much of the prompt
 // was read from a cache, and how long the first token took.
 function _modelUsage(kind: string, fields: Record<string, any>): Record<string, any> | null {
@@ -2417,6 +2442,13 @@ fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'s
             .filter_map(|helper| helper.whole.map(|whole| (whole.name, whole.reads_as))),
     );
     names
+}
+
+// The name an operation's helper reads by in generated code.
+fn op_name(op: crate::mocking::code::lowering::code::Op, lang: ScorerLang) -> &'static str {
+    (library_names(lang, &[]).into_iter())
+        .find(|(name, _)| *name == op.name())
+        .map_or(op.name(), |(_, reads_as)| reads_as)
 }
 
 // A text with every helper in it called by the name it reads as.

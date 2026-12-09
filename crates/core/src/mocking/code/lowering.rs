@@ -1,7 +1,7 @@
 //! Lower domain expressions and execution scopes into generated functions.
 
 use crate::mocking::{BinOp, Model, ScorerLang, UnaryOp};
-use code::{Dependency, Expr, Statement, Variable};
+use code::{Dependency, Expr, Op, Statement, Variable};
 use serde_json::{Value as Json, json};
 use std::collections::HashSet;
 
@@ -26,9 +26,133 @@ pub(crate) mod code {
         Child(String, String),
     }
 
-    #[derive(Clone, Debug)]
+    /// An operation of the language that generated code performs. Each language writes it in
+    /// its own form where it has one, and calls a helper of the runtime where it has none.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Op {
+        Abs,
+        AgentResult,
+        Arithmetic,
+        Array,
+        At,
+        Boolean,
+        Ceil,
+        Chance,
+        CheckType,
+        Child,
+        Clamp,
+        Compose,
+        Contains,
+        Count,
+        Details,
+        Duration,
+        Emissions,
+        EndsWith,
+        Equal,
+        Extreme,
+        Firings,
+        Float,
+        Floor,
+        Fold,
+        Index,
+        Join,
+        Lazy,
+        Len,
+        Lower,
+        Num,
+        Pick,
+        RandomText,
+        Range,
+        Read,
+        Render,
+        Replace,
+        RequireArrivals,
+        Round,
+        Sample,
+        SampleItems,
+        ScoreSpan,
+        Select,
+        Sequence,
+        Slice,
+        Split,
+        SplitPick,
+        StartsWith,
+        Text,
+        Trim,
+        Upper,
+        Uuid,
+        Value,
+        Weighted,
+    }
+
+    impl Op {
+        /// The name of the helper in the runtime text.
+        pub fn name(self) -> &'static str {
+            match self {
+                Self::Abs => "_abs",
+                Self::AgentResult => "_agent_result",
+                Self::Arithmetic => "_arithmetic",
+                Self::Array => "_array",
+                Self::At => "_at",
+                Self::Boolean => "_boolean",
+                Self::Ceil => "_ceil",
+                Self::Chance => "_chance",
+                Self::CheckType => "_check_type",
+                Self::Child => "_child",
+                Self::Clamp => "_clamp",
+                Self::Compose => "_compose",
+                Self::Contains => "_contains",
+                Self::Count => "_count",
+                Self::Details => "_details",
+                Self::Duration => "_duration",
+                Self::Emissions => "_emissions",
+                Self::EndsWith => "_ends_with",
+                Self::Equal => "_equal",
+                Self::Extreme => "_extreme",
+                Self::Firings => "_firings",
+                Self::Float => "_float",
+                Self::Floor => "_floor",
+                Self::Fold => "_fold",
+                Self::Index => "_index",
+                Self::Join => "_join",
+                Self::Lazy => "_lazy",
+                Self::Len => "_len",
+                Self::Lower => "_lower",
+                Self::Num => "_num",
+                Self::Pick => "_pick",
+                Self::RandomText => "_random_text",
+                Self::Range => "_range",
+                Self::Read => "_read",
+                Self::Render => "_render",
+                Self::Replace => "_replace",
+                Self::RequireArrivals => "_require_arrivals",
+                Self::Round => "_round",
+                Self::Sample => "_sample",
+                Self::SampleItems => "_sample_items",
+                Self::ScoreSpan => "_score_span",
+                Self::Select => "_select",
+                Self::Sequence => "_sequence",
+                Self::Slice => "_slice",
+                Self::Split => "_split",
+                Self::SplitPick => "_split_pick",
+                Self::StartsWith => "_starts_with",
+                Self::Text => "_text",
+                Self::Trim => "_trim",
+                Self::Upper => "_upper",
+                Self::Uuid => "_uuid",
+                Self::Value => "_value",
+                Self::Weighted => "_weighted",
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
     pub enum Expr {
         Name(String),
+        /// An operation, where it stands as what is called.
+        Op(Op),
+        /// Where a constant was taken out of a function, while functions are compared.
+        Hole,
         String(String),
         Number(String),
         Bool(bool),
@@ -109,6 +233,31 @@ pub(crate) mod code {
                 keywords: vec![],
             }
         }
+        pub fn op(op: Op, args: Vec<Expr>) -> Self {
+            Self::call(Self::Op(op), args)
+        }
+        /// The operation a value performs and what it is performed on.
+        pub fn operation(&self) -> Option<(Op, &[Expr])> {
+            match self {
+                Self::Call { function, args, .. } => Some((function.as_op()?, args)),
+                _ => None,
+            }
+        }
+        /// The operation this is, where it stands as what is called.
+        pub fn as_op(&self) -> Option<Op> {
+            match self {
+                Self::Op(op) => Some(*op),
+                _ => None,
+            }
+        }
+        /// The name what is called goes by: a function's own, or the runtime name of an operation.
+        pub fn called(&self) -> Option<&str> {
+            match self {
+                Self::Name(name) => Some(name),
+                Self::Op(op) => Some(op.name()),
+                _ => None,
+            }
+        }
         pub fn member(self, name: impl Into<String>) -> Self {
             Self::Member(Box::new(self), name.into())
         }
@@ -135,7 +284,7 @@ pub(crate) mod code {
             }
         }
         pub fn lazy(self) -> Self {
-            Self::call("_lazy", vec![self.lambda(vec![])])
+            Self::op(Op::Lazy, vec![self.lambda(vec![])])
         }
         pub fn read(self, dependency: Dependency) -> Self {
             Self::Read {
@@ -408,7 +557,7 @@ pub(crate) mod code {
         }
     }
 
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Debug, Default, PartialEq)]
     pub struct Parameter {
         pub name: String,
         pub members: Vec<String>,
@@ -444,7 +593,7 @@ pub(crate) mod code {
         }
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq)]
     pub enum Variable {
         Declare {
             name: String,
@@ -469,7 +618,7 @@ pub(crate) mod code {
         }
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq)]
     pub enum Statement {
         Variable(Variable),
         Return(Expr),
@@ -496,7 +645,7 @@ pub(crate) mod code {
         Function(Function),
     }
 
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Debug, Default, PartialEq)]
     pub struct Function {
         pub name: String,
         pub parameters: Vec<Parameter>,
@@ -617,8 +766,8 @@ pub(crate) fn agent(
     traced: bool,
     unsupported: &Unsupported,
 ) -> Result<Agent, String> {
-    let mut agent = assemble(model, lang, true, false, &|ordered, told| {
-        planned::body(model, agent, lang, ordered, told, unsupported)
+    let mut agent = assemble(model, lang, false, &|told| {
+        planned::body(model, agent, lang, told, unsupported)
     })?;
     if !traced {
         untraced(&mut agent.functions);
@@ -647,7 +796,7 @@ fn read_field(frame: Expr, key: &str, direct: bool) -> Expr {
     let value = if direct {
         frame.clone().member(key)
     } else {
-        Expr::call("_read", vec![frame.clone(), Expr::string(key)])
+        Expr::op(Op::Read, vec![frame.clone(), Expr::string(key)])
     };
     if let Expr::Name(name) = frame {
         value.read(Dependency::Field(name, key.into()))
@@ -705,58 +854,67 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String,
             }
         }
     }
-    let shape = |function: &code::Function, blank: bool| -> (String, Vec<Expr>) {
+    // A function as it reads under the names another gives its parameters and its own values, since
+    // what a function calls them is not part of how it reads. Its constants are taken out in order
+    // when `blank`. There is none when the two take or give a different number of values.
+    let read_as = |function: &code::Function, like: &code::Function, blank: bool| -> Option<(code::Function, Vec<Expr>)> {
         let mut function = function.clone();
-        let parameters = function.parameters.clone();
-        // what a function calls its own values is not part of how it reads
-        let mut locals: Vec<String> = Vec::new();
-        given(&mut function.body, &mut |name| {
-            let index = locals.iter().position(|known| known == name).unwrap_or_else(|| {
-                locals.push(name.clone());
-                locals.len() - 1
+        let names = |function: &mut code::Function| {
+            let mut names: Vec<String> = function.parameters.iter().map(|parameter| parameter.name.clone()).collect();
+            let taken = names.len();
+            given(&mut function.body, &mut |name| {
+                if !names[taken..].contains(name) {
+                    names.push(name.clone());
+                }
             });
-            *name = format!("\u{2}{index}");
-        });
-        let place = |name: &str| {
-            (parameters.iter().position(|parameter| parameter.name == name))
-                .map(|index| format!("\u{1}{index}"))
-                .or_else(|| {
-                    locals
-                        .iter()
-                        .position(|local| local == name)
-                        .map(|index| format!("\u{2}{index}"))
-                })
+            (taken, names)
         };
-        let mut constants = Vec::new();
-        code::rewrite(&mut function.body, &mut |found| match found {
-            Expr::Name(name) => {
-                if let Some(placed) = place(name) {
-                    *name = placed;
+        let (taken, own) = names(&mut function);
+        let (takes, theirs) = names(&mut like.clone());
+        if taken != takes || own.len() != theirs.len() {
+            return None;
+        }
+        let renamed = |name: &str| own.iter().position(|known| known == name).map(|index| theirs[index].clone());
+        // a name the other gives a value would read as that value where this one reads something else by it
+        let mut clash = false;
+        code::rewrite(&mut function.body, &mut |found| {
+            let name = match found {
+                Expr::Name(name) => name,
+                Expr::Read { dependency, .. } => {
+                    let (Dependency::Variable(name) | Dependency::Field(name, _) | Dependency::Child(name, _)) = dependency;
+                    name
                 }
+                _ => return,
+            };
+            match renamed(name) {
+                Some(new) => *name = new,
+                None => clash |= theirs.contains(name),
             }
-            Expr::Read { dependency, .. } => {
-                let (Dependency::Variable(name) | Dependency::Field(name, _) | Dependency::Child(name, _)) = dependency;
-                if let Some(placed) = place(name) {
-                    *name = placed;
-                }
-            }
-            _ => {}
         });
+        if clash {
+            return None;
+        }
+        given(&mut function.body, &mut |name| {
+            if let Some(new) = renamed(name) {
+                *name = new;
+            }
+        });
+        for (parameter, new) in function.parameters.iter_mut().zip(&theirs) {
+            parameter.name = new.clone();
+        }
+        function.name = like.name.clone();
+        let mut constants = Vec::new();
         if blank {
             code::rewrite(&mut function.body, &mut lift(&mut constants, named));
         }
-        for (index, parameter) in function.parameters.iter_mut().enumerate() {
-            parameter.name = format!("\u{1}{index}");
-        }
-        function.name.clear();
-        (format!("{function:?}"), constants)
+        Some((function, constants))
     };
     // a function with each constant it writes replaced by what stands at its place
     let fill = |function: &mut code::Function, places: &[Expr]| {
         code::rewrite(&mut function.body, &mut lift(&mut Vec::new(), named));
         let mut place = 0;
         code::rewrite(&mut function.body, &mut |found| {
-            if matches!(found, Expr::Name(name) if name == LIFTED) {
+            if matches!(found, Expr::Hole) {
                 *found = places[place].clone();
                 place += 1;
             }
@@ -777,16 +935,13 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String,
         used: &mut Vec<usize>,
     ) -> Option<Expr> {
         // a constant kept under a name is the same wherever it is written out
-        let whole = |value: &Expr| match value {
-            Expr::Name(name) => named
-                .iter()
-                .find(|(known, _)| known == name)
-                .map(|(_, value)| format!("{value:?}")),
-            _ => None,
-        };
-        let same = |left: &Expr, right: &Expr| {
-            whole(left).unwrap_or_else(|| format!("{left:?}")) == whole(right).unwrap_or_else(|| format!("{right:?}"))
-        };
+        fn whole<'v>(value: &'v Expr, named: &'v [(String, Expr)]) -> &'v Expr {
+            match value {
+                Expr::Name(name) => (named.iter().find(|(known, _)| known == name)).map_or(value, |(_, value)| value),
+                value => value,
+            }
+        }
+        let same = |left: &Expr, right: &Expr| whole(left, named) == whole(right, named);
         if constants.iter().all(|constant| same(constant, constants[0])) {
             return Some(constants[0].clone());
         }
@@ -902,6 +1057,62 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String,
         }
     }
     // each result a body keeps of a call to a function by name: the name it is kept under, and the function
+    // a function handed a renamed result takes it under the same name
+    fn carry(functions: &mut [code::Function], mut renames: Vec<(usize, Vec<(String, String)>)>) {
+        while let Some((at, renamed)) = renames.pop() {
+            let function = &mut functions[at];
+            let renamed: Vec<(String, String)> = (renamed.into_iter())
+                .filter(|(_, new)| !function.local_names().contains(&new.as_str()) && !declares(&function.body, new))
+                .collect();
+            let new = |name: &str| renamed.iter().find(|(old, _)| old == name).map(|(_, new)| new.clone());
+            for parameter in &mut function.parameters {
+                if let Some(new) = new(&parameter.name) {
+                    parameter.name = new;
+                }
+            }
+            given(&mut function.body, &mut |name| {
+                if let Some(new) = new(name) {
+                    *name = new;
+                }
+            });
+            let mut handed_on: Vec<(String, usize, String)> = Vec::new();
+            code::rewrite(&mut function.body, &mut |found| match found {
+                Expr::Name(name) => {
+                    if let Some(new) = new(name) {
+                        *name = new;
+                    }
+                }
+                Expr::Read { dependency, .. } => {
+                    let (Dependency::Variable(name) | Dependency::Field(name, _) | Dependency::Child(name, _)) = dependency;
+                    if let Some(new) = new(name) {
+                        *name = new;
+                    }
+                }
+                Expr::Call { function, args, .. } => {
+                    if let Some(called) = function.called() {
+                        for (place, arg) in args.iter().enumerate() {
+                            if let Expr::Name(name) = arg
+                                && renamed.iter().any(|(_, new)| new == name)
+                            {
+                                handed_on.push((called.to_owned(), place, name.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            });
+            for (called, place, name) in handed_on {
+                let Some(next) = functions.iter().position(|function| function.name == called) else {
+                    continue;
+                };
+                let old = renamed.iter().find(|(_, new)| *new == name).map(|(old, _)| old.clone());
+                let takes = functions[next].parameters.get(place).map(|parameter| parameter.name.clone());
+                if let (Some(old), true) = (takes.filter(|takes| Some(takes) == old.as_ref()), next != at) {
+                    renames.push((next, vec![(old, name)]));
+                }
+            }
+        }
+    }
     fn kept_calls(body: &[Statement], each: &mut impl FnMut(&str, &str)) {
         for statement in body {
             match statement {
@@ -910,7 +1121,16 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String,
                     value: Expr::Call { function, .. },
                     ..
                 }) => {
-                    if let Expr::Name(called) = &**function {
+                    if let Some(called) = function.called() {
+                        each(name, called);
+                    }
+                }
+                Statement::Variable(Variable::Assign {
+                    name: Expr::Name(name),
+                    value: Expr::Call { function, .. },
+                    ..
+                }) => {
+                    if let Some(called) = function.called() {
                         each(name, called);
                     }
                 }
@@ -988,11 +1208,13 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String,
                 continue;
             }
             // the functions that read as the first does once constants are set aside
-            let shapes: Vec<(usize, String, Vec<Expr>)> = (present.iter())
-                .filter_map(|index| found(*index).map(|function| (*index, shape(function, true))))
+            let Some(first) = found(kept) else { continue };
+            let shapes: Vec<(usize, code::Function, Vec<Expr>)> = (present.iter())
+                .filter_map(|index| Some((*index, read_as(found(*index)?, first, true)?)))
                 .map(|(index, (shape, constants))| (index, shape, constants))
                 .collect();
-            let alike: Vec<&(usize, String, Vec<Expr>)> = shapes.iter().filter(|(_, shape, _)| *shape == shapes[0].1).collect();
+            let alike: Vec<&(usize, code::Function, Vec<Expr>)> =
+                shapes.iter().filter(|(_, shape, _)| *shape == shapes[0].1).collect();
             let passed: Vec<(String, Vec<&Expr>)> = (group.passed.iter())
                 .map(|(name, values)| (name.clone(), alike.iter().map(|(index, ..)| &values[*index]).collect()))
                 .collect();
@@ -1029,9 +1251,12 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String,
                 }
                 // otherwise the ones that read the same to the letter
                 _ => {
-                    let first = found(kept).map(|function| shape(function, false).0);
                     let same = (present.iter().copied())
-                        .filter(|index| found(*index).map(|function| shape(function, false).0) == first)
+                        .filter(|index| {
+                            found(*index).is_some_and(|function| {
+                                read_as(function, first, false).is_some_and(|(shape, _)| shape == *first)
+                            })
+                        })
                         .collect();
                     (same, None, Vec::new())
                 }
@@ -1108,60 +1333,7 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String,
                     renames.push((at, renamed));
                 }
             }
-            // a function handed such a result takes it under the same name
-            while let Some((at, renamed)) = renames.pop() {
-                let function = &mut functions[at];
-                let renamed: Vec<(String, String)> = (renamed.into_iter())
-                    .filter(|(_, new)| !function.local_names().contains(&new.as_str()) && !declares(&function.body, new))
-                    .collect();
-                let new = |name: &str| renamed.iter().find(|(old, _)| old == name).map(|(_, new)| new.clone());
-                for parameter in &mut function.parameters {
-                    if let Some(new) = new(&parameter.name) {
-                        parameter.name = new;
-                    }
-                }
-                given(&mut function.body, &mut |name| {
-                    if let Some(new) = new(name) {
-                        *name = new;
-                    }
-                });
-                let mut handed_on: Vec<(String, usize, String)> = Vec::new();
-                code::rewrite(&mut function.body, &mut |found| match found {
-                    Expr::Name(name) => {
-                        if let Some(new) = new(name) {
-                            *name = new;
-                        }
-                    }
-                    Expr::Read { dependency, .. } => {
-                        let (Dependency::Variable(name) | Dependency::Field(name, _) | Dependency::Child(name, _)) = dependency;
-                        if let Some(new) = new(name) {
-                            *name = new;
-                        }
-                    }
-                    Expr::Call { function, args, .. } => {
-                        if let Expr::Name(called) = &**function {
-                            for (place, arg) in args.iter().enumerate() {
-                                if let Expr::Name(name) = arg
-                                    && renamed.iter().any(|(_, new)| new == name)
-                                {
-                                    handed_on.push((called.clone(), place, name.clone()));
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                });
-                for (called, place, name) in handed_on {
-                    let Some(next) = functions.iter().position(|function| function.name == called) else {
-                        continue;
-                    };
-                    let old = renamed.iter().find(|(_, new)| *new == name).map(|(old, _)| old.clone());
-                    let takes = functions[next].parameters.get(place).map(|parameter| parameter.name.clone());
-                    if let (Some(old), true) = (takes.filter(|takes| Some(takes) == old.as_ref()), next != at) {
-                        renames.push((next, vec![(old, name)]));
-                    }
-                }
-            }
+            carry(functions, renames);
             for function in functions.iter_mut() {
                 code::rewrite(&mut function.body, &mut |found| {
                     if let Expr::Call { function, args, .. } = found
@@ -1178,16 +1350,79 @@ fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String,
             break;
         }
     }
+    // Functions left apart are told apart by the graph each runs in, which says more than a number.
+    for group in twins.iter().filter(|group| !group.told.is_empty()) {
+        let present: Vec<usize> = (0..group.functions.len())
+            .filter(|index| functions.iter().any(|function| function.name == group.functions[*index]))
+            .collect();
+        let Some(base) = group.functions.first() else { continue };
+        if present.len() < 2 {
+            continue;
+        }
+        let renamed: Vec<(String, String)> = (present.iter())
+            .map(|index| {
+                let told = &group.told[*index];
+                let new = match lang {
+                    ScorerLang::Python => format!("{told}_{base}"),
+                    ScorerLang::Typescript => format!("{told}{}{}", base[..1].to_uppercase(), &base[1..]),
+                };
+                (group.functions[*index].clone(), new)
+            })
+            .collect();
+        let free = renamed.iter().enumerate().all(|(index, (_, new))| {
+            !reserved().contains(new)
+                && !functions.iter().any(|function| function.name == *new)
+                && renamed[..index].iter().all(|(_, other)| other != new)
+        });
+        if !free {
+            continue;
+        }
+        // a function that calls several of them keeps each result under the same telling name
+        let mut renames: Vec<(usize, Vec<(String, String)>)> = Vec::new();
+        for (at, function) in functions.iter().enumerate() {
+            let mut results: Vec<(String, usize)> = Vec::new();
+            kept_calls(&function.body, &mut |result, called| {
+                if let Some(index) = group.functions.iter().position(|known| known == called) {
+                    results.push((result.to_owned(), index));
+                }
+            });
+            let renamed: Vec<(String, String)> = (results.iter())
+                .map(|(result, index)| {
+                    let told = &group.told[*index];
+                    let new = match lang {
+                        ScorerLang::Python => format!("{told}_{base}_result"),
+                        ScorerLang::Typescript => format!("{told}{}{}Result", base[..1].to_uppercase(), &base[1..]),
+                    };
+                    (result.clone(), new)
+                })
+                .collect();
+            let apart = (0..renamed.len())
+                .all(|index| (renamed[..index].iter()).all(|(old, new)| *old != renamed[index].0 && *new != renamed[index].1));
+            if results.len() > 1 && apart {
+                renames.push((at, renamed));
+            }
+        }
+        carry(functions, renames);
+        for function in functions.iter_mut() {
+            if let Some((_, new)) = renamed.iter().find(|(old, _)| *old == function.name) {
+                function.name = new.clone();
+            }
+            code::rewrite(&mut function.body, &mut |found| {
+                if let Expr::Name(name) = found
+                    && let Some((_, new)) = renamed.iter().find(|(old, _)| old == name)
+                {
+                    *name = new.clone();
+                }
+            });
+        }
+    }
     handed
 }
-
-// what stands where a constant was lifted out of a function
-const LIFTED: &str = "\u{1}constant";
 
 // Lifts out each constant a body writes, in the order they stand: a value written out in full, down
 // to a whole list or object with nothing read inside it, or the name of a constant in `named`.
 fn lift<'a>(constants: &'a mut Vec<Expr>, named: &'a [(String, Expr)]) -> impl FnMut(&mut Expr) + 'a {
-    let lifted = |value: &Expr| matches!(value, Expr::Name(name) if name == LIFTED);
+    let lifted = |value: &Expr| matches!(value, Expr::Hole);
     move |found| {
         let whole = match found {
             Expr::String(_) | Expr::Number(_) | Expr::Bool(_) => true,
@@ -1218,7 +1453,153 @@ fn lift<'a>(constants: &'a mut Vec<Expr>, named: &'a [(String, Expr)]) -> impl F
             _ => false,
         };
         if whole {
-            constants.push(std::mem::replace(found, Expr::Name(LIFTED.into())));
+            constants.push(std::mem::replace(found, Expr::Hole));
+        }
+    }
+}
+
+// A name declared empty and given a value once, where everything that reads it follows, is
+// declared where it is given the value. Such a name holds nothing before, so it needs no empty
+// start. A function that reads the name reads it where the function is called.
+fn given_once(body: &mut Vec<Statement>) {
+    fn each<'b>(body: &'b [Statement], visit: &mut dyn FnMut(&'b Statement)) {
+        for statement in body {
+            visit(statement);
+            match statement {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    each(then_body, visit);
+                    each(else_body, visit);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    each(body, visit)
+                }
+                Statement::Function(function) => each(&function.body, visit),
+                _ => {}
+            }
+        }
+    }
+    // some statements without the functions they declare
+    fn outside(body: &[Statement]) -> Vec<Statement> {
+        (body.iter())
+            .filter(|statement| !matches!(statement, Statement::Function(_)))
+            .cloned()
+            .map(|mut statement| {
+                match &mut statement {
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        *then_body = outside(then_body);
+                        *else_body = outside(else_body);
+                    }
+                    Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                        *body = outside(body)
+                    }
+                    _ => {}
+                }
+                statement
+            })
+            .collect()
+    }
+    fn names(body: &[Statement], name: &str) -> usize {
+        let mut named = 0;
+        code::rewrite(&mut body.to_vec(), &mut |found| {
+            named += usize::from(matches!(found, Expr::Name(read) if read == name));
+        });
+        named
+    }
+    fn gives(statement: &Statement, name: &str) -> bool {
+        matches!(statement, Statement::Variable(Variable::Assign { name: Expr::Name(given), .. }) if given == name)
+    }
+    // How often some statements read a name: by the name, or by a function that reads it.
+    fn reads(body: &[Statement], name: &str, readers: &[String]) -> usize {
+        let body = outside(body);
+        let mut given = 0;
+        each(&body, &mut |statement| given += usize::from(gives(statement, name)));
+        let called: usize = readers.iter().map(|reader| names(&body, reader)).sum();
+        names(&body, name) - given + called
+    }
+    // gives the name its value where it is declared, when the one statement that gives it is in this body or below
+    fn settle(body: &mut [Statement], name: &str, all: usize, readers: &[String]) -> bool {
+        if let Some(at) = body.iter().position(|statement| gives(statement, name)) {
+            if reads(&body[at..=at], name, readers) != 0 || reads(&body[at + 1..], name, readers) != all {
+                return false;
+            }
+            if let Statement::Variable(Variable::Assign { value, .. }) = &body[at] {
+                // a call whose result nothing reads is made for what it does
+                body[at] = match (all, value) {
+                    (0, Expr::Call { .. }) => Statement::Evaluate(value.clone()),
+                    _ => Statement::Variable(Variable::constant(name, value.clone())),
+                };
+            }
+            return true;
+        }
+        body.iter_mut().any(|statement| match statement {
+            Statement::If {
+                then_body, else_body, ..
+            } => settle(then_body, name, all, readers) || settle(else_body, name, all, readers),
+            Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                settle(body, name, all, readers)
+            }
+            _ => false,
+        })
+    }
+    fn dropped(body: &mut Vec<Statement>, name: &str) {
+        body.retain(|statement| {
+            !matches!(statement, Statement::Variable(Variable::Declare { name: declared, value: Expr::Null, mutable: true, .. }) if declared == name)
+        });
+        for statement in body {
+            match statement {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    dropped(then_body, name);
+                    dropped(else_body, name);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    dropped(body, name)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut empty: Vec<String> = Vec::new();
+    let mut functions: Vec<&code::Function> = Vec::new();
+    each(body, &mut |statement| match statement {
+        Statement::Variable(Variable::Declare {
+            name,
+            value: Expr::Null,
+            mutable: true,
+            ..
+        }) => empty.push(name.clone()),
+        Statement::Function(function) => functions.push(function),
+        _ => {}
+    });
+    let functions: Vec<(String, Vec<Statement>)> = (functions.into_iter())
+        .map(|function| (function.name.clone(), function.body.clone()))
+        .collect();
+    for name in empty {
+        // the functions that read the name, themselves or through one they call
+        let mut readers: Vec<String> = Vec::new();
+        loop {
+            let more: Vec<String> = (functions.iter())
+                .filter(|(function, body)| {
+                    !readers.contains(function)
+                        && (names(body, &name) > 0 || readers.iter().any(|reader| names(body, reader) > 0))
+                })
+                .map(|(function, _)| function.clone())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            readers.extend(more);
+        }
+        let mut given = 0;
+        each(body, &mut |statement| given += usize::from(gives(statement, &name)));
+        let all = reads(body, &name, &readers);
+        if given == 1 && settle(body, &name, all, &readers) {
+            dropped(body, &name);
         }
     }
 }
@@ -1226,23 +1607,19 @@ fn lift<'a>(constants: &'a mut Vec<Expr>, named: &'a [(String, Expr)]) -> impl F
 // What values written alike each write for themselves, when it is one list or object: a sentence
 // among sentences realized the same way. A list of one is the one.
 fn differing(values: &[Expr]) -> Option<Vec<Expr>> {
-    let lifted: Vec<(String, Vec<Expr>)> = (values.iter())
+    let lifted: Vec<(Expr, Vec<Expr>)> = (values.iter())
         .map(|value| {
             let mut value = value.clone();
             let mut constants = Vec::new();
             code::rewrite_expr(&mut value, &mut lift(&mut constants, &[]));
-            (format!("{value:?}"), constants)
+            (value, constants)
         })
         .collect();
     let (shape, first) = lifted.first()?;
     if lifted.iter().any(|(other, _)| other != shape) {
         return None;
     }
-    let mut places = (0..first.len()).filter(|place| {
-        lifted
-            .iter()
-            .any(|(_, constants)| format!("{:?}", constants[*place]) != format!("{:?}", first[*place]))
-    });
+    let mut places = (0..first.len()).filter(|place| lifted.iter().any(|(_, constants)| constants[*place] != first[*place]));
     let (Some(place), None) = (places.next(), places.next()) else {
         return None;
     };
@@ -1271,15 +1648,13 @@ fn details_name(lang: ScorerLang) -> &'static str {
     }
 }
 
-// The functions of an agent around what its entry function does. `ordered` prints statements in
-// the order they run, and is tried before the deferred form. `told` is whether the agent reads
-// which trace of a run it is.
+// The functions of an agent around what its entry function does. `told` is whether the agent
+// reads which trace of a run it is.
 fn assemble(
     model: &Model,
     lang: ScorerLang,
-    ordered: bool,
     told: bool,
-    build: &dyn Fn(bool, bool) -> Result<Body, String>,
+    build: &dyn Fn(bool) -> Result<Body, String>,
 ) -> Result<Agent, String> {
     {
         let Body {
@@ -1288,7 +1663,7 @@ fn assemble(
             numbered,
             twins,
             constants,
-        } = build(ordered, told)?;
+        } = build(told)?;
         let references = code::references(&body);
         let mut helpers: Vec<crate::mocking::Helper> = Vec::new();
         for helper in model.functions.iter().filter_map(|function| function.helper(lang)) {
@@ -1303,7 +1678,7 @@ fn assemble(
         let seeded = helpers.iter().any(|helper| helper.seeded);
         // such an agent can be any trace of the run, so it is printed again reading which one it is
         if seeded && !told {
-            return assemble(model, lang, ordered, true, build);
+            return assemble(model, lang, true, build);
         }
         let seed: Vec<code::Parameter> = match (seeded, lang) {
             (false, _) => vec![],
@@ -1399,10 +1774,7 @@ fn assemble(
         }
         let mut functions = vec![details, run, traced];
         let contracts = if matches!(functions[0].body.get(1), Some(Statement::TraceScope { .. })) {
-            match typing::functions(&mut functions, lang, &numbered, &helpers) {
-                Some(contracts) => contracts,
-                None => return assemble(model, lang, false, told, build),
-            }
+            typing::functions(&mut functions, lang, &numbered, &helpers)
         } else {
             vec![]
         };
@@ -1727,7 +2099,7 @@ mod typing {
         lang: ScorerLang,
         numbered: &[(String, String)],
         helpers: &[crate::mocking::Helper],
-    ) -> Option<Vec<(String, Json)>> {
+    ) -> Vec<(String, Json)> {
         let counts: Counts = std::rc::Rc::new(Results {
             counts: (helpers.iter())
                 .filter(|helper| helper.counts)
@@ -1748,18 +2120,18 @@ mod typing {
         for f in functions.iter_mut() {
             code::rewrite(&mut f.body, &mut |value| {
                 if let Expr::Call { function, args, .. } = value
-                    && matches!(&**function, Expr::Name(n) if n == "_index")
+                    && matches!(&**function, Expr::Op(Op::Index))
                     && let Some(Expr::String(key)) = args.get(1)
                 {
                     accessed.insert(key.clone());
                 }
                 if let Expr::Call { function, args, .. } = value
-                    && matches!(&**function, Expr::Name(n) if n == "_equal")
+                    && matches!(&**function, Expr::Op(Op::Equal))
                     && args.iter().any(|arg| matches!(arg, Expr::Null))
                 {
                     for arg in args {
                         if let Expr::Call { function, args, .. } = arg
-                            && matches!(&**function, Expr::Name(n) if n == "_index")
+                            && matches!(&**function, Expr::Op(Op::Index))
                             && let Some(Expr::String(key)) = args.get(1)
                         {
                             nullable.insert(key.clone());
@@ -1853,7 +2225,7 @@ mod typing {
                         name,
                         value: Expr::Call { function, .. },
                         ..
-                    }) if matches!(&**function, Expr::Name(n) if n == "_lazy") => Some(name.clone()),
+                    }) if matches!(&**function, Expr::Op(Op::Lazy)) => Some(name.clone()),
                     _ => None,
                 })
                 .collect();
@@ -1910,7 +2282,7 @@ mod typing {
         fn unread(body: &mut Vec<Statement>, read: &HashSet<String>) {
             body.retain(|statement| {
                 !matches!(statement, Statement::Variable(Variable::Declare { name, value: Expr::Call { function, .. }, .. })
-                    if matches!(&**function, Expr::Name(callee) if callee == "_lazy") && !read.contains(name))
+                    if matches!(&**function, Expr::Op(Op::Lazy)) && !read.contains(name))
             });
             for statement in body {
                 match statement {
@@ -1943,8 +2315,7 @@ mod typing {
                 for function in functions {
                     let mut body = function.body.clone();
                     code::rewrite(&mut body, &mut |value| {
-                        if matches!(value, Expr::Call { function, .. } if matches!(&**function, Expr::Name(name) if name == "_lazy"))
-                        {
+                        if matches!(value, Expr::Call { function, .. } if matches!(&**function, Expr::Op(Op::Lazy))) {
                             total += 1;
                         }
                     });
@@ -2215,6 +2586,10 @@ mod typing {
                 break;
             }
         }
+        for function in functions.iter_mut() {
+            given_once(&mut function.body);
+            handed_over(&mut function.body);
+        }
         if let Some(schema) = input_schema {
             let name = if lang == ScorerLang::Python {
                 "parse_input"
@@ -2247,7 +2622,7 @@ mod typing {
                         && let Some(Expr::Call {
                             function, args: values, ..
                         }) = args.first()
-                        && matches!(&**function,Expr::Name(n) if n=="_value")
+                        && matches!(&**function, Expr::Op(Op::Value))
                         && values.len() == 1
                     {
                         args[0] = values[0].clone();
@@ -2256,9 +2631,9 @@ mod typing {
                 }
             }
             functions.insert(0, parse);
-            return Some(contracts);
+            return contracts;
         }
-        Some(contracts)
+        contracts
     }
     // A name an earlier pass knew only as plain data is what the finished code declares it with,
     // where every declaration of it says what that is.
@@ -2354,7 +2729,7 @@ mod typing {
             }
             code::rewrite(&mut caller.body.clone(), &mut |value| {
                 if let Expr::Call { function, args, .. } = value
-                    && let Expr::Name(callee) = &**function
+                    && let Some(callee) = function.called()
                     && let Some(callee) = functions.iter().find(|function| function.name == *callee)
                 {
                     for (parameter, arg) in callee.parameters.iter().zip(args.iter()) {
@@ -2502,7 +2877,7 @@ mod typing {
                         annotation: found @ None,
                         ..
                     }) => {
-                        if let Expr::Name(callee) = &**function
+                        if let Some(callee) = function.called()
                             && (counts.helpers.iter())
                                 .any(|helper| helper.name == callee && helper.plain && helper.returns.is_some())
                             && let Some(kind @ Type::Object(_)) = types.get(name)
@@ -2591,7 +2966,7 @@ mod typing {
     fn written_durations(functions: &mut [code::Function]) {
         fn seconds(value: &Expr, name: &str) -> bool {
             matches!(value, Expr::Call { function, args, keywords }
-                if matches!(&**function, Expr::Name(n) if n == "_duration")
+                if matches!(&**function, Expr::Op(Op::Duration))
                     && keywords.is_empty()
                     && matches!(args.as_slice(), [Expr::Name(n)] if n == name))
         }
@@ -2606,10 +2981,10 @@ mod typing {
                     args,
                     keywords,
                 } if keywords.is_empty() => {
-                    if let Expr::Name(callee) = &**function {
+                    if let Some(callee) = function.called() {
                         durations += (args.iter().enumerate())
                             .filter(|(index, arg)| {
-                                matches!(arg, Expr::Name(n) if n == name) && timed.contains(&(callee.clone(), *index))
+                                matches!(arg, Expr::Name(n) if n == name) && timed.contains(&(callee.to_owned(), *index))
                             })
                             .count();
                     }
@@ -2647,9 +3022,7 @@ mod typing {
                         value: Expr::Call { function, args, .. },
                         mutable: false,
                         ..
-                    }) if matches!(&**function, Expr::Name(n) if n == "_float")
-                        && matches!(args.as_slice(), [Expr::Number(_)]) =>
-                    {
+                    }) if matches!(&**function, Expr::Op(Op::Float)) && matches!(args.as_slice(), [Expr::Number(_)]) => {
                         found.push(name.clone());
                     }
                     Statement::If {
@@ -2757,7 +3130,7 @@ mod typing {
                         field == whole.total
                             && match value {
                                 Expr::Call { function, args, .. } => {
-                                    matches!(&**function, Expr::Name(called) if called == "_arithmetic")
+                                    matches!(&**function, Expr::Op(Op::Arithmetic))
                                         && matches!(args.first(), Some(Expr::String(sign)) if sign == "+")
                                         && args.len() == count + 1
                                         && (args[1..].iter().zip(&counted))
@@ -3082,6 +3455,58 @@ mod typing {
         }
     }
 
+    // A result declared only to be declared again under another name is declared under that name.
+    fn handed_over(body: &mut Vec<Statement>) {
+        let mut at = 0;
+        while at + 1 < body.len() {
+            let pair = match (&body[at], &body[at + 1]) {
+                (
+                    Statement::Variable(Variable::Declare {
+                        name: result,
+                        value: Expr::Call { .. },
+                        mutable: false,
+                        ..
+                    }),
+                    Statement::Variable(Variable::Declare {
+                        name: kept,
+                        value: Expr::Name(read),
+                        mutable: false,
+                        ..
+                    }),
+                ) if read == result => Some((result.clone(), kept.clone())),
+                _ => None,
+            };
+            if let Some((result, kept)) = pair {
+                let mut read = 0;
+                code::rewrite(&mut body[at + 2..].to_vec(), &mut |found| {
+                    read += usize::from(matches!(found, Expr::Name(name) if *name == result));
+                });
+                if read == 0 {
+                    if let Statement::Variable(Variable::Declare { name, .. }) = &mut body[at] {
+                        *name = kept;
+                    }
+                    body.remove(at + 1);
+                    continue;
+                }
+            }
+            at += 1;
+        }
+        for statement in body {
+            match statement {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    handed_over(then_body);
+                    handed_over(else_body);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    handed_over(body)
+                }
+                _ => {}
+            }
+        }
+    }
+
     // A result that is only handed on to another name is given to that name where the step runs.
     fn handed_on(functions: &mut [code::Function]) {
         // the result and the name it is handed to, when two statements are that
@@ -3219,7 +3644,7 @@ mod typing {
                         value: Expr::Call { function, args, .. },
                         ..
                     }) = s
-                        && matches!(&**function,Expr::Name(n) if n=="_lazy")
+                        && matches!(&**function, Expr::Op(Op::Lazy))
                         && let [Expr::Lambda { parameters, value }] = args.as_slice()
                         && parameters.is_empty()
                     {
@@ -3297,7 +3722,7 @@ mod typing {
                     continue;
                 }
                 body.insert(first, Statement::Variable(Variable::constant(&name, value)));
-                body.retain(|s| !matches!(s,Statement::Variable(Variable::Declare {name:n,value:Expr::Call {function,..},..}) if n == &name && matches!(&**function,Expr::Name(f) if f=="_lazy")));
+                body.retain(|s| !matches!(s,Statement::Variable(Variable::Declare {name:n,value:Expr::Call {function,..},..}) if n == &name && matches!(&**function,Expr::Op(Op::Lazy))));
                 code::rewrite(body, &mut |e| {
                     if matches!(e,Expr::Call {function,args,keywords} if args.is_empty() && keywords.is_empty() && matches!(&**function,Expr::Name(n) if n==&name))
                     {
@@ -3325,7 +3750,7 @@ mod typing {
             value: Expr::Call { function, args, .. },
             ..
         }) = statement
-            && matches!(&**function, Expr::Name(callee) if callee == "_lazy")
+            && matches!(&**function, Expr::Op(Op::Lazy))
             && let [Expr::Lambda { parameters, value }] = args.as_slice()
             && parameters.is_empty()
         {
@@ -3430,21 +3855,21 @@ mod typing {
                     args,
                     keywords,
                 } => {
-                    if let Expr::Name(called) = &**function {
+                    if let Some(called) = function.called() {
                         if called == name && args.is_empty() {
                             return true;
                         }
                         // a value that waits is not read where it is declared
-                        if called == "_lazy" {
+                        if function.as_op() == Some(Op::Lazy) {
                             return false;
                         }
                     }
                     if args.iter().chain(keywords.iter().map(|(_, value)| value)).any(&mut sure) {
                         return true;
                     }
-                    match &**function {
-                        Expr::Name(called) => step_sure(called, name, table, seen),
-                        other => sure(other),
+                    match function.called() {
+                        Some(called) => step_sure(called, name, table, seen),
+                        None => sure(function),
                     }
                 }
                 Expr::New { args, .. } | Expr::Array(args) | Expr::Template(args) => args.iter().any(sure),
@@ -3541,6 +3966,8 @@ mod typing {
             code::rewrite_expr(&mut value.clone(), &mut |found| {
                 let Expr::Call { function, args, .. } = found else { return };
                 let draws = match &**function {
+                    // an operation draws when it is handed the random source
+                    Expr::Op(_) => args.iter().any(&source),
                     Expr::Name(name) => match counts.called(name, args) {
                         Some((helper, given)) => match helper.draws {
                             Some(draws) => {
@@ -3990,7 +4417,7 @@ mod typing {
                 else {
                     continue;
                 };
-                if !matches!(&**index, Expr::Name(n) if n == "_index") || args.len() != 2 {
+                if !matches!(&**index, Expr::Op(Op::Index)) || args.len() != 2 {
                     continue;
                 }
                 let Expr::Call {
@@ -4001,8 +4428,7 @@ mod typing {
                 else {
                     continue;
                 };
-                if !matches!(&**slice, Expr::Name(n) if n == "_slice") || bounds.len() != 3 || !matches!(bounds[1], Expr::Null)
-                {
+                if !matches!(&**slice, Expr::Op(Op::Slice)) || bounds.len() != 3 || !matches!(bounds[1], Expr::Null) {
                     continue;
                 }
                 let (Expr::Name(index_name), Expr::Name(count_name)) = (&args[1], &bounds[2]) else {
@@ -4014,7 +4440,7 @@ mod typing {
                     continue;
                 }
                 let name = name.clone();
-                let projection = Expr::call("_index", vec![bounds[0].clone(), args[1].clone()]);
+                let projection = Expr::op(Op::Index, vec![bounds[0].clone(), args[1].clone()]);
                 let reads = code::references(&body[1..]);
                 let consumed = code::references(&body[..1]);
                 let removed: Vec<_> = function
@@ -4062,7 +4488,7 @@ mod typing {
         for function in functions {
             code::rewrite(&mut function.body, &mut |e| {
                 if let Expr::Call { function, args, .. } = e
-                    && let Expr::Name(name) = &**function
+                    && let Some(name) = function.called()
                     && let Some((old, removed, projection)) = projections.get(name)
                 {
                     let bindings: HashMap<_, _> = old
@@ -4099,13 +4525,32 @@ mod typing {
                         name,
                         value: Expr::Call { function, args, .. },
                         ..
-                    }) if matches!(&**function, Expr::Name(n) if n == "_lazy") => {
+                    }) if matches!(&**function, Expr::Op(Op::Lazy)) => {
                         if let [Expr::Lambda { parameters, value }] = args.as_slice()
                             && parameters.is_empty()
                         {
                             let mut pure = true;
                             code::rewrite_expr(&mut (**value).clone(), &mut |e| match e {
-                                Expr::Call { function, .. } if !matches!(&**function, Expr::Name(n) if known.contains(n) || ["_num", "_integer", "_index", "_equal", "_boolean", "_len", "_text", "_trim", "_float", "_value", "checked_number", "remainder", "divide"].contains(&n.as_str())) => {
+                                Expr::Call { function, .. }
+                                    if !match &**function {
+                                        Expr::Op(op) => matches!(
+                                            op,
+                                            Op::Num
+                                                | Op::Index
+                                                | Op::Equal
+                                                | Op::Boolean
+                                                | Op::Len
+                                                | Op::Text
+                                                | Op::Trim
+                                                | Op::Float
+                                                | Op::Value
+                                        ),
+                                        Expr::Name(n) => {
+                                            known.contains(n) || ["checked_number", "remainder", "divide"].contains(&n.as_str())
+                                        }
+                                        _ => false,
+                                    } =>
+                                {
                                     pure = false
                                 }
                                 Expr::Member(_, field)
@@ -4179,7 +4624,7 @@ mod typing {
         for function in functions.iter_mut() {
             code::rewrite(&mut function.body, &mut |e| {
                 if matches!(e, Expr::Member(_, member) if member == "children")
-                    || matches!(e, Expr::Call { function, .. } if matches!(&**function, Expr::Name(name) if name == "_child"))
+                    || matches!(e, Expr::Call { function, .. } if matches!(&**function, Expr::Op(Op::Child)))
                 {
                     traverses = true;
                 }
@@ -4188,7 +4633,8 @@ mod typing {
         for function in functions.iter_mut() {
             code::rewrite(&mut function.body, &mut |value| {
                 if let Expr::Call { function, args, .. } = value
-                    && let Expr::Name(name) = &**function
+                    && let Some(name) = function.called()
+                    && let op = function.as_op()
                 {
                     if let Some((parameters, body)) = wrappers.get(name) {
                         let bindings: HashMap<_, _> = parameters
@@ -4210,21 +4656,21 @@ mod typing {
                             return;
                         }
                     }
-                    if name == "_float"
+                    if op == Some(Op::Float)
                         && let [Expr::Number(number)] = args.as_slice()
                         && (lang == ScorerLang::Python || number.parse::<f64>().is_ok_and(|v| v.fract() != 0.0))
                     {
                         *value = Expr::number(number);
                         return;
                     }
-                    if name == "_duration"
+                    if op == Some(Op::Duration)
                         && let [Expr::Number(number)] = args.as_slice()
                         && number.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0)
                     {
                         *value = args[0].clone();
                         return;
                     }
-                    if name == "_select"
+                    if op == Some(Op::Select)
                         && let [
                             Expr::Call {
                                 function: pick,
@@ -4240,7 +4686,7 @@ mod typing {
                             .iter()
                             .map(|o| {
                                 if let Expr::Call { function, args, .. } = o
-                                    && matches!(&**function, Expr::Name(n) if n == "_lazy")
+                                    && matches!(&**function, Expr::Op(Op::Lazy))
                                     && let [Expr::Lambda { value, .. }] = args.as_slice()
                                     && literal(value)
                                 {
@@ -4255,7 +4701,7 @@ mod typing {
                             return;
                         }
                     }
-                    if name == "_weighted"
+                    if op == Some(Op::Weighted)
                         && let [weights, Expr::Array(options), random] = args.as_slice()
                         && matches!(random, Expr::Member(target, field) if field == "random" && matches!(&**target, Expr::Name(n) if n == "context"))
                     {
@@ -4263,7 +4709,7 @@ mod typing {
                             .iter()
                             .map(|o| {
                                 if let Expr::Call { function, args, .. } = o
-                                    && matches!(&**function, Expr::Name(n) if n == "_lazy")
+                                    && matches!(&**function, Expr::Op(Op::Lazy))
                                     && let [Expr::Lambda { value, .. }] = args.as_slice()
                                     && literal(value)
                                 {
@@ -4286,7 +4732,7 @@ mod typing {
                         }
                     }
                     // a path that is either certain or impossible needs no draw
-                    if name == "_chance"
+                    if op == Some(Op::Chance)
                         && let Some(Expr::Conditional { condition, yes, no }) = args.first()
                         && matches!(&**yes, Expr::Number(n) if n == "1")
                         && matches!(&**no, Expr::Number(n) if n == "0")
@@ -4294,15 +4740,15 @@ mod typing {
                         *value = (**condition).clone();
                         return;
                     }
-                    let method = match name.as_str() {
-                        "_pick" => Some("pick"),
-                        "_chance" => Some("chance"),
-                        "_random_text" => Some(if lang == ScorerLang::Python {
+                    let method = match op {
+                        Some(Op::Pick) => Some("pick"),
+                        Some(Op::Chance) => Some("chance"),
+                        Some(Op::RandomText) => Some(if lang == ScorerLang::Python {
                             "random_text"
                         } else {
                             "randomText"
                         }),
-                        "_sample" => Some("sample"),
+                        Some(Op::Sample) => Some("sample"),
                         _ => None,
                     };
                     if let Some(method) = method
@@ -4323,7 +4769,7 @@ mod typing {
                 {
                     let unwrap = |value: &mut Expr| {
                         if let Expr::Call { function, args, .. } = value
-                            && matches!(&**function, Expr::Name(n) if n == "_value")
+                            && matches!(&**function, Expr::Op(Op::Value))
                             && args.len() == 1
                         {
                             *value = args[0].clone();
@@ -4702,7 +5148,7 @@ mod typing {
                     }
                     *value = Expr::call(Expr::from("context").member("trace"), arguments);
                 }
-                Expr::Call { function, .. } if matches!(&**function, Expr::Name(n) if n == "_details") => {
+                Expr::Call { function, .. } if matches!(&**function, Expr::Op(Op::Details)) => {
                     *value = Expr::call(Expr::from("context").member("finish"), vec![result.clone()]);
                 }
                 Expr::Name(name) if name == random_name(lang) => {
@@ -4760,7 +5206,7 @@ mod typing {
                     Statement::Variable(Variable::Declare { value, .. }) => {
                         let object = match value {
                             Expr::Object(fields) => Some(fields),
-                            Expr::Call { function, args, .. } if matches!(&**function, Expr::Name(n) if n == "_value") => {
+                            Expr::Call { function, args, .. } if matches!(&**function, Expr::Op(Op::Value)) => {
                                 match args.first_mut() {
                                     Some(Expr::Object(fields)) => Some(fields),
                                     _ => None,
@@ -4850,6 +5296,26 @@ mod typing {
                 }
             }
         }
+        // a name nothing reads is still a name the function has
+        fn declared(body: &[Statement], found: &mut HashSet<String>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, .. }) => {
+                        found.insert(name.clone());
+                    }
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        declared(body, found)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        declared(then_body, found);
+                        declared(else_body, found);
+                    }
+                    _ => {}
+                }
+            }
+        }
         for function in functions {
             if function.exported || function.name.starts_with('_') {
                 continue;
@@ -4860,6 +5326,7 @@ mod typing {
                     used.insert(n.clone());
                 }
             });
+            declared(&function.body, &mut used);
             used.extend(function.parameters.iter().map(|p| p.name.clone()));
             let mut names = HashMap::new();
             if !used.contains("parent")
@@ -4913,6 +5380,29 @@ mod typing {
                 if (parameter.name.ends_with("_request") || parameter.name.ends_with("Request")) && !used.contains("input") {
                     names.insert(parameter.name.clone(), "input".into());
                     used.insert("input".into());
+                }
+            }
+            // a span numbered apart from one in another function needs no number here
+            let mut spans: Vec<_> = used.iter().cloned().collect();
+            spans.sort();
+            for old in spans {
+                let mark = if lang == ScorerLang::Python { "_span_" } else { "Span" };
+                let Some(at) = old.find(mark) else { continue };
+                let rest = &old[at + mark.len()..];
+                let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                if digits == 0 || names.contains_key(&old) {
+                    continue;
+                }
+                // what a step gives is named after the step alone, as it is where the step has no number
+                let kept = match (rest.len() == digits, lang) {
+                    (false, _) => "",
+                    (true, ScorerLang::Python) => "_span",
+                    (true, ScorerLang::Typescript) => "Span",
+                };
+                let new = format!("{}{kept}{}", &old[..at], &rest[digits..]);
+                if !used.contains(&new) && !names.values().any(|name| name == &new) {
+                    used.insert(new.clone());
+                    names.insert(old, new);
                 }
             }
             let mut candidates: Vec<_> = used.iter().cloned().collect();
@@ -5037,7 +5527,7 @@ mod typing {
                     if let Expr::New { args, .. } = &mut constructor {
                         spans.insert(
                             frame.clone(),
-                            Expr::call("_child", vec![args[2].clone(), Expr::string(&frame)]),
+                            Expr::op(Op::Child, vec![args[2].clone(), Expr::string(&frame)]),
                         );
                         args.push(Expr::string(&frame));
                     }
@@ -5071,7 +5561,7 @@ mod typing {
                         ..
                     },
                 ) = statement
-                    && let Expr::Name(name) = &**function
+                    && let Some(name) = function.called()
                     && owned.contains_key(name)
                 {
                     args.remove(0);
@@ -5211,7 +5701,7 @@ mod typing {
         for f in functions.iter_mut().chain(extracted.iter_mut()) {
             code::rewrite(&mut f.body, &mut |expr| {
                 if let Expr::Call { function, args, .. } = expr
-                    && let Expr::Name(name) = &**function
+                    && let Some(name) = function.called()
                     && let Some(names) = captures.get(name)
                 {
                     args.splice(0..0, names.iter().cloned().map(Expr::Name));
@@ -5422,7 +5912,7 @@ mod typing {
                         args,
                         keywords,
                     } = &value
-                        && let Expr::Name(callee) = &**function
+                        && let Some(callee) = function.called()
                         && let Some(lift) = env.lifted.get(callee).cloned()
                     {
                         let constructor = expression(lift.constructor.clone(), env, lang).0;
@@ -5458,8 +5948,7 @@ mod typing {
                         }
                         continue;
                     }
-                    let was_lazy =
-                        matches!(&value,Expr::Call{function,..} if matches!(&**function,Expr::Name(n) if n=="_lazy"));
+                    let was_lazy = matches!(&value,Expr::Call{function,..} if matches!(&**function,Expr::Op(Op::Lazy)));
                     // a list written empty and added to later is not known to be empty
                     let grows = matches!(&value, Expr::Array(items) if items.is_empty())
                         && pending.iter().any(|later| appends(later, &name));
@@ -5467,13 +5956,11 @@ mod typing {
                     if grows {
                         kind = Type::List(Box::new(Type::Value));
                     }
-                    if was_lazy
-                        && !matches!(&value,Expr::Call{function,..} if matches!(&**function,Expr::Name(n) if n=="_lazy"))
-                    {
+                    if was_lazy && !matches!(&value,Expr::Call{function,..} if matches!(&**function,Expr::Op(Op::Lazy))) {
                         env.eager.insert(name.clone());
                     }
                     if let Expr::Call { function, args, .. } = &value
-                        && matches!(&**function,Expr::Name(n) if n=="_lazy")
+                        && matches!(&**function, Expr::Op(Op::Lazy))
                         && let Some(Expr::Lambda {
                             parameters,
                             value: inner,
@@ -5487,7 +5974,7 @@ mod typing {
                         env.eager.insert(name.clone());
                     }
                     if let Expr::Call { function, args, .. } = &value
-                        && matches!(&**function,Expr::Name(n) if n=="_lazy")
+                        && matches!(&**function, Expr::Op(Op::Lazy))
                         && let Some(Expr::Lambda { parameters, value }) = args.first()
                         && parameters.is_empty()
                     {
@@ -5753,10 +6240,10 @@ mod typing {
             } = value
                 && args.is_empty()
                 && keywords.is_empty()
-                && let Expr::Name(name) = &**function
+                && let Some(name) = function.called()
                 && env.eager.contains(name)
             {
-                *value = Expr::Name(name.clone());
+                *value = Expr::Name(name.to_owned());
             }
         });
         inline_local_reads(&mut output);
@@ -5871,7 +6358,7 @@ mod typing {
     fn declare_before_reads(output: &mut Vec<Statement>, eager: &HashSet<String>) {
         let deferred = |statement: &Statement| {
             matches!(statement, Statement::Variable(Variable::Declare { value: Expr::Call { function, .. }, .. })
-                if matches!(&**function, Expr::Name(name) if name == "_lazy"))
+                if matches!(&**function, Expr::Op(Op::Lazy)))
         };
         loop {
             let through: HashMap<String, HashSet<Dependency>> = output
@@ -5941,7 +6428,7 @@ mod typing {
                     value: Expr::Call { function, args, .. },
                     ..
                 }) = s
-                    && matches!(&**function, Expr::Name(n) if n == "_lazy")
+                    && matches!(&**function, Expr::Op(Op::Lazy))
                     && let [Expr::Lambda { parameters, value }] = args.as_slice()
                     && parameters.is_empty()
                 {
@@ -5959,35 +6446,35 @@ mod typing {
                     args,
                     keywords,
                 } => {
-                    let Expr::Name(name) = &**function else {
+                    let Some(name) = function.called() else {
                         return false;
                     };
                     if let Some(value) = candidates.get(name) {
-                        if !args.is_empty() || !keywords.is_empty() || !seen.insert(name.clone()) {
+                        if !args.is_empty() || !keywords.is_empty() || !seen.insert(name.to_owned()) {
                             return false;
                         }
                         let result = pure(value, candidates, seen);
                         seen.remove(name);
                         return result;
                     }
-                    [
-                        "_num",
-                        "_integer",
-                        "_index",
-                        "_equal",
-                        "_boolean",
-                        "_arithmetic",
-                        "_len",
-                        "_text",
-                        "_trim",
-                        "_float",
-                        "_value",
-                    ]
-                    .contains(&name.as_str())
-                        && args
-                            .iter()
-                            .chain(keywords.iter().map(|(_, v)| v))
-                            .all(|v| pure(v, candidates, seen))
+                    matches!(
+                        function.as_op(),
+                        Some(
+                            Op::Num
+                                | Op::Index
+                                | Op::Equal
+                                | Op::Boolean
+                                | Op::Arithmetic
+                                | Op::Len
+                                | Op::Text
+                                | Op::Trim
+                                | Op::Float
+                                | Op::Value
+                        )
+                    ) && args
+                        .iter()
+                        .chain(keywords.iter().map(|(_, v)| v))
+                        .all(|v| pure(v, candidates, seen))
                 }
                 Expr::Member(value, _) | Expr::Unary { value, .. } | Expr::Read { value, .. } => pure(value, candidates, seen),
                 Expr::Binary { left, right, .. } | Expr::Index(left, right) | Expr::Identity(left, right) => {
@@ -6121,11 +6608,11 @@ mod typing {
         fn first(value: &Expr, env: &Environment, lang: ScorerLang) -> Result<Option<String>, ()> {
             if let Expr::Call { function, args, .. } = value
                 && args.is_empty()
-                && let Expr::Name(name) = &**function
+                && let Some(name) = function.called()
                 && env.pending.contains_key(name)
                 && !env.captured.contains(name)
             {
-                return Ok(Some(name.clone()));
+                return Ok(Some(name.to_owned()));
             }
             let children: Vec<&Expr> = match value {
                 Expr::Call { args, keywords, .. } => args.iter().chain(keywords.iter().map(|(_, v)| v)).collect(),
@@ -6172,7 +6659,7 @@ mod typing {
         match value {
             Expr::Call {
                 ref function, ref args, ..
-            } if matches!(&**function,Expr::Name(n) if n=="_lazy") => {
+            } if matches!(&**function, Expr::Op(Op::Lazy)) => {
                 if let Some(Expr::Lambda { value: inner, .. }) = args.first()
                     && infallible(inner, env, lang)
                 {
@@ -6251,27 +6738,29 @@ mod typing {
                 function,
                 args,
                 keywords,
-            } if keywords.is_empty() && matches!(&**function, Expr::Name(_)) => {
-                let Expr::Name(name) = &**function else { unreachable!() };
+            } if keywords.is_empty() && function.called().is_some() => {
+                let Some(name) = function.called() else { unreachable!() };
                 let kinds: Vec<Type> = args.iter().map(&kind).collect();
-                match (name.as_str(), args.as_slice()) {
+                match (function.as_op(), name, args.as_slice()) {
                     // a draw held within written bounds is as sure as the draw, and so is any number
-                    ("_clamp", [held, low, high]) => {
+                    (Some(Op::Clamp), _, [held, low, high]) => {
                         matches!((written(low), written(high)), (Some(low), Some(high)) if low <= high)
                             && (sampled(held) || sure(held) && span(&kinds[0]).is_some())
                     }
                     // what these write out is a string, a boolean or a number both languages hold
-                    ("_text", [written]) => sure(written) && (matches!(kinds[0], Type::String | Type::Bool) || safe(&kinds[0])),
-                    ("str" | "String" | "len", [written]) => sure(written),
-                    ("_floor" | "_ceil" | "_round", [number]) => sure(number) && safe(&kinds[0]),
+                    (Some(Op::Text), _, [written]) => {
+                        sure(written) && (matches!(kinds[0], Type::String | Type::Bool) || safe(&kinds[0]))
+                    }
+                    (None, "str" | "String" | "len", [written]) => sure(written),
+                    (Some(Op::Floor) | Some(Op::Ceil) | Some(Op::Round), _, [number]) => sure(number) && safe(&kinds[0]),
                     // arithmetic that is known to stay within bounds
-                    ("_arithmetic", [_, left, right]) => sure(left) && sure(right) && span(&kind(value)).is_some(),
-                    ("checked_number", [Expr::Binary { left, right, .. }]) => {
+                    (Some(Op::Arithmetic), _, [_, left, right]) => sure(left) && sure(right) && span(&kind(value)).is_some(),
+                    (None, "checked_number", [Expr::Binary { left, right, .. }]) => {
                         sure(left) && sure(right) && span(&kind(value)).is_some()
                     }
-                    ("trace_of" | "traceOf", _) => true,
+                    (None, "trace_of" | "traceOf", _) => true,
                     // a value still waiting to be read is as sure as what it computes
-                    (name, []) if env.pending.contains_key(name) => sure(&env.pending[name]),
+                    (_, name, []) if env.pending.contains_key(name) => sure(&env.pending[name]),
                     // a provider helper says which of its calls cannot raise
                     _ => match facts(env, name, args, &kinds) {
                         Some((helper, facts)) => {
@@ -6289,12 +6778,10 @@ mod typing {
     fn written(value: &Expr) -> Option<f64> {
         match value {
             Expr::Number(number) => number.parse().ok().filter(|number: &f64| number.is_finite()),
-            Expr::Call { function, args, .. } if matches!(&**function, Expr::Name(name) if name == "_float") => {
-                match args.as_slice() {
-                    [value] => written(value),
-                    _ => None,
-                }
-            }
+            Expr::Call { function, args, .. } if matches!(&**function, Expr::Op(Op::Float)) => match args.as_slice() {
+                [value] => written(value),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -6310,8 +6797,8 @@ mod typing {
                 // a draw of text is text already
                 keywords.is_empty()
                     && match &**function {
-                        Expr::Name(name) if name == "_text" => matches!(args.as_slice(), [value] if sampled(value)),
-                        Expr::Name(name) => ["_random_text", "_uuid"].contains(&name.as_str()) && sampled(value),
+                        Expr::Op(Op::Text) => matches!(args.as_slice(), [value] if sampled(value)),
+                        Expr::Op(Op::RandomText | Op::Uuid) => sampled(value),
                         _ => false,
                     }
             }
@@ -6328,9 +6815,7 @@ mod typing {
             Expr::String(_) | Expr::Number(_) | Expr::Bool(_) | Expr::Null => true,
             Expr::Array(items) => items.iter().all(constant),
             Expr::Object(fields) => fields.iter().all(|(_, value)| constant(value)),
-            Expr::Call { function, args, .. } => {
-                matches!(&**function, Expr::Name(name) if name == "_float") && args.iter().all(constant)
-            }
+            Expr::Call { function, args, .. } => matches!(&**function, Expr::Op(Op::Float)) && args.iter().all(constant),
             _ => false,
         }
     }
@@ -6339,7 +6824,6 @@ mod typing {
         let Expr::Call { function, args, .. } = value else {
             return false;
         };
-        let Expr::Name(name) = &**function else { return false };
         // the random source is read by name, and through the context once the agent has one
         let random = |value: &Expr| {
             matches!(value, Expr::Name(name) if name == "random_source" || name == "randomSource")
@@ -6348,16 +6832,17 @@ mod typing {
         let options = |value: &Expr| {
             matches!(value, Expr::Array(items) if items.iter().all(|item| {
                 matches!(item, Expr::Call { function, args, .. }
-                    if matches!(&**function, Expr::Name(name) if name == "_lazy")
+                    if matches!(&**function, Expr::Op(Op::Lazy))
                         && matches!(args.as_slice(), [Expr::Lambda { parameters, value }] if parameters.is_empty() && constant(value)))
             }))
         };
-        match (name.as_str(), args.as_slice()) {
-            ("_chance" | "_range" | "_uuid" | "_sample" | "_random_text" | "_pick", args) => {
-                args.iter().all(|arg| constant(arg) || random(arg))
-            }
-            ("_weighted", [weights, choices, source]) => constant(weights) && options(choices) && random(source),
-            ("_select", [pick, choices]) => sampled(pick) && options(choices),
+        match (function.as_op(), args.as_slice()) {
+            (
+                Some(Op::Chance) | Some(Op::Range) | Some(Op::Uuid) | Some(Op::Sample) | Some(Op::RandomText) | Some(Op::Pick),
+                args,
+            ) => args.iter().all(|arg| constant(arg) || random(arg)),
+            (Some(Op::Weighted), [weights, choices, source]) => constant(weights) && options(choices) && random(source),
+            (Some(Op::Select), [pick, choices]) => sampled(pick) && options(choices),
             _ => false,
         }
     }
@@ -6368,6 +6853,8 @@ mod typing {
                 let t = env.names.get(&name).cloned().unwrap_or(unknown);
                 (Expr::Name(name), t)
             }
+            Expr::Op(op) => (Expr::Op(op), unknown),
+            Expr::Hole => (Expr::Hole, unknown),
             Expr::String(v) => (Expr::String(v), Type::String),
             Expr::Bool(v) => (Expr::Bool(v), Type::Bool),
             Expr::Null => (Expr::Null, Type::Null),
@@ -6395,11 +6882,8 @@ mod typing {
                 args,
                 keywords,
             } => {
-                let callee = if let Expr::Name(name) = &*function {
-                    Some(name.clone())
-                } else {
-                    None
-                };
+                let callee = function.called().map(str::to_owned);
+                let op = function.as_op();
                 fn unwrapped(value: &Expr) -> &Expr {
                     if let Expr::Read { value, .. } = value {
                         unwrapped(value)
@@ -6408,7 +6892,7 @@ mod typing {
                     }
                 }
                 // a step that already ran is read through the values it produced
-                if callee.as_deref() == Some("_at")
+                if function.as_op() == Some(Op::At)
                     && args.len() == 2
                     && let Expr::Call {
                         function,
@@ -6416,7 +6900,7 @@ mod typing {
                         ..
                     } = unwrapped(&args[0])
                     && let Expr::Lambda { parameters, value } = &args[1]
-                    && matches!(&**function, Expr::Name(n) if n == "_child")
+                    && matches!(&**function, Expr::Op(Op::Child))
                     && let Some(Expr::String(key)) = children.get(1)
                     && let Some(parameter) = parameters.first()
                     && !matches!(unwrapped(value), Expr::Member(..))
@@ -6445,7 +6929,7 @@ mod typing {
                         }
                     }
                 }
-                if callee.as_deref() == Some("_at")
+                if function.as_op() == Some(Op::At)
                     && args.len() == 2
                     && let Expr::Call {
                         function,
@@ -6453,7 +6937,7 @@ mod typing {
                         ..
                     } = unwrapped(&args[0])
                     && let Expr::Lambda { parameters, value } = &args[1]
-                    && matches!(&**function, Expr::Name(n) if n == "_child")
+                    && matches!(&**function, Expr::Op(Op::Child))
                     && let Some(Expr::String(key)) = children.get(1)
                     && let Some(parameter) = parameters.first()
                     && let Expr::Member(target, field) = unwrapped(value)
@@ -6487,12 +6971,12 @@ mod typing {
                     {
                         return (call, (**kind).clone());
                     }
-                    match (name.as_str(), args.as_slice(), kinds.as_slice()) {
-                        ("_lazy", [Expr::Lambda { value, .. }], _) => {
+                    match (op, args.as_slice(), kinds.as_slice()) {
+                        (Some(Op::Lazy), [Expr::Lambda { value, .. }], _) => {
                             return (call, Type::Deferred(Box::new(expression((**value).clone(), env, lang).1)));
                         }
-                        ("_value", [value], [kind]) if materialized(kind) => return (value.clone(), kind.clone()),
-                        ("_value", [value], _) => {
+                        (Some(Op::Value), [value], [kind]) if materialized(kind) => return (value.clone(), kind.clone()),
+                        (Some(Op::Value), [value], _) => {
                             // every item of a resolved literal is evaluated, so none needs deferring
                             fn plain(value: Expr) -> Expr {
                                 match value {
@@ -6501,7 +6985,7 @@ mod typing {
                                             .into_iter()
                                             .map(|item| match item {
                                                 Expr::Call { function, mut args, .. }
-                                                    if matches!(&*function, Expr::Name(name) if name == "_lazy")
+                                                    if matches!(&*function, Expr::Op(Op::Lazy))
                                                         && matches!(args.as_slice(), [Expr::Lambda { parameters, .. }] if parameters.is_empty()) =>
                                                 {
                                                     match args.remove(0) {
@@ -6524,28 +7008,25 @@ mod typing {
                             if materialized(&kind) {
                                 return (value, kind);
                             }
-                            return (Expr::call("_value", vec![value]), normalized(&kind));
+                            return (Expr::op(Op::Value, vec![value]), normalized(&kind));
                         }
-                        ("_boolean", [value], [Type::Bool]) => return (value.clone(), Type::Bool),
-                        ("_boolean", _, _) | ("_equal", _, _) | ("_chance", _, _) => {
-                            if name == "_equal" && args.len() == 2 && compatible(&kinds[0], &kinds[1]) {
+                        (Some(Op::Boolean), [value], [Type::Bool]) => return (value.clone(), Type::Bool),
+                        (Some(Op::Boolean), _, _) | (Some(Op::Equal), _, _) | (Some(Op::Chance), _, _) => {
+                            if op == Some(Op::Equal) && args.len() == 2 && compatible(&kinds[0], &kinds[1]) {
                                 return (args[0].clone().binary(BinOp::Eq, args[1].clone()), Type::Bool);
                             }
                             return (call, Type::Bool);
                         }
-                        ("_num", [value], [kind @ (Type::Integer(..) | Type::Real(..) | Type::Number)]) => {
+                        (Some(Op::Num), [value], [kind @ (Type::Integer(..) | Type::Real(..) | Type::Number)]) => {
                             return (value.clone(), kind.clone());
                         }
-                        ("_integer", [value], [kind @ Type::Integer(min, max)])
-                            if *min >= -9_007_199_254_740_991 && *max <= 9_007_199_254_740_991 =>
+                        (Some(Op::Count), [value], [kind @ Type::Integer(min, max)])
+                            if *min >= 0 && *max <= 9_007_199_254_740_991 =>
                         {
                             return (value.clone(), kind.clone());
                         }
-                        ("_count", [value], [kind @ Type::Integer(min, max)]) if *min >= 0 && *max <= 9_007_199_254_740_991 => {
-                            return (value.clone(), kind.clone());
-                        }
-                        ("_text", [value], [Type::String]) => return (value.clone(), Type::String),
-                        ("_text", [value], [Type::Integer(min, max)])
+                        (Some(Op::Text), [value], [Type::String]) => return (value.clone(), Type::String),
+                        (Some(Op::Text), [value], [Type::Integer(min, max)])
                             if *min >= -9_007_199_254_740_991 && *max <= 9_007_199_254_740_991 =>
                         {
                             return (
@@ -6554,20 +7035,20 @@ mod typing {
                             );
                         }
                         // a list is already a list
-                        ("_array", [value], [kind @ (Type::Array(_) | Type::List(_))]) if materialized(kind) => {
+                        (Some(Op::Array), [value], [kind @ (Type::Array(_) | Type::List(_))]) if materialized(kind) => {
                             return (value.clone(), kind.clone());
                         }
                         // an item of a list written as one spread is an item of what was spread
-                        ("_index", [Expr::Array(items), index], [Type::Array(_) | Type::List(_), _])
+                        (Some(Op::Index), [Expr::Array(items), index], [Type::Array(_) | Type::List(_), _])
                             if matches!(items.as_slice(), [Expr::Spread(_)]) =>
                         {
                             let Some(Expr::Spread(spread)) = items.first() else {
                                 unreachable!()
                             };
-                            return expression(Expr::call("_index", vec![(**spread).clone(), index.clone()]), env, lang);
+                            return expression(Expr::op(Op::Index, vec![(**spread).clone(), index.clone()]), env, lang);
                         }
                         // a key of an object written out is what was written under it
-                        ("_index", [Expr::Object(fields), Expr::String(key)], [Type::Object(kinds), _])
+                        (Some(Op::Index), [Expr::Object(fields), Expr::String(key)], [Type::Object(kinds), _])
                             if fields.iter().filter(|(found, _)| found == key).count() == 1
                                 && fields.iter().all(|(_, value)| steady(value))
                                 && kinds.get(key).is_some_and(materialized) =>
@@ -6575,19 +7056,19 @@ mod typing {
                             let (_, value) = fields.iter().find(|(found, _)| found == key).unwrap();
                             return (value.clone(), kinds[key].clone());
                         }
-                        ("_index", [value, Expr::String(key)], [Type::Optional(kind), _]) => {
+                        (Some(Op::Index), [value, Expr::String(key)], [Type::Optional(kind), _]) => {
                             if let Type::Object(fields) = &**kind
                                 && fields.get(key).is_some_and(materialized)
                             {
                                 return (value.clone().index(Expr::string(key)), fields[key].clone());
                             }
                         }
-                        ("_index", [value, Expr::String(key)], [Type::Object(fields), _])
+                        (Some(Op::Index), [value, Expr::String(key)], [Type::Object(fields), _])
                             if fields.get(key).is_some_and(materialized) =>
                         {
                             return (value.clone().index(Expr::string(key)), fields[key].clone());
                         }
-                        ("_index", [value, Expr::Number(index)], [Type::Array(items), _]) => {
+                        (Some(Op::Index), [value, Expr::Number(index)], [Type::Array(items), _]) => {
                             if let Ok(i) = index.parse::<usize>()
                                 && let Some(kind) = placed(items, i)
                                 && materialized(kind)
@@ -6595,7 +7076,7 @@ mod typing {
                                 return (value.clone().index(Expr::number(i)), kind.clone());
                             }
                         }
-                        ("_len", [value], [Type::String]) => {
+                        (Some(Op::Len), [value], [Type::String]) => {
                             return (
                                 if lang == ScorerLang::Python {
                                     Expr::call("len", vec![value.clone()])
@@ -6605,7 +7086,7 @@ mod typing {
                                 Type::Integer(0, 9_007_199_254_740_991),
                             );
                         }
-                        ("_len", [value], [Type::List(_)]) => {
+                        (Some(Op::Len), [value], [Type::List(_)]) => {
                             return (
                                 if lang == ScorerLang::Python {
                                     Expr::call("len", vec![value.clone()])
@@ -6615,7 +7096,7 @@ mod typing {
                                 Type::Integer(0, 9_007_199_254_740_991),
                             );
                         }
-                        ("_len", [value], [Type::Array(items)])
+                        (Some(Op::Len), [value], [Type::Array(items)])
                             if items.iter().all(materialized) && !items.iter().any(|item| matches!(item, Type::Rest(_))) =>
                         {
                             return (
@@ -6627,12 +7108,12 @@ mod typing {
                                 Type::Integer(items.len() as i128, items.len() as i128),
                             );
                         }
-                        ("_upper" | "_lower", [value], [Type::String]) => {
+                        (Some(Op::Upper) | Some(Op::Lower), [value], [Type::String]) => {
                             return (
                                 Expr::call(
-                                    value.clone().member(match (name.as_str(), lang) {
-                                        ("_upper", ScorerLang::Python) => "upper",
-                                        ("_upper", _) => "toUpperCase",
+                                    value.clone().member(match (op, lang) {
+                                        (Some(Op::Upper), ScorerLang::Python) => "upper",
+                                        (Some(Op::Upper), _) => "toUpperCase",
                                         (_, ScorerLang::Python) => "lower",
                                         _ => "toLowerCase",
                                     }),
@@ -6642,7 +7123,7 @@ mod typing {
                             );
                         }
                         // typescript keeps float markers when arithmetic produces a whole number
-                        ("_arithmetic", [Expr::String(op), left, right], [_, a, b])
+                        (Some(Op::Arithmetic), [Expr::String(op), left, right], [_, a, b])
                             if lang == ScorerLang::Python
                                 && matches!(a, Type::Number | Type::Real(..) | Type::Integer(..))
                                 && matches!(b, Type::Number | Type::Real(..) | Type::Integer(..))
@@ -6666,7 +7147,11 @@ mod typing {
                             };
                             return (value, reach(op, a, b).unwrap_or(Type::Number));
                         }
-                        ("_arithmetic", [Expr::String(op), left, right], [_, Type::Integer(a, b), Type::Integer(c, d)]) => {
+                        (
+                            Some(Op::Arithmetic),
+                            [Expr::String(op), left, right],
+                            [_, Type::Integer(a, b), Type::Integer(c, d)],
+                        ) => {
                             let operator = match op.as_str() {
                                 "+" => BinOp::Add,
                                 "-" => BinOp::Sub,
@@ -6697,29 +7182,29 @@ mod typing {
                                 );
                             }
                         }
-                        ("_index", _, [Type::List(kind), _]) => return (call, (**kind).clone()),
-                        ("_len", [Expr::Map { iterable, .. }], _) => {
-                            return expression(Expr::call("_len", vec![(**iterable).clone()]), env, lang);
+                        (Some(Op::Index), _, [Type::List(kind), _]) => return (call, (**kind).clone()),
+                        (Some(Op::Len), [Expr::Map { iterable, .. }], _) => {
+                            return expression(Expr::op(Op::Len, vec![(**iterable).clone()]), env, lang);
                         }
-                        ("_slice", [value, start, end], [kind @ Type::List(_), _, _])
+                        (Some(Op::Slice), [value, start, end], [kind @ Type::List(_), _, _])
                             if matches!(start, Expr::Null) && matches!(end, Expr::Null) =>
                         {
                             return (value.clone(), kind.clone());
                         }
-                        ("_slice", _, [kind @ Type::List(_), ..]) => return (call, kind.clone()),
+                        (Some(Op::Slice), _, [kind @ Type::List(_), ..]) => return (call, kind.clone()),
                         // a step that ran here and carries the steps inside it is read by its result
-                        ("_child", [Expr::Name(_), Expr::String(key)], [Type::Span(..), _])
+                        (Some(Op::Child), [Expr::Name(_), Expr::String(key)], [Type::Span(..), _])
                             if env.steps.get(key).is_some_and(carries)
                                 && env.names.contains_key(&label(env, key, "output", lang)) =>
                         {
                             return (Expr::Name(label(env, key, "output", lang)), env.steps[key].clone());
                         }
-                        ("_child", [scope, Expr::String(key)], [Type::Product(step), _]) => {
+                        (Some(Op::Child), [scope, Expr::String(key)], [Type::Product(step), _]) => {
                             if let Some((field, kind)) = step.children.get(key) {
                                 return (scope.clone().index(Expr::string(field)), kind.clone());
                             }
                         }
-                        ("_child", [scope, Expr::String(key)], [Type::Span(_, children), _]) => {
+                        (Some(Op::Child), [scope, Expr::String(key)], [Type::Span(_, children), _]) => {
                             if let Some(kind) = children.get(key) {
                                 // TypeScript holds a child that has not run yet as a function, so the helper reads it
                                 if lang == ScorerLang::Typescript {
@@ -6752,9 +7237,9 @@ mod typing {
                                 return (value, kind.clone());
                             }
                         }
-                        ("_at", [scope, Expr::Lambda { parameters, value }], [kind, _]) => {
+                        (Some(Op::At), [scope, Expr::Lambda { parameters, value }], [kind, _]) => {
                             if let Expr::Call { function, args, .. } = scope
-                                && matches!(&**function, Expr::Name(n) if n == "_child")
+                                && matches!(&**function, Expr::Op(Op::Child))
                                 && let Some(Expr::String(key)) = args.get(1)
                                 && let Some(result) = env.outputs.get(key)
                                 && let Some(parameter) = parameters.first()
@@ -6804,21 +7289,29 @@ mod typing {
                             return (call, kind);
                         }
                     }
-                    let kind = match name.as_str() {
-                        "_text" | "_trim" | "_upper" | "_lower" | "_replace" | "_join" | "_render" | "_compose"
-                        | "_random_text" => Type::String,
-                        "_len" | "_count" | "_pick" => Type::Integer(0, 9_007_199_254_740_991),
-                        "_integer" => Type::Integer(-9_007_199_254_740_991, 9_007_199_254_740_991),
-                        "_value" => kinds.first().map(normalized).unwrap_or(Type::Value),
-                        "_index" if kinds.first().is_some_and(materialized) => Type::Value,
-                        "_at" => Type::Value,
-                        "_duration" => Type::Value,
+                    let kind = match (op, name.as_str()) {
+                        (Some(Op::Text), _)
+                        | (Some(Op::Trim), _)
+                        | (Some(Op::Upper), _)
+                        | (Some(Op::Lower), _)
+                        | (Some(Op::Replace), _)
+                        | (Some(Op::Join), _)
+                        | (Some(Op::Render), _)
+                        | (Some(Op::Compose), _)
+                        | (Some(Op::RandomText), _) => Type::String,
+                        (Some(Op::Len), _) | (Some(Op::Count), _) | (Some(Op::Pick), _) => {
+                            Type::Integer(0, 9_007_199_254_740_991)
+                        }
+                        (Some(Op::Value), _) => kinds.first().map(normalized).unwrap_or(Type::Value),
+                        (Some(Op::Index), _) if kinds.first().is_some_and(materialized) => Type::Value,
+                        (Some(Op::At), _) => Type::Value,
+                        (Some(Op::Duration), _) => Type::Value,
                         // arithmetic on bounded numbers stays within bounds
-                        "_arithmetic" => match (args.first(), kinds.as_slice()) {
+                        (Some(Op::Arithmetic), _) => match (args.first(), kinds.as_slice()) {
                             (Some(Expr::String(op)), [_, a, b]) => reach(op, a, b).unwrap_or(Type::Number),
                             _ => Type::Number,
                         },
-                        "checked_number" => match args.as_slice() {
+                        (None, "checked_number") => match args.as_slice() {
                             [Expr::Binary { left, op, right }] => {
                                 let sign = match op {
                                     BinOp::Add => "+",
@@ -6832,39 +7325,43 @@ mod typing {
                             }
                             _ => Type::Number,
                         },
-                        "_floor" | "_ceil" | "_round" => match kinds.first() {
+                        (Some(Op::Floor), _) | (Some(Op::Ceil), _) | (Some(Op::Round), _) => match kinds.first() {
                             Some(kind) if safe(kind) => {
                                 let (low, high) = span(kind).unwrap();
-                                match name.as_str() {
-                                    "_floor" => Type::Integer(low.floor() as i128, high.floor() as i128),
-                                    "_ceil" => Type::Integer(low.ceil() as i128, high.ceil() as i128),
+                                match op {
+                                    Some(Op::Floor) => Type::Integer(low.floor() as i128, high.floor() as i128),
+                                    Some(Op::Ceil) => Type::Integer(low.ceil() as i128, high.ceil() as i128),
                                     _ => Type::Integer(low.floor() as i128, high.ceil() as i128),
                                 }
                             }
                             _ => env.returns.get(&name).cloned().unwrap_or(Type::Unknown),
                         },
-                        "_clamp" => match args.as_slice() {
+                        (Some(Op::Clamp), _) => match args.as_slice() {
                             [_, low, high] => match (written(low), written(high)) {
                                 (Some(low), Some(high)) if low <= high => Type::Real(low, high),
                                 _ => Type::Number,
                             },
                             _ => Type::Number,
                         },
-                        "remainder" | "divide" | "_sample" | "_abs" | "_extreme" => Type::Number,
-                        "_uuid" | "str" | "String" => Type::String,
-                        "_float" => match args.as_slice() {
+                        (None, "remainder")
+                        | (None, "divide")
+                        | (Some(Op::Sample), _)
+                        | (Some(Op::Abs), _)
+                        | (Some(Op::Extreme), _) => Type::Number,
+                        (Some(Op::Uuid), _) | (None, "str") | (None, "String") => Type::String,
+                        (Some(Op::Float), _) => match args.as_slice() {
                             [value] => written(value).map(|value| Type::Real(value, value)).unwrap_or(Type::Number),
                             _ => Type::Number,
                         },
                         // which trace of a run the agent is
-                        "trace_of" | "traceOf" => Type::Integer(0, SAFE),
-                        "len" => Type::Integer(0, 9_007_199_254_740_991),
+                        (None, "trace_of") | (None, "traceOf") => Type::Integer(0, SAFE),
+                        (None, "len") => Type::Integer(0, 9_007_199_254_740_991),
                         // these return what they were given, or resolve it first
-                        "_slice" | "_array" if kinds.first().is_some_and(materialized) => Type::Value,
-                        "_emissions" | "_firings" => Type::Value,
+                        (Some(Op::Slice), _) | (Some(Op::Array), _) if kinds.first().is_some_and(materialized) => Type::Value,
+                        (Some(Op::Emissions), _) | (Some(Op::Firings), _) => Type::Value,
                         // a fold resolves what it returns
-                        "_fold" => Type::Value,
-                        "_range" => match args.as_slice() {
+                        (Some(Op::Fold), _) => Type::Value,
+                        (Some(Op::Range), _) => match args.as_slice() {
                             [Expr::Number(low), Expr::Number(high), Expr::Number(whole), ..] if whole == "1" => {
                                 match (low.parse::<i128>(), high.parse::<i128>()) {
                                     (Ok(low), Ok(high)) => Type::Integer(low, high),
@@ -6878,7 +7375,7 @@ mod typing {
                             _ => Type::Number,
                         },
                         // a choice is whichever option it takes
-                        "_select" | "_weighted" => {
+                        (Some(Op::Select), _) | (Some(Op::Weighted), _) => {
                             let choices = args.get(1);
                             let mut kinds = Vec::new();
                             if let Some(Expr::Array(items)) = choices {
@@ -6896,9 +7393,10 @@ mod typing {
                                 _ => Type::Unknown,
                             }
                         }
-                        name if env.counts.counts.contains(name) => Type::Integer(0, 9_007_199_254_740_991),
-                        name if env.counts.plain.contains(name) => Type::Value,
-                        name if matches!(args.first(), Some(Expr::String(operation))
+                        (None, name) if env.counts.counts.contains(name) => Type::Integer(0, 9_007_199_254_740_991),
+                        (None, name) if env.counts.plain.contains(name) => Type::Value,
+                        (None, name)
+                            if matches!(args.first(), Some(Expr::String(operation))
                             if env.counts.texts.iter().any(|(helper, known)| *helper == name && *known == operation.as_str())) =>
                         {
                             Type::String
@@ -6981,6 +7479,17 @@ mod typing {
             }
             Expr::Unary { op, value } => {
                 let (value, t) = expression(*value, env, lang);
+                // a test that is turned around reads as the other test
+                let compares = matches!(
+                    value,
+                    Expr::Binary {
+                        op: BinOp::Eq | BinOp::Ne,
+                        ..
+                    }
+                );
+                if op == UnaryOp::Not && compares {
+                    return (negated(value), Type::Bool);
+                }
                 (
                     Expr::Unary {
                         op,
@@ -7189,8 +7698,13 @@ mod typing {
         let mut steady = true;
         code::rewrite_expr(&mut value.clone(), &mut |found| {
             if let Expr::Call { function, args, .. } = found {
-                steady &= matches!(&**function, Expr::Name(name)
-                    if args.is_empty() || ["_equal", "_boolean", "_num", "_index", "_text", "_len"].contains(&name.as_str()));
+                steady &= match &**function {
+                    Expr::Op(op) => {
+                        args.is_empty() || matches!(op, Op::Equal | Op::Boolean | Op::Num | Op::Index | Op::Text | Op::Len)
+                    }
+                    Expr::Name(_) => args.is_empty(),
+                    _ => false,
+                };
             }
             steady &= !matches!(found, Expr::New { .. } | Expr::Lambda { .. });
         });

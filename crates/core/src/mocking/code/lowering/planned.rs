@@ -5,8 +5,8 @@
 //! as a post-tested loop and a join
 //! as what it leads to under its rule.
 
-use super::code::{self, Dependency, Expr, Statement, Variable};
-use super::{Body, Unsupported, allocate, random_name, read_field, reserved, scope_expr, unsupported_call};
+use super::code::{self, Dependency, Expr, Op, Statement, Variable};
+use super::{Body, Unsupported, allocate, given_once, random_name, read_field, reserved, scope_expr, unsupported_call};
 use crate::mocking::code::planning::{Operation, identifier_stem, order};
 use crate::mocking::data::{EventKind, at_once, emits, span_kind, span_name};
 use crate::mocking::{BinOp, Model, ScorerLang, UnaryOp, Walked, WalkedAgent};
@@ -168,6 +168,42 @@ struct Composed {
     histories: Vec<(Address, String)>,
     // the clock it keeps and the name of when it started, when how long it has run is read
     began: Option<(graph::VertexId, String)>,
+    // whether the members never come back to where they stood, so that it is written as the steps they take
+    unfolded: bool,
+}
+
+// Whether the members of a composition can come back to where they stood together.
+fn revisits(layout: &graph::Layout, graph: &graph::Model) -> bool {
+    fn back(
+        layout: &graph::Layout,
+        graph: &graph::Model,
+        place: &[graph::VertexId],
+        open: &mut Vec<Vec<graph::VertexId>>,
+        done: &mut Vec<Vec<graph::VertexId>>,
+    ) -> bool {
+        if open.iter().any(|known| known == place) {
+            return true;
+        }
+        if done.iter().any(|known| known == place) {
+            return false;
+        }
+        open.push(place.to_vec());
+        let mut found = false;
+        for (index, member) in layout.members.iter().enumerate() {
+            for step in (member.moves.get(&place[index]).into_iter().flatten())
+                .filter(|step| matches!(step.role, graph::Role::Internal | graph::Role::Emit))
+            {
+                for next in layout.after(graph, place, index, step) {
+                    found |= back(layout, graph, &next, open, done);
+                }
+            }
+        }
+        open.pop();
+        done.push(place.to_vec());
+        found
+    }
+    let start: Vec<graph::VertexId> = layout.members.iter().map(|member| member.start).collect();
+    back(layout, graph, &start, &mut Vec::new(), &mut Vec::new())
 }
 
 struct Emitter<'a> {
@@ -214,7 +250,6 @@ pub(super) fn body(
     model: &Model,
     agent: &WalkedAgent,
     lang: ScorerLang,
-    ordered: bool,
     told: bool,
     unsupported: &Unsupported,
 ) -> Result<Body, String> {
@@ -330,25 +365,28 @@ pub(super) fn body(
                 .map(|holder| graph.containers.get(&ElementId::Vertex(*holder)).copied())
                 .collect();
         }
-        // what tells the instances apart by name: the nearest graphs around them that are each called something else
-        let mut told = Vec::new();
-        let mut level: Vec<Option<graph::VertexId>> = (steps.iter())
-            .map(|step| graph.containers.get(&ElementId::Vertex(frames[*step].vertex)).copied())
+        // what tells the instances apart by name: for each, the nearest graph around it that is around no other
+        let chains: Vec<Vec<Option<&String>>> = (steps.iter())
+            .map(|step| {
+                let mut chain = Vec::new();
+                let mut holder = graph.containers.get(&ElementId::Vertex(frames[*step].vertex)).copied();
+                while let Some(vertex) = holder {
+                    chain.push(graph.vertices[vertex.0].name.as_ref());
+                    holder = graph.containers.get(&ElementId::Vertex(vertex)).copied();
+                }
+                chain
+            })
             .collect();
-        while let Some(holders) = level.iter().copied().collect::<Option<Vec<graph::VertexId>>>() {
-            let called: Option<Vec<&String>> = holders.iter().map(|holder| graph.vertices[holder.0].name.as_ref()).collect();
-            if let Some(called) = called
-                && (0..called.len()).all(|index| !called[..index].contains(&called[index]))
-            {
-                told = (called.iter())
+        let told: Vec<String> = (chains.iter().enumerate())
+            .map_while(|(index, chain)| {
+                (chain.iter().flatten())
+                    .find(|name| {
+                        (chains.iter().enumerate()).all(|(other, chain)| other == index || !chain.contains(&Some(**name)))
+                    })
                     .map(|name| allocate(name, "", lang, &mut HashSet::new()))
-                    .collect();
-                break;
-            }
-            level = (holders.iter())
-                .map(|holder| graph.containers.get(&ElementId::Vertex(*holder)).copied())
-                .collect();
-        }
+            })
+            .collect();
+        let told = if told.len() == steps.len() { told } else { Vec::new() };
         twins.push(super::Twins {
             functions: steps.iter().map(|step| frames[*step].function.clone()).collect(),
             passed,
@@ -370,24 +408,22 @@ pub(super) fn body(
     }
     // what runs at once keeps its times under the name of its split, or of the first step it runs
     let mut forks = Vec::new();
-    if ordered {
-        let together = (splits(&plan.root.parts).into_iter())
-            .filter(|split| overlaps(split))
-            .map(|split| (&split.address, split.by));
-        let overlapping = (rounds.iter())
-            .filter(|(part, _)| matches!(part.by, ElementId::Split(split) if at_once(graph, split) > 1))
-            .map(|(part, _)| (&part.address, part.by));
-        for (address, by) in together.chain(overlapping).collect::<Vec<_>>() {
-            let split = match by {
-                ElementId::Split(split) => graph.splits[split.0].name.clone(),
-                _ => None,
-            };
-            let first = (frames.iter().skip(1))
-                .find(|frame| frame.address.within(address))
-                .map(|frame| frame.function.clone());
-            let stem = split.or(first).unwrap_or_else(|| "parallel".into());
-            forks.push((address.clone(), allocate(&stem, "branches", lang, &mut used)));
-        }
+    let together = (splits(&plan.root.parts).into_iter())
+        .filter(|split| overlaps(split))
+        .map(|split| (&split.address, split.by));
+    let overlapping = (rounds.iter())
+        .filter(|(part, _)| matches!(part.by, ElementId::Split(split) if at_once(graph, split) > 1))
+        .map(|(part, _)| (&part.address, part.by));
+    for (address, by) in together.chain(overlapping).collect::<Vec<_>>() {
+        let split = match by {
+            ElementId::Split(split) => graph.splits[split.0].name.clone(),
+            _ => None,
+        };
+        let first = (frames.iter().skip(1))
+            .find(|frame| frame.address.within(address))
+            .map(|frame| frame.function.clone());
+        let stem = split.or(first).unwrap_or_else(|| "parallel".into());
+        forks.push((address.clone(), allocate(&stem, "branches", lang, &mut used)));
     }
     // the firings of a join are counted under the name of the step the join leads to
     let mut firings = Vec::new();
@@ -496,9 +532,14 @@ pub(super) fn body(
         if !layout.takes_turns(graph) {
             return Err("a composition whose members can move at the same time is not generated yet".into());
         }
-        let members = (layout.members.iter())
-            .map(|member| allocate(graph.label(member.graph), "", lang, &mut used))
-            .collect();
+        // members that never come back to where they stood are written as the steps they take, and hold no state
+        let unfolded = !revisits(&layout, graph);
+        let members = match unfolded {
+            true => Vec::new(),
+            false => (layout.members.iter())
+                .map(|member| allocate(graph.label(member.graph), "", lang, &mut used))
+                .collect(),
+        };
         let mut kept = Vec::new();
         for state in step.inside.iter().flat_map(|inside| &inside.parts) {
             let Part::Step(state) = state else { continue };
@@ -561,15 +602,35 @@ pub(super) fn body(
                 .map(|holder| (holder, allocate(graph.label(holder), "actions", lang, &mut used)))
                 .collect()
         };
+        let actions = {
+            // what is said in a conversation is its messages, and the first composition takes the plain name
+            let spoken = (layout.members.iter())
+                .flat_map(|member| member.moves.values().flatten())
+                .filter(|step| step.role == graph::Role::Emit)
+                .all(|step| {
+                    ["role", "content"]
+                        .iter()
+                        .all(|key| (graph.edges[step.edge.0].fields.iter()).any(|field| graph.bindings[field.0].path == [*key]))
+                });
+            let list = if spoken { "messages" } else { "actions" };
+            match composed.is_empty() {
+                true => allocate(list, "", lang, &mut used),
+                false => allocate(graph.label(vertex), list, lang, &mut used),
+            }
+        };
         composed.push(Composed {
             address: step.address.clone(),
             layout,
             members,
             began,
-            actions: allocate("actions", "", lang, &mut used),
+            actions,
             seen,
-            moving: allocate("moving", "", lang, &mut used),
+            moving: match unfolded {
+                true => String::new(),
+                false => allocate("moving", "", lang, &mut used),
+            },
             choice: allocate("choice", "", lang, &mut used),
+            unfolded,
             kept,
             histories: Vec::new(),
         });
@@ -690,6 +751,11 @@ pub(super) fn body(
     for id in named.iter().filter(|id| owned(**id).is_some()) {
         *kept.entry(plain(*id)).or_default() += 1;
     }
+    // the names of what edges hold, which a step's value of the same name gives way to
+    let guards: HashSet<String> = (named.iter())
+        .filter(|id| matches!(id, Held::Value(id) if !matches!(graph.bindings[id.0].owner, ElementId::Vertex(_))))
+        .map(|id| plain(*id))
+        .collect();
     // values that took a number only because another scope already used their name
     let mut numbered = Vec::new();
     let mut names = Vec::new();
@@ -718,6 +784,20 @@ pub(super) fn body(
             // the agent's own value that a step is also called takes the agent's name before it
             None if declared.contains(id) && emitter.frames.iter().skip(1).any(|frame| frame.function == plain) => {
                 allocate(&format!("{trace_name}_{readable}"), "", lang, &mut used)
+            }
+            // a value whose name is taken is told apart by what holds it, which says more than a number
+            None if used.contains(&plain) || guards.contains(&plain) => {
+                let holder = match id {
+                    Held::Value(id) => match graph.bindings[id.0].owner {
+                        ElementId::Vertex(owner) => graph.vertices[owner.0].name.clone(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match holder {
+                    Some(holder) => allocate(&format!("{holder}_{readable}"), "", lang, &mut used),
+                    None => allocate(&readable, "", lang, &mut used),
+                }
             }
             None => allocate(&readable, "", lang, &mut used),
         };
@@ -783,19 +863,15 @@ pub(super) fn body(
     }
     let output = (emitter.field(agent.vertex, "output")).ok_or("agent needs an output field")?;
     let returned = |at: &At| -> Result<Statement, String> {
-        Ok(Statement::Return(Expr::call(
-            "_agent_result",
+        Ok(Statement::Return(Expr::op(
+            Op::AgentResult,
             vec![
-                Expr::call("_details", vec!["root".into()]),
+                Expr::op(Op::Details, vec!["root".into()]),
                 emitter.binding(output, at, &mut Vec::new())?,
             ],
         )))
     };
-    let direct = if ordered {
-        emitter.scope(0, &declared, &[], &at(true), true)
-    } else {
-        Err("the plan has no ordered form".to_owned())
-    };
+    let direct = emitter.scope(0, &declared, &[], &at(true), true);
     let statements = match direct {
         Ok(mut work) => {
             work.push(returned(&at(true))?);
@@ -831,6 +907,9 @@ pub(super) fn body(
                     *found = Expr::Name(name);
                 }
             });
+            if !emitter.composed.is_empty() {
+                given_once(&mut work);
+            }
             vec![Statement::TraceScope {
                 scope: "root".into(),
                 body: work,
@@ -1008,6 +1087,55 @@ fn loops(parts: &[Part]) -> Vec<&Loop> {
 const CONTEXT_VALUE: &str = "@context";
 
 // the name of a held value that belongs to nothing with a name of its own
+// Whether nothing in a graph reads what an action is called or who took it. The actions of a
+// composition are then kept as their own fields alone, the way a list of chat messages is kept.
+fn plain_actions(graph: &graph::Model) -> bool {
+    fn list(value: &Value) -> bool {
+        matches!(value, Value::Context { path, .. } if path.len() == 1 && path[0] == "actions")
+    }
+    // `whole` is whether the list may stand here as it is: counted, read as English, or sent to a model
+    fn sound(value: &Value, whole: bool) -> bool {
+        match value {
+            Value::Context { path, .. } if path.first().is_some_and(|key| key == "actions") => whole && path.len() == 1,
+            Value::Index { target, index, .. } => match (&**target, &**index) {
+                (
+                    Value::Index {
+                        target: actions,
+                        index: at,
+                        ..
+                    },
+                    Value::Str(key),
+                ) if list(actions) => key != "kind" && key != "component" && sound(at, false),
+                _ => sound(target, false) && sound(index, false),
+            },
+            Value::Func {
+                func: graph::Func::Call { function, args, .. },
+                ..
+            } => {
+                let whole = matches!(function.as_str(), "len" | "paragraph" | "reference");
+                args.iter().all(|arg| sound(arg, whole))
+            }
+            Value::Func {
+                func: graph::Func::Len { target },
+                ..
+            } => sound(target, true),
+            other => other.operands().into_iter().all(|inner| sound(inner, false)),
+        }
+    }
+    graph.bindings.iter().all(|binding| {
+        let model = matches!(binding.owner, ElementId::Vertex(vertex) if span_kind(graph, vertex) == Some(EventKind::Llm));
+        match &binding.value {
+            Value::Array(array) if model && !binding.property && binding.path == ["input"] => {
+                array.elem.iter().all(|elem| match elem {
+                    graph::ArrayElem::Spread(inner) => sound(inner, true),
+                    graph::ArrayElem::Item(inner) => sound(inner, false),
+                })
+            }
+            value => sound(value, model && !binding.property && binding.path == ["input"]),
+        }
+    })
+}
+
 fn held_name(held: Held) -> String {
     match held {
         Held::Value(id) => format!("value_{}", id.0),
@@ -1193,6 +1321,19 @@ fn frames<'a>(
         let readable = match &graph.vertices[vertex.0].name {
             Some(label) if !scorer && shared.get(&stem).copied().unwrap_or(0) > 1 => label.clone(),
             _ => name,
+        };
+        // a step whose name something other than a step has taken goes by what it runs, with its own
+        // name before that when it must
+        let taken = |name: &str, used: &HashSet<String>| {
+            let name = allocate(name, "", lang, &mut HashSet::new());
+            used.contains(&name) && frames.iter().all(|frame| frame.function != name)
+        };
+        let readable = match span_name(graph, vertex) {
+            Ok(runs) if runs != readable && taken(&readable, used) => match taken(&runs, used) {
+                true => format!("{readable}_{runs}"),
+                false => runs,
+            },
+            _ => readable,
         };
         frames.push(Frame {
             address: step.address.clone(),
@@ -1840,15 +1981,15 @@ impl Emitter<'_> {
             .and_then(|vertex| self.leads_to(vertex))
             .ok_or("multiple port inputs require an arriving control edge")?;
         let arrivals = self.arrivals(join, at)?;
-        let first = Expr::call("_index", vec![arrivals, Expr::number(0)]);
-        let edge = Expr::call("_index", vec![first, Expr::string("edge")]);
+        let first = Expr::op(Op::Index, vec![arrivals, Expr::number(0)]);
+        let edge = Expr::op(Op::Index, vec![first, Expr::string("edge")]);
         let mut result = Expr::Null;
         for input in join.inputs.iter().rev() {
             let Some(wire) = wires.iter().find(|wire| wire.arrivals.contains(&input.edge)) else {
                 continue;
             };
             result = Expr::Conditional {
-                condition: Box::new(Expr::call("_equal", vec![edge.clone(), self.arrival_name(input)])),
+                condition: Box::new(Expr::op(Op::Equal, vec![edge.clone(), self.arrival_name(input)])),
                 yes: Box::new(self.read(wire.give, at, building)?),
                 no: Box::new(result),
             };
@@ -1904,15 +2045,15 @@ impl Emitter<'_> {
             return read(frame);
         };
         let key = &self.frames[*child].state;
-        let mut selected = Expr::call("_child", vec![frame.clone(), Expr::string(key)]);
+        let mut selected = Expr::op(Op::Child, vec![frame.clone(), Expr::string(key)]);
         if let Expr::Name(name) = &frame {
             selected = selected.read(Dependency::Child(name.clone(), key.clone()));
         }
         let item = format!("{key}_selected");
         let result = self.descend(Expr::Name(item.clone()), rest, read);
         let parameter = code::Parameter::new(item);
-        Expr::call(
-            "_at",
+        Expr::op(
+            Op::At,
             vec![
                 selected,
                 result.lambda(vec![if self.lang == ScorerLang::Typescript {
@@ -1980,7 +2121,7 @@ impl Emitter<'_> {
         {
             let mut result = Expr::Name(name.clone()).read(Dependency::Variable(format!("step {}", composed.address)));
             for key in binding.path.iter().skip(1) {
-                result = Expr::call("_index", vec![result, Expr::string(key)]);
+                result = Expr::op(Op::Index, vec![result, Expr::string(key)]);
             }
             return Ok(result);
         }
@@ -2005,7 +2146,7 @@ impl Emitter<'_> {
             &|frame| read_field(frame, key, direct),
         );
         for key in binding.path.iter().skip(1) {
-            result = Expr::call("_index", vec![result, Expr::string(key)]);
+            result = Expr::op(Op::Index, vec![result, Expr::string(key)]);
         }
         Ok(result)
     }
@@ -2107,7 +2248,7 @@ impl Emitter<'_> {
         let lang = self.lang;
         let index = |mut value: Expr, keys: &[String]| {
             for key in keys {
-                value = Expr::call("_index", vec![value, Expr::string(key)]);
+                value = Expr::op(Op::Index, vec![value, Expr::string(key)]);
             }
             value
         };
@@ -2133,7 +2274,7 @@ impl Emitter<'_> {
                                 if at.direct { value } else { value.lazy() }
                             }
                             graph::ArrayElem::Spread(value) => {
-                                Expr::Spread(Box::new(Expr::call("_array", vec![self.value(value, at, building)?])))
+                                Expr::Spread(Box::new(Expr::op(Op::Array, vec![self.value(value, at, building)?])))
                             }
                         })
                     })
@@ -2152,8 +2293,8 @@ impl Emitter<'_> {
                     .map(|part| {
                         Ok(match part {
                             graph::Part::Lit(text) => Expr::string(text),
-                            graph::Part::BindingRef(id) => Expr::call("_text", vec![self.read(*id, at, building)?]),
-                            graph::Part::Dynamic(value) => Expr::call("_text", vec![self.value(value, at, building)?]),
+                            graph::Part::BindingRef(id) => Expr::op(Op::Text, vec![self.read(*id, at, building)?]),
+                            graph::Part::Dynamic(value) => Expr::op(Op::Text, vec![self.value(value, at, building)?]),
                         })
                     })
                     .collect::<Result<_, String>>()?,
@@ -2161,8 +2302,8 @@ impl Emitter<'_> {
             Value::Unary { op, operand, .. } => {
                 let operand = self.value(operand, at, building)?;
                 match op {
-                    UnaryOp::Not => Expr::call("_boolean", vec![operand]).not(),
-                    UnaryOp::Neg => Expr::call("_arithmetic", vec![Expr::string("-"), Expr::number(0), operand]),
+                    UnaryOp::Not => Expr::op(Op::Boolean, vec![operand]).not(),
+                    UnaryOp::Neg => Expr::op(Op::Arithmetic, vec![Expr::string("-"), Expr::number(0), operand]),
                 }
             }
             Value::Binary { op, lhs, rhs, .. } => {
@@ -2174,17 +2315,17 @@ impl Emitter<'_> {
                     (BinOp::Eq, Some(a), Some(b)) if null(&left) || null(&right) => Expr::Bool(a == b),
                     (BinOp::Ne, Some(a), Some(b)) if null(&left) || null(&right) => Expr::Bool(a != b),
                     (BinOp::Eq | BinOp::Ne, ..) => {
-                        let equal = Expr::call("_equal", vec![left, right]);
+                        let equal = Expr::op(Op::Equal, vec![left, right]);
                         if *op == BinOp::Ne { equal.not() } else { equal }
                     }
                     (BinOp::And | BinOp::Or, ..) => {
-                        Expr::call("_boolean", vec![left]).binary(*op, Expr::call("_boolean", vec![right]))
+                        Expr::op(Op::Boolean, vec![left]).binary(*op, Expr::op(Op::Boolean, vec![right]))
                     }
                     (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, ..) => {
-                        Expr::call("_num", vec![left]).binary(*op, Expr::call("_num", vec![right]))
+                        Expr::op(Op::Num, vec![left]).binary(*op, Expr::op(Op::Num, vec![right]))
                     }
-                    _ => Expr::call(
-                        "_arithmetic",
+                    _ => Expr::op(
+                        Op::Arithmetic,
                         vec![
                             Expr::string(match op {
                                 BinOp::Add => "+",
@@ -2204,13 +2345,13 @@ impl Emitter<'_> {
                 Expr::Bool(true) => self.value(then, at, building)?,
                 Expr::Bool(false) => self.value(otherwise, at, building)?,
                 cond => Expr::Conditional {
-                    condition: Box::new(Expr::call("_boolean", vec![cond])),
+                    condition: Box::new(Expr::op(Op::Boolean, vec![cond])),
                     yes: Box::new(self.value(then, at, building)?),
                     no: Box::new(self.value(otherwise, at, building)?),
                 },
             },
-            Value::Index { target, index, .. } => Expr::call(
-                "_index",
+            Value::Index { target, index, .. } => Expr::op(
+                Op::Index,
                 vec![self.value(target, at, building)?, self.value(index, at, building)?],
             ),
             Value::Slice { target, start, end, .. } => {
@@ -2221,7 +2362,7 @@ impl Emitter<'_> {
                     })
                 };
                 let (start, end) = (bound(start)?, bound(end)?);
-                Expr::call("_slice", vec![self.value(target, at, building)?, start, end])
+                Expr::op(Op::Slice, vec![self.value(target, at, building)?, start, end])
             }
             Value::Func { func, range } => self.function(func, *range, at, building)?,
             Value::BindingRef(id, _) if self.part_of(*id, building) && self.forward.iter().any(|r| r.binding == *id) => {
@@ -2238,7 +2379,7 @@ impl Emitter<'_> {
                 if *ty == graph::FieldType::Any {
                     value
                 } else {
-                    Expr::call("_check_type", vec![value, Expr::string(format!("{ty:?}").to_lowercase())])
+                    Expr::op(Op::CheckType, vec![value, Expr::string(format!("{ty:?}").to_lowercase())])
                 }
             }
             Value::Context { path, .. } if path.first().is_some_and(|key| key == "parent") => {
@@ -2281,7 +2422,7 @@ impl Emitter<'_> {
                     ("index", _) => Expr::Name(round.to_owned()),
                     ("count", _) => self.count(part, at)?,
                     (_, Instancing::Collection(id)) => {
-                        Expr::call("_index", vec![self.held(*id, at)?, Expr::Name(round.to_owned())])
+                        Expr::op(Op::Index, vec![self.held(*id, at)?, Expr::Name(round.to_owned())])
                     }
                     _ => return Err("item requires an each split".into()),
                 };
@@ -2329,7 +2470,7 @@ impl Emitter<'_> {
                     ("index", _) => Expr::Name(round.to_owned()),
                     ("count", _) => self.count(part, at)?,
                     (_, Instancing::Collection(id)) => {
-                        Expr::call("_index", vec![self.held(*id, at)?, Expr::Name(round.to_owned())])
+                        Expr::op(Op::Index, vec![self.held(*id, at)?, Expr::Name(round.to_owned())])
                     }
                     _ => return Err("item requires an each split".into()),
                 };
@@ -2442,8 +2583,8 @@ impl Emitter<'_> {
         let random = || Expr::from(random_name(lang));
         let number = |value: f64| Expr::Number(format!("{value:?}"));
         let sample = |name: &str, values: Vec<f64>| {
-            Expr::call(
-                "_sample",
+            Expr::op(
+                Op::Sample,
                 vec![
                     Expr::string(name),
                     Expr::Array(values.into_iter().map(number).collect()),
@@ -2482,30 +2623,30 @@ impl Emitter<'_> {
             Func::Len { target } if matches!(&**target, Value::Context { owner: ElementId::Vertex(_), path } if path.len() == 2 && path[0] == "history") => {
                 match self.value(target, at, building)? {
                     Expr::Array(items) => match items.as_slice() {
-                        [Expr::Spread(list)] => Expr::call("_len", vec![(**list).clone()]),
-                        _ => Expr::call("_len", vec![Expr::Array(items)]),
+                        [Expr::Spread(list)] => Expr::op(Op::Len, vec![(**list).clone()]),
+                        _ => Expr::op(Op::Len, vec![Expr::Array(items)]),
                     },
-                    value => Expr::call("_len", vec![value]),
+                    value => Expr::op(Op::Len, vec![value]),
                 }
             }
-            Func::Len { target } => Expr::call("_len", all(&[target])?),
-            Func::Upper { text } => Expr::call("_upper", all(&[text])?),
-            Func::Lower { text } => Expr::call("_lower", all(&[text])?),
-            Func::Trim { text } => Expr::call("_trim", all(&[text])?),
-            Func::Replace { text, from, to } => Expr::call("_replace", all(&[text, from, to])?),
-            Func::Split { text, separator } => Expr::call("_split", all(&[text, separator])?),
-            Func::Join { array, separator } => Expr::call("_join", all(&[array, separator])?),
-            Func::Render { template, values } => Expr::call("_render", all(&[template, values])?),
-            Func::Compose { array, separator } => Expr::call("_compose", all(&[array, separator])?),
+            Func::Len { target } => Expr::op(Op::Len, all(&[target])?),
+            Func::Upper { text } => Expr::op(Op::Upper, all(&[text])?),
+            Func::Lower { text } => Expr::op(Op::Lower, all(&[text])?),
+            Func::Trim { text } => Expr::op(Op::Trim, all(&[text])?),
+            Func::Replace { text, from, to } => Expr::op(Op::Replace, all(&[text, from, to])?),
+            Func::Split { text, separator } => Expr::op(Op::Split, all(&[text, separator])?),
+            Func::Join { array, separator } => Expr::op(Op::Join, all(&[array, separator])?),
+            Func::Render { template, values } => Expr::op(Op::Render, all(&[template, values])?),
+            Func::Compose { array, separator } => Expr::op(Op::Compose, all(&[array, separator])?),
             Func::Sample { array, count } => {
                 let mut args = all(&[array, count])?;
                 args.push(random());
-                Expr::call("_sample_items", args)
+                Expr::op(Op::SampleItems, args)
             }
-            Func::Sequence { start, end } => Expr::call("_sequence", all(&[start, end])?),
-            Func::Contains { target, needle } => Expr::call("_contains", all(&[target, needle])?),
-            Func::StartsWith { text, prefix } => Expr::call("_starts_with", all(&[text, prefix])?),
-            Func::EndsWith { text, suffix } => Expr::call("_ends_with", all(&[text, suffix])?),
+            Func::Sequence { start, end } => Expr::op(Op::Sequence, all(&[start, end])?),
+            Func::Contains { target, needle } => Expr::op(Op::Contains, all(&[target, needle])?),
+            Func::StartsWith { text, prefix } => Expr::op(Op::StartsWith, all(&[text, prefix])?),
+            Func::EndsWith { text, suffix } => Expr::op(Op::EndsWith, all(&[text, suffix])?),
             Func::Format { pieces, args } => {
                 // an empty piece adds nothing to the text
                 let args = all(&args.iter().collect::<Vec<_>>())?;
@@ -2516,29 +2657,29 @@ impl Emitter<'_> {
                         parts.push(Expr::string(piece));
                     }
                     if let Some(value) = args.next() {
-                        parts.push(Expr::call("_text", vec![value]));
+                        parts.push(Expr::op(Op::Text, vec![value]));
                     }
                 }
                 (parts.into_iter())
                     .reduce(|a, b| a.binary(BinOp::Add, b))
                     .unwrap_or_else(|| Expr::string(""))
             }
-            Func::Clamp { value, min, max } => Expr::call("_clamp", all(&[value, min, max])?),
-            Func::Round { value } => Expr::call("_round", all(&[value])?),
-            Func::Floor { value } => Expr::call("_floor", all(&[value])?),
-            Func::Ceil { value } => Expr::call("_ceil", all(&[value])?),
-            Func::Abs { value } => Expr::call("_abs", all(&[value])?),
-            Func::Min(values) | Func::Max(values) => Expr::call(
-                "_extreme",
+            Func::Clamp { value, min, max } => Expr::op(Op::Clamp, all(&[value, min, max])?),
+            Func::Round { value } => Expr::op(Op::Round, all(&[value])?),
+            Func::Floor { value } => Expr::op(Op::Floor, all(&[value])?),
+            Func::Ceil { value } => Expr::op(Op::Ceil, all(&[value])?),
+            Func::Abs { value } => Expr::op(Op::Abs, all(&[value])?),
+            Func::Min(values) | Func::Max(values) => Expr::op(
+                Op::Extreme,
                 vec![
                     Expr::Array(all(&values.iter().collect::<Vec<_>>())?),
                     Expr::number(if matches!(func, Func::Min(_)) { 0 } else { 1 }),
                 ],
             ),
-            Func::Choice(options) => Expr::call(
-                "_select",
+            Func::Choice(options) => Expr::op(
+                Op::Select,
                 vec![
-                    Expr::call("_pick", vec![Expr::number(options.len()), random()]),
+                    Expr::op(Op::Pick, vec![Expr::number(options.len()), random()]),
                     Expr::Array(
                         (all(&options.iter().collect::<Vec<_>>())?.into_iter())
                             .map(Expr::lazy)
@@ -2546,8 +2687,8 @@ impl Emitter<'_> {
                     ),
                 ],
             ),
-            Func::Weighted(options) => Expr::call(
-                "_weighted",
+            Func::Weighted(options) => Expr::op(
+                Op::Weighted,
                 vec![
                     Expr::Array(options.iter().map(|option| number(option.weight)).collect()),
                     Expr::Array(
@@ -2563,18 +2704,18 @@ impl Emitter<'_> {
                     graph::Range::Int { min, max } => (Expr::number(min), Expr::number(max), 1),
                     graph::Range::Float { min, max } => (number(*min), number(*max), 0),
                 };
-                Expr::call("_range", vec![min, max, Expr::number(integer), random()])
+                Expr::op(Op::Range, vec![min, max, Expr::number(integer), random()])
             }
-            Func::Chance { probability } => Expr::call("_chance", vec![number(*probability), random()]),
+            Func::Chance { probability } => Expr::op(Op::Chance, vec![number(*probability), random()]),
             Func::Normal { mean, stddev } => sample("normal", vec![*mean, *stddev]),
             Func::Lognormal { median, sigma } => sample("lognormal", vec![*median, *sigma]),
             Func::Exponential { mean } => sample("exponential", vec![*mean]),
             Func::Pareto { min, shape } => sample("pareto", vec![*min, *shape]),
             Func::Beta { alpha, beta } => sample("beta", vec![*alpha, *beta]),
             Func::Poisson { mean } => sample("poisson", vec![*mean]),
-            Func::Uuid => Expr::call("_uuid", vec![random()]),
-            Func::Hex { length } | Func::Alphanum { length } => Expr::call(
-                "_random_text",
+            Func::Uuid => Expr::op(Op::Uuid, vec![random()]),
+            Func::Hex { length } | Func::Alphanum { length } => Expr::op(
+                Op::RandomText,
                 vec![
                     Expr::string(if matches!(func, Func::Hex { .. }) {
                         "0123456789abcdef"
@@ -2608,7 +2749,7 @@ impl Emitter<'_> {
                 }
                 (_, None) => continue,
                 ("tags", Some(id)) => self.tags(id, at)?,
-                ("duration", Some(id)) => Expr::call("_duration", vec![self.held(id, at)?]),
+                ("duration", Some(id)) => Expr::op(Op::Duration, vec![self.held(id, at)?]),
                 (_, Some(id)) if self.forward.iter().any(|r| r.binding == id) => self.held(id, at)?,
                 (_, Some(id)) => self.binding(id, at, &mut Vec::new())?,
             };
@@ -2642,7 +2783,7 @@ impl Emitter<'_> {
                     return Err("a tag is a string, written or computed".into());
                 }
                 // a tag that is computed is put into text when a trace reads it
-                value => Expr::Template(vec![Expr::call("_text", vec![value])]),
+                value => Expr::Template(vec![Expr::op(Op::Text, vec![value])]),
             };
             tags.push(if at.direct { tag } else { tag.lazy() });
         }
@@ -2799,7 +2940,7 @@ impl Emitter<'_> {
                 for (_, entry) in entries.iter_mut() {
                     code::rewrite_expr(entry, &mut |found| {
                         if let Expr::Call { function, args, .. } = found
-                            && matches!(&**function, Expr::Name(name) if name == "_index")
+                            && matches!(&**function, Expr::Op(Op::Index))
                             && let [Expr::Read { dependency, .. }, Expr::String(part)] = args.as_slice()
                             && *dependency == own
                         {
@@ -2848,7 +2989,7 @@ impl Emitter<'_> {
             }
             let reads = value.references();
             let statement = if at.direct {
-                let value = Expr::call("_value", vec![value]);
+                let value = Expr::op(Op::Value, vec![value]);
                 Statement::Evaluate(Expr::Call {
                     function: Box::new(Expr::from(state.as_str()).member("log")),
                     args: vec![],
@@ -3059,7 +3200,7 @@ impl Emitter<'_> {
         let length = self.binding(duration, &here, &mut Vec::new())?;
         let length = match seconds == 1.0 {
             true => length,
-            false => Expr::call("_arithmetic", vec![Expr::string("*"), length, Expr::number(seconds)]),
+            false => Expr::op(Op::Arithmetic, vec![Expr::string("*"), length, Expr::number(seconds)]),
         };
         Ok(Some(Statement::Evaluate(Expr::call(context.member("wait"), vec![length]))))
     }
@@ -3107,7 +3248,7 @@ impl Emitter<'_> {
                             // it is given where the state runs, so nothing about it waits
                             let value = match value {
                                 Expr::Call { function, mut args, .. }
-                                    if matches!(&*function, Expr::Name(called) if called == "_lazy") && args.len() == 1 =>
+                                    if matches!(&*function, Expr::Op(Op::Lazy)) && args.len() == 1 =>
                                 {
                                     match args.remove(0) {
                                         Expr::Lambda { value, .. } => *value,
@@ -3253,11 +3394,325 @@ impl Emitter<'_> {
         for (_, name) in &composed.seen {
             code.push(mutable(name, Expr::Array(Vec::new())));
         }
+        let hold = |timer: graph::VertexId| self.hold(timer, at);
+        // Members that never come back to where they stood are written as the steps they take, in
+        // the order they take them: where the members stand together is known at each step, so
+        // nothing holds a state. A way on that guards choose between is a branch, and the branches
+        // end where they all come to stand the same.
+        if composed.unfolded {
+            struct Way {
+                condition: Option<Expr>,
+                weight: Option<Expr>,
+                taken: Vec<Statement>,
+                // where the members stand after it, and nowhere when the action is refused
+                to: Option<usize>,
+            }
+            struct Stand {
+                held: Option<Statement>,
+                ways: Vec<Way>,
+            }
+            let lost = || failure("the conversation cannot go on from here".to_owned());
+            let runs = |state: graph::VertexId| arrivals.get(&state).cloned().unwrap_or_default();
+            let mut places: Vec<Vec<graph::VertexId>> = vec![layout.members.iter().map(|member| member.start).collect()];
+            let mut stands: Vec<Stand> = Vec::new();
+            while stands.len() < places.len() {
+                let place = places[stands.len()].clone();
+                let own = |index: usize| -> Vec<&graph::Move> {
+                    (layout.members[index].moves.get(&place[index]).into_iter().flatten())
+                        .filter(|step| matches!(step.role, graph::Role::Internal | graph::Role::Emit))
+                        .collect()
+                };
+                let Some(index) = (0..layout.members.len()).find(|index| !own(*index).is_empty()) else {
+                    stands.push(Stand {
+                        held: None,
+                        ways: Vec::new(),
+                    });
+                    continue;
+                };
+                let member = &layout.members[index];
+                if member.passive() {
+                    return Err("a graph that times actions and also moves by itself is not generated yet".into());
+                }
+                let state = place[index];
+                let mut here = at.clone();
+                here.reader = self.site_of(ElementId::Vertex(state));
+                let mut ways = Vec::new();
+                'steps: for step in own(index) {
+                    let edge = &graph.edges[step.edge.0];
+                    let mut taken = Vec::new();
+                    let mut next = place.clone();
+                    next[index] = step.to;
+                    // the member that times the action waits its time out, and goes with it
+                    let timers: &[usize] = match step.role {
+                        graph::Role::Emit => layout.timers(index, &edge.kind),
+                        _ => &[],
+                    };
+                    for &timer in timers {
+                        let timing = layout.timing(graph, timer, place[timer], &edge.kind);
+                        let [way] = timing.as_slice() else {
+                            if timing.is_empty() {
+                                continue 'steps;
+                            }
+                            return Err("a state that times one action by several edges is not generated yet".into());
+                        };
+                        if property(way.edge, "guard").is_some() {
+                            return Err("a guard on a timed action is not generated yet".into());
+                        }
+                        // the time passes before the action is made, so what it reads tells the time it happens
+                        taken.extend(hold(place[timer])?);
+                        taken.extend(runs(way.to));
+                        next[timer] = way.to;
+                    }
+                    let mut refused = false;
+                    if step.role == graph::Role::Emit {
+                        let mut fields = Vec::new();
+                        for field in &edge.fields {
+                            let [name] = graph.bindings[field.0].path.as_slice() else {
+                                continue;
+                            };
+                            fields.push((name.clone(), self.binding(*field, &here, &mut Vec::new())?));
+                        }
+                        // each composition that sees the action adds it, said by the member it holds
+                        let outer = member.holders[0];
+                        for witness in layout.witnesses(index, layout.partner(index, &edge.kind)) {
+                            let list = match composed.seen.iter().find(|(holder, _)| *holder == witness) {
+                                Some((_, name)) => name,
+                                None if witness == outer => &composed.actions,
+                                None => continue,
+                            };
+                            // what an action is called and who took it are kept where the graph reads them
+                            let mut entry = match plain_actions(graph) {
+                                true => Vec::new(),
+                                false => vec![
+                                    ("kind".to_owned(), Expr::string(&edge.kind)),
+                                    (
+                                        "component".to_owned(),
+                                        Expr::string(label(layout.within(graph, witness, index))),
+                                    ),
+                                ],
+                            };
+                            entry.extend(fields.iter().cloned());
+                            // what is logged is copied where it is logged, so the one list can grow
+                            let add = if self.lang == ScorerLang::Python { "append" } else { "push" };
+                            taken.push(Statement::Evaluate(Expr::call(
+                                Expr::Name(list.clone()).member(add),
+                                vec![Expr::Object(entry)],
+                            )));
+                        }
+                        taken.extend(runs(step.to));
+                        if let Some(partner) = layout.partner(index, &edge.kind) {
+                            match layout.accepting(graph, partner, place[partner], &edge.kind).as_slice() {
+                                [accept] => {
+                                    if property(accept.edge, "guard").is_some() {
+                                        return Err("a guard on an accepted action is not generated yet".into());
+                                    }
+                                    taken.extend(runs(accept.to));
+                                    next[partner] = accept.to;
+                                }
+                                [] => {
+                                    taken.push(lost());
+                                    refused = true;
+                                }
+                                _ => return Err("a state that accepts one action by several edges is not generated yet".into()),
+                            }
+                        }
+                    } else {
+                        taken.extend(runs(step.to));
+                    }
+                    let condition = match property(step.edge, "guard") {
+                        Some(guard) => {
+                            let holds = Expr::op(Op::Boolean, vec![self.binding(guard, &here, &mut Vec::new())?]);
+                            reads.extend(holds.references());
+                            Some(holds)
+                        }
+                        None => None,
+                    };
+                    let weight = match property(step.edge, "weight") {
+                        Some(weight) => Some(self.binding(weight, &here, &mut Vec::new())?),
+                        None => None,
+                    };
+                    let to = (!refused).then(|| {
+                        places.iter().position(|known| *known == next).unwrap_or_else(|| {
+                            places.push(next.clone());
+                            places.len() - 1
+                        })
+                    });
+                    ways.push(Way {
+                        condition,
+                        weight,
+                        taken,
+                        to,
+                    });
+                }
+                stands.push(Stand {
+                    // a state that is a timer holds what leaves it until its time is up
+                    held: hold(state)?,
+                    ways,
+                });
+            }
+            {
+                // The places every way on from a place comes through, the place itself first. The end
+                // of the composition is one more place, which every way comes through.
+                let end = stands.len();
+                let mut through: Vec<Option<BTreeSet<usize>>> = vec![None; end];
+                fn passes(stands: &[Stand], at: usize, through: &mut Vec<Option<BTreeSet<usize>>>) -> BTreeSet<usize> {
+                    if let Some(known) = &through[at] {
+                        return known.clone();
+                    }
+                    let mut shared: Option<BTreeSet<usize>> = None;
+                    for to in stands[at].ways.iter().filter_map(|way| way.to) {
+                        let next = passes(stands, to, through);
+                        shared = Some(match shared {
+                            Some(shared) => shared.intersection(&next).copied().collect(),
+                            None => next,
+                        });
+                    }
+                    let mut all = shared.unwrap_or_else(|| BTreeSet::from([stands.len()]));
+                    all.insert(at);
+                    through[at] = Some(all.clone());
+                    all
+                }
+                for at in 0..end {
+                    passes(&stands, at, &mut through);
+                }
+                // the first place the ways on from a place all come to
+                let meet = |at: usize| -> Option<usize> {
+                    let all = through[at].as_ref()?;
+                    (all.iter().copied())
+                        .filter(|other| *other != at && *other != end)
+                        .max_by_key(|other| through[*other].as_ref().map_or(0, BTreeSet::len))
+                };
+                type FirstOf = dyn Fn(Vec<(Option<Expr>, Vec<Statement>)>, Vec<Statement>) -> Vec<Statement>;
+                struct Written<'w> {
+                    stands: &'w [Stand],
+                    meet: &'w dyn Fn(usize) -> Option<usize>,
+                    first_of: &'w FirstOf,
+                    lost: &'w dyn Fn() -> Statement,
+                    choice: &'w str,
+                    random: Expr,
+                }
+                impl Written<'_> {
+                    // what the members do from one place until they stand at another
+                    fn from(&self, at: usize, until: Option<usize>) -> Vec<Statement> {
+                        if Some(at) == until {
+                            return Vec::new();
+                        }
+                        let stand = &self.stands[at];
+                        let mut body: Vec<Statement> = stand.held.iter().cloned().collect();
+                        let on = |way: &Way, until: Option<usize>| {
+                            let mut taken = way.taken.clone();
+                            if let Some(to) = way.to {
+                                taken.extend(self.from(to, until));
+                            }
+                            taken
+                        };
+                        match stand.ways.as_slice() {
+                            [] => {}
+                            [only] if only.condition.is_none() => body.extend(on(only, until)),
+                            ways => {
+                                let meet = (self.meet)(at);
+                                if ways.iter().any(|way| way.weight.is_some()) {
+                                    // a way is drawn by its weight among those whose guards hold
+                                    let mut weights = Vec::new();
+                                    let mut drawn = Vec::new();
+                                    for (position, way) in ways.iter().enumerate() {
+                                        let weight = way.weight.clone().unwrap_or_else(|| Expr::number(0));
+                                        weights.push(Expr::Array(vec![match &way.condition {
+                                            Some(holds) => Expr::Conditional {
+                                                condition: Box::new(holds.clone()),
+                                                yes: Box::new(weight),
+                                                no: Box::new(Expr::number(0)),
+                                            },
+                                            None => weight,
+                                        }]));
+                                        let picked =
+                                            Expr::Name(self.choice.to_owned()).binary(BinOp::Eq, Expr::number(position));
+                                        drawn.push((Some(picked), on(way, meet)));
+                                    }
+                                    let pick = Expr::op(Op::SplitPick, vec![Expr::Array(weights), self.random.clone()]);
+                                    body.push(Statement::Variable(Variable::constant(self.choice, pick)));
+                                    body.extend((self.first_of)(drawn, vec![(self.lost)()]));
+                                } else {
+                                    let mut alternatives: Vec<(Option<Expr>, Vec<Statement>)> =
+                                        ways.iter().map(|way| (way.condition.clone(), on(way, meet))).collect();
+                                    // what every way ends with is done once, after them
+                                    let mut shared = Vec::new();
+                                    while ways.iter().all(|way| way.to.is_some())
+                                        && let Some(last) = alternatives[0].1.last().cloned()
+                                        && alternatives.iter().all(|(_, taken)| taken.last() == Some(&last))
+                                    {
+                                        for (_, taken) in &mut alternatives {
+                                            taken.pop();
+                                        }
+                                        shared.insert(0, last);
+                                    }
+                                    // a way guarded by what the way before it rules out is the only other way
+                                    let plain = |holds: &Expr| match holds.operation() {
+                                        Some((Op::Boolean, [inner])) => inner.clone(),
+                                        _ => holds.clone(),
+                                    };
+                                    if let [(Some(first), _), (Some(second), _)] = alternatives.as_slice()
+                                        && (plain(second) == plain(first).not() || plain(first) == plain(second).not())
+                                    {
+                                        alternatives[1].0 = None;
+                                    }
+                                    // of two ways that are each the other ruled out, one that does nothing is not written
+                                    if let [(_, first), (None, second)] = alternatives.as_slice() {
+                                        if second.is_empty() {
+                                            alternatives.pop();
+                                            alternatives.push((None, Vec::new()));
+                                        } else if first.is_empty() {
+                                            let holds = ways[1].condition.clone();
+                                            let taken = alternatives.pop().map(|(_, taken)| taken).unwrap_or_default();
+                                            alternatives = vec![(holds, taken), (None, Vec::new())];
+                                        }
+                                    }
+                                    body.extend((self.first_of)(alternatives, vec![(self.lost)()]));
+                                    body.extend(shared);
+                                }
+                                if let Some(meet) = meet {
+                                    body.extend(self.from(meet, until));
+                                }
+                            }
+                        }
+                        body
+                    }
+                }
+                let written = Written {
+                    stands: &stands,
+                    meet: &meet,
+                    first_of: &first_of,
+                    lost: &lost,
+                    choice: &composed.choice,
+                    random: Expr::from(random_name(self.lang)),
+                };
+                let body = written.from(0, None);
+                for member in &layout.members {
+                    code.extend(arrivals.get(&member.start).cloned().unwrap_or_default());
+                }
+                if let Some((_, began)) = &composed.began {
+                    code.push(Statement::Variable(Variable::Declare {
+                        name: began.clone(),
+                        value: Expr::from("context").member("clock"),
+                        mutable: false,
+                        annotation: None,
+                    }));
+                }
+                reads.extend(code::references(&body));
+                code.extend(body);
+                reads.retain(|read| !provides.contains(read) && *read != key);
+                return Ok(Operation {
+                    key,
+                    provides,
+                    reads,
+                    code,
+                });
+            }
+        }
         for (index, member) in layout.members.iter().enumerate() {
             code.push(mutable(&composed.members[index], Expr::string(label(member.start))));
             code.extend(arrivals.get(&member.start).cloned().unwrap_or_default());
         }
-        let hold = |timer: graph::VertexId| self.hold(timer, at);
         if let Some((_, began)) = &composed.began {
             code.push(Statement::Variable(Variable::Declare {
                 name: began.clone(),
@@ -3348,13 +3803,17 @@ impl Emitter<'_> {
                                 None if witness == outer => &composed.actions,
                                 None => continue,
                             };
-                            let mut entry = vec![
-                                ("kind".to_owned(), Expr::string(&edge.kind)),
-                                (
-                                    "component".to_owned(),
-                                    Expr::string(label(layout.within(graph, witness, index))),
-                                ),
-                            ];
+                            // what an action is called and who took it are kept where the graph reads them
+                            let mut entry = match plain_actions(graph) {
+                                true => Vec::new(),
+                                false => vec![
+                                    ("kind".to_owned(), Expr::string(&edge.kind)),
+                                    (
+                                        "component".to_owned(),
+                                        Expr::string(label(layout.within(graph, witness, index))),
+                                    ),
+                                ],
+                            };
                             entry.extend(fields.iter().cloned());
                             let so_far = Expr::Spread(Box::new(Expr::Name(list.clone())));
                             taken.push(assign(list, Expr::Array(vec![so_far, Expr::Object(entry)])));
@@ -3400,7 +3859,7 @@ impl Emitter<'_> {
                     let Some(guard) = property(edge, "guard") else {
                         return Ok(ready);
                     };
-                    let holds = Expr::call("_boolean", vec![self.binding(guard, &here, &mut Vec::new())?]);
+                    let holds = Expr::op(Op::Boolean, vec![self.binding(guard, &here, &mut Vec::new())?]);
                     reads.extend(holds.references());
                     Ok(Some(match ready {
                         Some(ready) => ready.binary(BinOp::And, holds),
@@ -3427,7 +3886,7 @@ impl Emitter<'_> {
                         let picked = Expr::Name(composed.choice.clone()).binary(BinOp::Eq, Expr::number(position));
                         drawn.push((Some(picked), taken));
                     }
-                    let pick = Expr::call("_split_pick", vec![Expr::Array(weights), Expr::from(random_name(self.lang))]);
+                    let pick = Expr::op(Op::SplitPick, vec![Expr::Array(weights), Expr::from(random_name(self.lang))]);
                     let mut body = vec![Statement::Variable(Variable::constant(&composed.choice, pick))];
                     body.extend(first_of(drawn, vec![stuck]));
                     body
@@ -3481,7 +3940,7 @@ impl Emitter<'_> {
                         }
                         tested.push(value);
                     }
-                    let holds = Expr::call("_boolean", vec![self.held(*condition, at)?]);
+                    let holds = Expr::op(Op::Boolean, vec![self.held(*condition, at)?]);
                     all = Some(match all {
                         Some(all) => all.binary(BinOp::And, holds),
                         None => holds,
@@ -3493,8 +3952,8 @@ impl Emitter<'_> {
                 let ElementId::Split(split) = split.by else {
                     return Err("a weighted routing is drawn by a split of its own".into());
                 };
-                Some(Expr::call(
-                    "_equal",
+                Some(Expr::op(
+                    Op::Equal,
                     vec![self.held(Held::Pick(split), at)?, Expr::number(index)],
                 ))
             }
@@ -3748,8 +4207,8 @@ impl Emitter<'_> {
                 Enabling::Fold { arrival, .. } => ("fold", Expr::Null, arrival),
                 _ => ("every", Expr::Null, false),
             };
-            return Ok(Expr::call(
-                "_firings",
+            return Ok(Expr::op(
+                Op::Firings,
                 vec![
                     Expr::string(rule),
                     Expr::Name(log.name.clone()),
@@ -3783,8 +4242,8 @@ impl Emitter<'_> {
             Enabling::Count(count) => self.binding(count, &own, &mut Vec::new())?,
             _ => Expr::Null,
         };
-        Ok(Expr::call(
-            "_emissions",
+        Ok(Expr::op(
+            Op::Emissions,
             vec![
                 Expr::string(kind),
                 Expr::Array(inputs),
@@ -3811,15 +4270,15 @@ impl Emitter<'_> {
         }
         // a join that goes on several times hands each firing its own
         if let Some((_, index)) = self.firings.iter().find(|(address, _)| *address == join.address) {
-            return Ok(Expr::call(
-                "_index",
+            return Ok(Expr::op(
+                Op::Index,
                 vec![self.held(Held::Firings(join.join), at)?, Expr::Name(index.clone())],
             ));
         }
         // one that goes on once and works its firings out hands on the one there is
         if matches!(join.enabled.rule, Enabling::Count(_)) || self.log(join).is_some() {
-            return Ok(Expr::call(
-                "_index",
+            return Ok(Expr::op(
+                Op::Index,
                 vec![self.held(Held::Firings(join.join), at)?, Expr::number(0)],
             ));
         }
@@ -3842,7 +4301,7 @@ impl Emitter<'_> {
         }
         let single = |record: Expr| Expr::Array(vec![entry(record)]);
         let chosen = |condition: Expr, yes: Expr, no: Expr| Expr::Conditional {
-            condition: Box::new(Expr::call("_boolean", vec![condition])),
+            condition: Box::new(Expr::op(Op::Boolean, vec![condition])),
             yes: Box::new(yes),
             no: Box::new(no),
         };
@@ -3860,8 +4319,8 @@ impl Emitter<'_> {
             Enabling::Fold { .. } => Expr::Array(
                 (records.into_iter())
                     .map(|(condition, record)| match condition {
-                        Some(condition) => Expr::Spread(Box::new(Expr::call(
-                            "_array",
+                        Some(condition) => Expr::Spread(Box::new(Expr::op(
+                            Op::Array,
                             vec![chosen(condition, single(record), Expr::Array(vec![]))],
                         ))),
                         None => entry(record),
@@ -3888,8 +4347,8 @@ impl Emitter<'_> {
             }
             None => (self.arrivals(join, at)?, own.clone()),
         };
-        Ok(Expr::call(
-            "_fold",
+        Ok(Expr::op(
+            Op::Fold,
             vec![
                 items,
                 self.binding(initial, &own, &mut Vec::new())?,
@@ -3916,7 +4375,7 @@ impl Emitter<'_> {
             if !at.direct {
                 return Err(ROUNDS_UNORDERED.into());
             }
-            let count = Expr::call("_len", vec![self.held(Held::Firings(join.join), at)?]);
+            let count = Expr::op(Op::Len, vec![self.held(Held::Firings(join.join), at)?]);
             reads.extend(count.references());
             reads.remove(&Dependency::Variable(index.clone()));
             vec![Statement::ForRange {
@@ -3940,7 +4399,7 @@ impl Emitter<'_> {
                     let mut code = Vec::new();
                     if let Some(all) = all {
                         reads.extend(all.references());
-                        code.push(Statement::Evaluate(Expr::call("_require_arrivals", vec![all])));
+                        code.push(Statement::Evaluate(Expr::op(Op::RequireArrivals, vec![all])));
                     }
                     code.extend(body);
                     code
@@ -3970,9 +4429,9 @@ impl Emitter<'_> {
                 }
                 // enough distinct inputs, or the run has failed
                 Enabling::Count(_) => {
-                    let met = Expr::call("_len", vec![self.held(Held::Firings(join.join), at)?]);
+                    let met = Expr::op(Op::Len, vec![self.held(Held::Firings(join.join), at)?]);
                     reads.extend(met.references());
-                    let met = Expr::call("_num", vec![met]).binary(BinOp::Gt, Expr::call("_num", vec![Expr::number(0)]));
+                    let met = Expr::op(Op::Num, vec![met]).binary(BinOp::Gt, Expr::op(Op::Num, vec![Expr::number(0)]));
                     vec![run_if(met, body)]
                 }
                 // a fold always goes on, with whatever arrived
@@ -4201,8 +4660,8 @@ impl Emitter<'_> {
         for weight in weights {
             let mut eligible = Expr::Bool(true);
             for condition in &weight.guard {
-                eligible = Expr::call("_boolean", vec![eligible])
-                    .binary(BinOp::And, Expr::call("_boolean", vec![self.held(*condition, at)?]));
+                eligible = Expr::op(Op::Boolean, vec![eligible])
+                    .binary(BinOp::And, Expr::op(Op::Boolean, vec![self.held(*condition, at)?]));
             }
             if weight.weights.is_empty() {
                 return Err("weighted branch needs weight".into());
@@ -4210,15 +4669,15 @@ impl Emitter<'_> {
             let mut stated = Vec::new();
             for id in &weight.weights {
                 stated.push(Expr::Conditional {
-                    condition: Box::new(Expr::call("_boolean", vec![eligible.clone()])),
+                    condition: Box::new(Expr::op(Op::Boolean, vec![eligible.clone()])),
                     yes: Box::new(self.binding(*id, &own, &mut Vec::new())?),
                     no: Box::new(Expr::number(0)),
                 });
             }
             branches.push(Expr::Array(stated));
         }
-        Ok(Expr::call(
-            "_split_pick",
+        Ok(Expr::op(
+            Op::SplitPick,
             vec![Expr::Array(branches), Expr::from(random_name(self.lang))],
         ))
     }
@@ -4312,7 +4771,7 @@ impl Emitter<'_> {
             body.insert(0, mutable(&saved.taken, initial));
             let (limit, message) = match back.bound {
                 Some(bound) => (
-                    Expr::call("_count", vec![self.binding(bound, &own, &mut Vec::new())?]),
+                    Expr::op(Op::Count, vec![self.binding(bound, &own, &mut Vec::new())?]),
                     "cycle max_traversals exceeded",
                 ),
                 None => (Expr::number(9999), "graph execution budget exceeded (10000 traversals)"),
@@ -4368,8 +4827,8 @@ impl Emitter<'_> {
     // how many iterations instances have
     fn count(&self, part: &Instances, at: &At) -> Result<Expr, String> {
         match &part.how {
-            Instancing::Cardinality(id) => Ok(Expr::call("_count", vec![self.held(*id, at)?])),
-            Instancing::Collection(id) => Ok(Expr::call("_len", vec![self.held(*id, at)?])),
+            Instancing::Cardinality(id) => Ok(Expr::op(Op::Count, vec![self.held(*id, at)?])),
+            Instancing::Collection(id) => Ok(Expr::op(Op::Len, vec![self.held(*id, at)?])),
             _ => Err("these instances are not printed yet".into()),
         }
     }
@@ -4448,8 +4907,8 @@ impl Emitter<'_> {
                 Some(reason) => self.binding(reason, &within, &mut Vec::new())?,
                 None => Expr::Null,
             };
-            work.push(Statement::Evaluate(Expr::call(
-                "_score_span",
+            work.push(Statement::Evaluate(Expr::op(
+                Op::ScoreSpan,
                 vec![
                     state.clone().into(),
                     parent.as_str().into(),
@@ -4528,7 +4987,7 @@ fn resolved<'a>(graph: &'a graph::Model, mut value: &'a Value) -> &'a Value {
 fn float(value: f64, lang: ScorerLang) -> Expr {
     let value = Expr::Number(format!("{value:?}"));
     if lang == ScorerLang::Typescript {
-        Expr::call("_float", vec![value])
+        Expr::op(Op::Float, vec![value])
     } else {
         value
     }
@@ -4540,7 +4999,7 @@ fn written(value: &Expr) -> Option<bool> {
         Expr::Null => Some(true),
         Expr::Object(_) | Expr::Array(_) | Expr::String(_) | Expr::Number(_) | Expr::Bool(_) => Some(false),
         Expr::Call { function, args, .. }
-            if matches!(&**function, Expr::Name(name) if name == "_float") && matches!(args.as_slice(), [Expr::Number(_)]) =>
+            if matches!(&**function, Expr::Op(Op::Float)) && matches!(args.as_slice(), [Expr::Number(_)]) =>
         {
             Some(false)
         }

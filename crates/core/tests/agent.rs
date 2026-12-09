@@ -4471,8 +4471,9 @@ fn a_composition_gives_a_span_for_each_state_of_a_member_that_emits_one() {
         json(&batch.events[0].output),
         json!({"turns": 4, "last": "Goodbye.", "heard": "Yes, until six."})
     );
-    // each reply sees the actions as they stood when its state was reached
-    let said = |kind: &str, member: &str, role: &str, content: &str| json!({"kind": kind, "component": member, "role": role, "content": content});
+    // each reply sees the actions as they stood when its state was reached, and a model call reports
+    // them as chat messages, without what each action is called or who took it
+    let said = |_kind: &str, _member: &str, role: &str, content: &str| json!({"role": role, "content": content});
     assert_eq!(
         json(&batch.events[2].input),
         json!([said("caller_says", "visitor", "user", "Is the shop open?")])
@@ -4967,7 +4968,7 @@ fn a_composition_agrees_in_data_and_code() {
     let shapes: std::collections::BTreeSet<usize> = traces.iter().map(Vec::len).collect();
     let turns: std::collections::BTreeSet<String> = traces.iter().map(|trace| trace[0][2]["message"].to_string()).collect();
     assert!(shapes.len() >= 2 && turns.len() == 2, "{shapes:?} {turns:?}");
-    // the members read as states in the generated agent, and a reply is handed what was looked up
+    // the members read as the steps they take in the generated agent, and a reply is handed what was looked up
     let module = |lang: ScorerLang| {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         (assembly.files.iter())
@@ -4977,25 +4978,36 @@ fn a_composition_agrees_in_data_and_code() {
     };
     let (python, typescript) = (module(ScorerLang::Python), module(ScorerLang::Typescript));
     for line in [
-        "shopper = \"opening\"",
-        "desk = \"idle\"",
-        "elif desk == \"triage\":",
-        "lookup_order_output = lookup_order(context)",
+        "messages = []",
+        "lookup_order_result = lookup_order(context)",
         // the context is the first thing every step takes
-        "answering_output = answering(context, actions, lookup_order_output)",
+        "answering_result = answering(context, lookup_order_result, messages)",
     ] {
         assert!(python.contains(line), "{line}\n{python}");
     }
-    for line in ["let shopper = \"opening\";", "} else if (desk === \"triage\") {"] {
-        assert!(typescript.contains(line), "{line}\n{typescript}");
-    }
+    assert!(typescript.contains("messages.push({"), "{typescript}");
     for agent in [&python, &typescript] {
-        // a state is read from the name that keeps it, not from the span or from a result of the iteration
-        assert!(
-            !agent.contains("_child(") && !agent.contains("lookup_order_result"),
-            "{agent}"
-        );
+        // the members never come back to where they stood, so the agent holds no state and runs no loop
+        for state in ["\"opening\"", "\"idle\"", "\"triage\"", "while True", "do {", "moving"] {
+            assert!(!agent.contains(state), "{state}\n{agent}");
+        }
+        // a state is read from the name its result is kept under, not from the span
+        assert!(!agent.contains("_child("), "{agent}");
+        // nothing reads what a message is called or who said it, so a message is its own fields alone
+        assert!(!agent.contains("\"component\"") && !agent.contains("\"kind\""), "{agent}");
     }
+    // a graph that reads what a message is called keeps that on each message
+    let read = CONVERSED.replace(
+        "{input: {value: context.actions}}",
+        "{input: {value: context.actions}, metadata: {value: {last: context.actions[len(context.actions) - 1].kind}}}",
+    );
+    assert_ne!(read, CONVERSED);
+    let assembly = code::assemble_agents(&lower(&read).unwrap(), ScorerLang::Python, &CodeTarget::new("local-test")).unwrap();
+    let kept = (assembly.files.iter())
+        .find(|file| file.name.contains("support_agent.") && !file.name.contains("runtime"))
+        .unwrap();
+    assert!(kept.contents.contains("\"kind\": \"ask\""), "{}", kept.contents);
+    assert!(kept.contents.contains("\"component\": \"shopper\""), "{}", kept.contents);
 }
 
 // The customer holds the day it remembers, and the order record is held by the conversation.
@@ -5235,8 +5247,9 @@ fn a_message_said_piece_by_piece_agrees_in_data_and_code() {
             .unwrap()
     };
     let python = module(ScorerLang::Python);
-    for line in ["facts = \"silent\"", "form = \"open\"", "text = join_sentences("] {
-        assert!(python.contains(line), "{line}\n{python}");
+    assert!(python.contains("text = join_sentences("), "{python}");
+    for state in ["\"silent\"", "\"open\"", "while True"] {
+        assert!(!python.contains(state), "{state}\n{python}");
     }
     assert!(!python.contains("_lazy(") && !python.contains("text()"), "{python}");
 }

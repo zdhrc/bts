@@ -232,7 +232,7 @@ Two graphs can be walked together as one component. Each is written on its own a
     );
 ```
 
-An `edge` kind that extends `action` is a message, and its body declares the fields the message carries. A graph kind states which actions it `emits` and which it `accepts`. A `composition` holds one instance of each graph. When one component emits an action the other accepts, both move at once, and `context.actions` lists the messages so far. Compilation walks the two together and rejects a state where one component says something the other cannot take, or where both stop short of their exits.
+An `edge` kind that extends `action` is a message, and its body declares the fields the message carries. A graph kind states which actions it `emits` and which it `accepts`. A `composition` holds one instance of each graph. When one component emits an action the other accepts, both move at once, and `context.actions` lists the messages so far. An `llm` step that takes the list reports each message with its chat fields alone, so what else an action carries stays in the graph. Compilation walks the two together and rejects a state where one component says something the other cannot take, or where both stop short of their exits.
 
 The Braintrust provider emits a span for each state that is one, so the assistant's `lookup` and `reply` appear under the `conversation` task and the customer's states do not.
 
