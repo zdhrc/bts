@@ -88,8 +88,9 @@
                 metadata: {model: "claude-haiku-4-5", temperature: 0},
                 duration: lognormal(0.9, 0.3),
             })
-                # the refund takes the authorization number from the inspection, two steps back
-                -|:control|->(refund:return_tool{name: "issue_refund"} {
+                # the model issues the refund itself: its reply carries the call, and the arguments
+                # take the authorization number from the inspection, two steps back
+                -|:tool_call|->(refund:return_tool{name: "issue_refund"} {
                     rma: <~|(inspect).rma|~,
                     sku: <~|(inspect).sku|~,
                     input: {

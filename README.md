@@ -170,6 +170,108 @@ A world holds more than sentences. A `fact` is one value and an `entity` has att
 
 The provider writes what people say as graph. A `statement` is one sentence written as its grammar, and a `sentence` is built from parts, with a split wherever there is more than one way to say it, so it is worded differently from trace to trace. A `compound` joins sentences, and a `condition` gives one an `if` clause. A message with several pieces, such as a request and the reason for it, is a composition: a speaker graph says each piece as a `say` action and the `message` graph accepts the orders that make a message. None of these emits a span. See [flight change](examples/flight_change.bt) and [hotel late arrival](examples/hotel_late_arrival.bt).
 
+### Call tools
+
+A `control` edge to a `tool` means the agent ran it. A `tool_call` edge from an `llm` step means the model asked for it, and the trace shows what a chat API reports:
+
+```bts
+(plan:llm{name: "plan_change"} {
+    input: [
+        {role: "system", content: "Help the traveler."},
+        {role: "user", content: "Can I fly a day later?"},
+    ],
+})
+    -|:tool_call|->(lookup:tool{name: "lookup_booking"} {
+        input: {booking: "QX7T2M"},
+        output: {flight: "BT 204", window: "open"},
+    })
+        -|:control|->(answer:llm{name: "answer"} {
+            output: {role: "assistant", content: "Yes, your booking can still be changed."},
+        });
+```
+
+The reply of `plan` is an assistant message whose `tool_calls` lists the call with an id, the name `lookup_booking` and the arguments as text. The `input` of the tool is those arguments. `answer` writes no `input`, so it continues the thread: the two messages `plan` was given, the reply with the call, and a `tool` message that carries the id and what the tool returned. A step that adds to the thread reads it by name, as in `input: [...plan.thread, {role: "user", content: "Be brief."}]`.
+
+What you write as the `output` of the calling `llm` is what the model says beside the call. Several tools called at once sit in a `parallel` split. A call the model may skip sits in an `exclusive` or `inclusive` split with a `guard`, and the guard is decided as the model replies, so a chance is drawn on the `llm`, as in `local: {route: range(0, 1)}` with `guard: plan.local.route < 0.5`. The built agent writes the same calls into the reply of its model step and hands each tool its arguments.
+
+### Mock the systems tools reach
+
+A tool usually stands in front of something the agent does not own, such as a booking system or a ledger. A `system` vertex is that system, mocked whole. It is written like a composition. Its body is what it holds when a run starts, and inside its parentheses are a clock and the graphs that say how it behaves. A tool names the system with the `system` property, and the `name` of the tool is the action it asks the system for:
+
+```bts
+(agent:provider);
+(braintrust:provider);
+(time:provider);
+
++(lookup_booking:edge {booking: {type: "string"}})
+    -|:extends|->(action);
++(change_flight:edge {booking: {type: "string"}, flight: {type: "string"}})
+    -|:extends|->(action);
+
++(load:graph
+    -|:entry|->(steady:vertex {latency: range(0.1, 0.3)})
+        -|:control|->(busy:timer{
+            after: {amount: 2, unit: "h"},
+            duration: {amount: 15, unit: "m"},
+        } {latency: lognormal(1.0, 0.4)})
+            -|:control|->(steady),
+);
+
++(booking_desk:graph
+    -|:entry|->(open:vertex)
+        -|:lookup_booking {reply: bookings[lookup_booking.booking]}|->(open),
+    (open)-|:change_flight{guard: bookings[change_flight.booking].window == "open"} {
+        bookings[change_flight.booking].flight: change_flight.flight,
+        bookings[change_flight.booking].window: "closed",
+        reply: {flight: change_flight.flight},
+        error: "the change window has closed",
+    }|->(open),
+)
+    -|:accepts|->(lookup_booking)
+    -|:accepts|->(change_flight);
+
+(reservations:system{name: "reservations"} {
+    bookings: {
+        QX7T2M: {flight: "BT 204", window: "open"},
+        LM3K9P: {flight: "BT 118", window: "closed"},
+    },
+}
+    (clock:clock),
+    (health:load),
+    (desk:booking_desk),
+);
+
+(support:agent {input: {booking: "QX7T2M"}, output: run.output});
+(support)-|:control|->(run:task {input: support.input, output: answer.output})
+    -|:calls|->(plan:llm{name: "plan_change"} {
+        input: [{role: "user", content: "Can I fly a day later?"}],
+    })
+        -|:tool_call|->(change:tool{
+            name: "change_flight",
+            system: reservations,
+            description: "Move a booking to another flight.",
+        } {
+            input: {booking: run.input.booking, flight: "BT 310"},
+            duration: reservations.health.latency,
+        })
+            -|:control|->(answer:llm{name: "answer"} {
+                output: {
+                    role: "assistant",
+                    content: change.error == null
+                        ? "Done, you are on the later flight."
+                        : "That booking can no longer change.",
+                },
+            });
+```
+
+A tool of a system states its `input` and no `output` or `error`, because the system answers. Each call is an action, and the edges for that action in the graphs of the system are tried in the order they are written. An edge is taken when its graph stands in the state the edge leaves and its `guard` holds. The body of the edge is a guarded update, as on a transition of a state machine that keeps variables. `reply` is what the tool gets back, every other entry changes something the system holds, and `error` is what the tool is told when the guard fails. An entry names a whole field, as in `sold: sold + 1`, or a place inside one, as in `bookings[change_flight.booking].window: "closed"`. An edge that states only `error` refuses the call when it is taken, which is how a fault is written. Inside an edge, what the system holds is read by its bare name and what the tool asked with by the name of the action, as in `change_flight.booking`. Every value on the edge is worked out from what the system held before the call. When no edge takes a call, the tool is told the system cannot take it now, and the model is told the same.
+
+What a system holds lives for one run. `bts write traces` starts every run from what the shape states and walks the traces in the order they start, so above the first traveler moves `QX7T2M` and the next one to ask is refused.
+
+How the system keeps up is a graph too. A graph of the system that accepts nothing and whose states are timers is a timing graph. It moves by the clock of the system alone, and each of its states says what holds while the system stands in it. A timer takes `after`, how far into the run it is entered, and `duration`, how long it lasts, each an amount with its unit. A step reads the state the system stands in by the name of the graph, as in `reservations.health.latency`, and every state of that graph states the field. Above, every call is slow from two hours into the run until a quarter of an hour later. The clock starts where the window of the run starts, so `--start` and `--end` put the run at any moment you want.
+
+The built agent keeps the system apart from itself. `bts build agent` writes a module named after the system, here `reservations`, with what the system holds, a function for each timing graph, and one function for each tool, which takes the request and returns the answer. The `description` of the tool is the comment on its function. The tool step of the agent logs the request, calls that function and logs what came back, so swapping the module for a client of the real system changes nothing else. The module keeps what calls change for as long as it is loaded, and its clock starts with the first run. Pass `now` to say when a run begins, as in `run(input, now="2026-03-02T10:05:00Z")`, and a later run finds the system that much further on. See [a pharmacy refill desk](examples/pharmacy_refill.bt), where a fill uses up a refill and a backlog makes calls slow and some of them time out.
+
 ### Compose graphs
 
 Two graphs can be walked together as one component. Each is written on its own and shares only the messages it exchanges with the other, as interface automata do. This standalone shape is a customer and a support assistant:
@@ -257,7 +359,7 @@ Timing is a graph too. Declare `(time:provider);`, give the composition a `clock
         (helper:assistant),
 ```
 
-A `timer` is a stretch of time, stated as a `rate` that varies or as an exact `duration` with a `unit`. A graph kind states which actions it `times`, and an action that is timed waits for the timer it leaves. Here the first message is at once and each later one takes about half a minute. The same graph can be composed into any conversation, and a composition can be a component of another, so each side and the two together can each have their own timing. `clock.now` and `clock.elapsed` read the time inside the composition. A timer written between two steps of a flow makes the next step start that much later.
+A `timer` is a stretch of time, stated as a `rate` that varies or as an exact `duration`, an amount with its unit. A graph kind states which actions it `times`, and an action that is timed waits for the timer it leaves. Here the first message is at once and each later one takes about half a minute. The same graph can be composed into any conversation, and a composition can be a component of another, so each side and the two together can each have their own timing. `clock.now` and `clock.elapsed` read the time inside the composition. A timer written between two steps of a flow makes the next step start that much later.
 
 ## Use the model
 
@@ -339,6 +441,8 @@ uv run python -c 'from agents.support_agent import run; print(run({"question": "
 ```
 
 Call `run(input)` to supply an input, or `run()` for the authored fallback. Python also exports `run_details` and `run_traced`, and TypeScript exports `runDetails` and `runTraced`, to inspect spans or attach a Braintrust parent span. The mock executes authored behavior without contacting LLMs or tools. Agent-only shapes require no project or API key to build or run.
+
+An agent that reads the time, from a `clock` or through a `system` that keeps one, also takes `now`, the moment its run begins. Python takes a `datetime`, an ISO 8601 text or seconds since 1970, and TypeScript takes a `Date`, an ISO 8601 text or milliseconds since 1970. Left out, it is the time on the wall.
 
 Authored durations appear in detailed results without delaying execution. Traced spans use actual execution time. Generated agents accept an injectable random source. Values sampled by functions such as `choice` do not reproduce native `--seed` sampling. A world built by walks and series does, when the agent is given the same seed and trace. Local attachments remain unsupported in generated agents.
 
@@ -848,13 +952,13 @@ The span field `wait` is removed. A step that used `wait` now has a `timer` writ
 
 ```
 (reconcile)
-    -|:control|->(unread:timer{duration: range(30, 240)})
+    -|:control|->(unread:timer{duration: {amount: range(30, 240)}})
     -|:control|->(signoff:task{name: "clinician_review"} {
         input: assemble.output,
     });
 ```
 
-A `timer` vertex is a stretch of time. `timer{rate: "2/m"}` varies around that pace. `timer{duration: 90, unit: "s"}` is exact, `unit` is `ms`, `s`, `m`, `h` or `d` and defaults to `s`, and `duration` may be an expression such as `range(30, 240)`.
+A `timer` vertex is a stretch of time. `timer{rate: "2/m"}` varies around that pace. `timer{duration: {amount: 90, unit: "s"}}` is exact. A length of time is an `amount` with its `unit`, the unit is `ms`, `s`, `m`, `h` or `d` and is seconds when left out, and the amount may be an expression such as `range(30, 240)`.
 
 The rest of the time provider is new and nothing in a 0.5.0 shape has to change for it:
 
@@ -879,6 +983,7 @@ The rest of the time provider is new and nothing in a 0.5.0 shape has to change 
 
 - A `rate` on a component of a composition is a number, a weight. A text rate such as `rate: "2/m"` on a component is an error that points to `timer`.
 - `clock.now` and `clock.elapsed` can be read inside a composition that holds a `(clock:clock)`.
+- A timer can state `after`, how far into the run it is entered, when it is a state of a timing graph that a `system` holds. See [Mock the systems tools reach](#mock-the-systems-tools-reach).
 - A composition can be a component of another composition, in generated agents as well as in data.
 - A shape can state how often an agent starts. Write a graph whose timer loops through the `start` action and join it to the agent with a `control` edge:
 
@@ -935,6 +1040,7 @@ export function run(input: unknown = _MISSING, randomSource: () => number = Math
 export function runTraced(logger: any, input: unknown = _MISSING, randomSource: () => number = Math.random): unknown
 ```
 
+- An agent that reads the time takes `now` as well, a keyword in Python and the argument before the logger in TypeScript. It says when the run begins.
 - An agent built from a shape that declares `agent` alone takes no logger and exports no `run_traced`.
 - Each row of `spans` in a detailed result has `start`, in seconds from the start of the run, beside `duration`. Branches of a parallel split report the same `start`, and a parent's `duration` is the extent of its children and not their sum. A scorer span starts where the span it scores ends.
 - An `llm` span in a detailed result has `prompt_cached_tokens` and `time_to_first_token` in its `metrics`.
@@ -971,7 +1077,7 @@ Rust, `bts_lang`:
 Rust, `bts_core`:
 
 - The agent kinds and their functions live in `providers::agent`. `providers::braintrust` keeps datasets, experiments, facets and automations and stands on it. Hosts call `validate_declared`, `compile_declared` and `check_declared`.
-- `providers::time` exposes `starts`, `Starts`, `timer`, `span`, `unit` and `rate`.
+- `providers::time` exposes `starts`, `Starts`, `timer`, `span`, `after`, `length`, `unit` and `rate`.
 - Generation functions such as `generate_filtered` take no format. A format without attachments fails when events are encoded and not during generation.
 - `mocking::Model` has no dataset, experiment, facet or automation fields. A provider adds its own with `Model.added`, and Braintrust's are read with `braintrust::resources(&model)`. `DatasetCase` and `DatasetSource` are `Case` and `CaseSource`.
 - `data::Request` has `streams`, a list of `Stream`, and `Distribution` is `Even` or `Rate`.

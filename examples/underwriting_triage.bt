@@ -128,7 +128,7 @@
         metadata: {model: "claude-haiku-4-5"},
     })
         # a broker takes a few minutes to answer
-        -|:control|->(pending:timer{duration: range(60, 600)})
+        -|:control|->(pending:timer{duration: {amount: range(60, 600)}})
         -|:control|->(answer:tool{name: "await_broker_reply"} {
             input: {reference: submission.attributes.reference, item: context.item},
             output: {item: context.item, received: true},

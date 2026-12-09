@@ -63,7 +63,7 @@
         complement: "the old helper names",
     });
 
-# one critique pass: draft comments from the hunks, then keep the ones the diff supports
+# one critique pass: the model drafts a comment and calls a tool to find where the diff supports it
 +(critique:graph
     -|:entry|->(draft:llm{name: "draft_comments"} {
         input: [
@@ -77,7 +77,7 @@
         metadata: {model: "claude-sonnet-4-5", temperature: 0.2},
         duration: lognormal(1.8, 0.3),
     })
-        -|:control|->(verify:tool{name: "locate_comment"} {
+        -|:tool_call|->(verify:tool{name: "locate_comment"} {
             input: {pull: change.attributes.number, comment: draft.output.content},
             output: {anchored: brief.lens == change.attributes.touches, path: change.attributes.files[0]},
             duration: range(0.05, 0.2),
@@ -142,7 +142,8 @@
             metadata: {model: "claude-sonnet-4-5"},
             duration: lognormal(1.2, 0.3),
         })
-            -|:control|->(post:tool{name: "submit_review"} {
+            # the model posts the review itself: its reply carries the call and the tool takes the arguments
+            -|:tool_call|->(post:tool{name: "submit_review"} {
                 input: {
                     pull: change.attributes.number,
                     event: summary.local.blocked ? "REQUEST_CHANGES" : "APPROVE",

@@ -1,0 +1,140 @@
+# A pharmacy refill desk answers a patient who asks for more of a medicine.
+# The dispensing system stands outside the agent and is mocked whole. A `system` vertex holds its
+# records, a clock, and the graphs that say how it behaves. Each call a tool makes is an action one
+# of those graphs accepts, and the edge that accepts it says what the call changes and what it answers.
+# So a fill uses up a refill, the next patient with that prescription sees one fewer, and a backlog
+# two hours in makes every call slow and some of them time out.
+# A built agent gets the system as a module of its own, and its tool steps call that module.
+
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(time:provider);
+(world:provider);
+
+# the patient and the prescription they ask about
+(patient:entity)
+    =|:exclusive|=>[
+        -|:control{weight: 5}|->(:given{value: {name: "Ines Faria", rx: "RX58120"}}),
+        -|:control{weight: 3}|->(:given{value: {name: "Tom Okafor", rx: "RX40377"}}),
+        -|:control{weight: 2}|->(:given{value: {name: "Dana Whitlock", rx: "RX77102"}}),
+    ];
+
+# what a tool can ask of the dispensing system, each with what it is asked with
++(find_prescription:edge {rx: {type: "string"}})
+    -|:extends|->(action);
++(request_fill:edge {rx: {type: "string"}, supply_days: {type: "number"}})
+    -|:extends|->(action);
+
+# how the system keeps up: steady, then a backlog two hours in that lasts half an hour
++(load:graph
+    -|:entry|->(steady:vertex {latency: range(0.1, 0.3), times_out: false})
+        -|:control|->(backlog:timer{
+            after: {amount: 2, unit: "h"},
+            duration: {amount: 30, unit: "m"},
+        } {latency: lognormal(1.2, 0.4), times_out: chance(0.3)})
+            -|:control|->(steady),
+);
+
+# what the system does with a call: the first edge that can take it answers
++(dispensing:graph
+    -|:entry|->(open:vertex)
+        -|:find_prescription {reply: prescriptions[find_prescription.rx]}|->(open),
+    (open)-|:request_fill{guard: health.times_out} {error: "the dispensary did not answer in time"}|->(open),
+    (open)-|:request_fill{guard: prescriptions[request_fill.rx].refills > 0} {
+        prescriptions[request_fill.rx].refills: prescriptions[request_fill.rx].refills - 1,
+        shelf[prescriptions[request_fill.rx].drug].on_hand:
+            shelf[prescriptions[request_fill.rx].drug].on_hand - request_fill.supply_days,
+        reply: {
+            drug: prescriptions[request_fill.rx].drug,
+            ready_in: shelf[prescriptions[request_fill.rx].drug].ready_in,
+            refills_left: prescriptions[request_fill.rx].refills - 1,
+        },
+        error: "no refills remain on this prescription",
+    }|->(open),
+)
+    -|:accepts|->(find_prescription)
+    -|:accepts|->(request_fill);
+
+# the dispensing system: the prescriptions on file, what is on the shelf, and how it behaves
+(dispensary:system{name: "dispensary"} {
+    prescriptions: {
+        RX58120: {drug: "lisinopril", strength: "10 mg", refills: 6, supply_days: 30},
+        RX40377: {drug: "atorvastatin", strength: "20 mg", refills: 0, supply_days: 90},
+        RX77102: {drug: "levothyroxine", strength: "50 mcg", refills: 1, supply_days: 30},
+    },
+    shelf: {
+        lisinopril: {on_hand: 240, ready_in: "20 minutes"},
+        atorvastatin: {on_hand: 90, ready_in: "20 minutes"},
+        levothyroxine: {on_hand: 0, ready_in: "2 days"},
+    },
+}
+    (clock:clock),
+    (health:load),
+    (counter:dispensing),
+);
+
+(refill_desk:agent {
+    input: {
+        rx: patient.attributes.rx,
+        message: format("Hi, this is {}. Can I get a refill of {}?", patient.attributes.name, patient.attributes.rx),
+    },
+    output: answer.output,
+});
+(refill_desk)-|:control|->(handle:task{name: "handle_refill"} {
+    input: refill_desk.input,
+    output: answer.output,
+    tags: ["pharmacy"],
+})
+    -|:calls|->(read:llm{name: "read_request"} {
+        input: [
+            {
+                role: "system",
+                content: "You staff a pharmacy refill desk. Look the prescription up before you promise anything, and only fill what has refills left.",
+            },
+            {role: "user", content: handle.input.message},
+        ],
+        metadata: {model: "claude-haiku-4-5", temperature: 0},
+        duration: lognormal(0.7, 0.3),
+    })
+        # the model asks the system for the prescription, and the system answers from its records
+        -|:tool_call|->(find:tool{
+            name: "find_prescription",
+            system: dispensary,
+            description: "Look up a prescription on file by its number.",
+        } {
+            input: {rx: handle.input.rx},
+            duration: dispensary.health.latency,
+        })
+            # the model reads what came back and asks for the fill, on the same thread
+            -|:control|->(plan:llm{name: "plan_refill"} {
+                output: {role: "assistant", content: format("Found {} {}. Requesting the fill.", find.output.drug, find.output.strength)},
+                metadata: {model: "claude-haiku-4-5", temperature: 0},
+                duration: lognormal(0.6, 0.3),
+            })
+                # the system refuses a prescription with no refills left, and a fill uses one up
+                -|:tool_call|->(fill:tool{
+                    name: "request_fill",
+                    system: dispensary,
+                    description: "Fill a prescription from the shelf. Fails when no refills remain.",
+                } {
+                    input: {rx: handle.input.rx, supply_days: find.output.supply_days},
+                    duration: dispensary.health.latency,
+                })
+                    -|:control|->(answer:llm{name: "answer_patient"} {
+                        output: {
+                            role: "assistant",
+                            content: fill.error == null
+                                ? format(
+                                    "Your {} will be ready in {}. You have {} refills left after this one.",
+                                    fill.output.drug,
+                                    fill.output.ready_in,
+                                    fill.output.refills_left,
+                                )
+                                : fill.error == "no refills remain on this prescription"
+                                    ? "That prescription has no refills left. I have sent your prescriber a renewal request."
+                                    : "Our dispensing system is running behind. Please try again in a few minutes.",
+                        },
+                        metadata: {model: "claude-haiku-4-5", temperature: 0.3},
+                        duration: lognormal(0.9, 0.3),
+                    });
