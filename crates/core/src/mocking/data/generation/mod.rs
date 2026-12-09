@@ -119,7 +119,15 @@ pub fn generate_filtered(
     }
 
     let plan = tracing::info_span!("plan")
-        .in_scope(|| output::plan_with_filter(&model, count, seed, filter))
+        .in_scope(|| {
+            let when = materialization::When {
+                over,
+                now,
+                distributions: vec![&distribution],
+                seed,
+            };
+            output::plan_with_filter(&model, count, seed, filter, Some(&when))
+        })
         .map_err(Error::Plan)?;
     tracing::info_span!("materialize")
         .in_scope(|| materialization::materialize(plan, over, &distribution, now, Some(seed)))
@@ -143,7 +151,15 @@ pub fn generate_streams(
     }
     let counts: Vec<_> = streams.iter().map(|stream| (stream.agent, stream.count)).collect();
     let plan = tracing::info_span!("plan")
-        .in_scope(|| output::plan_streams(&model, &counts, seed, filter))
+        .in_scope(|| {
+            let when = materialization::When {
+                over,
+                now,
+                distributions: streams.iter().map(|stream| &stream.distribution).collect(),
+                seed,
+            };
+            output::plan_streams(&model, &counts, seed, filter, Some(&when))
+        })
         .map_err(Error::Plan)?;
     if plan.traces.is_empty() {
         return Err(Error::NoMatchingTraces);

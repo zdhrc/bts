@@ -1,6 +1,7 @@
 //! The kinds of an agent and its steps: the agent, the spans it emits and the scorer that scores them.
 use crate::mocking::data::EventKind;
-use bts_lang::{FieldType as T, KindDef, Value, VertexKind, ext, kinds};
+use bts_lang::syntax::{Attr, Expr, ExprKind, ObjectItem};
+use bts_lang::{EdgeKind, FieldType as T, KindDef, SrcRange, Value, VertexKind, ext, kinds};
 use std::sync::LazyLock;
 
 /// What a kind of the agent provider is to its lowering.
@@ -80,7 +81,68 @@ fn span(name: &str) -> ext::VertexBuilder {
     ext::vertex(name).extends(SPAN.clone())
 }
 
-static TOOL: LazyLock<VertexKind> = LazyLock::new(|| span("tool").describes(EventKind::Tool).build());
+static TOOL: LazyLock<VertexKind> = LazyLock::new(|| {
+    span("tool")
+        .describes(EventKind::Tool)
+        .property("description", T::String)
+        .property("system", T::Any)
+        .describes(SERVING)
+        .requires(SERVED, T::Object)
+        .build()
+});
+
+/// The context key a tool of a system reads its answer by.
+pub(crate) const SERVED: &str = "served";
+
+/// The key a tool of a system keeps what the system offers it under, in `local`.
+pub(crate) const OFFERS: &str = "offers";
+
+// A tool that names a system is answered by the system: an edge of one of its graphs that accepts
+// the tool's name as an action guards, changes what the system holds and replies.
+const SERVING: ext::Serving = ext::Serving {
+    of: "system",
+    action: "name",
+    takes: "input",
+    gives: ("output", "error"),
+    keeps: ("local", OFFERS),
+    told: SERVED,
+    reply: "reply",
+    error: "error",
+};
+
+/// What marks the kind of a system an agent works against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct System;
+
+// what a system holds lasts through a run, and its graphs move when a tool calls or its clock says so
+impl bts_lang::traits::Element for System {}
+
+impl bts_lang::traits::Container for System {
+    fn entries(&self, _: &bts_lang::walking::Site<'_>) -> Vec<bts_lang::EdgeId> {
+        Vec::new()
+    }
+    fn exits(&self, _: &bts_lang::walking::Site<'_>) -> Vec<bts_lang::EdgeId> {
+        Vec::new()
+    }
+    fn composes(&self) -> bool {
+        true
+    }
+    fn keeps(&self) -> bool {
+        true
+    }
+}
+
+// A system outside the agent, as far as the agent can tell. It is composed the way a composition is.
+static SYSTEM: LazyLock<VertexKind> = LazyLock::new(|| {
+    ext::vertex("system")
+        .extends(kinds::Composition)
+        .summary("A system the agent works against, mocked. Its body holds what the system knows when a run starts, and it is made of graphs the way a composition is. A graph that accepts an action answers the tool that calls with it: an edge may `guard` on what the system holds, change it with entries such as `stock[item].count: 3`, and state the `reply`, or the `error` when it refuses. A graph of timers, held with a `clock`, says what state the system is in as its clock runs, and `system.graph.field` reads a field of that state. What a tool changes lasts for the rest of the run. A built agent gets the system as a module of its own.")
+        .describes(System)
+        .container(System)
+        .open()
+        .property("name", T::String)
+        .build()
+});
 static TASK: LazyLock<VertexKind> =
     LazyLock::new(|| span("task").describes(Entry::Inherited).describes(EventKind::Task).build());
 static FUNCTION: LazyLock<VertexKind> = LazyLock::new(|| span("function").describes(EventKind::Function).build());
@@ -105,6 +167,123 @@ static LLM: LazyLock<VertexKind> = LazyLock::new(|| {
             tokens: self.metrics.prompt_tokens + self.metrics.completion_tokens,
         }",
         )
+        .build()
+});
+
+fn object(entries: Vec<(&str, Expr)>, range: SrcRange) -> Expr {
+    let entries = (entries.into_iter())
+        .map(|(key, value)| {
+            ObjectItem::Attr(Attr {
+                key: key.to_owned(),
+                value,
+                range,
+            })
+        })
+        .collect();
+    Expr::new(ExprKind::Object(entries), range)
+}
+
+fn text(value: &str, range: SrcRange) -> Expr {
+    Expr::new(ExprKind::Str(value.to_owned()), range)
+}
+
+fn call(name: &str, args: Vec<Expr>, range: SrcRange) -> Expr {
+    let name = name.to_owned();
+    Expr::new(ExprKind::Func { name, args }, range)
+}
+
+// A model asks for a tool the way a chat API reports it. The reply of the model lists each call with
+// an id, the name of the tool and its arguments as text, and what the tool gave back is a message
+// of its own that carries the id.
+static TOOL_CALL: LazyLock<EdgeKind> = LazyLock::new(|| {
+    ext::edge("tool_call")
+        .extends(kinds::Control)
+        .summary("An llm step calls the tool it points at. The reply of the llm lists the call, the input of the tool is its arguments, and a later step reads the messages so far as the thread of the llm.")
+        .describes(ext::Asking {
+            told: "thread",
+            opens: "input",
+            gives: "output",
+            takes: ("input", "output"),
+            fails: Some("error"),
+            fits: |source, target| {
+                // a provider that adds to these kinds makes kinds of its own, which are still what they describe
+                let fits = source.detail::<EventKind>() == Some(&EventKind::Llm) && target.detail::<EventKind>() == Some(&EventKind::Tool);
+                (!fits).then_some("a `tool_call` edge runs from an `llm` step to the `tool` it calls")
+            },
+            continues: |kind| kind.detail::<EventKind>() == Some(&EventKind::Llm),
+            id: |range| {
+                let drawn = call("alphanum", vec![Expr::new(ExprKind::Num("24".to_owned()), range)], range);
+                call("format", vec![text("call_{}", range), drawn], range)
+            },
+            request: |asked| {
+                let range = asked.range;
+                let function = vec![
+                    ("name", asked.of_target(&["props", "name"])),
+                    ("arguments", call("json", vec![asked.value.clone()], range)),
+                ];
+                let entries = vec![
+                    ("id", asked.id.clone()),
+                    ("type", text("function", range)),
+                    ("function", object(function, range)),
+                ];
+                object(entries, range)
+            },
+            output: |written, calls, range| {
+                let calls = Attr {
+                    key: "tool_calls".to_owned(),
+                    value: Expr::new(ExprKind::Array(calls), range),
+                    range,
+                };
+                // a reply the author wrote as a message keeps what it says
+                let message = |entries: &[ObjectItem]| {
+                    (entries.iter()).any(|entry| matches!(entry, ObjectItem::Attr(attr) if attr.key == "role"))
+                };
+                match written {
+                    Some(Expr {
+                        kind: ExprKind::Object(mut entries),
+                        range,
+                    }) if message(&entries) => {
+                        entries.push(ObjectItem::Attr(calls));
+                        Expr::new(ExprKind::Object(entries), range)
+                    }
+                    written => {
+                        let content = written.unwrap_or_else(|| Expr::new(ExprKind::Null, range));
+                        let mut reply = object(vec![("role", text("assistant", range)), ("content", content)], range);
+                        if let ExprKind::Object(entries) = &mut reply.kind {
+                            entries.push(ObjectItem::Attr(calls));
+                        }
+                        reply
+                    }
+                }
+            },
+            answer: |asked| {
+                let range = asked.range;
+                // a tool that failed answers with what went wrong, as a chat API hands it to the model
+                let returned = call("json", vec![asked.value.clone()], range);
+                let content = match &asked.failed {
+                    Some(failed) => {
+                        let fine = ExprKind::Binary {
+                            op: bts_lang::syntax::BinOp::Eq,
+                            lhs: Box::new(failed.clone()),
+                            rhs: Box::new(Expr::new(ExprKind::Null, range)),
+                        };
+                        let kind = ExprKind::Cond {
+                            cond: Box::new(Expr::new(fine, range)),
+                            then: Box::new(returned),
+                            otherwise: Box::new(failed.clone()),
+                        };
+                        Expr::new(kind, range)
+                    }
+                    None => returned,
+                };
+                let entries = vec![
+                    ("role", text("tool", range)),
+                    ("tool_call_id", asked.id.clone()),
+                    ("content", content),
+                ];
+                object(entries, range)
+            },
+        })
         .build()
 });
 
@@ -141,6 +320,8 @@ pub(crate) const KINDS: &[fn() -> KindDef] = &[
     || LLM.clone().into(),
     || FUNCTION.clone().into(),
     || SCORER.clone().into(),
+    || TOOL_CALL.clone().into(),
+    || SYSTEM.clone().into(),
 ];
 
 #[cfg(test)]

@@ -12,6 +12,21 @@ pub(crate) struct Agent {
     // the provider helpers the agent calls
     pub helpers: Vec<crate::mocking::Helper>,
     pub contracts: Vec<(String, Json)>,
+    // the systems outside the agent that its tools reach, each a module of its own
+    pub systems: Vec<Outside>,
+}
+
+/// A system outside an agent, as the module that stands in for it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Outside {
+    // the file the module is written to, without its extension
+    pub module: String,
+    // the name the agent reads the module by
+    pub name: String,
+    pub functions: Vec<code::Function>,
+    pub constants: Vec<(String, code::Expr)>,
+    // the constants a call changes, which hold whatever a call puts in them
+    pub open: Vec<String>,
 }
 
 /// Code structure shared by the target emitters.
@@ -292,6 +307,12 @@ pub(crate) mod code {
                 value: Box::new(self),
             }
         }
+        /// How much is written in the expression, counted in its parts.
+        pub fn size(&self) -> usize {
+            let mut size = 0;
+            self.visit(&mut |_| size += 1);
+            size
+        }
         pub fn references(&self) -> HashSet<Dependency> {
             let mut references = HashSet::new();
             self.visit(&mut |vertex| match vertex {
@@ -489,6 +510,30 @@ pub(crate) mod code {
         }
     }
 
+    /// Every name a body gives a value, wherever in it.
+    pub fn declared(statements: &[Statement]) -> Vec<String> {
+        let mut names = Vec::new();
+        for statement in statements {
+            match statement {
+                Statement::Variable(Variable::Declare { name, .. }) => names.push(name.clone()),
+                Statement::Function(function) => names.push(function.name.clone()),
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    names.extend(declared(then_body));
+                    names.extend(declared(else_body));
+                }
+                Statement::ForRange { index, body, .. } => {
+                    names.push(index.clone());
+                    names.extend(declared(body));
+                }
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } => names.extend(declared(body)),
+                _ => {}
+            }
+        }
+        names
+    }
+
     pub fn references(statements: &[Statement]) -> HashSet<Dependency> {
         let mut refs = HashSet::new();
         let mut locals = HashSet::new();
@@ -653,6 +698,8 @@ pub(crate) mod code {
         pub asynchronous: bool,
         pub exported: bool,
         pub body: Vec<Statement>,
+        /// What the function is for, written above or inside it as the language has it.
+        pub doc: Option<String>,
     }
 
     impl Function {
@@ -814,6 +861,8 @@ struct Body {
     twins: Vec<Twins>,
     // what an instance is handed that is written out in full, such as a sentence, under the name it is kept by
     constants: Vec<(String, Expr)>,
+    // the systems the agent's tools call
+    mocked: Vec<Mocked>,
 }
 
 // The functions of one step that a definition writes once, one for each instance of the definition.
@@ -1663,6 +1712,7 @@ fn assemble(
             numbered,
             twins,
             constants,
+            mocked,
         } = build(told)?;
         let references = code::references(&body);
         let mut helpers: Vec<crate::mocking::Helper> = Vec::new();
@@ -1714,6 +1764,19 @@ fn assemble(
             ],
         };
         parameters.extend(seed);
+        // An agent that reads the time takes when its run begins, so a caller can run it at any moment.
+        let mut clocked = mocked.iter().any(|system| system.timed);
+        code::rewrite(&mut body, &mut |value| {
+            clocked |= matches!(value, Expr::Member(target, read) if read == "now" && matches!(&**target, Expr::Name(name) if name == "context"));
+        });
+        if clocked {
+            parameters.push(match lang {
+                ScorerLang::Python => code::Parameter::new("now").with_default(Expr::Null).keyword(),
+                ScorerLang::Typescript => code::Parameter::new("now")
+                    .typed("Date | string | number | null")
+                    .with_default(Expr::Null),
+            });
+        }
         // the logger comes last, so a caller that gives none writes what it always wrote
         let mut details = code::Function::new(details_name, parameters.iter().cloned().chain([logger]).collect());
         details.exported = true;
@@ -1726,6 +1789,9 @@ fn assemble(
                 if seeded {
                     keywords.push(("seed".into(), "seed".into()));
                     keywords.push(("trace".into(), "trace".into()));
+                }
+                if clocked {
+                    keywords.push(("now".into(), "now".into()));
                 }
                 if traced {
                     keywords.push(("logger".into(), "logger".into()));
@@ -1740,6 +1806,9 @@ fn assemble(
                 if seeded {
                     args.push("seed".into());
                     args.push("trace".into());
+                }
+                if clocked {
+                    args.push("now".into());
                 }
                 if traced {
                     args.push("logger".into());
@@ -1779,6 +1848,8 @@ fn assemble(
             vec![]
         };
         let handed = share(&mut functions, &twins, &constants, lang);
+        let held = model.added::<crate::mocking::Systems>();
+        let systems = outside(&mut functions, mocked, held.map_or(&[][..], |systems| &systems.0), lang)?;
         let constants: Vec<(String, Expr)> = (constants.into_iter()).filter(|(name, _)| handed.contains(name)).collect();
         if seeded {
             let seeded = |source: Expr| Expr::call("seeded", vec![source, "seed".into(), "trace".into()]);
@@ -1810,13 +1881,537 @@ fn assemble(
                 );
             }
         }
+        if clocked {
+            let execute = (functions.iter_mut())
+                .find(|function| function.name == details_name)
+                .ok_or("the agent has no entry function")?;
+            code::rewrite(&mut execute.body, &mut |value| {
+                if let Expr::New { class, args } = value
+                    && class == "ExecutionContext"
+                {
+                    args.push("now".into());
+                }
+            });
+        }
+        for function in &mut functions {
+            renamed_once(function);
+            one_word(function, lang);
+        }
+        drawn(&mut functions, lang);
         Ok(Agent {
             helpers,
             functions,
             constants,
             contracts,
+            systems,
         })
     }
+}
+
+// What a step hands back is its result. A value called an output keeps that name only where the
+// function also holds the result it is a part of, so that one word is not said two ways.
+fn one_word(function: &mut code::Function, lang: ScorerLang) {
+    let (output, result) = match lang {
+        ScorerLang::Python => ("_output", "_result"),
+        ScorerLang::Typescript => ("Output", "Result"),
+    };
+    fn named(function: &mut code::Function, from: &str, to: &str) {
+        fn body(statements: &mut [Statement], from: &str, to: &str) {
+            for statement in statements.iter_mut() {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, .. }) if name == from => *name = to.to_owned(),
+                    Statement::ForRange { index, body: inner, .. } => {
+                        if index == from {
+                            *index = to.to_owned();
+                        }
+                        body(inner, from, to);
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        body(then_body, from, to);
+                        body(else_body, from, to);
+                    }
+                    Statement::Repeat { body: inner, .. } | Statement::TraceScope { body: inner, .. } => body(inner, from, to),
+                    Statement::Function(inner) => named(inner, from, to),
+                    _ => {}
+                }
+            }
+        }
+        for parameter in &mut function.parameters {
+            if parameter.name == from {
+                parameter.name = to.to_owned();
+            }
+        }
+        body(&mut function.body, from, to);
+    }
+    let mut names: Vec<String> = function.parameters.iter().map(|parameter| parameter.name.clone()).collect();
+    names.extend(code::declared(&function.body));
+    names.sort_unstable();
+    names.dedup();
+    for name in &names {
+        let Some(stem) = name.strip_suffix(output).filter(|stem| !stem.is_empty()) else {
+            continue;
+        };
+        let to = format!("{stem}{result}");
+        if names.contains(&to) {
+            continue;
+        }
+        named(function, name, &to);
+        code::rewrite(&mut function.body, &mut |value| match value {
+            Expr::Name(found) if found == name => *found = to.clone(),
+            Expr::Read { dependency, .. } => {
+                let (Dependency::Variable(found) | Dependency::Field(found, _) | Dependency::Child(found, _)) = dependency;
+                if found == name {
+                    *found = to.clone();
+                }
+            }
+            _ => {}
+        });
+    }
+}
+
+// A value that is only ever handed straight on under another name is given that name where it is made.
+fn renamed_once(function: &mut code::Function) {
+    fn target(statement: &Statement) -> Option<&str> {
+        match statement {
+            Statement::Variable(Variable::Declare { name, .. }) => Some(name),
+            Statement::Variable(Variable::Assign {
+                name: Expr::Name(name), ..
+            }) => Some(name),
+            _ => None,
+        }
+    }
+    fn value(statement: &Statement) -> Option<&Expr> {
+        match statement {
+            Statement::Variable(Variable::Declare { value, .. } | Variable::Assign { value, .. }) => Some(value),
+            _ => None,
+        }
+    }
+    // how often a name is written and how often each write is followed by handing it on
+    fn count(body: &[Statement], name: &str, written: &mut usize, handed: &mut usize) {
+        for (index, statement) in body.iter().enumerate() {
+            if target(statement) == Some(name) {
+                *written += 1;
+                let next = body.get(index + 1);
+                let call = matches!(value(statement), Some(Expr::Call { .. }));
+                if call
+                    && next.and_then(target).is_some_and(|other| other != name)
+                    && matches!(next.and_then(value), Some(Expr::Name(read)) if read == name)
+                {
+                    *handed += 1;
+                }
+            }
+            match statement {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    count(then_body, name, written, handed);
+                    count(else_body, name, written, handed);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    count(body, name, written, handed)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut names: Vec<String> = code::declared(&function.body);
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        let (mut written, mut handed) = (0, 0);
+        count(&function.body, &name, &mut written, &mut handed);
+        let read = {
+            let mut read = 0;
+            let mut body = function.body.clone();
+            code::rewrite(&mut body, &mut |value| {
+                if matches!(value, Expr::Name(found) if *found == name) {
+                    read += 1;
+                }
+            });
+            read
+        };
+        // a write through a name target is counted as a read by the walk, once for each
+        let assigned = {
+            fn assigns(body: &[Statement], name: &str) -> usize {
+                body.iter()
+                    .map(|statement| match statement {
+                        Statement::Variable(Variable::Assign {
+                            name: Expr::Name(found), ..
+                        }) => usize::from(found == name),
+                        Statement::If {
+                            then_body, else_body, ..
+                        } => assigns(then_body, name) + assigns(else_body, name),
+                        Statement::Repeat { body, .. }
+                        | Statement::ForRange { body, .. }
+                        | Statement::TraceScope { body, .. } => assigns(body, name),
+                        _ => 0,
+                    })
+                    .sum()
+            }
+            assigns(&function.body, &name)
+        };
+        if written == 0 || written != handed || read - assigned != handed {
+            continue;
+        }
+        fn hand(body: &mut Vec<Statement>, name: &str) {
+            let mut index = 0;
+            while index < body.len() {
+                if target(&body[index]) == Some(name) {
+                    let made = match body.remove(index) {
+                        Statement::Variable(Variable::Declare { value, annotation, .. }) => (value, annotation),
+                        Statement::Variable(Variable::Assign { value, .. }) => (value, None),
+                        _ => unreachable!("the statement gives the name a value"),
+                    };
+                    match &mut body[index] {
+                        Statement::Variable(Variable::Declare { value, annotation, .. }) => {
+                            *value = made.0;
+                            if annotation.is_none() {
+                                *annotation = made.1;
+                            }
+                        }
+                        Statement::Variable(Variable::Assign { value, .. }) => *value = made.0,
+                        _ => unreachable!("the next statement hands the value on"),
+                    }
+                }
+                match &mut body[index] {
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        hand(then_body, name);
+                        hand(else_body, name);
+                    }
+                    Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                        hand(body, name)
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+        }
+        hand(&mut function.body, &name);
+    }
+}
+
+// A value the entry function works out at length from little is a function of its own, named for the
+// value, so the entry function reads as the steps it takes. It is given the context when it draws and
+// the values it reads, each of which is declared with its type.
+fn drawn(functions: &mut Vec<code::Function>, lang: ScorerLang) {
+    const LONG: usize = 16;
+    let Some(position) = functions.iter().position(|function| function.name == details_name(lang)) else {
+        return;
+    };
+    let mut entry = functions[position].clone();
+    let mut locals: HashSet<String> = entry.parameters.iter().map(|parameter| parameter.name.clone()).collect();
+    locals.extend(code::declared(&entry.body));
+    let mut taken: HashSet<String> = functions.iter().map(|function| function.name.clone()).collect();
+    taken.extend(locals.iter().cloned());
+    // the values whose type is written where they are declared, and only once
+    use std::collections::HashMap;
+    fn typed(body: &[Statement], text: &str, found: &mut HashMap<String, Option<String>>) {
+        // text put together from a written part is text, whatever it is joined with
+        fn written(value: &Expr) -> bool {
+            match value {
+                Expr::String(_) | Expr::Template(_) => true,
+                Expr::Binary {
+                    left,
+                    op: BinOp::Add,
+                    right,
+                } => written(left) || written(right),
+                _ => false,
+            }
+        }
+        for statement in body {
+            match statement {
+                Statement::Variable(Variable::Declare {
+                    name, annotation, value, ..
+                }) => {
+                    let annotation = annotation.clone().or_else(|| written(value).then(|| text.to_owned()));
+                    let known = found.entry(name.clone()).or_insert_with(|| annotation.clone());
+                    if *known != annotation {
+                        *known = None;
+                    }
+                }
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    typed(then_body, text, found);
+                    typed(else_body, text, found);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    typed(body, text, found)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut types = HashMap::new();
+    typed(
+        &entry.body,
+        if lang == ScorerLang::Python { "str" } else { "string" },
+        &mut types,
+    );
+    types.insert("context".into(), Some("ExecutionContext".into()));
+    struct Made<'a> {
+        lang: ScorerLang,
+        locals: &'a HashSet<String>,
+        types: &'a HashMap<String, Option<String>>,
+        taken: &'a mut HashSet<String>,
+        functions: Vec<code::Function>,
+    }
+    fn walk(body: &mut [Statement], made: &mut Made) {
+        for statement in body {
+            match statement {
+                Statement::Variable(Variable::Declare {
+                    name, value, annotation, ..
+                }) if value.size() >= LONG => {
+                    let mut read: Vec<String> = (value.references().into_iter())
+                        .map(|read| match read {
+                            Dependency::Variable(name) | Dependency::Field(name, _) | Dependency::Child(name, _) => name,
+                        })
+                        .filter(|read| made.locals.contains(read))
+                        .collect();
+                    read.sort_unstable_by_key(|read| (read != "context", read.clone()));
+                    read.dedup();
+                    let known = read.iter().all(|read| made.types.get(read).is_some_and(Option::is_some));
+                    if read.is_empty() || !known || read.contains(name) {
+                        continue;
+                    }
+                    let verb = if read[0] == "context" { "draw" } else { "build" };
+                    let base = match made.lang {
+                        ScorerLang::Python => format!("{verb}_{name}"),
+                        ScorerLang::Typescript => format!("{verb}{}{}", name[..1].to_ascii_uppercase(), &name[1..]),
+                    };
+                    let parameters: Vec<code::Parameter> = (read.iter())
+                        .map(|read| code::Parameter::new(read.clone()).typed(made.types[read].clone().unwrap_or_default()))
+                        .collect();
+                    let body = vec![Statement::Return(value.clone())];
+                    // the same value worked out the same way in two places is one function
+                    let same = (made.functions.iter())
+                        .find(|known| known.name.starts_with(&base) && known.parameters == parameters && known.body == body)
+                        .map(|known| known.name.clone());
+                    let called = same.unwrap_or_else(|| {
+                        let mut called = base.clone();
+                        let mut number = 2;
+                        while made.taken.contains(&called) {
+                            called = format!("{base}{}{number}", if made.lang == ScorerLang::Python { "_" } else { "" });
+                            number += 1;
+                        }
+                        made.taken.insert(called.clone());
+                        let mut function = code::Function::new(called.clone(), parameters);
+                        function.returns = annotation.clone();
+                        function.body = body;
+                        made.functions.push(function);
+                        called
+                    });
+                    *value = Expr::call(called.as_str(), read.iter().map(|read| Expr::from(read.as_str())).collect());
+                    *annotation = None;
+                }
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    walk(then_body, made);
+                    walk(else_body, made);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    walk(body, made)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut made = Made {
+        lang,
+        locals: &locals,
+        types: &types,
+        taken: &mut taken,
+        functions: Vec::new(),
+    };
+    walk(&mut entry.body, &mut made);
+    let made = made.functions;
+    functions[position] = entry;
+    functions.splice(position..position, made);
+}
+
+/// What stands in a step for the call of the system that answers it, until the system's module is named.
+pub(super) const SERVED_CALL: &str = "served by system";
+
+/// A system an agent's tools call, as the planner writes it: a function for each tool and each graph
+/// of timers, and the tables those read besides what the system holds.
+#[derive(Clone, Debug)]
+pub(super) struct Mocked {
+    pub vertex: bts_lang::VertexId,
+    // the name the system states
+    pub system: String,
+    // each tool by the name of its span
+    pub tools: Vec<(String, code::Function)>,
+    pub members: Vec<code::Function>,
+    pub tables: Vec<(String, Expr)>,
+    // whether a graph of timers reads the system's clock
+    pub timed: bool,
+    // the fields a call gives a whole new value, and the fields a call changes inside
+    pub replaced: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+/// The file a system's module is written to and the name an agent reads it by.
+pub(super) fn system_names(system: &str, lang: ScorerLang) -> Result<(String, String), String> {
+    let module = super::planning::module_stem(system)?;
+    let name = match lang {
+        ScorerLang::Python => module.clone(),
+        ScorerLang::Typescript => cased(&module, lang),
+    };
+    Ok((module, name))
+}
+
+// a name as a function of the language is written
+fn cased(name: &str, lang: ScorerLang) -> String {
+    match lang {
+        ScorerLang::Python => name.to_owned(),
+        ScorerLang::Typescript => {
+            let mut parts = name.split('_').filter(|part| !part.is_empty());
+            let first = parts.next().unwrap_or_default().to_string();
+            parts.fold(first, |name, part| name + &part[..1].to_ascii_uppercase() + &part[1..])
+        }
+    }
+}
+
+// A system the agent's tools call is a module of its own. It holds what the system knows, which a
+// call may change, and one function for each tool. The step that is the tool hands the system its
+// request and the run, and reads what comes back.
+fn outside(
+    functions: &mut [code::Function],
+    mocked: Vec<Mocked>,
+    systems: &[crate::mocking::System],
+    lang: ScorerLang,
+) -> Result<Vec<Outside>, String> {
+    fn written(value: &Json) -> Expr {
+        match value {
+            Json::Null => Expr::Null,
+            Json::Bool(flag) => Expr::Bool(*flag),
+            Json::Number(number) => Expr::Number(number.to_string()),
+            Json::String(text) => Expr::string(text),
+            Json::Array(items) => Expr::Array(items.iter().map(written).collect()),
+            Json::Object(fields) => Expr::Object(fields.iter().map(|(key, value)| (key.clone(), written(value))).collect()),
+        }
+    }
+    let mut modules = Vec::new();
+    for system in mocked {
+        let (module, name) = system_names(&system.system, lang)?;
+        let mut known = Outside {
+            module,
+            name: name.clone(),
+            ..Outside::default()
+        };
+        // what the system holds when a run starts, then what its graphs stand on
+        let held = systems.iter().find(|known| known.name == system.system);
+        let mut replaced = Vec::new();
+        for (field, value) in held.into_iter().flat_map(|held| &held.held) {
+            if system.replaced.contains(field) {
+                replaced.push((field.clone(), written(value)));
+                continue;
+            }
+            let name = field.to_ascii_uppercase();
+            if system.changed.contains(field) {
+                known.open.push(name.clone());
+            }
+            known.constants.push((name, written(value)));
+        }
+        // what a call replaces whole is kept in one table, so a call can put a new value in its place
+        if !replaced.is_empty() {
+            known.open.push("HELD".into());
+            known.constants.push(("HELD".into(), Expr::Object(replaced)));
+        }
+        known.constants.extend(system.tables);
+        if system.timed {
+            known.constants.push((
+                "CLOCK".into(),
+                Expr::New {
+                    class: "Clock".into(),
+                    args: Vec::new(),
+                },
+            ));
+        }
+        let tables: Vec<String> = known.constants.iter().map(|(name, _)| name.clone()).collect();
+        // a table read by a key it does not hold fails, as the call would have
+        let native = |body: &mut Vec<Statement>| {
+            // a system draws from the run that calls it
+            code::rewrite(body, &mut |value| {
+                if matches!(value, Expr::Name(name) if name == random_name(lang)) {
+                    *value = Expr::from("context").member("random");
+                }
+            });
+            if lang == ScorerLang::Python {
+                code::rewrite(body, &mut |value| {
+                    if let Expr::Call { function, args, .. } = value
+                        && matches!(&**function, Expr::Op(Op::Index))
+                        && let [Expr::Name(table), key] = &args[..]
+                        && tables.contains(table)
+                        && !matches!(key, Expr::String(_))
+                    {
+                        *value = Expr::from(table.as_str()).index(key.clone());
+                    }
+                });
+            }
+        };
+        for mut member in system.members {
+            member.name = cased(&member.name, lang);
+            native(&mut member.body);
+            known.functions.push(member);
+        }
+        for (span, mut asked) in system.tools {
+            // the step that is this tool, which says what the function is called and what it is handed
+            let step = functions.iter_mut().find(|function| {
+                matches!(&function.body[..], [
+                    Statement::Variable(Variable::Declare { value: Expr::Call { function: traced, args, .. }, .. }),
+                    Statement::TraceScope { .. },
+                ] if matches!(&**traced, Expr::Member(_, method) if method == "trace")
+                    && matches!(&args[..], [Expr::String(found), Expr::String(kind)] if *found == span && kind == "tool"))
+            });
+            let Some(step) = step else { continue };
+            asked.name = step.name.clone();
+            let [_, Statement::TraceScope { body, .. }] = &mut step.body[..] else {
+                unreachable!("the step was matched above")
+            };
+            let request = body.iter().find_map(|statement| match statement {
+                Statement::Variable(Variable::Declare {
+                    name, value, annotation, ..
+                }) if name == "request" => {
+                    let passed = |parameter: &&code::Parameter| matches!(value, Expr::Name(name) if *name == parameter.name);
+                    let named = (step.parameters.iter())
+                        .find(passed)
+                        .and_then(|parameter| parameter.annotation.clone());
+                    Some(named.or_else(|| annotation.clone()))
+                }
+                _ => None,
+            });
+            let Some(annotation) = request else {
+                return Err(format!(
+                    "the tool `{span}` of a system keeps what it is asked with as its request"
+                ));
+            };
+            // a call asked with nothing still hands the system a request
+            asked.parameters[0].annotation = match lang {
+                ScorerLang::Typescript => annotation.or_else(|| Some("Record<string, unknown>".into())),
+                ScorerLang::Python => annotation,
+            };
+            let calls = Expr::call(
+                Expr::from(name.as_str()).member(asked.name.as_str()),
+                vec!["request".into(), "context".into()],
+            );
+            code::rewrite(body, &mut |value| {
+                if matches!(value, Expr::Call { function, .. } if matches!(&**function, Expr::Name(name) if name == SERVED_CALL))
+                {
+                    *value = calls.clone();
+                }
+            });
+            native(&mut asked.body);
+            known.functions.push(asked);
+        }
+        modules.push(known);
+    }
+    Ok(modules)
 }
 
 fn scope_expr(name: &str, kind: &str, parent: Expr) -> Expr {
@@ -2469,6 +3064,7 @@ mod typing {
         arithmetic_steps(functions, lang);
         silent_steps(functions, lang);
         whole_objects(functions, &counts.helpers);
+        read_from_results(functions, lang);
         // A step reached along more than one path is one function, however many places call it.
         loop {
             let same = |a: &code::Function, b: &code::Function| {
@@ -2716,6 +3312,67 @@ mod typing {
             }
             types.extend(settled);
         }
+        // A list that starts empty holds what is added to it. Once the names have settled, what each
+        // addition is can be told, and the list holds that when every addition is an object told in full.
+        fn additions<'b>(body: &'b [Statement], found: &mut Vec<(&'b str, &'b Expr)>) {
+            for statement in body {
+                match statement {
+                    Statement::Evaluate(Expr::Call { function, args, .. }) => {
+                        if let (Expr::Member(target, method), [added]) = (&**function, args.as_slice())
+                            && (method == "append" || method == "push")
+                            && let Expr::Name(list) = &**target
+                        {
+                            found.push((list, added));
+                        }
+                    }
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        additions(body, found)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        additions(then_body, found);
+                        additions(else_body, found);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut added = Vec::new();
+        for function in functions {
+            additions(&function.body, &mut added);
+        }
+        let mut lists: Vec<(String, Type)> = Vec::new();
+        for (name, _) in found
+            .iter()
+            .filter(|(_, value)| matches!(value, Expr::Array(items) if items.is_empty()))
+        {
+            let env = known(types);
+            let kinds: Vec<Type> = (added.iter())
+                .filter(|(list, _)| list == name)
+                .map(|(_, added)| expression((*added).clone(), &env, lang).1)
+                .collect();
+            let told = |kind: &Type| matches!(kind, Type::Object(_)) && !vague(kind) && materialized(kind);
+            // additions that do not carry the same fields are not one kind of thing
+            let fields = |kind: &Type| -> Vec<String> {
+                match kind {
+                    Type::Object(fields) => {
+                        let mut keys: Vec<String> = fields.keys().cloned().collect();
+                        keys.sort_unstable();
+                        keys
+                    }
+                    _ => Vec::new(),
+                }
+            };
+            if kinds.is_empty() || !kinds.iter().all(told) || kinds.iter().any(|kind| fields(kind) != fields(&kinds[0])) {
+                continue;
+            }
+            let item = kinds.into_iter().reduce(join).unwrap_or(Type::Unknown);
+            if told(&item) && !lists.iter().any(|(known, _)| known == name) {
+                lists.push((name.to_string(), Type::List(Box::new(item))));
+            }
+        }
+        types.extend(lists.iter().cloned());
         let mut handed: HashMap<(String, String), Option<Type>> = HashMap::new();
         for caller in functions {
             let mut env = known(types);
@@ -2727,6 +3384,7 @@ mod typing {
                     env.names.insert(name.to_string(), kind);
                 }
             }
+            env.names.extend(lists.iter().cloned());
             code::rewrite(&mut caller.body.clone(), &mut |value| {
                 if let Expr::Call { function, args, .. } = value
                     && let Some(callee) = function.called()
@@ -2837,12 +3495,6 @@ mod typing {
             if let Some((name, _)) = contracts.iter().find(|(_, existing)| existing == &schema) {
                 return name.clone();
             }
-            if let Some((name, _)) = contracts
-                .iter()
-                .find(|(_, existing)| existing["type"] == "array" && existing["items"] == schema)
-            {
-                return format!("{name}Item");
-            }
             // a message is the same thing whichever step writes it, so it is named for what it is
             let message = (schema["properties"].as_object()).is_some_and(|fields| {
                 fields.len() == 2
@@ -2850,6 +3502,16 @@ mod typing {
                         .iter()
                         .all(|key| fields.get(*key) == Some(&json!({"type":"string"})))
             });
+            if let Some((name, _)) = contracts
+                .iter()
+                .find(|(_, existing)| existing["type"] == "array" && existing["items"] == schema)
+            {
+                return if message {
+                    "ChatMessage".into()
+                } else {
+                    format!("{name}Item")
+                };
+            }
             let base = if message { "ChatMessage".into() } else { name(label) };
             let mut label = base.clone();
             let mut n = 2;
@@ -3069,6 +3731,92 @@ mod typing {
 
     // An object a step builds from calls of one helper and their sum is one call, where the helper
     // names a function that gives the object whole.
+    // What one step reads of a step inside another is what that other step hands back, where it does:
+    // the caller holds the result, so it reads the part by its key and asks the trace for nothing.
+    fn read_from_results(functions: &mut [code::Function], lang: ScorerLang) {
+        let (span, result) = match lang {
+            ScorerLang::Python => ("_span", "_result"),
+            ScorerLang::Typescript => ("Span", "Result"),
+        };
+        fn returned(body: &[Statement], keys: &mut Vec<String>) {
+            for statement in body {
+                match statement {
+                    Statement::Return(Expr::Object(fields)) => keys.extend(fields.iter().map(|(key, _)| key.clone())),
+                    Statement::TraceScope { body, .. } => returned(body, keys),
+                    _ => {}
+                }
+            }
+        }
+        fn held(body: &[Statement], names: &mut HashSet<String>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, .. }) => {
+                        names.insert(name.clone());
+                    }
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        held(body, names)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        held(then_body, names);
+                        held(else_body, names);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn plain(value: &Expr) -> &Expr {
+            match value {
+                Expr::Read { value, .. } | Expr::Required(value) => plain(value),
+                value => value,
+            }
+        }
+        // the key a read of a step under a span names, and the span it is under
+        fn child(value: &Expr) -> Option<(&Expr, &str)> {
+            match plain(value) {
+                Expr::Call { function, args, .. } if matches!(&**function, Expr::Op(Op::Child)) => match args.as_slice() {
+                    [scope, Expr::String(key)] => Some((scope, key)),
+                    _ => None,
+                },
+                Expr::Index(children, key) => match (plain(children), plain(key)) {
+                    (Expr::Member(scope, member), Expr::String(key)) if member == "children" => Some((scope, key)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        let hands: HashMap<String, Vec<String>> = (functions.iter())
+            .map(|function| {
+                let mut keys = Vec::new();
+                returned(&function.body, &mut keys);
+                (function.name.clone(), keys)
+            })
+            .collect();
+        for function in functions {
+            let mut names = HashSet::new();
+            held(&function.body, &mut names);
+            code::rewrite(&mut function.body, &mut |value| {
+                let Expr::Member(target, field) = &*value else { return };
+                if field != "output" {
+                    return;
+                }
+                let Some((outer, inner)) = child(target) else { return };
+                let Some((root, outer)) = child(outer) else { return };
+                if !matches!(plain(root), Expr::Name(_)) {
+                    return;
+                }
+                let (Some(step), Some(part)) = (outer.strip_suffix(span), inner.strip_suffix(span)) else {
+                    return;
+                };
+                let holds = format!("{step}{result}");
+                if names.contains(&holds) && hands.get(step).is_some_and(|keys| keys.iter().any(|key| key == part)) {
+                    *value = Expr::Name(holds).index(Expr::string(part));
+                }
+            });
+        }
+    }
+
     fn whole_objects(functions: &mut [code::Function], helpers: &[crate::mocking::Helper]) {
         fn gather(body: &mut Vec<Statement>, helper: &str, whole: &crate::mocking::Whole, mentioned: &dyn Fn(&str) -> usize) {
             for statement in body.iter_mut() {
@@ -4986,6 +5734,57 @@ mod typing {
             }
             chosen(&mut function.body);
             infer(&function.body, &mut env, lang);
+            // what is read from a list whose items are told in full is read as it is
+            fn held(value: &Expr) -> Option<&str> {
+                match value {
+                    Expr::Name(name) => Some(name),
+                    Expr::Index(target, _) => held(target),
+                    _ => match value.operation() {
+                        Some((Op::Index | Op::Value, [first, ..])) => held(first),
+                        _ => None,
+                    },
+                }
+            }
+            code::rewrite(&mut function.body, &mut |value| {
+                let Some((Op::Array | Op::Index | Op::Len | Op::Value, [first, ..])) = value.operation() else {
+                    return;
+                };
+                let listed = held(first).is_some_and(
+                    |name| matches!(env.names.get(name), Some(Type::List(item)) if matches!(**item, Type::Object(_))),
+                );
+                if listed {
+                    *value = expression(value.clone(), &env, lang).0;
+                }
+            });
+            code::rewrite(&mut function.body, &mut |value| {
+                // Python counts an item from the end of a list by itself
+                if lang == ScorerLang::Python
+                    && let Some((Op::Index, [Expr::Name(list), at])) = value.operation()
+                    && matches!(env.names.get(list), Some(Type::List(_)))
+                {
+                    let length = |value: &Expr| {
+                        matches!(value, Expr::Call { function, args, .. }
+                            if matches!(&**function, Expr::Name(name) if name == "len") && matches!(&args[..], [Expr::Name(of)] if of == list))
+                    };
+                    let place = match at {
+                        Expr::Number(number) if number.parse::<u32>().is_ok() => Some(number.clone()),
+                        Expr::Binary {
+                            left,
+                            op: BinOp::Sub,
+                            right,
+                        } if length(left) => match &**right {
+                            Expr::Number(number) if number.parse::<u32>().is_ok_and(|back| back > 0) => {
+                                Some(format!("-{number}"))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(place) = place {
+                        *value = Expr::Name(list.clone()).index(Expr::Number(place));
+                    }
+                }
+            });
             if lang == ScorerLang::Typescript {
                 // a result declared before the branch that computes it is null until then
                 fn pending(body: &[Statement], found: &mut HashSet<String>) {
@@ -7183,6 +7982,22 @@ mod typing {
                             }
                         }
                         (Some(Op::Index), _, [Type::List(kind), _]) => return (call, (**kind).clone()),
+                        // a table of entries written alike gives one of them, whichever key it is read by
+                        (Some(Op::Index), _, [Type::Object(entries), _])
+                            if !entries.is_empty()
+                                && entries.values().all(|entry| {
+                                    let (Type::Object(entry), Some(Type::Object(first))) = (entry, entries.values().next())
+                                    else {
+                                        return false;
+                                    };
+                                    materialized(&Type::Object(entry.clone()))
+                                        && entry.len() == first.len()
+                                        && entry.keys().all(|key| first.contains_key(key))
+                                }) =>
+                        {
+                            let entry = entries.values().cloned().reduce(join).unwrap_or(Type::Value);
+                            return (call, entry);
+                        }
                         (Some(Op::Len), [Expr::Map { iterable, .. }], _) => {
                             return expression(Expr::op(Op::Len, vec![(**iterable).clone()]), env, lang);
                         }

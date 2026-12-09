@@ -707,6 +707,45 @@ fn pause(place: u64, part: u64, least: u64, most: u64) -> Duration {
     Duration::from_micros(least * 1000 + mixed % ((most - least) * 1000 + 1))
 }
 
+/// When the traces of a run are placed: the window, how busy each moment of it is for each group, and the seed.
+pub(super) struct When<'a> {
+    pub over: Duration,
+    pub now: SystemTime,
+    pub distributions: Vec<&'a Distribution>,
+    pub seed: u64,
+}
+
+/// How far into the window each trace starts, in seconds, in the order the traces are planned.
+///
+/// The window is taken whole, so a trace starts within the length of the longest trace of where it is written.
+pub(super) fn clocks(groups: &[usize], when: &When<'_>) -> Vec<f64> {
+    let mut clocks = Vec::new();
+    let window_start = when.now.checked_sub(when.over).unwrap_or(UNIX_EPOCH);
+    for (group, count) in groups.iter().enumerate() {
+        let distribution = when.distributions.get(group).or(when.distributions.last());
+        let positions = match distribution {
+            Some(Distribution::Rate(rate)) => rate.positions(
+                *count,
+                window_start,
+                when.over,
+                when.over,
+                when.seed ^ (group as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            ),
+            _ => None,
+        };
+        let last = count.saturating_sub(1);
+        clocks.extend((0..*count).map(|index| {
+            let position = match &positions {
+                Some(positions) => positions[index],
+                None if last == 0 => 1.0,
+                None => index as f64 / last as f64,
+            };
+            when.over.as_secs_f64() * position
+        }));
+    }
+    clocks
+}
+
 pub(super) fn materialize(
     plan: Plan,
     over: Duration,

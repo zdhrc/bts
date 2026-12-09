@@ -353,10 +353,18 @@ pub(in crate::mocking::code) fn function(function: &Function, lang: ScorerLang, 
         .as_ref()
         .map(|value| format!("{}{value}", if lang == ScorerLang::Python { " -> " } else { ": " }))
         .unwrap_or_default();
+    let doc = (function.doc.as_deref()).map(|text| text.replace("*/", "* /").replace(&"\"".repeat(3), &"'".repeat(3)));
     let mut source = match lang {
-        ScorerLang::Python => format!("{asynchronous}def {}({parameters}){returns}:\n", function.name),
+        ScorerLang::Python => format!(
+            "{asynchronous}def {}({parameters}){returns}:\n{}",
+            function.name,
+            (doc.iter())
+                .map(|text| format!("{:width$}{quotes}{text}{quotes}\n", "", quotes = "\"".repeat(3)))
+                .collect::<String>()
+        ),
         ScorerLang::Typescript => format!(
-            "{}{asynchronous}function {}({parameters}){returns} {{\n",
+            "{}{}{asynchronous}function {}({parameters}){returns} {{\n",
+            (doc.iter()).map(|text| format!("/** {text} */\n")).collect::<String>(),
             if function.exported { "export " } else { "" },
             function.name
         ),
@@ -689,6 +697,7 @@ function _len(value: unknown): number {
 }
 
 function _index<T>(value: T[], key: unknown): T;
+function _index<T>(value: Record<string, T>, key: unknown): T;
 function _index(value: unknown, key: unknown): unknown;
 function _index(value: unknown, key: unknown): unknown {
     if (Array.isArray(value)) {
@@ -791,22 +800,57 @@ def remainder(left, right): return _arithmetic("%", left, right)
 def divide(left, right): return _arithmetic("/", left, right)
 
 
+class Clock:
+    """The clock a system keeps. It starts the first time a run reads it and runs on from there."""
+    def __init__(self): self.started = None
+
+
+# when a run begins: the time its caller gives, or the clock on the wall
+def _instant(now):
+    import datetime
+    import time
+
+    if now is None: return time.time()
+    if isinstance(now, datetime.datetime): return now.timestamp()
+    if type(now) is str: return datetime.datetime.fromisoformat(now.replace("Z", "+00:00")).timestamp()
+    return _num(now)
+
+
+# the state a graph of timers stands in once its clock has run this many seconds
+def _standing(table, start, elapsed, name):
+    state, entered = start, 0.0
+    for step in range(1000000):
+        # the same draws every time, so a state reached once is reached again
+        draw = _random.Random(name + ":" + str(step))
+        held = table[state]
+        leaves = entered + (held["duration"] if "duration" in held else draw.expovariate(held["rate"]) if "rate" in held else 0.0)
+        # the states it can still move to, each with when it does
+        moves = []
+        for to in held["then"]:
+            after = table[to].get("after")
+            if after is None: moves.append((to, leaves))
+            elif leaves <= after: moves.append((to, after))
+        if not moves: return state
+        to, at = moves[draw.randrange(len(moves))]
+        if at > elapsed: return state
+        state, entered = to, at
+    raise RuntimeError(name + " moves without taking any time, so its state is never settled")
+
+
 class ExecutionContext:
 %traced
-    def __init__(self, logger, random_source):
+    def __init__(self, logger, random_source, now=None):
         self.logger, self.random = logger, random_source
 %plain
-    def __init__(self, random_source):
+    def __init__(self, random_source, now=None):
         self.random = random_source
 %end
         self.current = None
         self.records = []
         # seconds into the run, as the spans report it
         self.clock = 0.0
-        import time
-
-        # when the run began, by the clock on the wall
-        self.began = time.time()
+        # when the run began
+        self.began = _instant(now)
 
     def parallel(self, lanes=None): return Parallel(self, lanes)
     # the time of day where the run has got to, in UTC
@@ -817,6 +861,10 @@ class ExecutionContext:
         return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     # the seconds the run has taken since a reading of its clock
     def elapsed(self, since): return round(self.clock - since, 3)
+    # the seconds a system's clock has run, which starts when the first run reads it
+    def since(self, clock):
+        if clock.started is None: clock.started = self.began
+        return self.began + self.clock - clock.started
     # the time a timer takes, drawn around a mean number of seconds
     def pause(self, mean): self.clock += _sample("exponential", [mean], self.random)
     # the time a timer takes when it is exact
@@ -1235,18 +1283,69 @@ function checked_number(value: number): number { return _num(value); }
 function remainder(left: unknown, right: unknown): number { return _arithmetic("%", left, right); }
 function divide(left: unknown, right: unknown): number { return _arithmetic("/", left, right); }
 
+// The clock a system keeps. It starts the first time a run reads it and runs on from there.
+class Clock { started: number | null = null; }
+
+// when a run begins: the time its caller gives, or the clock on the wall
+function _instant(now: Date | string | number | null): number {
+    if (now === null) return Date.now();
+    const at = now instanceof Date ? now.getTime() : typeof now === "string" ? Date.parse(now) : now;
+    if (!Number.isFinite(at)) throw new RangeError("now must be a time");
+    return at;
+}
+
+// draws that are the same every time for the same text
+function _drawn(text: string): () => number {
+    let seed = 2166136261;
+    for (let index = 0; index < text.length; index++) seed = Math.imul(seed ^ text.charCodeAt(index), 16777619);
+    return () => {
+        seed = (seed + 0x6D2B79F5) | 0;
+        let mixed = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+        return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+// the state a graph of timers stands in once its clock has run this many seconds
+function _standing(table: Record<string, {after?: number, duration?: number, rate?: number, then: string[]}>, start: string, elapsed: number, name: string): string {
+    let state = start, entered = 0;
+    for (let step = 0; step < 1000000; step++) {
+        // the same draws every time, so a state reached once is reached again
+        const draw = _drawn(name + ":" + step);
+        const held = table[state];
+        const leaves = entered + (held.duration ?? (held.rate === undefined ? 0 : -Math.log(1 - draw()) / held.rate));
+        // the states it can still move to, each with when it does
+        const moves: [string, number][] = [];
+        for (const to of held.then) {
+            const after = table[to].after;
+            if (after === undefined) moves.push([to, leaves]);
+            else if (leaves <= after) moves.push([to, after]);
+        }
+        if (moves.length === 0) return state;
+        const [to, at] = moves[Math.floor(draw() * moves.length)];
+        if (at > elapsed) return state;
+        state = to; entered = at;
+    }
+    throw new RangeError(name + " moves without taking any time, so its state is never settled");
+}
+
 class ExecutionContext {
     current: Span | null = null;
     records: Span[] = [];
     // seconds into the run, as the spans report it
     clock = 0;
     parallel(lanes: number | null = null): Parallel { return new Parallel(this, lanes); }
-    // when the run began, by the clock on the wall
-    began = Date.now();
+    // when the run began, in milliseconds
+    began: number;
     // the time of day where the run has got to, in UTC
     now(): string { return new Date(this.began + this.clock * 1000).toISOString(); }
     // the seconds the run has taken since a reading of its clock
     elapsed(since: number): number { return _float(Math.round((this.clock - since) * 1000) / 1000); }
+    // the seconds a system's clock has run, which starts when the first run reads it
+    since(clock: Clock): number {
+        clock.started ??= this.began;
+        return (this.began - clock.started) / 1000 + this.clock;
+    }
     // the time a timer takes, drawn around a mean number of seconds
     pause(mean: number): void { this.clock += _num(_sample("exponential", [mean], this.random)); }
     // the time a timer takes when it is exact
@@ -1254,10 +1353,10 @@ class ExecutionContext {
 %traced
     logger: any;
     random: () => number;
-    constructor(logger: any, random: () => number) { this.logger = logger; this.random = random; }
+    constructor(logger: any, random: () => number, now: Date | string | number | null = null) { this.logger = logger; this.random = random; this.began = _instant(now); }
 %plain
     random: () => number;
-    constructor(random: () => number) { this.random = random; }
+    constructor(random: () => number, now: Date | string | number | null = null) { this.random = random; this.began = _instant(now); }
 %end
     choose<T>(options: T[]): T { return options[_pick(options.length, this.random)]; }
     weightedChoice<T>(options: T[], weights: number[]): T { return _weighted(weights, options.map(value => () => value), this.random) as T; }
@@ -2398,6 +2497,7 @@ fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'s
             ("_round", "round_number"),
             ("_abs", "absolute"),
             ("_clamp", "clamp"),
+            ("_standing", "standing"),
         ]
     } else {
         [
@@ -2432,6 +2532,7 @@ fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'s
             ("_round", "roundNumber"),
             ("_abs", "absolute"),
             ("_clamp", "clamp"),
+            ("_standing", "standing"),
         ]
     };
     let mut names = names.to_vec();
@@ -2527,6 +2628,43 @@ pub(in crate::mocking::code) fn agent(
     agent: &crate::mocking::code::lowering::Agent,
     lang: ScorerLang,
 ) -> (String, Option<String>, Vec<String>) {
+    let (functions, types, named) = written(agent, lang);
+    let source = match lang {
+        ScorerLang::Python => format!("{functions}\nif __name__ == \"__main__\":\n    print(run())\n"),
+        ScorerLang::Typescript => format!("{functions}\nif (import.meta.main) console.log(run());\n"),
+    };
+    (source, types, named)
+}
+
+/// The module that stands in for a system outside an agent, and the agent's types it names.
+pub(in crate::mocking::code) fn outside(
+    system: &crate::mocking::code::lowering::Outside,
+    agent: &crate::mocking::code::lowering::Agent,
+    lang: ScorerLang,
+) -> (String, Vec<String>) {
+    let module = crate::mocking::code::lowering::Agent {
+        functions: system.functions.clone(),
+        constants: system.constants.clone(),
+        helpers: agent.helpers.clone(),
+        contracts: agent.contracts.clone(),
+        systems: Vec::new(),
+    };
+    let (mut functions, _, named) = written(&module, lang);
+    // a table a call changes holds whatever a call puts in it
+    if lang == ScorerLang::Typescript {
+        for name in &system.open {
+            functions = functions.replacen(
+                &format!("const {name} = "),
+                &format!("const {name}: Record<string, any> = "),
+                1,
+            );
+        }
+    }
+    (functions, named)
+}
+
+// The constants and functions of a module, the types they are declared with, and those of them it names.
+fn written(agent: &crate::mocking::code::lowering::Agent, lang: ScorerLang) -> (String, Option<String>, Vec<String>) {
     let mut declarations = Vec::new();
     if !agent.contracts.is_empty() && lang == ScorerLang::Python {
         declarations.push("from typing import Any, TypedDict".into());
@@ -2598,11 +2736,7 @@ pub(in crate::mocking::code) fn agent(
     let named: Vec<String> = (type_names.into_iter())
         .filter(|name| crate::mocking::code::planning::mentions(&functions, name))
         .collect();
-    let source = match lang {
-        ScorerLang::Python => format!("{functions}\nif __name__ == \"__main__\":\n    print(run())\n"),
-        ScorerLang::Typescript => format!("{functions}\nif (import.meta.main) console.log(run());\n"),
-    };
-    (source, types, named)
+    (functions, types, named)
 }
 fn runtime_helpers(lang: ScorerLang, helpers: &[Helper]) -> String {
     let base = match lang {

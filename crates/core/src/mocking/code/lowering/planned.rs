@@ -170,6 +170,8 @@ struct Composed {
     began: Option<(graph::VertexId, String)>,
     // whether the members never come back to where they stood, so that it is written as the steps they take
     unfolded: bool,
+    // whether another round is taken, when the members come back to one place and are written as a loop
+    again: String,
 }
 
 // Whether the members of a composition can come back to where they stood together.
@@ -240,6 +242,10 @@ struct Emitter<'a> {
     unsupported: &'a Unsupported,
     // how the agent reads which trace of a run it is, when it can be told
     trace_index: Option<Expr>,
+    // while the module of a system is written: the system, and the tool whose function it is
+    serving: std::cell::Cell<Option<(graph::VertexId, Option<graph::VertexId>)>>,
+    // the fields of a system that a call gives a whole new value, which the system keeps in one table
+    replaced: std::cell::RefCell<Vec<(graph::VertexId, String)>>,
 }
 
 // a value that is being computed, so that one that reads itself is found
@@ -630,6 +636,10 @@ pub(super) fn body(
                 false => allocate("moving", "", lang, &mut used),
             },
             choice: allocate("choice", "", lang, &mut used),
+            again: match unfolded {
+                true => String::new(),
+                false => allocate("again", "", lang, &mut used),
+            },
             unfolded,
             kept,
             histories: Vec::new(),
@@ -719,6 +729,8 @@ pub(super) fn body(
         carried,
         composed,
         unsupported,
+        serving: std::cell::Cell::new(None),
+        replaced: std::cell::RefCell::new(Vec::new()),
         trace_index: told.then(|| {
             let name = if lang == ScorerLang::Python { "trace_of" } else { "traceOf" };
             Expr::call(name, vec![Expr::Name(random_name(lang).into())])
@@ -927,12 +939,14 @@ pub(super) fn body(
             work
         }
     };
+    let mocked = emitter.mocked(&at(true))?;
     Ok(Body {
         name: trace_name,
         statements,
         numbered,
         twins,
         constants,
+        mocked,
     })
 }
 
@@ -1389,6 +1403,8 @@ impl Emitter<'_> {
                 && steps.contains(&vertex)
                 && !binding.property
                 && !resolved(graph, &binding.value).is_graph_reference()
+                // what a system offers a tool is written in the system, not in the step
+                && !binding.path.starts_with(&["local".to_owned(), crate::providers::agent::kinds::OFFERS.to_owned()])
                 && (self.own(id) || self.forward.iter().any(|r| r.binding == id))
             {
                 declared.push(id);
@@ -2239,7 +2255,23 @@ impl Emitter<'_> {
             return Err("circular value propagation".into());
         }
         building.push(id);
-        let value = self.value(&self.graph.bindings[id.0].value, at, building);
+        let binding = &self.graph.bindings[id.0];
+        // what a system offers a tool is written in the system, so the step keeps the rest
+        let value = match &binding.value {
+            Value::Object(object)
+                if self.serving.get().is_none()
+                    && binding.path == ["local"]
+                    && object
+                        .elem
+                        .iter()
+                        .any(|field| field.key == crate::providers::agent::kinds::OFFERS) =>
+            {
+                let mut rest = object.clone();
+                rest.elem.retain(|field| field.key != crate::providers::agent::kinds::OFFERS);
+                self.value(&Value::Object(rest), at, building)
+            }
+            value => self.value(value, at, building),
+        };
         building.pop();
         value
     }
@@ -2252,6 +2284,55 @@ impl Emitter<'_> {
             }
             value
         };
+        // inside a system's function, what the tool is asked with is the request it is handed
+        if let (Some((_, Some(tool))), Value::BindingRef(id, _)) = (self.serving.get(), value) {
+            let binding = &self.graph.bindings[id.0];
+            if binding.owner == ElementId::Vertex(tool)
+                && !binding.property
+                && let Some(("input", rest)) = binding.path.split_first().map(|(first, rest)| (first.as_str(), rest))
+            {
+                return Ok(index("request".into(), rest));
+            }
+        }
+        if let Value::Context {
+            owner: ElementId::Vertex(owner),
+            path,
+        } = value
+            && let Some(key) = path.first()
+        {
+            // what a system told a tool is what the system's function hands back
+            if key == crate::providers::agent::kinds::SERVED
+                && crate::providers::agent::lowering::system(self.graph, *owner).is_some()
+            {
+                let asked = Expr::call(super::SERVED_CALL, Vec::new());
+                let whole = self.field(*owner, "error").is_some();
+                return Ok(index(asked, &path[if whole { 1 } else { path.len().min(2) }..]));
+            }
+            if self.graph.vertices[owner.0]
+                .def
+                .detail::<crate::providers::agent::kinds::System>()
+                .is_some()
+            {
+                let inside = self.serving.get().is_some_and(|(system, _)| system == *owner);
+                let timed = (self.graph.composition(*owner).ok())
+                    .and_then(|layout| {
+                        (layout.members.into_iter())
+                            .find(|member| self.graph.vertices[member.graph.0].name.as_deref() == Some(key))
+                    })
+                    .map(|member| member.accepts.is_empty());
+                let read = match (timed, inside) {
+                    (Some(true), true) => Expr::call(key.as_str(), vec!["context".into()]),
+                    (Some(true), false) => {
+                        let (_, alias) = super::system_names(&named(self.graph, *owner)?, lang)?;
+                        Expr::call(Expr::from(alias).member(key.as_str()), vec!["context".into()])
+                    }
+                    (Some(false), true) => Expr::Name("STATE".into()).index(Expr::string(key)),
+                    (None, true) => self.kept_field(*owner, key),
+                    (_, false) => return Err("what a system holds is read inside the system".into()),
+                };
+                return Ok(index(read, &path[1..]));
+            }
+        }
         Ok(match value {
             Value::Str(value) => Expr::string(value),
             Value::Num(graph::Number::Int(value)) => {
@@ -3163,6 +3244,470 @@ impl Emitter<'_> {
         }
     }
 
+    // The systems this agent's tools call, each as what its module holds: a function for every tool,
+    // written from the edges of the system that accept the call, and a function for every graph of
+    // timers that says what the state the clock puts it in holds.
+    fn mocked(&self, at: &At) -> Result<Vec<super::Mocked>, String> {
+        let graph = self.graph;
+        let label =
+            |vertex: graph::VertexId| (graph.vertices[vertex.0].name.clone()).unwrap_or_else(|| format!("state {}", vertex.0));
+        let mut found: Vec<super::Mocked> = Vec::new();
+        let mut written = Vec::new();
+        let offered = |tool: graph::VertexId| {
+            let path = ["local", crate::providers::agent::kinds::OFFERS];
+            (graph.bindings.iter())
+                .find(|binding| binding.owner == ElementId::Vertex(tool) && !binding.property && binding.path == path)
+        };
+        // what every call changes is known before any call is written, since one reads what another changes
+        let mut changes: Vec<(graph::VertexId, Vec<String>, Vec<String>)> = Vec::new();
+        for frame in &self.frames {
+            let Some(system) = crate::providers::agent::lowering::system(graph, frame.vertex) else {
+                continue;
+            };
+            let Some(offers) = offered(frame.vertex) else { continue };
+            if !changes.iter().any(|(known, ..)| *known == system) {
+                changes.push((system, Vec::new(), Vec::new()));
+            }
+            let (_, whole, inside) = changes.iter_mut().find(|(known, ..)| *known == system).unwrap();
+            self.changed(&offers.value, whole, inside);
+        }
+        *self.replaced.borrow_mut() = (changes.iter())
+            .flat_map(|(system, whole, _)| whole.iter().map(|field| (*system, field.clone())))
+            .collect();
+        for frame in &self.frames {
+            let tool = frame.vertex;
+            let Some(system) = crate::providers::agent::lowering::system(graph, tool) else {
+                continue;
+            };
+            if written.contains(&tool) {
+                continue;
+            }
+            written.push(tool);
+            let Some(offers) = offered(tool) else {
+                continue;
+            };
+            let layout = graph.composition(system).map_err(|_| "a system is made of graphs")?;
+            let position = match found.iter().position(|known| known.vertex == system) {
+                Some(position) => position,
+                None => {
+                    self.serving.set(Some((system, None)));
+                    let made = self.kept(system, &layout, at);
+                    self.serving.set(None);
+                    let mut made = made?;
+                    if let Some((_, whole, inside)) = changes.iter().find(|(known, ..)| *known == system) {
+                        made.replaced = whole.clone();
+                        made.changed = inside.clone();
+                    }
+                    found.push(made);
+                    found.len() - 1
+                }
+            };
+            let mut here = at.clone();
+            here.reader = self.site_of(ElementId::Vertex(tool));
+            self.serving.set(Some((system, Some(tool))));
+            let made = self.served(tool, system, &layout, &offers.value, &here, &label);
+            self.serving.set(None);
+            let mut made = made?;
+            made.doc = (graph.vertices[tool.0].props.iter()).find_map(|id| {
+                let binding = &graph.bindings[id.0];
+                match &binding.value {
+                    Value::Str(text) if binding.path == ["description"] => Some(text.clone()),
+                    _ => None,
+                }
+            });
+            found[position].tools.push((named(graph, tool)?, made));
+        }
+        Ok(found)
+    }
+
+    // A field a system holds, as its functions read and change it.
+    fn kept_field(&self, system: graph::VertexId, field: &str) -> Expr {
+        match self
+            .replaced
+            .borrow()
+            .iter()
+            .any(|(known, name)| *known == system && name == field)
+        {
+            true => Expr::Name("HELD".into()).index(Expr::string(field)),
+            false => Expr::Name(field.to_ascii_uppercase()),
+        }
+    }
+
+    // What the calls of a system change: the fields given a whole new value, and the fields changed inside.
+    fn changed(&self, offers: &Value, whole: &mut Vec<String>, inside: &mut Vec<String>) {
+        match resolved(self.graph, offers) {
+            Value::Array(items) => {
+                for item in &items.elem {
+                    if let graph::ArrayElem::Item(item) = item {
+                        self.changed(item, whole, inside);
+                    }
+                }
+            }
+            Value::Cond { then, otherwise, .. } => {
+                self.changed(then, whole, inside);
+                self.changed(otherwise, whole, inside);
+            }
+            Value::Object(offer) => {
+                let writes = offer.elem.iter().find(|field| field.key == "writes");
+                let Some(Value::Array(writes)) = writes.map(|field| resolved(self.graph, &field.value)) else {
+                    return;
+                };
+                for write in &writes.elem {
+                    let graph::ArrayElem::Item(write) = write else { continue };
+                    let Value::Array(write) = resolved(self.graph, write) else {
+                        continue;
+                    };
+                    let Some(graph::ArrayElem::Item(path)) = write.elem.first() else {
+                        continue;
+                    };
+                    let Value::Array(path) = resolved(self.graph, path) else {
+                        continue;
+                    };
+                    let Some(graph::ArrayElem::Item(head)) = path.elem.first() else {
+                        continue;
+                    };
+                    let Value::Str(head) = resolved(self.graph, head) else {
+                        continue;
+                    };
+                    let known = if path.elem.len() == 1 { &mut *whole } else { &mut *inside };
+                    if !known.contains(head) {
+                        known.push(head.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // What a system's module holds besides its tools: the state of each graph that can be in more than
+    // one, and for each graph of timers the table of its states and what each state holds.
+    fn kept(&self, system: graph::VertexId, layout: &graph::Layout, at: &At) -> Result<super::Mocked, String> {
+        let graph = self.graph;
+        let label =
+            |vertex: graph::VertexId| (graph.vertices[vertex.0].name.clone()).unwrap_or_else(|| format!("state {}", vertex.0));
+        let mut mocked = super::Mocked {
+            vertex: system,
+            system: named(graph, system)?,
+            tools: Vec::new(),
+            members: Vec::new(),
+            tables: Vec::new(),
+            timed: false,
+            replaced: Vec::new(),
+            changed: Vec::new(),
+        };
+        let mut states = Vec::new();
+        for member in &layout.members {
+            let name = label(member.graph);
+            if !member.accepts.is_empty() {
+                if member.states.len() > 1 {
+                    states.push((name, Expr::string(label(member.start))));
+                }
+                continue;
+            }
+            // the states of a graph of timers: how long each holds, when it may be entered, where it leads
+            let mut table = Vec::new();
+            for state in &member.states {
+                let (span, after) = crate::providers::time::stated(graph, *state)?;
+                let mut entry = Vec::new();
+                if let Some(after) = after {
+                    entry.push(("after".to_owned(), Expr::Number(format!("{after:?}"))));
+                }
+                match span {
+                    Some(crate::providers::time::Span::Fixed(seconds)) => {
+                        entry.push(("duration".to_owned(), Expr::Number(format!("{seconds:?}"))));
+                    }
+                    Some(crate::providers::time::Span::Rate(pace)) => {
+                        entry.push(("rate".to_owned(), Expr::Number(format!("{pace:?}"))))
+                    }
+                    None => {}
+                }
+                let then = (member.moves.get(state).into_iter().flatten())
+                    .filter(|step| step.role == graph::Role::Internal)
+                    .map(|step| Expr::string(label(step.to)))
+                    .collect();
+                entry.push(("then".to_owned(), Expr::Array(then)));
+                table.push((label(*state), Expr::Object(entry)));
+            }
+            let constant = name.to_ascii_uppercase();
+            mocked.tables.push((constant.clone(), Expr::Object(table)));
+            mocked.timed = true;
+            let held = |state: graph::VertexId| -> Result<Expr, String> {
+                let mut fields = Vec::new();
+                for id in &graph.vertices[state.0].fields {
+                    let binding = &graph.bindings[id.0];
+                    if let [key] = binding.path.as_slice() {
+                        fields.push((key.clone(), self.value(resolved(graph, &binding.value), at, &mut Vec::new())?));
+                    }
+                }
+                Ok(Expr::Object(fields))
+            };
+            let mut function = code::Function::new(
+                name.clone(),
+                vec![code::Parameter {
+                    name: "context".into(),
+                    annotation: Some("ExecutionContext".into()),
+                    ..code::Parameter::default()
+                }],
+            );
+            let clock = Expr::call(Expr::from("context").member("since"), vec!["CLOCK".into()]);
+            let stands = Expr::call(
+                "_standing",
+                vec![
+                    Expr::Name(constant),
+                    Expr::string(label(member.start)),
+                    clock,
+                    Expr::string(format!("{}.{name}", mocked.system)),
+                ],
+            );
+            function.body.push(Statement::Variable(Variable::constant("state", stands)));
+            for state in member.states.iter().filter(|state| **state != member.start) {
+                function.body.push(Statement::If {
+                    condition: Expr::op(Op::Equal, vec!["state".into(), Expr::string(label(*state))]),
+                    then_body: vec![Statement::Return(held(*state)?)],
+                    else_body: Vec::new(),
+                });
+            }
+            function.body.push(Statement::Return(held(member.start)?));
+            function.doc = Some(format!(
+                "What holds of {} in the state its clock puts {name} in.",
+                mocked.system
+            ));
+            mocked.members.push(function);
+        }
+        if !states.is_empty() {
+            mocked.tables.push(("STATE".to_owned(), Expr::Object(states)));
+        }
+        Ok(mocked)
+    }
+
+    // One tool of a system as the system's own function of the request. The offers are taken in the
+    // order they are written: the first whose state and guard hold answers the call.
+    fn served(
+        &self,
+        tool: graph::VertexId,
+        system: graph::VertexId,
+        layout: &graph::Layout,
+        offers: &Value,
+        at: &At,
+        label: &dyn Fn(graph::VertexId) -> String,
+    ) -> Result<code::Function, String> {
+        let graph = self.graph;
+        let Value::Array(offers) = resolved(graph, offers) else {
+            return Err("what a system offers a tool is a list".into());
+        };
+        let fails = self.field(tool, "error").is_some();
+        let answer = |output: Expr, error: Expr| match fails {
+            true => Expr::Object(vec![("output".to_owned(), output), ("error".to_owned(), error)]),
+            false => output,
+        };
+        let lower = |value: &Value| self.value(value, at, &mut Vec::new());
+        fn entry<'a>(graph: &'a graph::Model, object: &'a graph::Object, key: &str) -> Option<&'a Value> {
+            (object.elem.iter())
+                .find(|field| field.key == key)
+                .map(|field| resolved(graph, &field.value))
+        }
+        let mut body = Vec::new();
+        let mut closed = false;
+        for offer in &offers.elem {
+            let graph::ArrayElem::Item(offer) = offer else { continue };
+            let (guard, taken, passed) = match resolved(graph, offer) {
+                Value::Cond { cond, then, otherwise } => {
+                    (Some(&**cond), resolved(graph, then), Some(resolved(graph, otherwise)))
+                }
+                other => (None, other, None),
+            };
+            let Value::Object(taken) = taken else {
+                return Err("what a system offers a tool is an object".into());
+            };
+            let text = |key: &str| match entry(graph, taken, key) {
+                Some(Value::Str(text)) => text.clone(),
+                _ => String::new(),
+            };
+            let (member, from, to) = (text("member"), text("from"), text("to"));
+            let several = (layout.members.iter())
+                .find(|known| label(known.graph) == member)
+                .is_some_and(|known| known.states.len() > 1);
+            let stands = several.then(|| {
+                let state = Expr::Name("STATE".into()).index(Expr::string(&member));
+                Expr::op(Op::Equal, vec![state, Expr::string(&from)])
+            });
+            let guard = guard.map(lower).transpose()?;
+            let mut then = Vec::new();
+            if matches!(entry(graph, taken, "refuses"), Some(Value::Bool(true))) {
+                let error = lower(entry(graph, taken, "error").unwrap_or(&Value::Null))?;
+                then.push(Statement::Return(answer(Expr::Null, error)));
+            } else {
+                let reply = lower(entry(graph, taken, "reply").unwrap_or(&Value::Null))?;
+                let mut changes = Vec::new();
+                if let Some(Value::Array(writes)) = entry(graph, taken, "writes") {
+                    for write in &writes.elem {
+                        let graph::ArrayElem::Item(write) = write else { continue };
+                        let Value::Array(write) = resolved(graph, write) else {
+                            continue;
+                        };
+                        let [graph::ArrayElem::Item(path), graph::ArrayElem::Item(value)] = write.elem.as_slice() else {
+                            continue;
+                        };
+                        let Value::Array(path) = resolved(graph, path) else { continue };
+                        let mut head: Option<Expr> = None;
+                        let mut keys = Vec::new();
+                        // a change is known by the last name on the way to what it changes
+                        let mut known = None;
+                        for key in &path.elem {
+                            let graph::ArrayElem::Item(key) = key else { continue };
+                            if let Value::Str(name) = resolved(graph, key) {
+                                known = Some(name.clone());
+                            }
+                            match (&head, resolved(graph, key)) {
+                                (None, Value::Str(field)) => head = Some(self.kept_field(system, field)),
+                                (None, _) => return Err("a change names what the system holds".into()),
+                                (Some(_), key) => keys.push(lower(key)?),
+                            }
+                        }
+                        let head = head.ok_or("a change names what the system holds")?;
+                        changes.push((head, keys, lower(value)?, known));
+                    }
+                }
+                // a key that is worked out is text in TypeScript, where a table is read by text
+                let keyed = |key: &Expr| match (self.lang, key) {
+                    (_, Expr::String(_)) | (ScorerLang::Python, _) => key.clone(),
+                    (ScorerLang::Typescript, key) => Expr::call("String", vec![key.clone()]),
+                };
+                let moves = several && to != from;
+                if changes.is_empty() && !moves {
+                    then.push(Statement::Return(answer(reply, Expr::Null)));
+                } else {
+                    // what is answered and what is changed are worked out from what the system held before
+                    then.push(Statement::Variable(Variable::constant("result", reply)));
+                    if let [(head, keys, value, _)] = &changes[..] {
+                        then.push(Statement::Variable(Variable::Assign {
+                            name: keys.iter().fold(head.clone(), |place, key| place.index(keyed(key))),
+                            value: value.clone(),
+                        }));
+                    } else {
+                        // every new value and every place is worked out before any change is made
+                        let mut named: Vec<String> = Vec::new();
+                        let name = |stem: String, named: &mut Vec<String>| {
+                            let stem = super::cased(&stem, self.lang);
+                            let mut name = stem.clone();
+                            let mut count = 1;
+                            while named.contains(&name) {
+                                count += 1;
+                                name = format!("{stem}{count}");
+                            }
+                            named.push(name.clone());
+                            name
+                        };
+                        let word = |known: &Option<String>| {
+                            (known.clone())
+                                .filter(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                                .filter(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
+                                .unwrap_or_else(|| "value".to_owned())
+                        };
+                        // what the system holds is read by a name written in capitals
+                        let held = |value: &Expr| {
+                            value.references().iter().any(|read| {
+                                matches!(read, Dependency::Variable(name)
+                                    if name.chars().any(|c| c.is_ascii_uppercase()) && !name.chars().any(|c| c.is_ascii_lowercase()))
+                            })
+                        };
+                        let mut places = Vec::new();
+                        for (head, keys, value, known) in &changes {
+                            let mut place = head.clone();
+                            for key in keys {
+                                // a key read from what the system holds is read before anything changes
+                                place = place.index(match held(key) {
+                                    true => {
+                                        let at = name(format!("{}_key", word(known)), &mut named);
+                                        then.push(Statement::Variable(Variable::constant(at.clone(), keyed(key))));
+                                        Expr::Name(at)
+                                    }
+                                    false => keyed(key),
+                                });
+                            }
+                            // and so is a new value, where one that reads nothing held is put straight in its place
+                            let given = match held(value) {
+                                true => {
+                                    let given = name(format!("new_{}", word(known)), &mut named);
+                                    then.push(Statement::Variable(Variable::constant(given.clone(), value.clone())));
+                                    Expr::Name(given)
+                                }
+                                false => value.clone(),
+                            };
+                            places.push((place, given));
+                        }
+                        for (place, given) in places {
+                            then.push(Statement::Variable(Variable::Assign {
+                                name: place,
+                                value: given,
+                            }));
+                        }
+                    }
+                    if moves {
+                        then.push(Statement::Variable(Variable::Assign {
+                            name: Expr::Name("STATE".into()).index(Expr::string(&member)),
+                            value: Expr::string(&to),
+                        }));
+                    }
+                    then.push(Statement::Return(answer("result".into(), Expr::Null)));
+                }
+            }
+            let refusal = match passed {
+                Some(Value::Object(passed)) => entry(graph, passed, "error").filter(|error| !matches!(error, Value::Null)),
+                _ => None,
+            };
+            let condition = match (stands.clone(), guard) {
+                (None, None) => {
+                    body.extend(then);
+                    closed = true;
+                    break;
+                }
+                (Some(stands), Some(guard)) => stands.binary(BinOp::And, guard),
+                (Some(only), None) | (None, Some(only)) => only,
+            };
+            body.push(Statement::If {
+                condition,
+                then_body: then,
+                else_body: Vec::new(),
+            });
+            if let Some(refusal) = refusal {
+                let refused = Statement::Return(answer(Expr::Null, lower(refusal)?));
+                match stands {
+                    Some(stands) => body.push(Statement::If {
+                        condition: stands,
+                        then_body: vec![refused],
+                        else_body: Vec::new(),
+                    }),
+                    None => {
+                        body.push(refused);
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !closed {
+            let what = format!("{} cannot take this call now", named(graph, system)?);
+            body.push(Statement::Return(answer(Expr::Null, Expr::string(what))));
+        }
+        let mut function = code::Function::new(
+            named(graph, tool)?,
+            vec![
+                code::Parameter {
+                    name: "request".into(),
+                    ..code::Parameter::default()
+                },
+                code::Parameter {
+                    name: "context".into(),
+                    annotation: Some("ExecutionContext".into()),
+                    ..code::Parameter::default()
+                },
+            ],
+        );
+        function.body = body;
+        Ok(function)
+    }
+
     // What a timer a member is in does before what waits on it goes: the run takes that much time.
     // A rate is a time that varies around its pace, and a duration is exact.
     fn hold(&self, timer: graph::VertexId, at: &At) -> Result<Option<Statement>, String> {
@@ -3192,12 +3737,20 @@ impl Emitter<'_> {
         let Some(duration) = stated("duration") else {
             return Ok(None);
         };
-        let seconds = match stated("unit").map(|unit| resolved(graph, &graph.bindings[unit.0].value)) {
+        // a length of time is an amount with its unit
+        let Value::Object(written) = resolved(graph, &graph.bindings[duration.0].value) else {
+            return Err("a duration of a timer that is computed whole is not generated yet".into());
+        };
+        let entry = |key: &str| written.elem.iter().find(|field| field.key == key).map(|field| &field.value);
+        let seconds = match entry("unit").map(|unit| resolved(graph, unit)) {
             None => 1.0,
             Some(Value::Str(unit)) => crate::providers::time::unit(unit)?,
             Some(_) => return Err("a unit of a timer that is computed is not generated yet".into()),
         };
-        let length = self.binding(duration, &here, &mut Vec::new())?;
+        let Some(amount) = entry("amount") else {
+            return Err("a duration of a timer states an `amount`".into());
+        };
+        let length = self.value(amount, &here, &mut Vec::new())?;
         let length = match seconds == 1.0 {
             true => length,
             false => Expr::op(Op::Arithmetic, vec![Expr::string("*"), length, Expr::number(seconds)]),
@@ -3398,8 +3951,9 @@ impl Emitter<'_> {
         // Members that never come back to where they stood are written as the steps they take, in
         // the order they take them: where the members stand together is known at each step, so
         // nothing holds a state. A way on that guards choose between is a branch, and the branches
-        // end where they all come to stand the same.
-        if composed.unfolded {
+        // end where they all come to stand the same. Members that come back to one place are written
+        // the same way with a loop from that place, when they enter it there and leave it for one place.
+        'straight: {
             struct Way {
                 condition: Option<Expr>,
                 weight: Option<Expr>,
@@ -3550,6 +4104,59 @@ impl Emitter<'_> {
                     ways,
                 });
             }
+            // the place the members come back to and the place they leave the rounds for
+            let mut round: Option<(usize, usize)> = None;
+            if !composed.unfolded {
+                fn search(stands: &[Stand], at: usize, seen: &mut Vec<u8>, back: &mut Vec<(usize, usize)>) {
+                    seen[at] = 1;
+                    for (index, way) in stands[at].ways.iter().enumerate() {
+                        let Some(to) = way.to else { continue };
+                        match seen[to] {
+                            0 => search(stands, to, seen, back),
+                            1 => back.push((at, index)),
+                            _ => {}
+                        }
+                    }
+                    seen[at] = 2;
+                }
+                let mut back = Vec::new();
+                search(&stands, 0, &mut vec![0; stands.len()], &mut back);
+                let heads: BTreeSet<usize> = (back.iter()).filter_map(|(from, way)| stands[*from].ways[*way].to).collect();
+                let [head] = heads.into_iter().collect::<Vec<_>>()[..] else {
+                    break 'straight;
+                };
+                // the places of a round: those that lead back to its head without passing it
+                let mut inside = BTreeSet::from([head]);
+                let mut pending: Vec<usize> = back.iter().map(|(from, _)| *from).collect();
+                while let Some(place) = pending.pop() {
+                    if inside.insert(place) {
+                        pending.extend(
+                            (0..stands.len()).filter(|from| stands[*from].ways.iter().any(|way| way.to == Some(place))),
+                        );
+                    }
+                }
+                let entered = (stands.iter().enumerate()).all(|(from, stand)| {
+                    inside.contains(&from)
+                        || (stand.ways.iter()).all(|way| way.to.is_none_or(|to| to == head || !inside.contains(&to)))
+                });
+                let exits: BTreeSet<usize> = (inside.iter())
+                    .flat_map(|from| stands[*from].ways.iter().filter_map(|way| way.to))
+                    .filter(|to| !inside.contains(to))
+                    .collect();
+                let [exit] = exits.into_iter().collect::<Vec<_>>()[..] else {
+                    break 'straight;
+                };
+                if !entered {
+                    break 'straight;
+                }
+                // a way back asks for another round, and ends where the ways out lead
+                for (from, way) in back {
+                    let way = &mut stands[from].ways[way];
+                    way.taken.push(assign(&composed.again, Expr::Bool(true)));
+                    way.to = Some(exit);
+                }
+                round = Some((head, exit));
+            }
             {
                 // The places every way on from a place comes through, the place itself first. The end
                 // of the composition is one more place, which every way comes through.
@@ -3590,10 +4197,41 @@ impl Emitter<'_> {
                     lost: &'w dyn Fn() -> Statement,
                     choice: &'w str,
                     random: Expr,
+                    round: Option<(usize, usize)>,
+                    again: &'w str,
                 }
                 impl Written<'_> {
-                    // what the members do from one place until they stand at another
+                    // what the members do from one place until they stand at another, with the rounds
+                    // they take from the place they come back to
                     fn from(&self, at: usize, until: Option<usize>) -> Vec<Statement> {
+                        if Some(at) == until {
+                            return Vec::new();
+                        }
+                        let Some((_, exit)) = self.round.filter(|(head, _)| *head == at) else {
+                            return self.straight(at, until);
+                        };
+                        let again = |value: bool| Expr::Bool(value);
+                        let mut round = vec![Statement::Variable(Variable::Assign {
+                            name: Expr::Name(self.again.to_owned()),
+                            value: again(false),
+                        })];
+                        round.extend(self.straight(at, Some(exit)));
+                        let mut body = vec![
+                            Statement::Variable(Variable::Declare {
+                                name: self.again.to_owned(),
+                                value: again(false),
+                                mutable: true,
+                                annotation: None,
+                            }),
+                            Statement::Repeat {
+                                condition: Expr::Name(self.again.to_owned()),
+                                body: round,
+                            },
+                        ];
+                        body.extend(self.from(exit, until));
+                        body
+                    }
+                    fn straight(&self, at: usize, until: Option<usize>) -> Vec<Statement> {
                         if Some(at) == until {
                             return Vec::new();
                         }
@@ -3685,6 +4323,8 @@ impl Emitter<'_> {
                     lost: &lost,
                     choice: &composed.choice,
                     random: Expr::from(random_name(self.lang)),
+                    round,
+                    again: &composed.again,
                 };
                 let body = written.from(0, None);
                 for member in &layout.members {
@@ -4973,6 +5613,11 @@ enum Read {
 }
 
 // a binding that only reads another is that other
+// the name a span or a system states
+fn named(graph: &graph::Model, vertex: graph::VertexId) -> Result<String, String> {
+    span_name(graph, vertex).map_err(|_| "a tool and its system each state a `name`".to_owned())
+}
+
 fn resolved<'a>(graph: &'a graph::Model, mut value: &'a Value) -> &'a Value {
     for _ in 0..=graph.bindings.len() {
         let Value::BindingRef(id, _) = value else {

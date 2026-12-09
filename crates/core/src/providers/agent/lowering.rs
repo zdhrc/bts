@@ -35,6 +35,7 @@ pub const SCHEMA: graph::ProviderSchema<'static> = graph::ProviderSchema {
         "output",
         "expected",
         "metadata",
+        super::kinds::SERVED,
     ],
     functions: super::functions::DESCRIPTORS,
     kinds: super::kinds::KINDS,
@@ -219,6 +220,7 @@ fn lower_model(
 ) -> Result<execution::Model, Error> {
     let scored = scored(model, functions, supplied)?;
     let model = &scored;
+    systems(model)?;
     let supplied = &held(model, supplied);
     let mut result = execution::Model {
         ordered: true,
@@ -239,6 +241,41 @@ fn lower_model(
             continue;
         }
         result.scorers.push(scorer(model, graph::VertexId(index), functions)?);
+    }
+    let mut outside: Vec<execution::System> = Vec::new();
+    for index in 0..model.vertices.len() {
+        let Some(held) = system(model, graph::VertexId(index)) else {
+            continue;
+        };
+        let name = span_name(model, held)?;
+        let tool = span_name(model, graph::VertexId(index))?;
+        let described = (model.vertices[index].props.iter()).find_map(|id| {
+            let binding = &model.bindings[id.0];
+            match &binding.value {
+                graph::Value::Str(text) if binding.path == ["description"] => Some((tool.clone(), text.clone())),
+                _ => None,
+            }
+        });
+        match outside.iter_mut().find(|known| known.name == name) {
+            Some(known) => {
+                known.tools.push(tool);
+                known.described.extend(described);
+            }
+            None => outside.push(execution::System {
+                name,
+                tools: vec![tool],
+                described: described.into_iter().collect(),
+                held: (model.vertices[held.0].fields.iter())
+                    .filter_map(|id| {
+                        let binding = &model.bindings[id.0];
+                        Some((binding.path.first()?.clone(), written(&binding.value)?))
+                    })
+                    .collect(),
+            }),
+        }
+    }
+    if !outside.is_empty() {
+        result.add(execution::Systems(outside));
     }
     result.walked = std::sync::Arc::new(execution::Walked {
         graph: model.clone(),
@@ -405,6 +442,129 @@ pub(crate) fn field<'a>(graph: &'a graph::Model, vertex: graph::VertexId, name: 
         let binding = &graph.bindings[id.0];
         (binding.path == [name]).then_some(&binding.value)
     })
+}
+
+// A value written out in full, with nothing in it to read or work out.
+fn written(value: &graph::Value) -> Option<serde_json::Value> {
+    use graph::Value;
+    Some(match value {
+        Value::Str(text) => text.clone().into(),
+        Value::Num(graph::Number::Int(number)) => (*number).into(),
+        Value::Num(graph::Number::Float(number)) => (*number).into(),
+        Value::Bool(flag) => (*flag).into(),
+        Value::Null => serde_json::Value::Null,
+        Value::Array(array) => (array.elem.iter())
+            .map(|item| match item {
+                graph::ArrayElem::Item(item) => written(item),
+                graph::ArrayElem::Spread(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()?
+            .into(),
+        Value::Object(object) => serde_json::Value::Object(
+            (object.elem.iter())
+                .map(|field| Some((field.key.clone(), written(&field.value)?)))
+                .collect::<Option<_>>()?,
+        ),
+        _ => return None,
+    })
+}
+
+/// The system a tool answers for, when it names one.
+pub(crate) fn system(graph: &graph::Model, tool: graph::VertexId) -> Option<graph::VertexId> {
+    let vertex = &graph.vertices[tool.0];
+    if vertex.def.detail::<EventKind>() != Some(&EventKind::Tool) {
+        return None;
+    }
+    let named = (vertex.props.iter()).find(|id| graph.bindings[id.0].path == ["system"])?;
+    vertex_ref(graph, &graph.bindings[named.0].value).ok()
+}
+
+// A system is called through its tools and answers from its own graphs. What it holds is read by the
+// edges that accept its calls, so the agent learns it only by asking. A step may read the state a
+// graph of timers is in, since that is how the system behaves and not what it knows.
+fn systems(graph: &graph::Model) -> Result<(), Error> {
+    use graph::Value;
+    fn reads<'a>(value: &'a Value, found: &mut Vec<(graph::VertexId, &'a [String])>) {
+        if let Value::Context {
+            owner: graph::ElementId::Vertex(owner),
+            path,
+        } = value
+        {
+            found.push((*owner, path));
+        }
+        for operand in value.operands() {
+            reads(operand, found);
+        }
+    }
+    let kept = |vertex: graph::VertexId| graph.vertices[vertex.0].def.detail::<super::kinds::System>().is_some();
+    for (index, vertex) in graph.vertices.iter().enumerate() {
+        let tool = graph::VertexId(index);
+        if vertex.def.detail::<EventKind>() == Some(&EventKind::Tool)
+            && let Some(named) = (vertex.props.iter()).find(|id| graph.bindings[id.0].path == ["system"])
+        {
+            let binding = &graph.bindings[named.0];
+            let held = vertex_ref(graph, &binding.value).at(binding.range)?;
+            if !kept(held) {
+                return Err(located(binding.range, "the system of a tool is a `system` vertex"));
+            }
+        }
+        if !kept(tool) {
+            continue;
+        }
+        for id in &vertex.fields {
+            let binding = &graph.bindings[id.0];
+            if binding.path.len() == 1 && written(resolved(graph, &binding.value)).is_none() {
+                return Err(located(
+                    binding.range,
+                    "what a system holds when a run starts is written out in full, with nothing read or drawn",
+                ));
+            }
+        }
+    }
+    for binding in &graph.bindings {
+        let mut found = Vec::new();
+        reads(&binding.value, &mut found);
+        for (system, path) in found {
+            if !kept(system) {
+                continue;
+            }
+            let Some(key) = path.first() else { continue };
+            let Ok(layout) = graph.composition(system) else { continue };
+            let member = (layout.members.iter()).find(|member| graph.vertices[member.graph.0].name.as_deref() == Some(key));
+            // what the system offers a tool is written by the system's own edges, which read all it holds
+            let offers =
+                matches!(binding.path.as_slice(), [local, offers, ..] if local == "local" && offers == super::kinds::OFFERS);
+            let own = offers && system_of(graph, binding.owner) == Some(system);
+            let label = graph.label(system);
+            match member {
+                Some(member) if member.accepts.is_empty() => {
+                    let Some(field) = path.get(1) else { continue };
+                    for state in &member.states {
+                        if !(graph.vertices[state.0].fields.iter()).any(|id| graph.bindings[id.0].path == [field.as_str()]) {
+                            let what = format!(
+                                "`{label}.{key}.{field}` is read whatever state `{key}` is in, so every state of it states `{field}`, and `{}` does not",
+                                graph.label(*state)
+                            );
+                            return Err(located(graph.vertices[state.0].range, what));
+                        }
+                    }
+                }
+                _ if own => {}
+                _ => {
+                    let what = format!(
+                        "what `{label}` holds is read by the edges that accept its calls, so a step reads only the state of one of its timing graphs, as in `{label}.health.latency`"
+                    );
+                    return Err(located(binding.range, what));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// the system that answers the tool an element is, when it is one
+fn system_of(graph: &graph::Model, element: graph::ElementId) -> Option<graph::VertexId> {
+    system(graph, element.vertex()?)
 }
 
 pub(crate) fn resolved<'a>(graph: &'a graph::Model, mut value: &'a graph::Value) -> &'a graph::Value {
@@ -803,9 +963,16 @@ impl<'a> Called<'a> {
     pub(crate) fn value(&mut self, value: &graph::Value) -> Result<(), Error> {
         use graph::Value as G;
         match value {
-            G::Context { path, .. } => {
+            G::Context { owner, path } => {
+                // what a system holds and what it told a tool are kept by the run
+                let kept =
+                    |vertex: &graph::VertexId| self.graph.vertices[vertex.0].def.detail::<super::kinds::System>().is_some();
+                if owner.vertex().as_ref().is_some_and(kept) {
+                    return Ok(());
+                }
                 return match path.first().map(String::as_str) {
                     None => Err("scorer context needs a field".into()),
+                    Some(super::kinds::SERVED) => Ok(()),
                     Some("parent") => Err("`context.parent` is supplied to the provider and cannot be read by a field".into()),
                     Some("history") => Err("history requires a repetition group".into()),
                     // the language keeps the actions of a composition, as it keeps history
@@ -2879,7 +3046,12 @@ impl<'a> AgentCheck<'a> {
                 let Some(first) = path.first() else {
                     return Err("scorer context needs a field".into());
                 };
-                if path == &["trace_index"] || first == "actions" {
+                if path == &["trace_index"] || first == "actions" || first == super::kinds::SERVED {
+                    return Ok(Written::Computed);
+                }
+                if (owner.vertex())
+                    .is_some_and(|vertex| self.graph.vertices[vertex.0].def.detail::<super::kinds::System>().is_some())
+                {
                     return Ok(Written::Computed);
                 }
                 if !matches!(first.as_str(), "input" | "output" | "expected" | "metadata") {

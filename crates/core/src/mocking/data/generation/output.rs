@@ -5,7 +5,8 @@
 //! span it ran inside, a scorer step scores that span, and a step of any other kind
 //! holds values and emits nothing.
 use super::super::{Attachment, EventKind, Value as JsonValue};
-use super::walk::{Mocking, json, timed};
+use super::materialization::{When, clocks};
+use super::walk::{Kept, Mocking, json, timed};
 use crate::mocking::{Case, CaseSource, Model, SrcRange, Walked, WalkedAgent};
 use crate::providers::time::{self, Reading};
 use crate::selection::filter::WriteFilter;
@@ -855,7 +856,13 @@ fn entry(outcome: &Outcome, agent: &WalkedAgent) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-pub(super) fn plan_with_filter(model: &Model, count: usize, seed: u64, filter: &WriteFilter) -> Result<Plan, Error> {
+pub(super) fn plan_with_filter(
+    model: &Model,
+    count: usize,
+    seed: u64,
+    filter: &WriteFilter,
+    when: Option<&When<'_>>,
+) -> Result<Plan, Error> {
     let walked = walked(model);
     let graph = &walked.graph;
     let selected: Vec<&WalkedAgent> = (walked.agents.iter())
@@ -864,7 +871,7 @@ pub(super) fn plan_with_filter(model: &Model, count: usize, seed: u64, filter: &
     debug_assert!(!selected.is_empty());
     // the selected agents take turns
     let order = (0..count).map(|index| selected[index % selected.len()]).collect();
-    planned(model, order, Box::default(), seed, filter)
+    planned(model, order, Box::default(), seed, filter, when)
 }
 
 // Each stream is the traces of one agent, and the streams follow one another in the plan.
@@ -873,6 +880,7 @@ pub(super) fn plan_streams(
     streams: &[(VertexId, usize)],
     seed: u64,
     filter: &WriteFilter,
+    when: Option<&When<'_>>,
 ) -> Result<Plan, Error> {
     let walked = walked(model);
     let mut order = Vec::new();
@@ -885,7 +893,7 @@ pub(super) fn plan_streams(
         order.extend(agent.into_iter().flat_map(|agent| std::iter::repeat_n(agent, *count)));
         groups.push(order.len() - before);
     }
-    planned(model, order, groups.into(), seed, filter)
+    planned(model, order, groups.into(), seed, filter, when)
 }
 
 fn planned(
@@ -894,6 +902,7 @@ fn planned(
     groups: Box<[usize]>,
     seed: u64,
     filter: &WriteFilter,
+    when: Option<&When<'_>>,
 ) -> Result<Plan, Error> {
     let walked = walked(model);
     let graph = &walked.graph;
@@ -903,11 +912,34 @@ fn planned(
     let mut attachments = Vec::new();
     let mut epochs = Vec::new();
     let keeping = keeping(graph);
+    // A system holds what it holds for the whole run, so traces that reach one are walked in the
+    // order they start, each after what the ones before it changed.
+    let kept = std::rc::Rc::new(std::cell::RefCell::new(Kept::new(graph, seed)));
+    let mut ahead: Vec<Option<Outcome>> = Vec::new();
+    if kept.borrow().any() {
+        let whole = [order.len()];
+        let clocks = when.map(|when| clocks(if groups.is_empty() { &whole } else { &groups }, when));
+        let clock = |index: usize| clocks.as_ref().and_then(|clocks| clocks.get(index)).copied().unwrap_or(0.0);
+        let mut turns: Vec<usize> = (0..order.len()).collect();
+        turns.sort_by(|left, right| clock(*left).total_cmp(&clock(*right)));
+        ahead.resize_with(order.len(), || None);
+        for index in turns {
+            kept.borrow_mut().begin(clock(index));
+            let agent = order[index];
+            let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed).keeping(kept.clone());
+            ahead[index] = Some(ran(model, &agent.plan, &environment, index)?);
+        }
+    }
     for (index, agent) in order.into_iter().enumerate() {
         // every draw is addressed by the seed, the trace index and its place in the plan,
-        // so a trace's values depend on nothing generated before it
-        let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed);
-        let outcome = ran(model, &agent.plan, &environment, index)?;
+        // so a trace's values depend on nothing generated before it unless it reaches a system
+        let outcome = match ahead.get_mut(index).and_then(Option::take) {
+            Some(outcome) => outcome,
+            None => {
+                let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed);
+                ran(model, &agent.plan, &environment, index)?
+            }
+        };
         let start = events.len();
         if let Some(entry) = entry(&outcome, agent) {
             let into = (&mut events, &mut attachments, &mut epochs);
@@ -928,7 +960,7 @@ fn planned(
 
 #[cfg(test)]
 pub(super) fn plan(model: Model, count: usize, seed: u64) -> Result<Plan, Error> {
-    plan_with_filter(&model, count, seed, &WriteFilter::default())
+    plan_with_filter(&model, count, seed, &WriteFilter::default(), None)
 }
 
 pub(super) fn plan_experiment(
@@ -1227,7 +1259,7 @@ mod tests {
     use serde_json::Value as InputValue;
 
     fn plan_with_filter(model: Model, count: usize, seed: u64, filter: &WriteFilter) -> Result<Plan, Error> {
-        super::plan_with_filter(&model, count, seed, filter)
+        super::plan_with_filter(&model, count, seed, filter, None)
     }
 
     use crate::providers::agent::compile;

@@ -162,6 +162,23 @@ pub fn span_name(graph: &bts_lang::Model, vertex: bts_lang::VertexId) -> Result<
         .unwrap_or_else(|| format!("{}_{}", declared.kind, vertex.0)))
 }
 
+/// The systems outside the agents that tools answer for, which a provider adds to the model it lowers.
+#[derive(Debug, Clone, Default)]
+pub struct Systems(pub Vec<System>);
+
+/// One system outside an agent. A generated agent reaches it through a module of its own.
+#[derive(Debug, Clone)]
+pub struct System {
+    /// The name the system goes by, which names its module.
+    pub name: String,
+    /// The span names of the tools that answer for it.
+    pub tools: Vec<String>,
+    /// What each tool is for, in its own words, by span name.
+    pub described: Vec<(String, String)>,
+    /// What the system holds that is written out in full, by field name.
+    pub held: Vec<(String, serde_json::Value)>,
+}
+
 /// A named callable agent and its entry vertex.
 #[derive(Debug, Clone)]
 pub struct Agent {

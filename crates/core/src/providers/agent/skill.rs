@@ -14,6 +14,88 @@ Control edges schedule steps, data edges supply fields marked <~, splits route b
 
 A repeated turn can carry the session forward through its output. For a task named `turn`, `len(context.history.turn)` counts its completed occurrences. On the first iteration the history is empty. On later iterations, if the task returned a `session` field, the previous state is `context.history.turn[len(context.history.turn) - 1].output.session`. The next decision can use that state alongside facts from the world. The same history holds the input and output of an LLM step. Appending its previous reply to its previous message list retains the transcript and tool evidence even when the number of turns is unknown. A return edge can be guarded on unresolved work, with a separate exit when the interaction is settled.
 
+A model that chooses a tool is written with a `tool_call` edge from the `llm` step to the `tool` it calls. A `control` edge to a tool still means the agent ran it without being asked. Write the arguments as the `input` of the tool and what the tool returns as its `output`, as on any tool. The reply of the `llm` is then an assistant message whose `tool_calls` lists the call with an id, the name of the tool and its arguments as text, and the tool span takes those arguments as its input. Leave `output` off the `llm` when the model says nothing beside the call. What you do write there is the `content` of the message, and a message you write in full keeps its fields and gains the calls. An `llm` that calls several tools at once points at each from a `parallel` split. A call the model may or may not make sits in an `exclusive` or an `inclusive` split with a `guard`, and the guard is decided when the model replies, so draw any chance on the `llm` itself, as in `local: {route: range(0, 1)}` and `guard: plan.local.route < 0.5`. A `weight` cannot choose a `tool_call`.
+
+```
+(plan:llm{name: "plan_change"} {
+    input: [
+        {role: "system", content: "Help the traveler."},
+        ...context.actions,
+    ],
+})
+    -|:tool_call|->(lookup:tool{name: "lookup_booking"} {
+        input: {booking: booking.attributes.id},
+        output: booking.attributes,
+    })
+        -|:control|->(answer:llm{name: "answer"} {
+            output: {role: "assistant", content: "Your booking is confirmed."},
+        })
+```
+
+The messages so far are the `thread` of the `llm` that called: its own input, its reply with the calls, and one `tool` message for each call that was made, carrying the id and the output of the tool as text. An `llm` that follows a called tool and writes no `input` continues that thread, as `answer` does above. Read it by name to add to it, as in `input: [...plan.thread, {role: "user", content: "Be brief."}]`. The thread is read whole, so spread it or use it as the input, and index the list it is spread into. A step that calls tools keeps each call under `local` by the name of its tool, so `plan.local.lookup.arguments` reads what was asked, and that name is taken in `local`.
+
+A tool that stands in front of something the agent does not own names that thing with the `system` property, which refers to a `system` vertex. The system is mocked whole and is written like a composition. Its body is what it holds when a run starts, written out in full, such as a table of records by key. Inside its parentheses are the graphs that say how it behaves, each an instance of a graph kind, and a `clock` when one of them keeps time. Declare each thing a tool can ask as an action, an edge kind that extends `action` with the fields it is asked with, and name the tool after it. The tool states its `input` and a `description`, and no `output` or `error`, because the system answers.
+
+A graph of the system that accepts actions answers the calls. The edges for an action are tried in the order they are written, and an edge is taken when its graph stands in the state the edge leaves and its `guard` holds. The body of the edge is a guarded update. `reply` is what the tool gets back. `error` is what the tool is told when the guard fails, and the model is then told it in place of an output. Every other entry changes something the system holds: a key that is a field gives the field a new value, as in `sold: sold + 1`, and a key that is a place inside a field changes that place, as in `bookings[change_flight.booking].window: "closed"`. An edge that states only `error` refuses the call when it is taken, so write a fault as such an edge ahead of the one that serves. Inside an edge read what the system holds by its bare name and what the tool asked with by the name of the action. Every value is worked out from what the system held before the call. An edge may lead to another state, and a call that no edge takes from the state the graph stands in is refused.
+
+What a system holds lives for one run. Every run starts from what the body states, and the traces of a run reach the system in the order they start, so a later trace finds what an earlier one changed. Draw what varies between traces on the agent's side, such as which record is asked for.
+
+A graph of the system that accepts nothing and whose states are timers is a timing graph, described with the time provider. It says what holds of the system at each moment of the run, and a step reads it by name, as in `duration: reservations.health.latency`. That is the only read of a system a step makes.
+
+```
++(lookup_booking:edge {booking: {type: "string"}})
+    -|:extends|->(action);
++(change_flight:edge {booking: {type: "string"}, flight: {type: "string"}})
+    -|:extends|->(action);
+
++(load:graph
+    -|:entry|->(steady:vertex {latency: range(0.1, 0.3)})
+        -|:control|->(busy:timer{
+            after: {amount: 2, unit: "h"},
+            duration: {amount: 15, unit: "m"},
+        } {latency: lognormal(1.0, 0.4)})
+            -|:control|->(steady),
+);
+
++(booking_desk:graph
+    -|:entry|->(open:vertex)
+        -|:lookup_booking {reply: bookings[lookup_booking.booking]}|->(open),
+    (open)-|:change_flight{guard: bookings[change_flight.booking].window == "open"} {
+        bookings[change_flight.booking].flight: change_flight.flight,
+        bookings[change_flight.booking].window: "closed",
+        reply: {flight: change_flight.flight},
+        error: "the change window has closed",
+    }|->(open),
+)
+    -|:accepts|->(lookup_booking)
+    -|:accepts|->(change_flight);
+
+(reservations:system{name: "reservations"} {
+    bookings: {
+        QX7T2M: {flight: "BT 204", window: "open"},
+        LM3K9P: {flight: "BT 118", window: "closed"},
+    },
+}
+    (clock:clock),
+    (health:load),
+    (desk:booking_desk),
+);
+
+(plan:llm{name: "plan_change"} {
+    input: [{role: "user", content: "Can I fly a day later?"}],
+})
+    -|:tool_call|->(change:tool{
+        name: "change_flight",
+        system: reservations,
+        description: "Move a booking to another flight.",
+    } {
+        input: {booking: run.input.booking, flight: "BT 310"},
+        duration: reservations.health.latency,
+    })
+```
+
+A generated agent keeps each system as a module of its own, named by the `name` of the system. The module holds what the system holds, a function for each timing graph and one function for each tool, with the `description` as its comment, and the tool step of the agent calls that function with the request. The module keeps what calls change for as long as it is loaded. Its clock starts with the first run, and the caller says when a run begins with `now`. A tool reached by a `control` edge can name a system as well.
+
 A conversation can also be written as two graphs that are walked together. Each side is a graph kind whose states are joined by the messages it emits and accepts, which are edge kinds that extend `action`, and a `composition` holds one instance of each. Reach the composition with a `calls` edge from a task. A state that is a span, such as an `llm` or a `tool`, is emitted under that task each time the conversation reaches it, and a state that is a plain `vertex` emits nothing, so write the agent's side with spans and the other side without. `context.actions` is the conversation so far. `context.history` followed by the name of a state lists a record for each earlier time that state ran, with its `input` and `output`, and is empty before it has run. A step that may come before or after another reads it that way, as in `len(context.history.notice) == 0 ? "scheduled" : context.history.notice[len(context.history.notice) - 1].output.status`. Give each message a `role` and a `content` field and spread the list into an `llm` input after the system message. An `llm` span reports its messages the way a chat API takes them: of each message in its `input` and of its `output`, only `role`, `content`, `name`, `tool_calls` and `tool_call_id` are emitted. What else an action carries, such as its `kind`, its `component` and fields like an order id, stays readable in the graph and is left out of the span. The composition rule of the language reference has the syntax and what compiles. A generated agent needs components that take turns, one accepting edge for an action at a state, and no guard on an accepted action.
 
 A graph is a step wherever a vertex is. Write it inline, as `(triage:graph ...)`, or declare it once with `+(triage:graph ...)` and write an instance wherever it is needed, as `(first:triage)`. Control that arrives starts at its `entry`, and what follows the graph runs once an `exit` is reached. The graph emits no span of its own. Its steps are emitted where it stands, so a graph reached by `calls` puts them under the caller, and a graph that should be one unit in the trace starts with a `task` that calls the rest. A graph may hold instances of other graphs to any depth, and each instance has steps of its own, read from outside through the instance as `(first).(lookup).output`. Inside a definition, a name it does not declare is looked up where the instance stands, so one definition serves every agent that has a `request` or a record of that name. This is how a subagent, a retrieval pipeline or a review that several agents share is written once. A definition takes parameters as properties. It declares each one, provides it to its steps as a context key, and every instance sets it, as `+(critique:graph{lens: {type: "string", required: true}} ...)-|:provides{lens: {type: "string", value: self.props.lens}}|->(context);` with steps that read `context.lens` and instances written `(first:critique{lens: "security"})`. An agent may enter a graph directly, as `(agent)-|:control|->(run:triage)`. The first step of the graph is then the root span, so it is a `task` that calls the rest, and nothing follows the graph. A `vars` written in a graph that its `entry` does not lead to is a state variable of the graph: it takes no action, its fields are worked out once for the trace, and the steps of the graph read it by name, as in `(brief:vars {lens: "security"}),` on a line of its own before the `entry`. A dataset case may take a step inside a graph as its `source`, as in `source: (run).(lookup)`, when the step runs once in every trace. A step that is written once in a definition is one function in a generated agent when its instances differ only in what they are passed.

@@ -62,12 +62,10 @@ static TIMER: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("timer")
         .extends(kinds::Vertex)
         .describes(Timing)
-        .closed()
-        .summary("A stretch of time. State `rate`, a number over a unit as in \"2/m\", for a time that varies around that pace, or `duration` with a `unit` of ms, s, m, h or d for a time that is exact. As a state of a component, a step of the component that leaves it waits until its time is up, an action it emits or a `control` edge. In a graph that times the actions of other components, an action written on an edge out of it happens once its time is up. Between two steps of a flow, the next step starts that much later. On a timer that loops through `start`, `dist` says how busy each moment is: uniform, daily, weekly, business, or an expression over hour, weekday, day and t.")
+        .summary("A stretch of time. State `rate`, a number over a unit as in \"2/m\", for a time that varies around that pace, or `duration` for a time that is exact, an `amount` with a `unit` of ms, s, m, h or d as in `duration: {amount: 90, unit: \"s\"}`, where the unit is seconds when left out. In a graph a system holds, `after` is how far the system's clock has run before the state is entered, written the same way. As a state of a component, a step of the component that leaves it waits until its time is up, an action it emits or a `control` edge. In a graph that times the actions of other components, an action written on an edge out of it happens once its time is up. Between two steps of a flow, the next step starts that much later. On a timer that loops through `start`, `dist` says how busy each moment is: uniform, daily, weekly, business, or an expression over hour, weekday, day and t.")
         .property("rate", T::String)
-        .property("duration", T::Number)
-        .property("unit", T::String)
-        .default("s")
+        .property("duration", T::Object)
+        .property("after", T::Object)
         .property("dist", T::String)
         .build()
 });
@@ -259,29 +257,70 @@ pub fn span<'a>(stated: impl Fn(&str) -> Option<Stated<'a>>) -> Result<Span, Str
     match (stated("rate"), stated("duration")) {
         (Some(Stated::Text(text)), None) => rate(text).map(Span::Rate),
         (Some(_), None) => Err("`rate` is text such as \"2/m\"".to_owned()),
-        (None, Some(Stated::Number(length))) => {
-            let seconds = match stated("unit") {
-                None => 1.0,
-                Some(Stated::Text(text)) => unit(text)?,
-                Some(_) => return Err("`unit` is ms, s, m, h or d".to_owned()),
-            };
-            match length.is_finite() && length >= 0.0 {
-                true => Ok(Span::Fixed(length * seconds)),
-                false => Err("`duration` is a number that is zero or more".to_owned()),
-            }
-        }
-        (None, Some(_)) => Err("`duration` is a number".to_owned()),
+        (None, Some(Stated::Length(seconds))) => seconds.map(Span::Fixed),
+        (None, Some(_)) => Err(WRITTEN.to_owned()),
         _ => Err(ONE.to_owned()),
     }
 }
 
+const WRITTEN: &str = "a length of time is an `amount` with its `unit`, as in `{amount: 90, unit: \"s\"}`";
+
+/// How far a clock has run before a timer is entered, in seconds, when the timer states `after`.
+pub fn after<'a>(stated: impl Fn(&str) -> Option<Stated<'a>>) -> Result<Option<f64>, String> {
+    match stated("after") {
+        None => Ok(None),
+        Some(Stated::Length(seconds)) => seconds.map(Some),
+        Some(_) => Err(WRITTEN.to_owned()),
+    }
+}
+
+/// The seconds in a length of time, from its entries once they are computed.
+pub fn length<'a>(entries: impl Iterator<Item = (&'a str, Stated<'a>)>) -> Result<f64, String> {
+    let (mut amount, mut seconds) = (None, 1.0);
+    for (key, stated) in entries {
+        match (key, stated) {
+            ("amount", Stated::Number(number)) if number.is_finite() && number >= 0.0 => amount = Some(number),
+            ("amount", Stated::Number(_)) => return Err("`amount` is a number that is zero or more".to_owned()),
+            ("amount", _) => return Err("`amount` is a number".to_owned()),
+            ("unit", Stated::Text(text)) => seconds = unit(text)?,
+            ("unit", _) => return Err("`unit` is ms, s, m, h or d".to_owned()),
+            _ => return Err(WRITTEN.to_owned()),
+        }
+    }
+    amount.map(|amount| amount * seconds).ok_or_else(|| WRITTEN.to_owned())
+}
+
+/// How long a timer holds and how far its clock has run before it is entered, as the timer writes them.
+///
+/// A timer that is no timer, or one that states nothing, holds for no time. A length that is
+/// computed is not known here and is an error.
+pub fn stated(model: &Model, vertex: VertexId) -> Result<(Option<Span>, Option<f64>), String> {
+    if !timer(model, vertex) {
+        return Ok((None, None));
+    }
+    let read = |key: &str| written(model, vertex, key).map(|(_, stated)| stated);
+    if ["rate", "duration", "after"]
+        .iter()
+        .any(|key| read(key) == Some(Stated::Other))
+    {
+        return Err("a timer of a system states a rate or a length that does not change".to_owned());
+    }
+    let span = match (read("rate"), read("duration")) {
+        (None, None) => None,
+        _ => Some(span(read)?),
+    };
+    Ok((span, after(read)?))
+}
+
 /// A property of a timer, computed.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Stated<'a> {
     /// Text.
     Text(&'a str),
     /// A number.
     Number(f64),
+    /// A length of time in seconds, or what is wrong with how it is written.
+    Length(Result<f64, String>),
     /// Anything else.
     Other,
 }
@@ -384,13 +423,35 @@ fn written<'a>(model: &'a Model, vertex: VertexId, key: &str) -> Option<(SrcRang
     let binding = (model.vertices[vertex.0].props.iter())
         .map(|id| &model.bindings[id.0])
         .find(|binding| binding.path == [key])?;
-    let stated = match &binding.value {
+    Some((binding.range, plain(model, &binding.value)))
+}
+
+// a value as it is written, when it is text, a number or a length of time made of those
+fn plain<'a>(model: &'a Model, mut value: &'a Value) -> Stated<'a> {
+    // an entry of an object that is computed is a binding of its own
+    for _ in 0..model.bindings.len() {
+        let Value::BindingRef(id, _) = value else { break };
+        value = &model.bindings[id.0].value;
+    }
+    match value {
         Value::Str(text) => Stated::Text(text),
         Value::Num(bts_lang::Number::Int(number)) => Stated::Number(*number as f64),
         Value::Num(bts_lang::Number::Float(number)) => Stated::Number(*number),
+        Value::Object(object) => {
+            let entries: Vec<(&str, Stated<'a>)> = (object.elem.iter())
+                .map(|field| (field.key.as_str(), plain(model, &field.value)))
+                .collect();
+            // an amount that is computed is checked when it is
+            match entries
+                .iter()
+                .any(|(key, stated)| matches!(*key, "amount" | "unit") && *stated == Stated::Other)
+            {
+                true => Stated::Other,
+                false => Stated::Length(length(entries.into_iter())),
+            }
+        }
         _ => Stated::Other,
-    };
-    Some((binding.range, stated))
+    }
 }
 
 // one graph that starts an agent, read: the agent and how often, or where it is wrong
@@ -495,11 +556,16 @@ impl super::Contributor for Bundle {
             }
             // what is written as it stands is checked here, and what is computed is checked when it is
             let fixed = |key: &str| written(model, id, key).filter(|(_, stated)| *stated != Stated::Other);
-            let computed = ["rate", "duration", "unit"]
+            let computed = ["rate", "duration"]
                 .iter()
                 .any(|key| written(model, id, key).is_some_and(|(_, stated)| stated == Stated::Other));
             if !computed && let Err(what) = span(|key| fixed(key).map(|(_, stated)| stated)) {
                 diags.push(fail(vertex.range, what));
+            }
+            if let Some((at, stated)) = fixed("after")
+                && let Err(what) = after(|_| Some(stated.clone()))
+            {
+                diags.push(fail(at, what));
             }
             if let Some((at, Stated::Text(text))) = fixed("dist")
                 && let Err(error) = text.parse::<Distribution>()

@@ -335,6 +335,14 @@ pub fn assemble_agents(
             modules.push((name, super::languages::rendering::module(lang, name, &helpers), false));
         }
     }
+    // a system outside the agents is one module, whichever of them reach it
+    struct Reached {
+        module: String,
+        defined: Vec<String>,
+        // what each agent's tools ask of it, with the types module they are declared in
+        parts: Vec<(String, Vec<String>, String)>,
+    }
+    let mut reached: Vec<Reached> = Vec::new();
     let mut beside = None;
     for (function, file) in lowered {
         let function = function?;
@@ -364,11 +372,47 @@ pub fn assemble_agents(
         if !named.is_empty() {
             brought.push((module.clone(), named));
         }
+        for system in &function.systems {
+            let position = match reached.iter().position(|known| known.module == system.module) {
+                Some(position) => position,
+                None => {
+                    reached.push(Reached {
+                        module: system.module.clone(),
+                        defined: Vec::new(),
+                        parts: Vec::new(),
+                    });
+                    reached.len() - 1
+                }
+            };
+            let known = &mut reached[position];
+            let mut asked = system.clone();
+            asked.functions.retain(|function| !known.defined.contains(&function.name));
+            asked.constants.retain(|(name, _)| !known.defined.contains(name));
+            known
+                .defined
+                .extend(asked.functions.iter().map(|function| function.name.clone()));
+            known.defined.extend(asked.constants.iter().map(|(name, _)| name.clone()));
+            if !asked.functions.is_empty() {
+                let (text, named) = super::languages::rendering::outside(&asked, &function, lang);
+                known.parts.push((module.clone(), named, text));
+            }
+        }
+        let systems = |dot: Option<&str>| -> String {
+            (function.systems.iter())
+                .map(|system| match dot {
+                    Some(".") => format!("    from . import {}\n", system.module),
+                    Some(_) if system.name == system.module => format!("    import {}\n", system.module),
+                    Some(_) => format!("    import {} as {}\n", system.module, system.name),
+                    None => format!("import * as {} from \"./{}.mts\";\n", system.name, system.module),
+                })
+                .collect()
+        };
         let imports = match lang {
             ScorerLang::Python => {
                 let lines = |dot: &str| -> String {
                     (brought.iter())
                         .map(|(module, names)| format!("    from {dot}{module} import {}\n", names.join(", ")))
+                        .chain([systems(Some(dot))])
                         .collect()
                 };
                 let standard = if planning::mentions(&body, "Any") {
@@ -389,7 +433,7 @@ pub fn assemble_agents(
                         format!("{kind} {{{}}} from \"./{name}.mts\";\n", names.join(", "))
                     })
                     .collect();
-                format!("{lines}\nconst _MISSING = Symbol(\"omitted input\");\n")
+                format!("{lines}{}\nconst _MISSING = Symbol(\"omitted input\");\n", systems(None))
             }
         };
         let imports = format!("{header}{imports}\n");
@@ -412,6 +456,48 @@ pub fn assemble_agents(
         for (module, text, _) in modules.iter().filter(|(.., used)| *used) {
             let needed = read(&shared, text);
             sources.push(file(module, format!("{header}{}{}", bring(RUNTIME, &needed), exported(text))));
+        }
+        for system in &reached {
+            let text: String = (system.parts.iter())
+                .map(|(.., text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut brought = vec![(RUNTIME.to_string(), read(&shared, &text), false)];
+            for (types, named, _) in &system.parts {
+                match brought.iter_mut().find(|(module, ..)| module == types) {
+                    Some((_, names, _)) => {
+                        names.extend(named.iter().filter(|name| !names.contains(name)).cloned().collect::<Vec<_>>())
+                    }
+                    None => brought.push((types.clone(), named.clone(), true)),
+                }
+            }
+            brought.retain(|(_, names, _)| !names.is_empty());
+            let imports: String = match lang {
+                ScorerLang::Python if brought.is_empty() => String::new(),
+                ScorerLang::Python => {
+                    let lines = |dot: &str| -> String {
+                        (brought.iter())
+                            .map(|(module, names, _)| format!("    from {dot}{module} import {}\n", names.join(", ")))
+                            .collect()
+                    };
+                    let standard = if planning::mentions(&text, "Any") {
+                        "from typing import Any\n\n"
+                    } else {
+                        ""
+                    };
+                    format!("{standard}if __package__:\n{}else:\n{}\n\n", lines("."), lines(""))
+                }
+                ScorerLang::Typescript => {
+                    let lines: String = (brought.iter())
+                        .map(|(module, names, types)| {
+                            let kind = if *types { "import type" } else { "import" };
+                            format!("{kind} {{{}}} from \"./{module}.mts\";\n", names.join(", "))
+                        })
+                        .collect();
+                    if lines.is_empty() { lines } else { format!("{lines}\n") }
+                }
+            };
+            sources.push(file(&system.module, format!("{header}{imports}{}", exported(&text))));
         }
         // the data a runtime reads is a module of its own, which the runtime imports
         let mut imports = String::new();

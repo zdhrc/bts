@@ -4551,7 +4551,7 @@ fn a_graph_that_times_what_a_component_says_gives_it_time_to_move() {
         assert!(took(0) >= start(3) + 1.5, "{details}");
     }
     // a timer that states a duration takes exactly that long, in the unit it states
-    let exact = timed.replace("rate: \"2/m\"", "duration: 0.5, unit: \"m\"");
+    let exact = timed.replace("rate: \"2/m\"", "duration: {amount: 0.5, unit: \"m\"}");
     let batch = one_trace(&exact);
     let thanks = seconds(batch.events[2].end, batch.events[3].start);
     assert!((30.0..30.1).contains(&thanks), "{thanks}");
@@ -4567,10 +4567,18 @@ fn a_graph_that_times_what_a_component_says_gives_it_time_to_move() {
     for (source, message) in [
         (timed.replace("(clock:clock),\n", ""), "write a `(clock:clock)`"),
         (timed.replace("2/m", "2/w"), "rate must end in"),
-        (timed.replace("rate: \"2/m\"", "rate: \"2/m\", duration: 3"), "and not both"),
         (
-            timed.replace("rate: \"2/m\"", "duration: 3, unit: \"w\""),
+            timed.replace("rate: \"2/m\"", "rate: \"2/m\", duration: {amount: 3}"),
+            "and not both",
+        ),
+        (
+            timed.replace("rate: \"2/m\"", "duration: {amount: 3, unit: \"w\"}"),
             "`unit` is ms, s, m, h or d",
+        ),
+        // a length is written with its unit, and the flat form says how
+        (
+            timed.replace("rate: \"2/m\"", "duration: {unit: \"m\"}"),
+            "an `amount` with its `unit`",
         ),
         (
             timed.replace("(visitor:caller),", "(visitor:caller{rate: \"2/m\"}),"),
@@ -4683,13 +4691,13 @@ fn timing_is_layered_and_a_timer_stands_between_two_steps() {
             &format!(
                 r#"{TYPING}
 +(sending:graph
-    -|:entry|->(queued:timer{{duration: 500, unit: "ms"}})
+    -|:entry|->(queued:timer{{duration: {{amount: 500, unit: "ms"}}}})
         -|:desk_says|->(queued),
     (queued)-|:exit|->,
 )
     -|:times|->(desk_says);
 +(line:graph
-    -|:entry|->(carrying:timer{{duration: 2}})
+    -|:entry|->(carrying:timer{{duration: {{amount: 2}}}})
         -|:caller_says|->(carrying),
     (carrying)-|:desk_says|->(carrying),
     (carrying)-|:exit|->,
@@ -4759,7 +4767,7 @@ fn timing_is_layered_and_a_timer_stands_between_two_steps() {
 (desk:agent {input: "a form", output: handle.output});
 (desk)-|:control|->(handle:task{name: "handle"} {input: desk.input, output: review.output})
     -|:calls|->(intake:task{name: "intake"} {input: desk.input, output: "read", duration: 1})
-        -|:control|->(queue:timer{duration: 3, unit: "m"})
+        -|:control|->(queue:timer{duration: {amount: 3, unit: "m"}})
         -|:control|->(review:task{name: "review"} {input: intake.output, output: "signed", duration: 1});
 "#;
     let batch = one_trace(flow);
@@ -4775,7 +4783,7 @@ fn timing_is_layered_and_a_timer_stands_between_two_steps() {
         assert_eq!(spans[2]["start"].as_f64(), Some(181.0), "{details}");
     }
     // a duration that is computed is in its unit too
-    let computed = flow.replace("duration: 3, unit", "duration: 1.5 * 2, unit");
+    let computed = flow.replace("amount: 3, unit", "amount: 1.5 * 2, unit");
     for details in generated_runs(&lower(&computed).unwrap(), "desk") {
         let spans = details["spans"].as_array().unwrap();
         assert_eq!(spans[2]["start"].as_f64(), Some(181.0), "{details}");
@@ -4786,7 +4794,7 @@ fn timing_is_layered_and_a_timer_stands_between_two_steps() {
     let typing = "        -|:caller_says|->(composing:timer{rate: \"2/m\"})\n            -|:caller_says|->(composing),";
     for (source, what) in [
         (
-            paced.replace("(waiting:vertex)", "(waiting:timer{duration: 3})"),
+            paced.replace("(waiting:vertex)", "(waiting:timer{duration: {amount: 3}})"),
             "nothing waits on this timer",
         ),
         (
@@ -4912,6 +4920,666 @@ const CONVERSED: &str = r#"
         (desk:assistant),
     );
 "#;
+
+const CALLED: &str = r#"
+(desk:agent {input: {sku: "KETTLE"}, output: run.output});
+(desk)-|:control|->(run:task{name: "run"} {
+    input: desk.input,
+    output: answer.output,
+})
+    -|:calls|->(plan:llm{name: "plan"} {
+        local: {route: range(0, 1)},
+        input: [
+            {role: "system", content: "Answer questions about stock."},
+            {role: "user", content: "Is it in stock?"},
+        ],
+    })
+        =|:inclusive|=>[
+            -|checked:tool_call|->(stock:tool{name: "check_stock"} {
+                input: {sku: run.input.sku, quantity: range(1, 9)},
+                output: {in_stock: true},
+            }),
+            -|priced:tool_call{guard: plan.local.route < 0.5}|->(price:tool{name: "get_price"} {
+                input: {sku: run.input.sku, currency: "USD"},
+                output: {price: 64.5},
+            }),
+        ]
+            [|checked|, |priced|]=|:discriminator{observe: "result"}|=>(refine:llm{name: "refine"} {
+                output: "I will reserve it.",
+            })
+                -|:tool_call|->(reserve:tool{name: "reserve_item"} {
+                    input: {sku: run.input.sku},
+                    output: {reserved: true},
+                })
+                    -|:control|->(answer:llm{name: "answer"} {
+                        input: [
+                            ...refine.thread,
+                            {role: "user", content: "Be brief."},
+                        ],
+                        output: {role: "assistant", content: "Yes, it is in stock and reserved."},
+                    });
+"#;
+
+#[test]
+fn a_tool_call_agrees_in_data_and_code() {
+    let model = lower(CALLED).unwrap();
+    let batch = data::generate(
+        model.clone(),
+        8,
+        Duration::from_secs(3600),
+        data::Distribution::Even,
+        UNIX_EPOCH + Duration::from_secs(7200),
+        11,
+    )
+    .unwrap();
+    let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
+    let mut traces: Vec<Vec<Value>> = Vec::new();
+    for event in &batch.events {
+        if event.span_parents.is_empty() {
+            traces.push(Vec::new());
+        }
+        let span = json!([event.name, json(&event.input), json(&event.output)]);
+        traces.last_mut().unwrap().push(span);
+    }
+    assert_eq!(traces.len(), 8);
+    // the model asks for each tool in its reply, the tool is given the arguments, and the next call reads both
+    let checked = |trace: &[Value]| {
+        let span = |name: &str| trace.iter().find(|span| span[0] == name);
+        let plan = span("plan").unwrap();
+        let calls = plan[2]["tool_calls"].as_array().unwrap();
+        assert_eq!(plan[2]["role"], "assistant");
+        assert_eq!(plan[2]["content"], Value::Null);
+        assert_eq!(calls[0]["type"], "function");
+        assert_eq!(calls[0]["function"]["name"], "check_stock");
+        let stock = span("check_stock").unwrap();
+        let arguments: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments, stock[1]);
+        let id = calls[0]["id"].as_str().unwrap();
+        assert!(id.starts_with("call_") && id.len() == 29, "{id}");
+        // a call the model did not make is neither in its reply nor in what the next call reads
+        let price = span("get_price");
+        assert_eq!(calls.len(), 1 + usize::from(price.is_some()));
+        let refine = span("refine").unwrap();
+        let read = refine[1].as_array().unwrap();
+        assert_eq!(read.len(), 3 + calls.len());
+        assert_eq!(read[..2], plan[1].as_array().unwrap()[..]);
+        assert_eq!(read[2], plan[2]);
+        let said: Value = serde_json::from_str(read[3]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            (&read[3]["role"], &read[3]["tool_call_id"], &said),
+            (&json!("tool"), &json!(id), &stock[2])
+        );
+        if let Some(price) = price {
+            assert_eq!(calls[1]["function"]["name"], "get_price");
+            assert_eq!(read[4]["tool_call_id"], calls[1]["id"]);
+            let said: Value = serde_json::from_str(read[4]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(said, price[2]);
+            assert_ne!(calls[1]["id"], calls[0]["id"]);
+        }
+        // what the author wrote as the reply is what the model said beside the call
+        assert_eq!(refine[2]["content"], "I will reserve it.");
+        assert_eq!(refine[2]["tool_calls"][0]["function"]["name"], "reserve_item");
+        // the thread a later step spreads is the same messages, with its own after them
+        let answer = span("answer").unwrap();
+        let read = answer[1].as_array().unwrap();
+        assert_eq!(read.len(), refine[1].as_array().unwrap().len() + 3);
+        assert_eq!(read[read.len() - 3], refine[2]);
+        assert_eq!(read[read.len() - 2]["role"], "tool");
+        assert_eq!(read[read.len() - 1], json!({"role": "user", "content": "Be brief."}));
+        price.is_some()
+    };
+    let priced = traces.iter().filter(|trace| checked(trace)).count();
+    assert!(priced > 0 && priced < 8, "{priced}");
+    // a generated agent draws for itself, so each of its runs is held to the same account
+    let python = "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details() for _ in range(8)]))";
+    let typescript = "import {runDetails} from './desk_agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(() => runDetails())));";
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", python),
+        (ScorerLang::Typescript, "node", "check.mts", typescript),
+    ] {
+        let runs = execute_generated(&model, lang, program, file, runner);
+        for run in runs.as_array().unwrap() {
+            let spans: Vec<Value> = (run["spans"].as_array().unwrap().iter())
+                .map(|span| json!([span["name"], span["input"], span["output"]]))
+                .collect();
+            checked(&spans);
+            assert_eq!(run["output"], spans[0][2]);
+        }
+    }
+    // the generated agent writes the call into the reply of the model and hands the tool its arguments
+    let module = |lang: ScorerLang| {
+        let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
+        (assembly.files.iter())
+            .find(|file| file.name.contains("desk_agent.") && !file.name.contains("runtime"))
+            .map(|file| file.contents.clone())
+            .unwrap()
+    };
+    let (python, typescript) = (module(ScorerLang::Python), module(ScorerLang::Typescript));
+    for line in [
+        "\"tool_calls\": [",
+        "\"arguments\": json_text(stock_arguments)",
+        "*price_calls",
+        "request = stock_arguments",
+    ] {
+        assert!(python.contains(line), "{line}\n{python}");
+    }
+    for line in ["tool_calls: [", "...priceCalls"] {
+        assert!(typescript.contains(line), "{line}\n{typescript}");
+    }
+    for text in [&python, &typescript] {
+        assert!(!text.contains("_lazy(") && !text.contains("thread"), "{text}");
+    }
+}
+
+// what an author gets wrong about a tool call is said where it is written
+#[test]
+fn a_tool_call_names_what_it_cannot_do() {
+    let failed = |source: &str| {
+        let source = Source {
+            name: "agent.bt",
+            text: source,
+        };
+        let errors = compile_module_with_provider(source, &SELECTED.schema(), false).unwrap_err();
+        errors.iter().map(|error| error.what.clone()).collect::<Vec<_>>().join("\n")
+    };
+    let opening =
+        "(desk:agent {input: 1, output: run.output});\n(desk)-|:control|->(run:task {input: desk.input, output: 1})\n";
+    let from_a_tool =
+        format!("{opening}    -|:calls|->(first:tool {{output: 1}})\n        -|:tool_call|->(second:tool {{output: 2}});");
+    assert!(
+        failed(&from_a_tool).contains("runs from an `llm` step to the `tool` it calls"),
+        "{}",
+        failed(&from_a_tool)
+    );
+    let weighted = format!(
+        "{opening}    -|:calls|->(plan:llm {{input: []}})\n        =|:exclusive|=>[\n            -|:tool_call{{weight: 1}}|->(first:tool {{output: 1}}),\n            -|:control{{weight: 1}}|->(second:tool {{output: 2}}),\n        ];"
+    );
+    assert!(
+        failed(&weighted).contains("draw the chance on the step that asks"),
+        "{}",
+        failed(&weighted)
+    );
+}
+
+const OUTSIDE: &str = r#"
++(find_prescription:edge {rx: {type: "string"}})
+    -|:extends|->(action);
++(request_fill:edge {rx: {type: "string"}})
+    -|:extends|->(action);
++(load:graph
+    -|:entry|->(steady:vertex {latency: 0.2})
+        -|:control|->(backlog:timer{
+            after: {amount: 20, unit: "m"},
+            duration: {amount: 10, unit: "m"},
+        } {latency: 3})
+            -|:control|->(steady),
+);
++(dispensing:graph
+    -|:entry|->(open:vertex)
+        -|:find_prescription {reply: prescriptions[find_prescription.rx]}|->(open),
+    (open)-|:request_fill{guard: prescriptions[request_fill.rx].refills > 0} {
+        prescriptions[request_fill.rx].refills: prescriptions[request_fill.rx].refills - 1,
+        filled: filled + 1,
+        reply: {drug: prescriptions[request_fill.rx].drug, left: prescriptions[request_fill.rx].refills - 1},
+        error: "no refills remain",
+    }|->(open),
+)
+    -|:accepts|->(find_prescription)
+    -|:accepts|->(request_fill);
+(dispensary:system{name: "dispensary"} {
+    prescriptions: {
+        RX58120: {drug: "lisinopril", refills: 3},
+        RX40377: {drug: "atorvastatin", refills: 0},
+    },
+    filled: 0,
+}
+    (clock:clock),
+    (health:load),
+    (counter:dispensing),
+);
+(desk:agent {input: {rx: "RX58120"}, output: run.output});
+(desk)-|:control|->(run:task{name: "run"} {
+    input: desk.input,
+    output: answer.output,
+})
+    -|:calls|->(plan:llm{name: "plan"} {
+        input: [{role: "user", content: "Refill it."}],
+    })
+        -|:tool_call|->(find:tool{name: "find_prescription", system: dispensary, description: "Look up a prescription."} {
+            input: {rx: run.input.rx},
+            duration: dispensary.health.latency,
+        })
+            -|:control|->(next:llm{name: "next"} {
+                output: "Filling it.",
+            })
+                -|:tool_call|->(fill:tool{name: "request_fill", system: dispensary} {
+                    input: {rx: run.input.rx},
+                    duration: dispensary.health.latency,
+                })
+                    -|:control|->(answer:llm{name: "answer"} {
+                        output: {role: "assistant", content: fill.error == null ? "Ready soon." : "No refills left."},
+                    });
+"#;
+
+#[test]
+fn a_system_keeps_what_its_calls_change_in_data_and_code() {
+    let model = lower(OUTSIDE).unwrap();
+    // twelve traces an hour apart share the one system: its clock starts with the run, and what a call
+    // changes is what the next trace finds
+    let began = UNIX_EPOCH + Duration::from_secs(3600);
+    let batch = data::generate(
+        model.clone(),
+        12,
+        Duration::from_secs(3600),
+        data::Distribution::Even,
+        began + Duration::from_secs(3600),
+        5,
+    )
+    .unwrap();
+    let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
+    let mut traces: Vec<Vec<Value>> = Vec::new();
+    for event in &batch.events {
+        if event.span_parents.is_empty() {
+            traces.push(Vec::new());
+        }
+        let at = event.start.duration_since(began).unwrap().as_secs_f64();
+        let took = event.end.duration_since(event.start).unwrap().as_secs_f64();
+        let span = json!([
+            event.name,
+            json(&event.input),
+            json(&event.output),
+            json(&event.error),
+            at,
+            took
+        ]);
+        traces.last_mut().unwrap().push(span);
+    }
+    traces.sort_by(|left, right| left[0][4].as_f64().unwrap().total_cmp(&right[0][4].as_f64().unwrap()));
+    assert_eq!(traces.len(), 12);
+    // one trace of a run: what the prescription held when it was looked up, whether it was filled, and
+    // how long the system took to answer
+    let checked = |trace: &[Value], refills: i64, slow: bool| {
+        let span = |name: &str| trace.iter().find(|span| span[0] == name).unwrap();
+        let find = span("find_prescription");
+        assert_eq!(find[1], json!({"rx": "RX58120"}));
+        assert_eq!(find[2], json!({"drug": "lisinopril", "refills": refills}), "{trace:?}");
+        let fill = span("request_fill");
+        let told = span("answer")[1].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(told["role"], "tool");
+        if refills > 0 {
+            assert_eq!(
+                (&fill[2], &fill[3]),
+                (&json!({"drug": "lisinopril", "left": refills - 1}), &Value::Null)
+            );
+            let said: Value = serde_json::from_str(told["content"].as_str().unwrap()).unwrap();
+            assert_eq!(said, fill[2]);
+            assert_eq!(span("answer")[2]["content"], "Ready soon.");
+        } else {
+            assert_eq!((&fill[2], &fill[3]), (&Value::Null, &json!("no refills remain")));
+            assert_eq!(told["content"], "no refills remain");
+            assert_eq!(span("answer")[2]["content"], "No refills left.");
+        }
+        // the backlog is a state of the system's timing graph, so both calls take what that state says
+        for call in [find, fill] {
+            let took = call[5].as_f64().unwrap();
+            assert!((took - if slow { 3.0 } else { 0.2 }).abs() < 1e-6, "{slow} {call:?}");
+        }
+    };
+    let mut slowed = 0;
+    for (index, trace) in traces.iter().enumerate() {
+        // the backlog stands from twenty minutes in to thirty
+        let at = trace[0][4].as_f64().unwrap();
+        let slow = (1200.0..1800.0).contains(&at);
+        slowed += usize::from(slow);
+        checked(trace, (3 - index as i64).max(0), slow);
+    }
+    assert!(slowed > 0 && slowed < 12, "{slowed}");
+    // every run of the data starts from what the shape states
+    let again = data::generate(
+        model.clone(),
+        1,
+        Duration::from_secs(3600),
+        data::Distribution::Even,
+        began + Duration::from_secs(3600),
+        5,
+    )
+    .unwrap();
+    let found = again.events.iter().find(|event| event.name == "find_prescription").unwrap();
+    assert_eq!(json(&found.output), json!({"drug": "lisinopril", "refills": 3}));
+
+    // a built agent keeps the system for as long as it is loaded, and its caller says when each run begins
+    let times = ["08:00:00", "08:01:00", "08:25:00", "08:26:00", "08:40:00"];
+    let python = format!(
+        "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(now='2026-03-02T' + at + 'Z') for at in {times:?}]))"
+    );
+    let typescript = format!(
+        "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify({times:?}.map((at) => runDetails(undefined, Math.random, '2026-03-02T' + at + 'Z'))));"
+    );
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", &python),
+        (ScorerLang::Typescript, "node", "check.mts", &typescript),
+    ] {
+        let runs = execute_generated(&model, lang, program, file, runner);
+        let runs = runs.as_array().unwrap();
+        assert_eq!(runs.len(), 5);
+        for (index, run) in runs.iter().enumerate() {
+            let spans: Vec<Value> = (run["spans"].as_array().unwrap().iter())
+                .map(|span| {
+                    json!([
+                        span["name"],
+                        span["input"],
+                        span["output"],
+                        span["error"],
+                        0,
+                        span["duration"]
+                    ])
+                })
+                .collect();
+            checked(&spans, (3 - index as i64).max(0), index == 2 || index == 3);
+        }
+    }
+    // the system is a module of its own that holds its records, and the agent only asks it
+    let files = |lang: ScorerLang| {
+        let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
+        let read = |stem: &str| {
+            (assembly.files.iter())
+                .find(|file| std::path::Path::new(&file.name).file_stem().is_some_and(|name| name == stem))
+                .map(|file| file.contents.clone())
+                .unwrap()
+        };
+        (read("desk_agent"), read("dispensary"))
+    };
+    let (agent, system) = files(ScorerLang::Python);
+    for line in [
+        "    from . import dispensary\n",
+        "    import dispensary\n",
+        "dispensary.find_prescription(request, context)",
+        "served = dispensary.request_fill(request, context)",
+        "dispensary.health(context)",
+        "def run(input=_MISSING, *, random_source=random.random, now=None):",
+        "context = ExecutionContext(logger, random_source, now)",
+    ] {
+        assert!(agent.contains(line), "{line}\n{agent}");
+    }
+    assert!(!agent.contains("lisinopril") && !agent.contains("_lazy("), "{agent}");
+    for line in [
+        "PRESCRIPTIONS = {",
+        "HELD = {\"filled\": 0}",
+        "CLOCK = Clock()",
+        "def health(context: ExecutionContext):",
+        "state = standing(HEALTH, \"steady\", context.since(CLOCK), \"dispensary.health\")",
+        "    \"\"\"Look up a prescription.\"\"\"\n    return PRESCRIPTIONS[",
+        "HELD[\"filled\"] = new_filled",
+        "return {\"output\": None, \"error\": \"no refills remain\"}",
+    ] {
+        assert!(system.contains(line), "{line}\n{system}");
+    }
+    let (agent, system) = files(ScorerLang::Typescript);
+    for line in [
+        "import * as dispensary from \"./dispensary.mts\";",
+        "dispensary.findPrescription(request, context)",
+        "const served = dispensary.requestFill(request, context);",
+        "now: Date | string | number | null = null,",
+    ] {
+        assert!(agent.contains(line), "{line}\n{agent}");
+    }
+    assert!(!agent.contains("lisinopril"), "{agent}");
+    for line in [
+        "export const PRESCRIPTIONS: Record<string, any> = {",
+        "export const HELD: Record<string, any> = { filled: 0 };",
+        "export const CLOCK = new Clock();",
+        "/** Look up a prescription. */\nexport function findPrescription(",
+        "HELD.filled = newFilled;",
+    ] {
+        assert!(system.contains(line), "{line}\n{system}");
+    }
+}
+
+#[test]
+fn a_system_moves_between_states_and_says_what_it_cannot_take() {
+    // a graph with more than one state takes a call only where an edge for it leaves the state it is in
+    let source = r#"
++(take:edge {count: {type: "number"}})
+    -|:extends|->(action);
++(close:edge)
+    -|:extends|->(action);
++(shelf:graph
+    -|:entry|->(open:vertex)
+        -|:take{guard: stock >= take.count} {
+            stock: stock - take.count,
+            reply: {left: stock - take.count},
+            error: "not enough stock",
+        }|->(open),
+    (open)-|:close {reply: {closed: true}}|->(shut:vertex),
+)
+    -|:accepts|->(take)
+    -|:accepts|->(close);
+(store:system{name: "store"} {stock: 5}
+    (counter:shelf),
+);
+(desk:agent {input: {count: 3, close: false}, output: run.output});
+(desk)-|:control|->(run:task{name: "run"} {input: desk.input, output: grab.output})
+    -|:calls|->(grab:tool{name: "take", system: store} {
+        input: {count: run.input.count},
+    })
+        -|:control{guard: run.input.close}|->(lock:tool{name: "close", system: store} {
+            input: {},
+        });
+"#;
+    let model = lower(source).unwrap();
+    let python = "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details({'count': count, 'close': close}) for count, close in [(3, False), (3, False), (2, True), (1, False)]]))";
+    let typescript = "import {runDetails} from './desk_agent.mts'; console.log(JSON.stringify([[3, false], [3, false], [2, true], [1, false]].map(([count, close]) => runDetails({count, close}))));";
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", python),
+        (ScorerLang::Typescript, "node", "check.mts", typescript),
+    ] {
+        let runs = execute_generated(&model, lang, program, file, runner);
+        let took: Vec<Value> = (runs.as_array().unwrap().iter())
+            .map(|run| {
+                let spans = run["spans"].as_array().unwrap();
+                let take = spans.iter().find(|span| span["name"] == "take").unwrap();
+                json!([
+                    take["output"],
+                    take["error"],
+                    spans.iter().any(|span| span["name"] == "close")
+                ])
+            })
+            .collect();
+        assert_eq!(
+            took,
+            [
+                json!([{"left": 2}, null, false]),
+                json!([null, "not enough stock", false]),
+                json!([{"left": 0}, null, true]),
+                json!([null, "store cannot take this call now", false]),
+            ],
+            "{lang:?}"
+        );
+    }
+
+    // what is wrong with a system is said where it is written
+    let said = |source: &str| match Bundle.compile_module(source, false) {
+        Err(errors) => errors.iter().map(|error| error.what.clone()).collect::<Vec<_>>().join("\n"),
+        Ok(_) => lower(source).err().unwrap_or_default(),
+    };
+    let shape = |edge: &str, held: &str, tool: &str| {
+        format!(
+            "+(look:edge {{key: {{type: \"string\"}}}})\n    -|:extends|->(action);\n+(desk_graph:graph\n    -|:entry|->(open:vertex)\n        -|:look{edge}|->(open),\n)\n    -|:accepts|->(look);\n(ledger:system {{{held}}}\n    (counter:desk_graph),\n);\n(notes:vars {{held: 1}});\n(desk:agent {{input: {{key: \"a\"}}, output: run.output}});\n(desk)-|:control|->(run:task {{input: desk.input, output: look_up.output}})\n    -|:calls|->(look_up:tool{tool});"
+        )
+    };
+    let reply = " {reply: held[look.key]}";
+    let sound = "{name: \"look\", system: ledger} {input: {key: run.input.key}}";
+    assert_eq!(said(&shape(reply, "held: {a: 1}", sound)), "");
+    for (edge, held, tool, why) in [
+        (
+            reply,
+            "held: {a: 1}",
+            "{name: \"look\", system: ledger} {input: {key: run.input.key}, output: 1}",
+            "`ledger` answers this step, so it states no `output`",
+        ),
+        (
+            reply,
+            "held: {a: 1}",
+            "{name: \"find\", system: ledger} {input: {key: run.input.key}}",
+            "no graph of `ledger` accepts `find`, so nothing answers this step",
+        ),
+        (
+            reply,
+            "held: {a: 1}",
+            "{name: \"look\", system: notes} {input: {key: run.input.key}, output: 1}",
+            "is a `system` vertex",
+        ),
+        (
+            " {reply: held[look.key], count: 2}",
+            "held: {a: 1}",
+            sound,
+            "states `reply`, `error` and what it changes of what `ledger` holds",
+        ),
+        (
+            " {reply: 1, notes[look.key].seen: true}",
+            "held: {a: 1}",
+            sound,
+            "a change is made to something `ledger` holds",
+        ),
+        (
+            reply,
+            "held: {a: range(1, 9)}",
+            sound,
+            "written out in full, with nothing read or drawn",
+        ),
+        (
+            reply,
+            "held: {a: 1}",
+            "{name: \"look\", system: ledger} {input: {key: run.input.key}, metadata: {seen: ledger.held}}",
+            "a step reads only the state of one of its timing graphs",
+        ),
+    ] {
+        let told = said(&shape(edge, held, tool));
+        assert!(told.contains(why), "{why}\n{told}");
+    }
+    // a change is written on an edge that accepts a call, and nowhere else
+    let told = said(
+        "(desk:agent {input: {key: \"a\"}, output: run.output});\n(desk)-|:control|->(run:task {input: desk.input, output: 1, desk.input[desk.input.key].seen: true});",
+    );
+    assert!(
+        told.contains("only an edge that accepts a call changes what is held"),
+        "{told}"
+    );
+}
+
+const RETURNED: &str = r#"
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(bye:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(answer:edge)-|:extends|->(agent_act);
+
++(customer:graph
+    -|:entry|->(opening:vertex)
+        -|:ask {content: "Is the 9:14 running?"}|->(waiting:vertex)
+            -|:answer|->(heard:vertex)
+                =|:exclusive|=>[
+                    -|:ask{weight: 1} {content: "And now?"}|->(waiting),
+                    -|:bye{weight: 2} {content: "Thanks."}|->(done:vertex),
+                ],
+    (done)-|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
++(assistant:graph
+    -|:entry|->(idle:vertex)
+        -|:ask|->(look:tool{name: "lookup_departure"} {input: {train: "9:14"}, output: {status: "on time"}})
+            -|:answer {content: format("It is {}.", look.output.status)}|->(answered:vertex)
+                -|:bye|->(closed:vertex)
+                    -|:exit|->,
+    (answered)-|:ask|->(look),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+(bot:agent {input: talk.opened, output: conversation.output});
+(bot)-|:control|->(conversation:task{name: "conv"} {input: bot.input, output: talk.closed})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+    }
+        (caller:customer),
+        (desk:assistant),
+    );
+"#;
+
+#[test]
+fn a_conversation_that_comes_back_is_a_loop_in_data_and_code() {
+    let model = lower(RETURNED).unwrap();
+    let batch = data::generate(
+        model.clone(),
+        16,
+        Duration::from_secs(3600),
+        data::Distribution::Even,
+        UNIX_EPOCH + Duration::from_secs(7200),
+        3,
+    )
+    .unwrap();
+    let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
+    let mut traces: Vec<Vec<Value>> = Vec::new();
+    for event in &batch.events {
+        if event.span_parents.is_empty() {
+            traces.push(Vec::new());
+        }
+        let span = json!([event.name, json(&event.input), json(&event.output)]);
+        traces.last_mut().unwrap().push(span);
+    }
+    // the customer asks once and may ask again, and each ask is looked up before it is answered
+    let rounds = |trace: &[Value]| {
+        assert_eq!(
+            (&trace[0][0], &trace[0][1], &trace[0][2]),
+            (&json!("conv"), &json!("Is the 9:14 running?"), &json!("Thanks."))
+        );
+        assert!(
+            trace.len() > 1 && trace[1..].iter().all(|span| span[0] == "lookup_departure"),
+            "{trace:?}"
+        );
+        trace.len() - 1
+    };
+    let asked: std::collections::BTreeSet<usize> = traces.iter().map(|trace| rounds(trace)).collect();
+    assert!(asked.contains(&1) && asked.len() > 1, "{asked:?}");
+    let python = "from bot_agent import run_details\nimport json\nprint(json.dumps([run_details() for _ in range(16)]))";
+    let typescript = "import {runDetails} from './bot_agent.mts'; console.log(JSON.stringify([...Array(16).keys()].map(() => runDetails())));";
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", python),
+        (ScorerLang::Typescript, "node", "check.mts", typescript),
+    ] {
+        let runs = execute_generated(&model, lang, program, file, runner);
+        let asked: std::collections::BTreeSet<usize> = (runs.as_array().unwrap().iter())
+            .map(|run| {
+                let spans: Vec<Value> = (run["spans"].as_array().unwrap().iter())
+                    .map(|span| json!([span["name"], span["input"], span["output"]]))
+                    .collect();
+                assert_eq!(run["output"], "Thanks.");
+                rounds(&spans)
+            })
+            .collect();
+        assert!(asked.contains(&1) && asked.len() > 1, "{asked:?}");
+        // the members come back to one place, so the agent takes rounds from there and holds no state
+        let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
+        let agent = (assembly.files.iter())
+            .find(|file| file.name.contains("bot_agent.") && !file.name.contains("types"))
+            .map(|file| file.contents.clone())
+            .unwrap();
+        let round = if lang == ScorerLang::Python {
+            "again = True"
+        } else {
+            "again = true;"
+        };
+        assert!(agent.contains(round), "{agent}");
+        for state in ["\"waiting\"", "\"heard\"", "\"answered\"", "moving"] {
+            assert!(!agent.contains(state), "{state}\n{agent}");
+        }
+    }
+}
 
 #[test]
 fn a_composition_agrees_in_data_and_code() {

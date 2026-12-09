@@ -5,15 +5,14 @@ pub const WORKFLOW: &str = r#"## Timers
 Declare the provider with `(time:provider);`. A `timer` vertex is a stretch of time. It states how long it takes in one of two ways:
 
 - `rate` is a number over a unit, as in `rate: "2/m"`, with `ms`, `s`, `m`, `h` or `d`. The time varies around that pace and is drawn on each visit, short more often than long.
-- `duration` is an exact length, with a `unit` of `ms`, `s`, `m`, `h` or `d` that is seconds when left out. It may be an expression, as in `duration: range(30, 240)`.
+- `duration` is an exact length, an `amount` with a `unit` of `ms`, `s`, `m`, `h` or `d` that is seconds when left out, as in `duration: {amount: 90, unit: "s"}`. The amount may be an expression, as in `duration: {amount: range(30, 240)}`.
 
 Between two steps of a flow, a timer makes the next step start that much later:
 
 ```
 (intake)
     -|:control|->(queue:timer{
-        duration: range(2, 10),
-        unit: "m",
+        duration: {amount: range(2, 10), unit: "m"},
     })
     -|:control|->(review);
 ```
@@ -52,6 +51,32 @@ When several timed actions can happen, their timers run at once and the first to
 A timer may also be a state of a component itself. A step of the component that leaves that state waits until its time is up, which is an action it emits or a `control` edge. An action the component accepts and an exit take no time, so a timer left only by those is an error. A timer holds either a step of its component or an action it times, and not both.
 
 A timer in a composition measures against a `clock` in that composition or in one around it. Without one it is an error.
+
+## Timing a system
+
+A `system` of the agent provider is mocked whole, and how it keeps up over a run is a timing graph it holds. The graph accepts nothing and times nothing. Its states are timers and plain vertices joined by `control` edges, it moves by the clock of the system alone, and the body of each state says what holds while the system stands in it:
+
+```
++(load:graph
+    -|:entry|->(steady:vertex {latency: range(0.1, 0.3), failing: false})
+        -|:control|->(backlog:timer{
+            after: {amount: 2, unit: "h"},
+            duration: {amount: 15, unit: "m"},
+        } {latency: lognormal(1.0, 0.4), failing: chance(0.3)})
+            -|:control|->(steady),
+);
+
+(reservations:system{name: "reservations"} {bookings: {}}
+    (clock:clock),
+    (health:load),
+);
+```
+
+A timer state takes two lengths of time. `after` is how far into the run the state is entered, measured from the start of the clock, and it is entered once. `duration` is how long the state lasts before the graph moves on. So a fault that starts two hours in and lasts a quarter of an hour is one timer with both. A timer with a `rate` and no `duration` lasts a time that varies around that pace. A plain vertex lasts until the state after it is entered. The lengths are fixed, so the amount is a number.
+
+Read the state the system stands in by the name of the graph and a field, as in `reservations.health.latency` on a step or `health.failing` in the guard of an edge that accepts a call. The field is worked out again at each read, so a `chance` or a `lognormal` there is drawn for each call. Every state of the graph states each field that is read.
+
+The clock of a system starts where the window of a run starts. Generated data takes that from `--start` or from the end of the window less `--over`. A generated agent starts the clock with its first run and takes when each run begins from `now`.
 
 ## Layering
 
@@ -135,7 +160,7 @@ Read a clock inside its composition. For how long the whole composition took, re
 
 pub const DEFINITIONS: &str = r#"## Time graph definitions
 
-A `timer` vertex states a `rate` or a `duration`, and not both. It emits no span.
+A `timer` vertex states a `rate` or a `duration`, and not both. It emits no span. A length of time is an object of an `amount` and a `unit`. A timer that is a state of a timing graph a `system` holds may also state `after`, a length of time from the start of the clock, and a body of fields that hold while the system stands in it.
 
 A graph that times actions states each with `-|:times|->`. The `start` action is the time provider's own. A graph whose timer loops through `start` is no step of an agent. It leads to one agent with one `control` edge, and an agent is started by one such graph at most.
 
