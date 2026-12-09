@@ -71,7 +71,6 @@ static SPAN: LazyLock<VertexKind> = LazyLock::new(|| {
         .field("scores", T::Object)
         .field("tags", T::Array)
         .field("duration", T::Number)
-        .field("wait", T::Number)
         .field("local", T::Object)
         .requires("trace_index", T::Number)
         .build()

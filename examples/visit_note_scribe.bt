@@ -8,6 +8,7 @@
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the visit: what brought the patient in, what the exam found, what was agreed and what they take
 (encounter:entity)
@@ -151,8 +152,9 @@
                     metadata: {model: "claude-haiku-4-5"},
                     duration: range(0.3, 0.8),
                 })
+                    # the clinician gets to the note a little later
+                    -|:control|->(unread:timer{duration: range(30, 240)})
                     -|:control|->(signoff:task{name: "clinician_review"} {
                         input: assemble.output,
                         output: {note: assemble.output, medications: reconcile.output.content, status: "awaiting signature"},
-                        wait: range(30, 240),
                     });

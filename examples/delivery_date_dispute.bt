@@ -121,6 +121,15 @@
     -|:emits|->(agent_act)
     -|:accepts|->(user_act);
 
+# how long the customer takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "2/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
 (support:agent {input: talk.opened, output: conversation.output});
 (support)-|:control|->(conversation:task{name: "conversation"} {
     input: support.input,
@@ -138,8 +147,10 @@
                 -|:control{weight: 2}|->(:given{value: {id: "4417", item: "a three-seat sofa", dispatch: "Tuesday", delivery: "Thursday"}}),
                 -|:control{weight: 1}|->(:given{value: {id: "5120", item: "an oak bookcase", dispatch: "Wednesday", delivery: "Friday"}}),
             ],
-        # the time the conversation keeps, which a rate written as text is counted in
+        # the time the conversation keeps, which every timer measures against
         (clock:clock),
-        (shopper:customer{rate: "2/m"}),
+        (shopper:customer),
+        # how long the customer takes to write
+        (keys:typing),
         (desk:assistant),
     );

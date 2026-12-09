@@ -252,6 +252,15 @@
     -|:emits|->(agent_act)
     -|:accepts|->(user_act);
 
+# how long the guest takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "2/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
 (access:agent {input: visit.opened, output: desk.output});
 (access)-|:control|->(desk:task{name: "access_desk"} {
     input: access.input,
@@ -290,8 +299,10 @@
             -|:control|->(:policy{subject: "the rush line", verb: "admit", complement: "guests in order when seats are released"})
             -|:control|->(:policy{subject: "the door lead", verb: "decide", complement: "admission without a ticket"})
             -|:control|->(:policy{subject: "a day pass", verb: "cover", complement: "the day printed on it"}),
-        # the time the conversation keeps, which a rate written as text is counted in
+        # the time the conversation keeps, which every timer measures against
         (clock:clock),
-        (visitor:guest{rate: "2/m"}),
+        (visitor:guest),
+        # how long the guest takes to write
+        (keys:typing),
         (counter:assistant),
     );

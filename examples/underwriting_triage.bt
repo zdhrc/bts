@@ -8,6 +8,7 @@
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the account a broker submits, and what the submission left out
 (submission:entity)
@@ -126,10 +127,11 @@
         output: {role: "assistant", content: format("To quote {} we need {}.", submission.attributes.insured, context.item)},
         metadata: {model: "claude-haiku-4-5"},
     })
+        # a broker takes a few minutes to answer
+        -|:control|->(pending:timer{duration: range(60, 600)})
         -|:control|->(answer:tool{name: "await_broker_reply"} {
             input: {reference: submission.attributes.reference, item: context.item},
             output: {item: context.item, received: true},
-            wait: range(60, 600),
         })
             -|:exit|->,
 );

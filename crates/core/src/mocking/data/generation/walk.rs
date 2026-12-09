@@ -8,7 +8,7 @@
 use crate::mocking::data::{Attachment, Value as Json};
 use crate::mocking::{EvaluateError, Evaluation, Function};
 use crate::providers::Supplied;
-use crate::providers::time::Reading;
+use crate::providers::time::{self, Reading};
 use bts_lang::walking::{Answer, Datum, Draw, Environment, Foreign, Part, Plan, Position};
 use bts_lang::{BindingId, ElementId, Model, Range, Value, VertexId};
 use rand::{Rng, SeedableRng};
@@ -248,8 +248,23 @@ fn datum(value: &Json) -> Datum {
 }
 
 impl Environment for Mocking<'_> {
-    fn pace(&self, rate: &str) -> Result<f64, String> {
-        crate::providers::time::rate(rate)
+    fn keeps_time(&self, state: VertexId) -> bool {
+        time::timer(self.model, state)
+    }
+
+    fn timer(&self, at: &Position, _state: VertexId, stated: &[(String, Datum)]) -> Result<f64, String> {
+        let span = time::span(|key| {
+            let (_, value) = stated.iter().find(|(name, _)| name == key)?;
+            Some(match value {
+                Datum::Str(text) => time::Stated::Text(text),
+                value => value.number().map_or(time::Stated::Other, time::Stated::Number),
+            })
+        })?;
+        match span {
+            time::Span::Fixed(seconds) => Ok(seconds),
+            time::Span::Rate(pace) => (self.draw(at, Draw::Exponential { mean: 1.0 / pace })?.number())
+                .ok_or_else(|| "a time is a number of seconds".to_owned()),
+        }
     }
 
     fn draw(&self, at: &Position, draw: Draw<'_>) -> Result<Datum, String> {
@@ -342,7 +357,7 @@ impl Environment for Mocking<'_> {
         }
         let ElementId::Vertex(vertex) = owner else { return None };
         // a clock is read as a mark, and the time is filled in where the value lands in a span
-        if let Some(reading) = crate::providers::time::reading(self.model, vertex, key) {
+        if let Some(reading) = time::reading(self.model, vertex, key) {
             return Some(Answer::Is(Datum::Foreign(Foreign::new(reading))));
         }
         // a contributor that walks the vertex says what the key holds

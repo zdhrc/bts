@@ -1551,7 +1551,7 @@ mod composition {
         assert_eq!(
             errors(&undeclared),
             [
-                "`ping` is an action `one` neither emits nor accepts, state it on the kind with -|:emits|->(ping) or -|:accepts|->(ping)"
+                "`ping` is an action `one` neither emits, accepts nor times, state it on the kind with -|:emits|->(ping), -|:accepts|->(ping) or -|:times|->(ping)"
             ]
         );
         let parallel = format!(
@@ -1670,65 +1670,94 @@ mod composition {
     }
 
     #[test]
-    fn members_with_a_timed_rate_run_at_once_and_the_first_to_finish_moves() {
-        // two members that never meet, each with two steps of its own
+    fn a_member_that_times_an_action_says_when_it_happens_and_the_first_to_finish_goes() {
+        // two members that never meet, each with two actions of its own, and a member that times each
         let source = r#"
-+(walker:graph
-    -|:entry|->(here:vertex)
-        -|:control|->(halfway:vertex)
-            -|:control|->(there:vertex)
++(hold:vertex{seconds: {type: "number"}});
++(ping:edge)-|:extends|->(action);
++(pong:edge)-|:extends|->(action);
++(pinger:graph
+    -|:entry|->(first:vertex)
+        -|:ping|->(second:vertex)
+            -|:ping|->(last:vertex)
                 -|:exit|->,
-);
+)
+    -|:emits|->(ping);
++(ponger:graph
+    -|:entry|->(first:vertex)
+        -|:pong|->(second:vertex)
+            -|:pong|->(last:vertex)
+                -|:exit|->,
+)
+    -|:emits|->(pong);
++(slowly:graph
+    -|:entry|->(holding:hold{seconds: 5})
+        -|:ping|->(holding),
+    (holding)-|:exit|->,
+)
+    -|:times|->(ping);
++(quickly:graph
+    -|:entry|->(holding:hold{seconds: 2})
+        -|:pong|->(holding),
+    (holding)-|:exit|->,
+)
+    -|:times|->(pong);
 (race:composition
-    (slow:walker{rate: "5"}),
-    (fast:walker{rate: "2"}),
+    (slow:pinger),
+    (fast:ponger),
+    (five:slowly),
+    (two:quickly),
 );
 "#;
-        // a provider that keeps time: the rate says how many seconds a move takes, with nothing drawn about it
+        // a provider that keeps time: a state takes the seconds it states, and no time when it states none
         struct Steady;
         impl Environment for Steady {
-            fn pace(&self, rate: &str) -> Result<f64, String> {
-                rate.parse::<f64>()
-                    .map(|seconds| 1.0 / seconds)
-                    .map_err(|error| error.to_string())
+            fn keeps_time(&self, _: bts_lang::VertexId) -> bool {
+                true
             }
-            fn draw(&self, _: &Position, draw: Draw<'_>) -> Result<Datum, String> {
-                match draw {
-                    Draw::Exponential { mean } => Ok(Datum::Float(mean)),
-                    _ => Err("only a time to move is drawn".to_owned()),
-                }
+            fn timer(&self, _: &Position, _: bts_lang::VertexId, stated: &[(String, Datum)]) -> Result<f64, String> {
+                Ok(match stated.iter().find(|(key, _)| key == "seconds") {
+                    Some((_, Datum::Int(seconds))) => *seconds as f64,
+                    _ => 0.0,
+                })
+            }
+            fn draw(&self, _: &Position, _: Draw<'_>) -> Result<Datum, String> {
+                Err("nothing is drawn".to_owned())
             }
         }
         let (model, outcome) = ran_with(source, "race", &Steady);
         assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
-        assert_eq!(
-            states(&model, &outcome),
-            [
-                "slow.here",
-                "fast.here",
-                "fast.halfway",
-                "fast.there",
-                "slow.halfway",
-                "slow.there"
-            ]
-        );
-        let mut waited: Vec<(usize, f64)> = (outcome.occurrences.iter())
-            .filter_map(|occurrence| match &occurrence.what {
-                Occurred::Move { index, waited, .. } if *index > 0 => Some((*index, waited.as_secs_f64())),
-                _ => None,
-            })
+        let acted: Vec<String> = (states(&model, &outcome).into_iter())
+            .filter(|state| !state.ends_with(".holding") && !state.ends_with(".first"))
             .collect();
+        assert_eq!(acted, ["fast.second", "fast.last", "slow.second", "slow.last"]);
+        let mut waited: Vec<(usize, f64)> = Vec::new();
+        for occurrence in &outcome.occurrences {
+            if let Occurred::Move { index, waited: took, .. } = &occurrence.what
+                && *index > 0
+                && !took.is_zero()
+            {
+                waited.push((*index, took.as_secs_f64()));
+            }
+        }
         waited.sort_by_key(|(index, _)| *index);
-        // The clock starts with the first move. The fast member takes two seconds for its second, the
-        // slow one has had five to go since the start and moves a second later, then takes five more.
-        assert_eq!(waited, [(1, 0.0), (2, 2.0), (3, 1.0), (4, 5.0)]);
-        // a rate written as text needs a provider that keeps time
+        // The timers run at once. The fast member acts after two seconds and after two more. The slow
+        // one has had five to go since the start, so it acts a second later, and then takes five more.
+        assert_eq!(waited, [(1, 2.0), (2, 2.0), (3, 1.0), (4, 5.0)]);
+        // with no provider that keeps time, the same members move and nothing takes any
         let (_, outcome) = ran(source, "race");
-        assert!(
-            outcome.failures[0].to_string().contains("no provider here keeps time"),
-            "{:#?}",
-            outcome.failures
+        assert_eq!(outcome.failures, [], "{:#?}", outcome.failures);
+        // an action waits where the member that times it has no edge for it, and one that never comes is reported
+        let once = source.replace(
+            "        -|:ping|->(holding),\n    (holding)-|:exit|->,",
+            "        -|:ping|->(spent:vertex)\n            -|:exit|->,",
         );
+        let errors = errors(&once);
+        assert!(errors[0].contains("`slow` is not at an exit"), "{errors:?}");
+        // a member times what the others do
+        let both = source.replace("    -|:times|->(ping);", "    -|:times|->(ping)\n    -|:emits|->(ping);");
+        let errors = self::errors(&both);
+        assert!(errors.iter().any(|error| error.contains("takes part in it")), "{errors:?}");
     }
 
     #[test]
@@ -1802,7 +1831,7 @@ mod composition {
         );
         assert_eq!(
             errors(&leaked),
-            ["`pong` is exchanged inside `pair`, so `r` cannot emit or accept it"]
+            ["`pong` is exchanged inside `pair`, so `r` cannot emit, accept or time it"]
         );
     }
 

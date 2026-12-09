@@ -304,39 +304,40 @@ fn a_shape_states_when_the_traces_of_each_agent_begin() {
     use bts_core::providers::{Provider as _, time};
     let joined = With(With(braintrust::PROVIDER, world::Bundle), time::Bundle);
     assert_eq!(conformance::check(&joined), Vec::<String>::new());
-    // arrivals start an agent, so the provider says itself that it is built on the agent provider
+    // a graph starts an agent, so the provider says itself that it is built on the agent provider
     assert_eq!(time::SCHEMA.requires, ["agent"]);
     let agent = r#"
 (desk:agent{name: "desk"} {input: "hi", output: root.output})
     -|:control|->(root:task{name: "handle"} {input: desk.input, output: "ok"});
 "#;
-    let compile = |arrivals: &str| {
-        let text = format!("(time:provider);\n{arrivals}{agent}");
+    let compile = |starting: &str| {
+        let text = format!("(time:provider);\n{starting}{agent}");
         let source = bts_lang::semantics::Source {
             name: "shape.bt",
             text: &text,
         };
         joined.compile_declared(&[source], false)
     };
-    let model = compile(
-        r#"(traffic:arrivals{
-    rate: "30/m",
-    dist: "business",
-})
-    -|:control|->(desk);"#,
-    )
-    .unwrap();
-    let stated = time::arrivals(&model.walked.graph).unwrap();
-    let [arrivals] = stated.as_slice() else { panic!("{stated:?}") };
-    assert_eq!(arrivals.agent, model.walked.agents[0].vertex);
-    assert_eq!(arrivals.rate, 0.5);
-    assert!(matches!(arrivals.distribution, data::Distribution::Rate(_)));
-    // an arrivals vertex is no step, so the agent's traces are what they were
+    let stated = r#"+(opening_hours:graph
+    -|:entry|->(between:timer{rate: "30/m", dist: "business"})
+        -|:start|->(between),
+    (between)-|:exit|->,
+)
+    -|:times|->(start);
+(shift:opening_hours)
+    -|:control|->(desk);"#;
+    let model = compile(stated).unwrap();
+    let read = time::starts(&model.walked.graph).unwrap();
+    let [starts] = read.as_slice() else { panic!("{read:?}") };
+    assert_eq!(starts.agent, model.walked.agents[0].vertex);
+    assert_eq!(starts.rate, 0.5);
+    assert!(matches!(starts.distribution, data::Distribution::Rate(_)));
+    // a graph that starts an agent is no step, so the agent's traces are what they were
     let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let streams = [data::Stream {
-        agent: arrivals.agent,
+        agent: starts.agent,
         count: 4,
-        distribution: arrivals.distribution.clone(),
+        distribution: starts.distribution.clone(),
     }];
     let batch = data::generate_streams(model, &streams, Duration::from_secs(3_600), now, 7, &WriteFilter::default()).unwrap();
     assert_eq!(batch.events.len(), 4);
@@ -345,26 +346,30 @@ fn a_shape_states_when_the_traces_of_each_agent_begin() {
     // a shape that does not declare the provider is told the line to add
     let source = bts_lang::semantics::Source {
         name: "shape.bt",
-        text: "(agent:provider);\n(traffic:arrivals{rate: \"2/s\"});",
+        text: "(agent:provider);\n(between:timer{rate: \"2/s\"});",
     };
     let errors = joined.compile_declared(&[source], true).unwrap_err();
     assert!(errors[0].what.contains("add `(time:provider);`"), "{errors:?}");
-    for (arrivals, message) in [
-        (r#"(traffic:arrivals{rate: "fast"})-|:control|->(desk);"#, "rate must end in"),
-        (r#"(traffic:arrivals{rate: "0/h"})-|:control|->(desk);"#, "greater than zero"),
-        (r#"(traffic:arrivals{rate: "2/s", dist: "busy +"})-|:control|->(desk);"#, ""),
-        (r#"(traffic:arrivals{rate: "2/s"});"#, "lead to one agent"),
-        (r#"(traffic:arrivals{rate: "2/s"})-|:control|->(root);"#, "lead to one agent"),
+    for (starting, message) in [
+        (stated.replace("30/m", "fast"), "rate must end in"),
+        (stated.replace("30/m", "0/h"), "greater than zero"),
+        (stated.replace("business", "busy +"), ""),
+        (stated.replace("rate: \"30/m\", ", ""), "states a `rate`"),
+        (stated.replace("\n    -|:control|->(desk)", ""), "leads to one agent"),
+        (stated.replace("(desk);", "(root);"), "leads to one agent"),
         (
-            r#"(traffic:arrivals{rate: "2/s"})-|:control|->(desk);
-(more:arrivals{rate: "1/s"})-|:control|->(desk);"#,
-            "already has arrivals",
+            stated.replace("-|:start|->(between),", "-|:start|->(spent:vertex),"),
+            "leads back to itself through `start`",
+        ),
+        (
+            format!("{stated}\n(night:opening_hours)\n    -|:control|->(desk);"),
+            "already started by another graph",
         ),
     ] {
-        let errors = compile(arrivals).unwrap_err();
+        let errors = compile(&starting).unwrap_err();
         assert!(
             errors.iter().any(|error| error.what.contains(message)),
-            "{arrivals}: {errors:?}"
+            "{starting}: {errors:?}"
         );
     }
 }

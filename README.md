@@ -238,6 +238,27 @@ The Braintrust provider emits a span for each state that is one, so the assistan
 
 Where something is written says who knows it. `order` sits in the composition, so both components read it and the lookup returns what the customer is asking about. `recalled` sits inside `customer`, so it is the customer's own, and the assistant cannot read it. One customer in four remembers the day the order ships, asks about that day, and is answered from the record. See [delivery date dispute](examples/delivery_date_dispute.bt), where that customer goes on to dispute the answer.
 
+Timing is a graph too. Declare `(time:provider);`, give the composition a `clock`, and compose a graph that times what the customer says:
+
+```bts
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "2/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+```
+
+```
+        (clock:clock),
+        (shopper:customer),
+        (keys:typing),
+        (helper:assistant),
+```
+
+A `timer` is a stretch of time, stated as a `rate` that varies or as an exact `duration` with a `unit`. A graph kind states which actions it `times`, and an action that is timed waits for the timer it leaves. Here the first message is at once and each later one takes about half a minute. The same graph can be composed into any conversation, and a composition can be a component of another, so each side and the two together can each have their own timing. `clock.now` and `clock.elapsed` read the time inside the composition. A timer written between two steps of a flow makes the next step start that much later.
+
 ## Use the model
 
 The following workflows consume the support graph through the Braintrust provider. Generate data from its possible behaviors, build a mock implementation, or add definitions for evaluation and resource management.
@@ -258,7 +279,7 @@ bts write traces --from support.bt --count 200 --over 24h
 
 Use `--rate 20/h` instead of `--count` for a traffic rate, or `--offset 1d` to move the window into the past. `--seed` reproduces sampled values, and `--json` makes the run summary machine-readable.
 
-Traces arrive at irregular moments, the way requests do. `--dist` says how busy each moment of the window is. It takes `uniform` (the default), `daily`, `weekly`, `business`, or an expression over the clock:
+With `--count` alone, traces are evenly spaced across the window. `--dist` makes them arrive at irregular moments, the way requests do, and says how busy each moment of the window is. It takes `uniform`, `daily`, `weekly`, `business`, or an expression over the clock:
 
 ```sh
 bts write traces --from support.bt --count 500 --over 14d \
@@ -267,15 +288,22 @@ bts write traces --from support.bt --count 500 --over 14d \
 
 The expression reads `hour` (0 up to 24, with a fraction), `weekday` (0 for Monday to 6 for Sunday), `day` (days since the window started) and `t` (0 to 1 across the window), in UTC. It may use `pi`, arithmetic, comparisons, `? :` and the functions `sin`, `cos`, `abs`, `floor`, `ceil`, `round`, `min`, `max` and `clamp`. Only its shape matters, since the number of traces is given: `weekday < 5 ? 1 : 0.2` makes weekends quiet, and `t` ramps traffic up across the window.
 
-A shape can carry its own traffic. Declare the time provider and lead from an `arrivals` vertex to each agent:
+A shape can carry its own traffic. Declare the time provider and write a graph whose timer leads back to itself through `start`, joined to the agent it starts:
 
 ```bts
 (time:provider);
 
-(traffic:arrivals{
-    rate: "20/h",
-    dist: "business",
-})
++(opening_hours:graph
+    -|:entry|->(between:timer{
+        rate: "20/h",
+        dist: "business",
+    })
+        -|:start|->(between),
+    (between)-|:exit|->,
+)
+    -|:times|->(start);
+
+(shift:opening_hours)
     -|:control|->(support);
 ```
 
@@ -395,6 +423,9 @@ import init, { generate, validate, type GenerateOptions } from "./bts-wasm/bts_w
 await init();
 
 const source = `
+(agent:provider);
+(braintrust:provider);
+
 (support:agent {input: "Help with billing", output: request.output});
 (support)-|:control|->(request:task {
     input: support.input,
@@ -471,6 +502,481 @@ if (!result.ok) {
 ```
 
 Send the supplied `Uint8Array` body once, honor the abort signal, and consume the response body before resolving. Core handles chunking and retries, including `Retry-After`. A transport rejection can set `retryable: true` for a connection failure or timeout. Write failures report acknowledged row IDs in `error.details`, and interrupted requests may have written additional rows. Browser writes currently reject attachments before sending requests. Generation still returns attachment descriptors for the host to resolve. Dataset, automation, and experiment synchronization are not exposed by the browser package.
+
+## Migrating from 0.5.0
+
+A shape written for 0.5.0 does not parse on 0.6.0. There is no migration command. Run `bts check syntax` on each shape and fix what it reports, then run it again, because a parsing error hides the errors after it. Most old forms fail with a hint that names the new form. The few that do not are marked below.
+
+Work in this order: move bodies inside the parentheses, hug the properties, rename kinds and properties, rewrite joins, add the provider lines, then run a seeded dry run and read the output.
+
+### Shape syntax
+
+#### Properties and bodies
+
+The body of a vertex now goes inside its parentheses. Properties hug the kind with no space, and one brace group after a space is the body. This holds for every element: vertices, edges, splits, joins and definitions.
+
+0.5.0:
+
+```
+(support)-|:next|->(request:task {name: "billing-support"}) {
+    input: support.input,
+    output: reply.output,
+};
+```
+
+0.6.0:
+
+```
+(support)-|:control|->(request:task{name: "billing-support"} {
+    input: support.input,
+    output: reply.output,
+});
+```
+
+A vertex with a body and no properties is written `(request:task {input: support.input})`, with the space. On an edge, `-|:next {when: x}|->` becomes `-|:control{guard: x}|->`.
+
+#### Renamed kinds, properties and accessors
+
+| Where | 0.5.0 | 0.6.0 |
+| --- | --- | --- |
+| Vertex kind | `node` | `vertex` |
+| Vertex kind | `network` | `subgraph`, with its members listed inside the parentheses |
+| Vertex kind | `relation` | `hyperedge` |
+| Edge kind | `next` | `control` |
+| Edge kind | `feeds` | `data`, written as ports on fields (see below) |
+| Edge kind | `requires` | `depends` |
+| Edge property | `when` | `guard` |
+| Split kind | `weighted` | `exclusive`, with a `weight` on each branch |
+| Split kind | `repeat` | `each` over an integer interval (see below) |
+| Split kind | `conditional` | `inclusive` |
+| Join kind | `accumulate` | `synchronize` |
+| Join kind | `first` | `discriminator` |
+| Join kind | `merge` | `multimerge` |
+| Join kind | `quorum` | `partial` |
+| Split accessor | `.paths` | `.branches` |
+| Definition header | `node`, `fork`, `junction`, `trait` | `vertex`, `split`, `join`, `schema` |
+| Scorer step key | `when` | `guard` |
+| Scorer step key | `repeat` | `instances` |
+
+`calls`, `parallel`, `exclusive`, `each`, `reduce`, `link`, `contains`, `incidence`, `vars`, `weight` and `max_traversals` keep their names. The words fork and junction are now split and join everywhere, and a node is a vertex.
+
+Each row fails with a hint that names the new form.
+
+#### Joins
+
+The inputs of a join are written before the connector, in brackets, and the connector is `=|...|=>`.
+
+0.5.0:
+
+```
+(lookup)
+    =|:exclusive|=>[
+        -|known:next {when: source.output.found}|->(schedule:task) {
+            output: "Route to scheduling",
+        },
+        -|unknown:next {when: !source.output.found}|->(register:task) {
+            output: "Route to registration",
+        },
+    ]
+        >|:first {observe: "result"} |known|, |unknown||>>(finish:task) {
+            output: context.arrivals[0].value,
+        };
+```
+
+0.6.0:
+
+```
+(lookup)
+    =|:exclusive|=>[
+        -|known:control{guard: source.output.found}|->(schedule:task {
+            output: "Route to scheduling",
+        }),
+        -|unknown:control{guard: !source.output.found}|->(register:task {
+            output: "Route to registration",
+        }),
+    ]
+        [|known|, |unknown|]=|:discriminator{observe: "result"}|=>(finish:task {
+            output: context.arrivals[0].value,
+        });
+```
+
+`context.arrivals`, `context.arrival`, `context.accumulator` and `observe` are unchanged.
+
+#### Repeat and weighted splits
+
+A `repeat` split with a `count` becomes an `each` split over the integers from 0 through one less than the count. `context.index` and `context.count` read as before, and `context.item` is the same number as the index.
+
+0.5.0:
+
+```
+(request)
+    =|:repeat {count: 3}|=>[
+        -|:calls|->(attempt:tool) {
+            output: context.index,
+        },
+    ];
+```
+
+0.6.0:
+
+```
+(request)
+    =|:each{items: 0..3 - 1}|=>[
+        -|:calls|->(attempt:tool {
+            output: context.index,
+        }),
+    ];
+```
+
+A `weighted` split becomes an `exclusive` split. The weights stay on the branches.
+
+0.5.0:
+
+```
+(request)
+    =|:weighted|=>[
+        -|:calls {weight: 3}|->(cached:tool) {
+            output: "hit",
+        },
+        -|:calls {weight: 1}|->(fetched:tool) {
+            output: "miss",
+        },
+    ];
+```
+
+0.6.0:
+
+```
+(request)
+    =|:exclusive|=>[
+        -|:calls{weight: 3}|->(cached:tool {
+            output: "hit",
+        }),
+        -|:calls{weight: 1}|->(fetched:tool {
+            output: "miss",
+        }),
+    ];
+```
+
+#### Data between fields
+
+A `feeds` edge with `value` and `into`, and the `<-` marker on the receiving field, are gone. A field now gives a value with `~|:data {expression}|~>`, and a field takes one with `<~`. The value moves from the edge to the field that gives it.
+
+0.5.0:
+
+```
+(root)-|:calls, :feeds {value: source.input, into: target.input}|->(lookup:tool) {
+    input: <-,
+    output: {attempt: self.input.attempt},
+};
+```
+
+0.6.0:
+
+```
+(retrying)-|:control|->(root:task {
+    input: ~|:data {retrying.input}|~>,
+    output: finish.output,
+});
+(root)-|:calls|->(lookup:tool {
+    input: <~,
+    output: {attempt: self.input.attempt},
+});
+```
+
+Bare `<~` takes the field of the same name from the step before. `<~|output|~` takes another field, `<~|(search).output|~` takes from a named vertex, and `<~|output|~>` takes a value and gives it onward. A `feeds` edge reports "use data". The `<-` marker has no hint and reports "expected expression", and it is reported first.
+
+#### Loops
+
+The cycle edge `~|...|~>` is gone. A loop is a `control` edge that returns to a vertex earlier on its own path. `guard` and `max_traversals` stay on that edge. The old form has no hint and reports "expected `;` after a graph statement".
+
+0.5.0:
+
+```
+(check)~|again:next {when: source.output.retry, max_traversals: 3}|~>(lookup);
+```
+
+0.6.0:
+
+```
+(check)-|again:control{guard: source.output.retry, max_traversals: 3}|->(lookup);
+```
+
+#### Definitions
+
+A definition header names `vertex`, `edge`, `split`, `join` or `schema`. Property descriptors hug the construct and field descriptors are the body inside the parentheses. A `trait` is a `schema`, and it is `on` `vertex`.
+
+0.5.0:
+
+```
++(retrieval:trait) {considered: {type: "number", required: true}}
+    -|:on|->(node);
++(doc_search:node)
+    -|:extends|->(tool)
+    -|:has|->(retrieval);
+```
+
+0.6.0:
+
+```
++(retrieval:schema {considered: {type: "number", required: true}})
+    -|:on|->(vertex);
++(doc_search:vertex)
+    -|:extends|->(tool)
+    -|:has|->(retrieval);
+```
+
+#### Scorer steps
+
+0.5.0:
+
+```
+(quality:scorer) {
+    steps: [
+        {when: context.output == null, score: 0},
+    ],
+    score: 1,
+};
+```
+
+0.6.0:
+
+```
+(quality:scorer {
+    steps: [
+        {guard: context.output == null, score: 0},
+    ],
+    score: 1,
+});
+```
+
+A counted step, `{repeat: n, steps: [...]}`, is written `{instances: n, steps: [...]}`.
+
+#### Patterns
+
+A pattern is written between slashes with a quantifier, and the matched vertex is named and selected after the closing slash. The `?<...>` form and its `@` marker are gone.
+
+0.5.0:
+
+```
+(summary:node) {
+    size: ?<(a)-|:next|->(@:node)>.size,
+};
+```
+
+0.6.0:
+
+```
+(summary:vertex {
+    size: /:all (a)-|:control|->(found:vertex)/.(found).size,
+});
+```
+
+#### Comments and strings
+
+- `//` no longer starts a comment. Write `#`.
+- In a quoted string a backslash is an escape. `\"`, `\\`, `\n`, `\t` and `\r` are accepted and any other backslash is an error, so write `\\` for a backslash. Multi-line strings and heredocs take backslashes as written.
+- `format` takes `{{` and `}}` as literal braces.
+
+#### World provider
+
+- `relation` is `hyperedge`. Its `incidence` edges are unchanged.
+- The `intent` kind is removed, along with the functions `express`, `expression`, `expression_candidates`, `refer`, `remember` and `unmentioned`. Write what a speaker says as a `statement` or a `sentence` with a split wherever the wording varies. `mentioned` and `reference` are the new functions for what a message is about. These removals have no hint.
+- A `setting` lists its walks inside its parentheses, as a `subgraph` does. `(trip:setting {nodes: [(traveler), (booking)], edges: []})` becomes `(trip:setting (traveler), (booking))`.
+
+### Provider lines
+
+Every shapefile now declares the providers it is written with, one root statement each:
+
+```
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+(time:provider);
+```
+
+- `agent` supplies `agent`, `task`, `tool`, `llm`, `span`, `function` and `scorer`, and the functions `tokens`, `attachment`, `noise`, `json` and `decimal`.
+- `braintrust` supplies `dataset`, `case`, `experiment`, `facet` and `automation`. It brings `agent` with it. `bts write traces` needs it.
+- `world` supplies walks, sentences, entities, personas, series and the text functions.
+- `time` supplies `timer` and `clock`.
+
+A 0.5.0 shape needs `(agent:provider);` and `(braintrust:provider);`, plus `(world:provider);` if it uses world kinds. A kind or function of a provider the shape does not declare is an error that names the line to add. One declaration covers every file of a module. A shape with no declaration is checked against the language alone.
+
+The whole of the 0.5.0 README shape, migrated:
+
+```
+(agent:provider);
+(braintrust:provider);
+
+(support:agent {
+    input: {question: "Where can I download my invoices?"},
+    output: reply.output,
+});
+
+(support)-|:control|->(request:task {
+    input: support.input,
+    output: reply.output,
+    tags: ["billing"],
+});
+
+(request)-|:calls|->(search:tool {
+    input: {query: request.input.question},
+    output: ~|:data {question: request.input.question, article: "Download invoices from Billing > Invoices."}|~>,
+})
+    -|:control|->(reply:llm {
+        input: <~|handoff:data (search).output|~,
+        output: self.input.article,
+        duration: range(0.4, 0.8),
+    });
+```
+
+### Timing
+
+The span field `wait` is removed. A step that used `wait` now has a `timer` written before it in the flow. Declare `(time:provider);` to use one. The old field reports "unknown field `wait`" and says to put a `timer` vertex before the step.
+
+0.5.0:
+
+```
+(reconcile)
+    -|:next|->(signoff:task {name: "clinician_review"}) {
+        input: assemble.output,
+        wait: range(30, 240),
+    };
+```
+
+0.6.0:
+
+```
+(reconcile)
+    -|:control|->(unread:timer{duration: range(30, 240)})
+    -|:control|->(signoff:task{name: "clinician_review"} {
+        input: assemble.output,
+    });
+```
+
+A `timer` vertex is a stretch of time. `timer{rate: "2/m"}` varies around that pace. `timer{duration: 90, unit: "s"}` is exact, `unit` is `ms`, `s`, `m`, `h` or `d` and defaults to `s`, and `duration` may be an expression such as `range(30, 240)`.
+
+The rest of the time provider is new and nothing in a 0.5.0 shape has to change for it:
+
+- Timing inside a composition is a graph of its own. It states which actions it times with `-|:times|->(action)` and is composed beside a `(clock:clock)`.
+
+```
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "2/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
+(talk:composition
+    (clock:clock),
+    (shopper:customer),
+    (keys:typing),
+    (desk:assistant),
+);
+```
+
+- A `rate` on a component of a composition is a number, a weight. A text rate such as `rate: "2/m"` on a component is an error that points to `timer`.
+- `clock.now` and `clock.elapsed` can be read inside a composition that holds a `(clock:clock)`.
+- A composition can be a component of another composition, in generated agents as well as in data.
+- A shape can state how often an agent starts. Write a graph whose timer loops through the `start` action and join it to the agent with a `control` edge:
+
+```
++(opening_hours:graph
+    -|:entry|->(between:timer{
+        rate: "20/h",
+        dist: "business",
+    })
+        -|:start|->(between),
+    (between)-|:exit|->,
+)
+    -|:times|->(start);
+
+(shift:opening_hours)
+    -|:control|->(support);
+```
+
+`bts write traces` with neither `--count` nor `--rate` then uses it.
+
+### CLI
+
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| `bts sync automation scorers` and `bts sync automation topics` | `bts sync automations scorers` and `bts sync automations topics`. There is no alias. |
+| `--dist linear` | Leave `--dist` out. Traces are evenly spaced, as before. |
+| `--dist sine` | `--dist 'sin(pi * t)'` gives the same single peak in the middle of the window, with the moments drawn at random. |
+| `--filter 'block.kind != "scorer"'` | `--filter 'part.kind != "scorer"'`. `block.name` is `part.name`. |
+| `bts write experiments --dry-run` | `bts write experiments --dry-run --local` |
+
+- `--dist` on `write traces` and `check perf` takes `uniform`, `daily`, `weekly`, `business`, or an expression over `hour`, `weekday`, `day` and `t` in UTC, such as `1 + 0.8 * sin(2 * pi * hour / 24)`. With any of these, traces arrive at irregular moments that follow the rate.
+- `write traces` no longer requires `--count` or `--rate` when the shape states how often its agents start. A run with neither and no such graph fails and names the agent. `--count` or `--rate` is used for every agent in place of what the shape states, and `--dist` replaces each `dist`.
+- `--start` and `--end` cannot be combined with `--over`.
+- `write experiments --dry-run` now reads the synced dataset rows and checks that each scorer is deployed. It needs credentials and a synced dataset, and it fails where a write would. `--dry-run --local` is the 0.5.0 behavior: it reads the cases in the file and contacts nothing. The dry run output has `dataset_source`, which is `remote` or `local`, and a remote dry run adds `dataset_id` and `dataset_version` to each experiment.
+- `bts build` follows the provider lines. A shape that declares `braintrust` builds the agent that logs to Braintrust, as before. A shape that declares `agent` alone builds plain code with no Braintrust dependency.
+- `bts check syntax` also reports what generation would refuse, so a shape can fail here that used to fail only at `write traces`. A long list of diagnostics shows the first 20 and counts the rest.
+- `--from` and `check syntax` also take a directory of `.bt` files, read as one module.
+
+### Generated agents
+
+- An agent module no longer carries its own runtime. All agents of a project share `src/agents/agent_runtime` (`.py` or `.mts`), with `english_data` beside it and `token_count` when an agent counts tokens. The per-agent `<name>_agent_runtime` file is no longer written. Delete it from an old output directory if the build does not.
+- `run`, `run_details` and `run_traced` (`runDetails` and `runTraced` in TypeScript) keep their names, and existing calls work unchanged.
+- `run_details` takes a logger last:
+
+```python
+def run_details(input=_MISSING, *, random_source=random.random, logger=None): ...
+def run(input=_MISSING, *, random_source=random.random): ...
+def run_traced(logger, input=_MISSING, *, random_source=random.random): ...
+```
+
+```ts
+export function runDetails(input: unknown = _MISSING, randomSource: () => number = Math.random, logger: any = null)
+export function run(input: unknown = _MISSING, randomSource: () => number = Math.random): unknown
+export function runTraced(logger: any, input: unknown = _MISSING, randomSource: () => number = Math.random): unknown
+```
+
+- An agent built from a shape that declares `agent` alone takes no logger and exports no `run_traced`.
+- Each row of `spans` in a detailed result has `start`, in seconds from the start of the run, beside `duration`. Branches of a parallel split report the same `start`, and a parent's `duration` is the extent of its children and not their sum. A scorer span starts where the span it scores ends.
+- An `llm` span in a detailed result has `prompt_cached_tokens` and `time_to_first_token` in its `metrics`.
+
+### Trace output
+
+The same shape and seed give different values than on 0.5.0 in these places:
+
+- Row and span ids follow from the seed, the name of the root span and the place of the trace in the run. Writing again with the same `--seed` replaces the rows of the earlier run. Use a different seed to add traces beside an earlier run.
+- An `llm` span with no `duration` lasts between 0.5 and 2.5 seconds. It was 0.1 seconds.
+- Every `llm` span has `prompt_cached_tokens` and `time_to_first_token` in its `metrics`, unless the shape writes them.
+- `tokens` counts a chat message by its content and by the name and arguments of each tool call, and not by the JSON around them. A list of chat messages adds 3 for each message and 3 for the reply. `prompt_tokens`, `completion_tokens` and `tokens` on `llm` spans change with it.
+- Branches of a `parallel` split start together, and a join starts when the arrivals it waits for are over. Traces with parallel work are shorter than before.
+- An expression that reads inside an attachment sees `filename`, `content_type` and `key`. The `type` key is gone, and a token count over an attachment counts those three.
+- A step that had a `wait` is placed by its timer.
+
+### Rust and wasm APIs
+
+wasm:
+
+- A source needs its provider lines, like any shape.
+- `GenerateOptions.distribution` is a string that takes what `--dist` takes. `"linear"` and `"sine"` are rejected.
+- `AttachmentDescriptor.path` is optional.
+- A source may be a string or a map of file names to contents, read as one module.
+- A build follows the provider lines, as the CLI does.
+
+Rust, `bts_lang`:
+
+- `Node` is `Vertex` throughout, and `Construct` has a `Transition` variant. `Spec.primitives` and `PrimitiveDesc` are `Spec.kinds` and `KindDesc`. The language version is 3.
+- `semantics::compile_declared` compiles a module against the providers it declares, and `Model.providers` lists them.
+- `ProviderSchema` has `transitions`, `requires` and `joined`, a list of `JoinedProvider`.
+- `Environment` has `keeps_time` and `timer`. `Outcome` has a `held` field. `Layout::timers`, `Role::Time`, and `times` on kind descriptions are new.
+
+Rust, `bts_core`:
+
+- The agent kinds and their functions live in `providers::agent`. `providers::braintrust` keeps datasets, experiments, facets and automations and stands on it. Hosts call `validate_declared`, `compile_declared` and `check_declared`.
+- `providers::time` exposes `starts`, `Starts`, `timer`, `span`, `unit` and `rate`.
+- Generation functions such as `generate_filtered` take no format. A format without attachments fails when events are encoded and not during generation.
+- `mocking::Model` has no dataset, experiment, facet or automation fields. A provider adds its own with `Model.added`, and Braintrust's are read with `braintrust::resources(&model)`. `DatasetCase` and `DatasetSource` are `Case` and `CaseSource`.
+- `data::Request` has `streams`, a list of `Stream`, and `Distribution` is `Even` or `Rate`.
+- `experiments::preview` takes a `Request` and an optional client.
+- `AgentTarget::tracing` returns an `Option`. `agent::CodeTarget` builds plain agents, and the manifest writer is `providers::agent::manifests`.
 
 ## Configuration
 

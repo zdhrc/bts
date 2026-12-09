@@ -3258,6 +3258,10 @@ fn locates_definition_relationship_errors() {
         ("+(m:schema)-|:on|->(vertex); +(k:vertex)-|:extends|->(m);".to_owned(), "a kind cannot extend a schema", "-|:extends|->(m)"),
         ("+(k:vertex)-|:on|->(vertex);".to_owned(), "`on` belongs to a schema definition", "-|:on|->(vertex)"),
         ("+(tool:span);".to_owned(), "a definition header names its construct", "tool:span"),
+        ("+(k:node);".to_owned(), "subgraph or schema, use vertex", "k:node"),
+        ("+(k:fork);".to_owned(), "subgraph or schema, use split", "k:fork"),
+        ("+(k:junction);".to_owned(), "subgraph or schema, use join", "k:junction"),
+        ("+(k:trait);".to_owned(), "subgraph or schema, use schema", "k:trait"),
         ("+(k:vertex)-|:calls|->(vertex);".to_owned(), "unknown relationship `calls`", ":calls"),
         ("+(b:vertex); +(k:vertex)-|:extends, :has|->(b);".to_owned(), "states one relationship", "-|:extends, :has|->(b)"),
         ("+(k:vertex)-|:extends|->(b:vertex);".to_owned(), "references a definition by name", "-|:extends|->(b:vertex)"),
@@ -3629,7 +3633,7 @@ fn context_reads_name_declared_keys_that_reach_them() {
         ),
         (
             "+(a:vertex)-|:supplies{tenant: {}}|->(context);",
-            "unknown relationship `supplies`, expected extends, has, on, provides, requires, emits or accepts",
+            "unknown relationship `supplies`, expected extends, has, on, provides, requires, emits, accepts or times",
             ":supplies{tenant: {}}",
         ),
         (

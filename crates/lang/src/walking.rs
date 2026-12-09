@@ -2596,7 +2596,8 @@ impl Datum {
         }
     }
 
-    fn number(&self) -> Option<f64> {
+    /// The number a datum is, when it is one.
+    pub fn number(&self) -> Option<f64> {
         match self {
             Self::Int(value) => Some(*value as f64),
             Self::Float(value) => Some(*value),
@@ -2712,11 +2713,16 @@ pub trait Environment {
         None
     }
 
-    /// How many times a second a component moves, from a rate written as text such as `2/m`.
+    /// Whether a state of a member keeps time: what leaves it waits until its time is up.
     ///
-    /// A rate written as a number is a weight and is not asked about. A provider that keeps time answers.
-    fn pace(&self, _rate: &str) -> Result<f64, String> {
-        Err("a rate written as text is timed, and no provider here keeps time".to_owned())
+    /// A provider that keeps time answers. Nothing keeps time without one.
+    fn keeps_time(&self, _state: VertexId) -> bool {
+        false
+    }
+
+    /// The seconds a state that keeps time takes on one visit, from the properties it states.
+    fn timer(&self, _at: &Position, _state: VertexId, _stated: &[(String, Datum)]) -> Result<f64, String> {
+        Err("no provider here keeps time".to_owned())
     }
 
     /// Makes one draw. The answer is fixed by the position.
@@ -2900,6 +2906,9 @@ pub struct Outcome {
     /// only kept a field from being computed, and each is listed by the occurrence
     /// whose field it is.
     pub halted: usize,
+    /// The steps that kept time by themselves, outside a composition: the occurrence of
+    /// each and the time it took. What follows such a step starts that much later.
+    pub held: Vec<(usize, Duration)>,
 }
 
 /// One thing that happened in a run.
@@ -3078,6 +3087,7 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
             .map(|(_, edge)| edge.source)
             .collect(),
         finished: HashMap::new(),
+        kept: Vec::new(),
         folds: Vec::new(),
         actions: HashMap::new(),
         cx: Cx {
@@ -3114,6 +3124,7 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
         occurrences: runner.occurrences,
         failures: runner.failures,
         halted,
+        held: runner.kept,
     }
 }
 
@@ -3174,6 +3185,8 @@ struct Runner<'a> {
     continuations: Vec<(usize, usize, &'a Split)>,
     again: HashMap<usize, Vec<EdgeId>>,
     pending: Vec<WaitingBranch<'a>>,
+    // the steps that kept time by themselves, each with the time it took
+    kept: Vec<(usize, Duration)>,
     time: Duration,
     timed_sources: BTreeSet<ElementId>,
     finished: HashMap<usize, Duration>,
@@ -3350,6 +3363,37 @@ impl<'a> Runner<'a> {
                 detail: None,
             });
         }
+        // A step that keeps time takes it here. As a state of a member it is timed by the composition.
+        if let ElementId::Vertex(vertex) = step.element
+            && !matches!(self.occurrences[frame].what, Occurred::Move { .. })
+            && self.environment.keeps_time(vertex)
+        {
+            let mut stated = Vec::new();
+            for binding in &self.model.vertices[vertex.0].props {
+                if let [key] = self.model.bindings[binding.0].path.as_slice() {
+                    match self.force(occurrence, *binding) {
+                        Ok(value) => stated.push((key.clone(), value)),
+                        Err(failure) => return self.record(failure),
+                    }
+                }
+            }
+            let asked = Position {
+                run: self.run,
+                address: step.address.clone(),
+                rounds: self.rounds(occurrence),
+                binding: None,
+                draw: 0,
+            };
+            let took = (self.environment.timer(&asked, vertex, &stated))
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).map_err(|error| error.to_string()));
+            match took {
+                Ok(took) => self.kept.push((occurrence, took)),
+                Err(detail) => {
+                    let refused = self.refused(detail, range(self.model, step.element));
+                    return self.record(refused);
+                }
+            }
+        }
         if let Some(inside) = &step.inside {
             match step.element.vertex().filter(|vertex| self.model.composes(*vertex)) {
                 Some(composition) => {
@@ -3442,29 +3486,65 @@ impl<'a> Runner<'a> {
             }
         };
         let mut index = 0;
-        // the time each member with a timed rate has left before it moves, once it is able to
+        // the time left on the timer of the state each member is in, while something waits on it
         let mut pending: Vec<Option<f64>> = vec![None; layout.members.len()];
-        let mut started = false;
+        // the step each member has settled on, kept until the member moves or the step is closed to it
+        let mut settled: Vec<Option<EdgeId>> = vec![None; layout.members.len()];
         loop {
             // the steps each member can take by itself, with their weights
             let mut movers: Vec<(usize, Vec<(&Move, f64)>)> = Vec::new();
             let mut waits = false;
+            // whether a member has a step that waits on the member that times it
+            let mut held = false;
             for (member, automaton) in layout.members.iter().enumerate() {
                 let (state, site) = current[member];
                 let steps: Vec<&Move> = automaton.moves.get(&state).into_iter().flatten().collect();
                 waits |= steps.iter().any(|step| layout.open(self.model, step));
-                let own: Vec<_> = steps.into_iter().filter(|step| step.role != Role::Accept).collect();
-                match self.eligible(site, &own, 0.0) {
-                    Ok(eligible) if eligible.is_empty() => {}
-                    Ok(eligible) => movers.push((member, eligible)),
+                let own: Vec<_> = (steps.into_iter())
+                    .filter(|step| matches!(step.role, Role::Internal | Role::Emit))
+                    .collect();
+                let eligible = match self.eligible(site, &own, 0.0) {
+                    Ok(eligible) => eligible,
                     Err(failure) => {
                         self.record(failure);
                         return count;
                     }
+                };
+                // an action that is timed happens where the member that times it has an edge for it
+                let mut ready = Vec::new();
+                for (step, weight) in eligible {
+                    let action = &self.model.edges[step.edge.0].kind;
+                    let timers: &[usize] = match step.role {
+                        Role::Emit => layout.timers(member, action),
+                        _ => &[],
+                    };
+                    let mut open = Ok(true);
+                    for timer in timers {
+                        let (state, there) = current[*timer];
+                        let timing = layout.timing(self.model, *timer, state, action);
+                        open = self.eligible(there, &timing, 1.0).map(|timing| !timing.is_empty());
+                        if !matches!(open, Ok(true)) {
+                            break;
+                        }
+                    }
+                    match open {
+                        Ok(true) => ready.push((step, weight)),
+                        Ok(false) => held = true,
+                        Err(failure) => {
+                            self.record(failure);
+                            return count;
+                        }
+                    }
+                }
+                if !ready.is_empty() {
+                    movers.push((member, ready));
                 }
             }
-            if movers.is_empty() {
+            // a member that only times the others does not hold the composition open
+            let active = movers.iter().any(|(member, _)| !layout.members[*member].passive());
+            if movers.is_empty() || (!active && !held) {
                 let short: Vec<String> = (0..current.len())
+                    .filter(|member| !layout.members[*member].passive())
                     .filter(|member| !layout.members[*member].exits.contains(&current[*member].0))
                     .map(|member| format!("`{}` at `{}`", name(layout.members[member].graph), name(current[member].0)))
                     .collect();
@@ -3481,108 +3561,133 @@ impl<'a> Runner<'a> {
                 stop(self, FailureKind::LoopBudget, at, None);
                 return count;
             }
-            // A rate written as a number is a weight, and one written as text is timed. Among members
-            // that can move, those with a weight go first, drawn in proportion to it, and take no time.
-            let mut weights = Vec::new();
-            let mut paces = Vec::new();
-            for (member, _) in &movers {
-                let graph = layout.members[*member].graph;
-                let at = range(self.model, graph.into());
-                let rate = match Site::new(self.model, graph.into()).property("rate") {
-                    Some(binding) => self.force(homes[*member], binding),
-                    None => Ok(Datum::Int(1)),
+            // each member that can move settles on one step, and keeps to it while it can still take it
+            let mut steps: Vec<&Move> = Vec::new();
+            for (member, ready) in &movers {
+                let kept = (settled[*member]).and_then(|edge| ready.iter().find(|(step, _)| step.edge == edge));
+                let step = match kept {
+                    Some((step, _)) => *step,
+                    None => match self.pick_step(ready, position(self, index, 3 + 2 * *member), at) {
+                        Ok(step) => step,
+                        Err(failure) => {
+                            self.record(failure);
+                            return count;
+                        }
+                    },
                 };
-                let (weight, pace) = match rate {
-                    Ok(Datum::Str(text)) => match self.environment.pace(&text) {
-                        Ok(pace) if pace.is_finite() && pace > 0.0 => (0.0, Some(pace)),
-                        Ok(_) => {
-                            stop(self, FailureKind::InvalidWeight, at, None);
-                            return count;
-                        }
-                        Err(detail) => {
-                            let refused = self.refused(detail, at);
-                            self.record(refused);
-                            return count;
-                        }
-                    },
-                    Ok(rate) => match rate.number() {
-                        Some(rate) if rate.is_finite() && rate >= 0.0 => (rate, None),
-                        _ => {
-                            stop(self, FailureKind::InvalidWeight, at, None);
-                            return count;
-                        }
-                    },
-                    Err(failure) => {
-                        self.record(failure);
-                        return count;
+                settled[*member] = Some(step.edge);
+                steps.push(step);
+            }
+            // The time a step takes is what is left on the timers it waits on: the one of the state its
+            // member is in, and the one of the state the member that times it is in. A timer runs while
+            // a step waits on it, and gives up its time when none does.
+            let mut running = vec![false; layout.members.len()];
+            let mut delays: Vec<Option<f64>> = Vec::new();
+            for ((member, _), step) in movers.iter().zip(&steps) {
+                let action = &self.model.edges[step.edge.0].kind;
+                let timers: &[usize] = match step.role {
+                    Role::Emit => layout.timers(*member, action),
+                    _ => &[],
+                };
+                let mut delay: Option<f64> = None;
+                for keeper in [*member].into_iter().chain(timers.iter().copied()) {
+                    let (state, there) = current[keeper];
+                    if !self.environment.keeps_time(state) {
+                        continue;
                     }
-                };
-                weights.push(weight);
-                paces.push(pace);
-            }
-            // a member that cannot move is not on its way anywhere
-            for (member, left) in pending.iter_mut().enumerate() {
-                if !movers.iter().any(|(mover, _)| *mover == member) {
-                    *left = None;
-                }
-            }
-            let mut waited = Duration::ZERO;
-            let mover = if paces.iter().any(Option::is_none) {
-                self.pick(&weights, position(self, index, 0), at)
-            } else {
-                // Every member that can move is timed. Each takes a time of its own to move, drawn when
-                // it became able to. They all run at once, the first to finish moves, and the others
-                // keep what they have left.
-                let mut first: Result<Option<(usize, f64)>, Failure> = Ok(None);
-                for (place, (member, _)) in movers.iter().enumerate() {
-                    let left = match pending[*member] {
+                    let left = match pending[keeper] {
                         Some(left) => left,
                         None => {
-                            let mean = 1.0 / paces[place].expect("every mover is timed");
-                            let drawn = (self.environment)
-                                .draw(&position(self, index, 3 + *member), Draw::Exponential { mean })
-                                .map_err(|detail| self.refused(detail, at));
-                            match drawn.map(|drawn| drawn.number()) {
-                                Ok(Some(left)) if left.is_finite() && left >= 0.0 => left,
-                                Ok(_) => {
-                                    first = Err(self.refused("a time to move is a number of seconds".to_owned(), at));
-                                    break;
+                            let mut stated = Vec::new();
+                            for binding in &self.model.vertices[state.0].props {
+                                if let [key] = self.model.bindings[binding.0].path.as_slice() {
+                                    match self.force(there, *binding) {
+                                        Ok(value) => stated.push((key.clone(), value)),
+                                        Err(failure) => {
+                                            self.record(failure);
+                                            return count;
+                                        }
+                                    }
                                 }
-                                Err(failure) => {
-                                    first = Err(failure);
-                                    break;
+                            }
+                            let asked = position(self, index, 4 + 2 * keeper);
+                            match self.environment.timer(&asked, state, &stated) {
+                                Ok(left) if left.is_finite() && left >= 0.0 => left,
+                                Ok(_) => {
+                                    let refused = self.refused("a timer takes a number of seconds".to_owned(), at);
+                                    self.record(refused);
+                                    return count;
+                                }
+                                Err(detail) => {
+                                    let refused = self.refused(detail, range(self.model, state.into()));
+                                    self.record(refused);
+                                    return count;
                                 }
                             }
                         }
                     };
-                    pending[*member] = Some(left);
-                    if let Ok(soonest) = &mut first
-                        && soonest.is_none_or(|(_, least)| left < least)
-                    {
-                        *soonest = Some((place, left));
+                    pending[keeper] = Some(left);
+                    running[keeper] = true;
+                    delay = Some(delay.map_or(left, |longest| longest.max(left)));
+                }
+                delays.push(delay);
+            }
+            for (keeper, left) in pending.iter_mut().enumerate() {
+                if !running[keeper] {
+                    *left = None;
+                }
+            }
+            // Steps that wait on no timer go first and take no time, their members drawn by weight.
+            // When every step waits on one, the first to finish goes and the others keep what they have left.
+            let mut waited = Duration::ZERO;
+            let mover = if delays.iter().any(Option::is_none) {
+                let mut weights = Vec::new();
+                for ((member, _), delay) in movers.iter().zip(&delays) {
+                    if delay.is_some() {
+                        weights.push(0.0);
+                        continue;
+                    }
+                    let graph = layout.members[*member].graph;
+                    let rate = match Site::new(self.model, graph.into()).property("rate") {
+                        Some(binding) => self.force(homes[*member], binding),
+                        None => Ok(Datum::Int(1)),
+                    };
+                    match rate.map(|rate| rate.number()) {
+                        Ok(Some(rate)) if rate.is_finite() && rate >= 0.0 => weights.push(rate),
+                        Ok(_) => {
+                            stop(self, FailureKind::InvalidWeight, range(self.model, graph.into()), None);
+                            return count;
+                        }
+                        Err(failure) => {
+                            self.record(failure);
+                            return count;
+                        }
                     }
                 }
-                first.map(|first| {
-                    let (place, least) = first.expect("a member can move");
-                    for (member, _) in &movers {
-                        pending[*member] = pending[*member].map(|left| left - least);
+                self.pick(&weights, position(self, index, 0), at)
+            } else {
+                let mut first = 0;
+                for (place, delay) in delays.iter().enumerate() {
+                    if delay < &delays[first] {
+                        first = place;
                     }
-                    pending[movers[place].0] = None;
-                    // the clock starts with the first timed move, so nothing waits for it
-                    if std::mem::replace(&mut started, true) {
-                        waited = Duration::try_from_secs_f64(least).unwrap_or(Duration::MAX);
-                    }
-                    place
-                })
+                }
+                let least = delays[first].expect("every step waits on a timer");
+                for left in pending.iter_mut().flatten() {
+                    *left = (*left - least).max(0.0);
+                }
+                waited = Duration::try_from_secs_f64(least).unwrap_or(Duration::MAX);
+                Ok(first)
             };
-            let drawn = mover.and_then(|mover| Ok((mover, self.pick_step(&movers[mover].1, position(self, index, 1), at)?)));
-            let (member, step) = match drawn {
-                Ok((mover, step)) => (movers[mover].0, step),
+            let (member, step) = match mover {
+                Ok(mover) => (movers[mover].0, steps[mover]),
                 Err(failure) => {
                     self.record(failure);
                     return count;
                 }
             };
+            pending[member] = None;
+            settled[member] = None;
             let (from, site) = current[member];
             let edge = &self.model.edges[step.edge.0];
             if step.role == Role::Internal {
@@ -3645,6 +3750,21 @@ impl<'a> Runner<'a> {
                     }
                 }
             }
+            // each member that times the action goes with it, by one of its edges for it
+            let mut timed = Vec::new();
+            for timer in layout.timers(member, &edge.kind) {
+                let (state, there) = current[*timer];
+                let timing = layout.timing(self.model, *timer, state, &edge.kind);
+                let chosen = (self.eligible(there, &timing, 1.0))
+                    .and_then(|eligible| self.pick_step(&eligible, position(self, index, 1), at));
+                match chosen {
+                    Ok(way) => timed.push((*timer, way)),
+                    Err(failure) => {
+                        self.record(failure);
+                        return count;
+                    }
+                }
+            }
             for witness in layout.witnesses(member, partner) {
                 let emitter = layout.within(self.model, witness, member);
                 (self.actions.entry(holders[&witness]).or_default()).push((index, entry(emitter)));
@@ -3658,16 +3778,18 @@ impl<'a> Runner<'a> {
             };
             let arrived = self.arrive(homes[member], &address, emitted, states.get(&step.to).copied());
             current[member] = (step.to, arrived);
-            if let Some((partner, accept)) = accepted {
-                // the two move at once, so the time the emitter took is the only time that passes
-                let accepted = Occurred::Move {
+            // the members move at once, so the time the emitter took is the only time that passes
+            for (other, with) in accepted.into_iter().chain(timed) {
+                let went = Occurred::Move {
                     index,
-                    via: accept.edge,
-                    action: Some(action),
+                    via: with.edge,
+                    action: Some(action.clone()),
                     waited: Duration::ZERO,
                 };
-                let arrived = self.arrive(homes[partner], &address, accepted, states.get(&accept.to).copied());
-                current[partner] = (accept.to, arrived);
+                let arrived = self.arrive(homes[other], &address, went, states.get(&with.to).copied());
+                current[other] = (with.to, arrived);
+                pending[other] = None;
+                settled[other] = None;
             }
         }
     }

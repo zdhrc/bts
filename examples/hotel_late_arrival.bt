@@ -199,6 +199,15 @@
     -|:emits|->(agent_act)
     -|:accepts|->(user_act);
 
+# how long the guest takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "90/h"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
 (front_office:agent {input: talk.opened, output: conversation.output});
 (front_office)-|:control|->(conversation:task{name: "late_arrival_conversation"} {
     input: front_office.input,
@@ -222,8 +231,10 @@
                 -|:control{weight: 3}|->(:given{value: {desk: "overnight", closes: "never"}}),
                 -|:control{weight: 2}|->(:given{value: {desk: "evening", closes: "11 pm"}}),
             ],
-        # the time the conversation keeps, which a rate written as text is counted in
+        # the time the conversation keeps, which every timer measures against
         (clock:clock),
-        (traveler:guest{rate: "90/h"}),
+        (traveler:guest),
+        # how long the guest takes to write
+        (keys:typing),
         (desk:concierge),
     );

@@ -564,7 +564,10 @@ pub mod semantics {
                 split.continuations.iter_mut().for_each(|path| self.path(path));
             }
             fn join(&mut self, join: &mut GraphJoin) {
-                self.name(&mut join.kind, join.kind_range);
+                // an old join kind is told its new name, whatever a provider calls a vertex
+                if crate::modeling::renamed_kind(crate::Construct::Join, &join.kind).is_none() {
+                    self.name(&mut join.kind, join.kind_range);
+                }
                 for input in &mut join.inputs {
                     if let GraphJoinInput::Arc { source, edges } = input {
                         self.vertex(source, false);

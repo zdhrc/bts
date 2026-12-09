@@ -408,8 +408,18 @@ fn explicit_trace_write_matches_legacy_write_generation() {
 
 #[test]
 fn a_dry_run_takes_each_agent_at_the_rate_its_shape_states() {
-    let stated =
-        format!("(time:provider);\n(traffic:arrivals{{rate: \"30/h\"}})-|:control|->(\"hello-world\");\n{AGENT_HELLO_WORLD}");
+    let stated = format!(
+        r#"(time:provider);
++(traffic:graph
+    -|:entry|->(between:timer{{rate: "30/h"}})
+        -|:start|->(between),
+    (between)-|:exit|->,
+)
+    -|:times|->(start);
+(shift:traffic)
+    -|:control|->("hello-world");
+{AGENT_HELLO_WORLD}"#
+    );
     let roots = |source: &str, flags: &[&str]| {
         let shape = write_shape(source);
         let output = bts()
@@ -434,7 +444,7 @@ fn a_dry_run_takes_each_agent_at_the_rate_its_shape_states() {
     // a shape that states none needs the run to
     let error = roots(AGENT_HELLO_WORLD, &[]).unwrap_err();
     assert!(
-        error.contains("pass `--count` or `--rate`, or state arrivals in the shape for `hello-world`"),
+        error.contains("pass `--count` or `--rate`, or state how often `hello-world` starts in the shape"),
         "{error}"
     );
 }
@@ -2507,6 +2517,28 @@ fn a_build_follows_the_providers_the_shape_declares() {
             .contains("`agent` is a kind of the provider `agent`, which the module does not declare, add `(agent:provider);`"),
         "{stderr}"
     );
+
+    // a form from an older bts is told what to write now, whatever a provider left undeclared has
+    let old = r#"(agent:provider);
+(braintrust:provider);
+(support:agent {input: 1, output: finish.output});
+(support)-|:control|->(request:task {input: support.input, output: finish.output});
+(request)
+    =|:parallel|=>[
+        -|known:calls|->(lookup:tool {output: "found", wait: 3}),
+        -|unknown:calls|->(search:tool {output: "missing"}),
+    ]
+        [|known|, |unknown|]=|:merge|=>(finish:task {output: 1});
+"#;
+    fs::write(root.join("old.bt"), old).unwrap();
+    let output = bts().current_dir(&root).args(["check", "syntax", "old.bt"]).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown join kind `merge`, use multimerge"), "{stderr}");
+    assert!(
+        stderr.contains("unknown field `wait` for kind `tool`, put a `timer` vertex before the step"),
+        "{stderr}"
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -4452,7 +4484,7 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
         .skip(1)
         .map(|section| section.split_once("\n```").unwrap().0)
         .collect();
-    assert_eq!(blocks.len(), 7);
+    assert_eq!(blocks.len(), 8);
     for source in [
         blocks[0].to_owned(),
         blocks[1].to_owned(),
@@ -4462,8 +4494,13 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
             blocks[0], blocks[3]
         ),
         blocks[4].to_owned(),
-        format!("{}\n{}", blocks[0], blocks[5]),
+        // the graph that times the customer is composed beside a clock, as the lines after it show
+        format!("(time:provider);\n{}\n{}", blocks[4], blocks[5]).replace(
+            "        (shopper:customer),\n",
+            "        (clock:clock),\n        (shopper:customer),\n        (keys:typing),\n",
+        ),
         format!("{}\n{}", blocks[0], blocks[6]),
+        format!("{}\n{}", blocks[0], blocks[7]),
     ] {
         let shape = write_shape(&source);
         let generated = bts()

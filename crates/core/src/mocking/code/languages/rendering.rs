@@ -800,7 +800,6 @@ class ExecutionContext:
         self.records = []
         # seconds into the run, as the spans report it
         self.clock = 0.0
-        self.opening = False
         import time
 
         # when the run began, by the clock on the wall
@@ -815,13 +814,10 @@ class ExecutionContext:
         return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     # the seconds the run has taken since a reading of its clock
     def elapsed(self, since): return round(self.clock - since, 3)
-    # the next pause is the first of its composition, and its clock starts there
-    def first_move(self): self.opening = True
-    # the time a component takes before it moves, drawn around a mean number of seconds
-    def pause(self, mean):
-        took = _sample("exponential", [mean], self.random)
-        if not self.opening: self.clock += took
-        self.opening = False
+    # the time a timer takes, drawn around a mean number of seconds
+    def pause(self, mean): self.clock += _sample("exponential", [mean], self.random)
+    # the time a timer takes when it is exact
+    def wait(self, seconds): self.clock += max(_num(seconds), 0)
     def choose(self, options): return options[_pick(len(options), self.random)]
     def weighted_choice(self, options, weights): return _weighted(weights, [lambda value=value: value for value in options], self.random)
     def pick(self, count): return _pick(count, self.random)
@@ -1230,21 +1226,16 @@ class ExecutionContext {
     // seconds into the run, as the spans report it
     clock = 0;
     parallel(lanes: number | null = null): Parallel { return new Parallel(this, lanes); }
-    opening = false;
     // when the run began, by the clock on the wall
     began = Date.now();
     // the time of day where the run has got to, in UTC
     now(): string { return new Date(this.began + this.clock * 1000).toISOString(); }
     // the seconds the run has taken since a reading of its clock
     elapsed(since: number): number { return _float(Math.round((this.clock - since) * 1000) / 1000); }
-    // the next pause is the first of its composition, and its clock starts there
-    firstMove(): void { this.opening = true; }
-    // the time a component takes before it moves, drawn around a mean number of seconds
-    pause(mean: number): void {
-        const took = _num(_sample("exponential", [mean], this.random));
-        if (!this.opening) this.clock += took;
-        this.opening = false;
-    }
+    // the time a timer takes, drawn around a mean number of seconds
+    pause(mean: number): void { this.clock += _num(_sample("exponential", [mean], this.random)); }
+    // the time a timer takes when it is exact
+    wait(seconds: unknown): void { this.clock += Math.max(_num(seconds), 0); }
 %traced
     logger: any;
     random: () => number;

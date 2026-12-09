@@ -224,6 +224,15 @@
     -|:emits|->(agent_act)
     -|:accepts|->(user_act);
 
+# how long the traveler takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "2/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
 (flight_change:agent {input: talk.opened, output: conversation.output});
 (flight_change)-|:control|->(conversation:task{name: "flight-change"} {
     input: flight_change.input,
@@ -253,8 +262,10 @@
                 -|:control{weight: 1}|->(:given{value: {fare_difference: 95}}),
                 -|:control{weight: 1}|->(:given{value: {fare_difference: 180}}),
             ],
-        # the time the conversation keeps, which a rate written as text is counted in
+        # the time the conversation keeps, which every timer measures against
         (clock:clock),
-        (flyer:traveler{rate: "2/m"}),
+        (flyer:traveler),
+        # how long the traveler takes to write
+        (keys:typing),
         (desk:airline),
     );

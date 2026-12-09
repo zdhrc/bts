@@ -221,6 +221,15 @@
     -|:emits|->(agent_act)
     -|:accepts|->(user_act);
 
+# how long the passenger takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "3/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
 (disruption:agent {input: chat.opened, output: conversation.output});
 (disruption)-|:control|->(conversation:task{name: "disruption_assistant"} {
     input: disruption.input,
@@ -285,8 +294,10 @@
                     complement: "four steps and staff can bring a ramp",
                 }),
             ],
-        # the time the conversation keeps, which a rate written as text is counted in
+        # the time the conversation keeps, which every timer measures against
         (clock:clock),
-        (traveler:passenger{rate: "3/m"}),
+        (traveler:passenger),
+        # how long the passenger takes to write
+        (keys:typing),
         (helper:assistant),
     );

@@ -190,6 +190,15 @@
     -|:emits|->(agent_act)
     -|:accepts|->(user_act);
 
+# how long the subscriber takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "100/h"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
 (broadband:agent {input: talk.opened, output: conversation.output});
 (broadband)-|:control|->(conversation:task{name: "outage_conversation"} {
     input: broadband.input,
@@ -212,8 +221,10 @@
                 -|:control{weight: 2}|->(:given{value: {status: "outage", signal: -61, restored: "6 pm"}}),
                 -|:control{weight: 1}|->(:given{value: {status: "clean", signal: -14}}),
             ],
-        # the time the conversation keeps, which a rate written as text is counted in
+        # the time the conversation keeps, which every timer measures against
         (clock:clock),
-        (caller:subscriber{rate: "100/h"}),
+        (caller:subscriber),
+        # how long the subscriber takes to write
+        (keys:typing),
         (desk:assistant),
     );

@@ -49,7 +49,7 @@ pub struct Args {
 
     /// How busy each moment of the window is: `uniform`, `daily`, `weekly`, `business`, or an expression
     /// over `hour`, `weekday`, `day` and `t`, such as `1 + 0.8 * sin(2 * pi * hour / 24)`. The clock is UTC.
-    /// Left out it is `uniform`, or what the shape's arrivals state.
+    /// Left out, traces are evenly spaced with `--count`, or follow what the shape states with a rate.
     #[arg(long, value_name = "RATE", value_parser = crate::cmd::parse_distribution)]
     dist: Option<data::Distribution>,
 
@@ -145,20 +145,20 @@ impl Args {
         let streams = match count {
             Some(_) => Vec::new(),
             None => {
-                let stated = bts_core::providers::time::arrivals(&model.walked.graph).unwrap_or_default();
+                let stated = bts_core::providers::time::starts(&model.walked.graph).unwrap_or_default();
                 let missing: Vec<String> = (model.walked.agents.iter())
-                    .filter(|agent| !stated.iter().any(|arrivals| arrivals.agent == agent.vertex))
+                    .filter(|agent| !stated.iter().any(|starts| starts.agent == agent.vertex))
                     .map(|agent| agent.name.clone())
                     .collect();
                 if !missing.is_empty() {
                     return Err(TraceError::NoVolume { agents: missing });
                 }
                 let streams = (stated.into_iter())
-                    .map(|arrivals| {
+                    .map(|starts| {
                         Ok(data::Stream {
-                            agent: arrivals.agent,
-                            count: data::request::count(arrivals.rate, over)?,
-                            distribution: self.dist.clone().unwrap_or(arrivals.distribution),
+                            agent: starts.agent,
+                            count: data::request::count(starts.rate, over)?,
+                            distribution: self.dist.clone().unwrap_or(starts.distribution),
                         })
                     })
                     .collect::<Result<Vec<_>, data::request::Error>>()
@@ -276,7 +276,7 @@ impl<A: fmt::Display, F: fmt::Display, C: fmt::Display, S: fmt::Display> fmt::Di
             Self::NoTracesAtRate => formatter.write_str("rate over this window rounds to zero traces"),
             Self::NoVolume { agents } => write!(
                 formatter,
-                "nothing says how many traces to write: pass `--count` or `--rate`, or state arrivals in the shape for {}",
+                "nothing says how many traces to write: pass `--count` or `--rate`, or state how often {} starts in the shape",
                 agents.iter().map(|agent| format!("`{agent}`")).collect::<Vec<_>>().join(", ")
             ),
             Self::ReadShape { path, source } => {

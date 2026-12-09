@@ -401,9 +401,19 @@ impl Modeler {
                 None if matches!(header.kind.as_str(), "graph" | "subgraph") => Defined::Kind(Construct::Vertex),
                 None if header.kind == "schema" => Defined::Schema,
                 None => {
+                    // the words older shapes wrote in a header
+                    let hint = match header.kind.as_str() {
+                        "node" => ", use vertex",
+                        "fork" => ", use split",
+                        "junction" => ", use join",
+                        "trait" => ", use schema",
+                        _ => "",
+                    };
                     self.errors.extend(error(
                         header.range,
-                        "a definition header names its construct: vertex, edge, split, join, transition, graph, subgraph or schema",
+                        format!(
+                            "a definition header names its construct: vertex, edge, split, join, transition, graph, subgraph or schema{hint}"
+                        ),
                     ));
                     continue;
                 }
@@ -447,7 +457,7 @@ impl Modeler {
             match resolver.attach(kind, attached.iter().map(|name| (name.as_str(), range)), &mut origins) {
                 Ok(()) => {
                     if !attached.is_empty() {
-                        kind.def = define(kind, kind.def.clone(), &[], &[]);
+                        kind.def = define(kind, kind.def.clone(), [&[], &[], &[]]);
                     }
                     resolver.registered.get_mut(&kind.name).unwrap().1 = kind.clone();
                     resolver.registered_origins.insert(kind.name.clone(), origins);
@@ -918,9 +928,14 @@ impl Modeler {
                 let what = if property { "property" } else { "field" };
                 for field in &fields {
                     if !entries.iter().any(|entry| entry.name == field.key) {
-                        let hint = match renamed_property(construct, &field.key) {
-                            Some(replacement) if property => format!(", {replacement}"),
-                            _ => suggestion(&field.key, entries.iter().map(|entry| entry.name.as_str())),
+                        let renamed = if property {
+                            renamed_property(construct, &field.key)
+                        } else {
+                            removed_field(construct, &field.key)
+                        };
+                        let hint = match renamed {
+                            Some(replacement) => format!(", {replacement}"),
+                            None => suggestion(&field.key, entries.iter().map(|entry| entry.name.as_str())),
                         };
                         self.errors.extend(error(
                             key_range(field),
@@ -4393,7 +4408,7 @@ pub(crate) fn suggestion<'a>(name: &str, known: impl Iterator<Item = &'a str>) -
 }
 
 // what to write in place of a kind the language no longer has
-fn renamed_kind(construct: Construct, name: &str) -> Option<&'static str> {
+pub(crate) fn renamed_kind(construct: Construct, name: &str) -> Option<&'static str> {
     match (construct, name) {
         (Construct::Split, "weighted") => Some("use an exclusive split with branch weights"),
         (Construct::Split, "repeat") => Some("use each over an integer interval"),
@@ -4419,6 +4434,14 @@ fn renamed_property(construct: Construct, name: &str) -> Option<&'static str> {
     match (construct, name) {
         (Construct::Edge, "when") => Some("use `guard`"),
         (Construct::Edge, "order") => Some("use `rank`"),
+        _ => None,
+    }
+}
+
+// a field older shapes wrote that no kind takes now
+fn removed_field(construct: Construct, name: &str) -> Option<&'static str> {
+    match (construct, name) {
+        (Construct::Vertex, "wait") => Some("put a `timer` vertex before the step"),
         _ => None,
     }
 }
@@ -4451,6 +4474,7 @@ enum Relation {
     Requires,
     Emits,
     Accepts,
+    Times,
 }
 
 impl Relation {
@@ -4463,6 +4487,7 @@ impl Relation {
             Self::Requires => "requires",
             Self::Emits => "emits",
             Self::Accepts => "accepts",
+            Self::Times => "times",
         }
     }
 
@@ -4475,6 +4500,7 @@ impl Relation {
             Self::Requires,
             Self::Emits,
             Self::Accepts,
+            Self::Times,
         ]
         .into_iter()
         .find(|r| r.name() == name)
@@ -4603,9 +4629,10 @@ impl<'a> Definitions<'a> {
                     "a schema cannot have schemas, it may extend one schema",
                 )),
                 Relation::Provides | Relation::Requires => {}
-                Relation::Emits | Relation::Accepts => {
-                    errors.extend(error(relationship.range, "only a vertex kind emits and accepts actions"))
-                }
+                Relation::Emits | Relation::Accepts | Relation::Times => errors.extend(error(
+                    relationship.range,
+                    "only a vertex kind emits, accepts and times actions",
+                )),
                 Relation::On => match construct_named(target) {
                     Some(construct) => {
                         if !on.iter().any(|(listed, _)| *listed == construct) {
@@ -4841,16 +4868,18 @@ impl<'a> Definitions<'a> {
         let mut context = Vec::new();
         let mut emits = Vec::new();
         let mut accepts = Vec::new();
+        let mut times = Vec::new();
         for relationship in &relationships {
             match relationship.relation {
                 Relation::On => errors.extend(error(relationship.range, "`on` belongs to a schema definition")),
                 Relation::Has => has.push(relationship),
                 Relation::Provides | Relation::Requires => context.push(relationship),
-                Relation::Emits | Relation::Accepts if construct != Construct::Vertex => {
-                    errors.extend(error(relationship.range, "only a vertex kind emits and accepts actions"))
-                }
+                Relation::Emits | Relation::Accepts | Relation::Times if construct != Construct::Vertex => errors.extend(
+                    error(relationship.range, "only a vertex kind emits, accepts and times actions"),
+                ),
                 Relation::Emits => emits.push(relationship.target.clone()),
                 Relation::Accepts => accepts.push(relationship.target.clone()),
+                Relation::Times => times.push(relationship.target.clone()),
                 Relation::Extends if base.is_some() => {
                     errors.extend(error(relationship.range, "a kind extends one base"));
                 }
@@ -5052,7 +5081,7 @@ impl<'a> Definitions<'a> {
         if errors.is_empty() {
             self.origins[index] = origins;
             // until here the kind held the definition of its base
-            kind.def = define(&kind, base, &emits, &accepts);
+            kind.def = define(&kind, base, [&emits, &accepts, &times]);
             Ok(kind)
         } else {
             Err(errors)
@@ -5061,7 +5090,7 @@ impl<'a> Definitions<'a> {
 }
 
 // makes an authored kind with the builders a provider uses: its base, and the schema it resolved to
-fn define(kind: &Kind, base: KindDef, emits: &[String], accepts: &[String]) -> KindDef {
+fn define(kind: &Kind, base: KindDef, [emits, accepts, times]: [&[String]; 3]) -> KindDef {
     use crate::ext::{edge, join, split, transition, vertex};
     // every building block takes the same schema entries
     macro_rules! schema {
@@ -5092,6 +5121,9 @@ fn define(kind: &Kind, base: KindDef, emits: &[String], accepts: &[String]) -> K
             }
             for action in accepts {
                 builder = builder.accepts(action);
+            }
+            for action in times {
+                builder = builder.times(action);
             }
             let builder = if kind.open { builder.open() } else { builder.closed() };
             builder.build().into()
@@ -5193,7 +5225,7 @@ fn relationship(step: &ast::GraphEdgeStep) -> Result<Relationship> {
         error(
             header.range,
             format!(
-                "unknown relationship `{}`, expected extends, has, on, provides, requires, emits or accepts",
+                "unknown relationship `{}`, expected extends, has, on, provides, requires, emits, accepts or times",
                 header.kind
             ),
         )
@@ -7110,10 +7142,12 @@ fn action_closure(
     if errors.is_empty() { Ok(set) } else { Err(errors) }
 }
 
-// one composition as it is written: its direct members with what each emits and accepts
+// one composition as it is written: its direct members with what each emits, accepts and times
 struct Level {
     emits: BTreeSet<String>,
     accepts: BTreeSet<String>,
+    // what a member times, which a composition does not pass on to what is around it
+    times: BTreeSet<String>,
     // every action exchanged inside, which nothing outside may use
     hidden: BTreeSet<String>,
 }
@@ -7160,6 +7194,7 @@ impl Composer<'_> {
                         let level = Level {
                             emits: member.emits.clone(),
                             accepts: member.accepts.clone(),
+                            times: member.times.clone(),
                             hidden: BTreeSet::new(),
                         };
                         self.members.push(member);
@@ -7197,12 +7232,36 @@ impl Composer<'_> {
                     );
                     self.errors.extend(error(at, what));
                 }
+                if let Some(action) = level.times.intersection(&theirs.times).next() {
+                    let what = format!(
+                        "`{action}` is timed by both `{}` and `{}`, one member times an action",
+                        names.0, names.1
+                    );
+                    self.errors.extend(error(at, what));
+                }
                 for (inner, outer, (holds, uses)) in [(level, theirs, names), (theirs, level, (names.1, names.0))] {
-                    let used = outer.emits.union(&outer.accepts).cloned().collect::<BTreeSet<_>>();
+                    let used: BTreeSet<_> = (outer.emits.iter().chain(&outer.accepts).chain(&outer.times))
+                        .cloned()
+                        .collect();
                     if let Some(action) = inner.hidden.intersection(&used).next() {
-                        let what = format!("`{action}` is exchanged inside `{holds}`, so `{uses}` cannot emit or accept it");
+                        let what =
+                            format!("`{action}` is exchanged inside `{holds}`, so `{uses}` cannot emit, accept or time it");
                         self.errors.extend(error(at, what));
                     }
+                }
+            }
+        }
+        // an action is timed where it is made, beside the member that emits it
+        for (position, (vertex, level, _)) in parts.iter().enumerate() {
+            for action in &level.times {
+                let emitted = (parts.iter().enumerate())
+                    .any(|(other, (_, theirs, _))| other != position && theirs.emits.contains(action));
+                if !emitted {
+                    let what = format!(
+                        "`{action}` is timed by `{}`, and no member beside it emits it",
+                        model.label(*vertex)
+                    );
+                    self.errors.extend(error(model.vertices[vertex.0].range, what));
                 }
             }
         }
@@ -7222,6 +7281,14 @@ impl Composer<'_> {
                         self.members[emitter].partners.insert(action.clone(), acceptor);
                     }
                 }
+                // a member that times an action goes with whichever member here emits it
+                for action in level.emits.intersection(&theirs.times) {
+                    let emitter = emitters.clone().find(|&member| self.members[member].emits.contains(action));
+                    let timer = acceptors.clone().find(|&member| self.members[member].times.contains(action));
+                    if let (Some(emitter), Some(timer)) = (emitter, timer) {
+                        self.members[emitter].timers.entry(action.clone()).or_default().push(timer);
+                    }
+                }
             }
         }
         let all = |pick: fn(&Level) -> &BTreeSet<String>| -> BTreeSet<String> {
@@ -7235,6 +7302,7 @@ impl Composer<'_> {
         Level {
             emits: all(|level| &level.emits),
             accepts: all(|level| &level.accepts),
+            times: BTreeSet::new(),
             hidden,
         }
     }
@@ -7253,8 +7321,16 @@ impl Composer<'_> {
         };
         let emits = interface(&description.emits, "emits");
         let accepts = interface(&description.accepts, "accepts");
+        let times = interface(&description.times, "times");
         if let Some(action) = emits.intersection(&accepts).next() {
             let what = format!("`{name}` both emits and accepts `{action}`, a member emits an action or accepts it");
+            self.errors.extend(error(model.vertices[graph.0].range, what));
+        }
+        if let Some(action) = times
+            .iter()
+            .find(|action| emits.contains(*action) || accepts.contains(*action))
+        {
+            let what = format!("`{name}` times `{action}` and takes part in it, a member times what the others do");
             self.errors.extend(error(model.vertices[graph.0].range, what));
         }
         let inside = |element: ElementId| model.containers.get(&element) == Some(&graph);
@@ -7362,17 +7438,19 @@ impl Composer<'_> {
                 Role::Emit
             } else if accepts.contains(&edge.kind) {
                 Role::Accept
+            } else if times.contains(&edge.kind) {
+                Role::Time
             } else {
                 let what = format!(
-                    "`{}` is an action `{name}` neither emits nor accepts, state it on the kind with -|:emits|->({}) or -|:accepts|->({})",
-                    edge.kind, edge.kind, edge.kind
+                    "`{}` is an action `{name}` neither emits, accepts nor times, state it on the kind with -|:emits|->({}), -|:accepts|->({}) or -|:times|->({})",
+                    edge.kind, edge.kind, edge.kind, edge.kind
                 );
                 self.errors.extend(error(edge.range, what));
                 continue;
             };
-            if role == Role::Accept {
+            if matches!(role, Role::Accept | Role::Time) {
                 if edge.split.is_some() {
-                    let what = "an accepted action is not the member's choice, write it outside the split";
+                    let what = "an action a member accepts or times is not the member's choice, write it outside the split";
                     self.errors.extend(error(edge.range, what));
                 }
             } else {
@@ -7384,7 +7462,8 @@ impl Composer<'_> {
                         && earlier.def.control().is_some()
                         && earlier.def.call().is_none()
                         && !earlier.def.derives(kinds::Exit)
-                        && !(earlier.def.derives(kinds::Action) && accepts.contains(&earlier.kind))
+                        && !(earlier.def.derives(kinds::Action)
+                            && (accepts.contains(&earlier.kind) || times.contains(&earlier.kind)))
                 }) {
                     let what = format!(
                         "`{}` has more than one step of its own to take, choose among them with an exclusive split",
@@ -7426,7 +7505,9 @@ impl Composer<'_> {
             exits,
             emits,
             accepts,
+            times,
             partners: BTreeMap::new(),
+            timers: BTreeMap::new(),
         })
     }
 }
@@ -7476,19 +7557,16 @@ fn check_composition(model: &Model, composition: VertexId) -> Result<()> {
         let mut waits = false;
         for (index, member) in layout.members.iter().enumerate() {
             for step in member.moves.get(&state[index]).into_iter().flatten() {
-                let mut after = state.clone();
-                after[index] = step.to;
                 match step.role {
                     Role::Accept => waits |= layout.open(model, step),
-                    Role::Internal => next.push(after),
+                    // an action a member times happens when the member that emits it moves
+                    Role::Time => {}
+                    Role::Internal => next.extend(layout.after(model, &state, index, step)),
                     Role::Emit => {
                         let action = &model.edges[step.edge.0].kind;
-                        let Some(partner) = layout.partner(index, action) else {
-                            next.push(after);
-                            continue;
-                        };
-                        let accepting = layout.accepting(model, partner, state[partner], action);
-                        if accepting.is_empty() {
+                        if let Some(partner) = layout.partner(index, action)
+                            && layout.accepting(model, partner, state[partner], action).is_empty()
+                        {
                             return Err(error(
                                 model.edges[step.edge.0].range,
                                 format!(
@@ -7498,17 +7576,15 @@ fn check_composition(model: &Model, composition: VertexId) -> Result<()> {
                                 ),
                             ));
                         }
-                        for accept in accepting {
-                            let mut both = after.clone();
-                            both[partner] = accept.to;
-                            next.push(both);
-                        }
+                        // where the member that times the action has no edge for it, the action waits
+                        next.extend(layout.after(model, &state, index, step));
                     }
                 }
             }
         }
+        // a member that only times the others does not hold the composition open
         let short: Vec<usize> = (0..layout.members.len())
-            .filter(|&index| !layout.members[index].exits.contains(&state[index]))
+            .filter(|&index| !layout.members[index].passive() && !layout.members[index].exits.contains(&state[index]))
             .collect();
         if next.is_empty() && !waits && !short.is_empty() {
             let places: Vec<String> = (0..state.len()).map(|index| place(index, state[index])).collect();

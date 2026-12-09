@@ -61,7 +61,9 @@ pub fn elements(model: &graph::Model) -> Vec<graph::ElementId> {
             continue;
         };
         let walked = |vertex: &graph::VertexId| *vertex == id || members.contains(vertex);
-        elements.extend(members.iter().map(|member| graph::ElementId::Vertex(*member)));
+        // a timer is a step like any other, and what it states is the time provider's to check
+        let stepped = (members.iter()).filter(|member| !crate::providers::time::timer(model, **member));
+        elements.extend(stepped.map(|member| graph::ElementId::Vertex(*member)));
         elements.extend(
             (model.edges.iter().enumerate())
                 .filter(|(_, edge)| edge.source.vertex().as_ref().is_some_and(walked))
@@ -2505,7 +2507,7 @@ impl<'a> AgentCheck<'a> {
         for &id in &self.graph.vertices[vertex.0].fields {
             let binding = &self.graph.bindings[id.0];
             let name = binding.path[0].as_str();
-            if !Self::payload(name) && !matches!(name, "duration" | "wait" | "scores") {
+            if !Self::payload(name) && !matches!(name, "duration" | "scores") {
                 continue;
             }
             let value = self.binding_value(id)?;

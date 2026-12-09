@@ -158,6 +158,8 @@ struct Composed {
     actions: String,
     moving: String,
     choice: String,
+    // a composition that is a member keeps the actions it sees under a name of its own
+    seen: Vec<(graph::VertexId, String)>,
     // What the span of a state carries is kept under a name when the state runs, since a state is
     // read in a later iteration of the loop than the one it ran in: the state, the field and the name.
     kept: Vec<(Address, String, String)>,
@@ -491,9 +493,6 @@ pub(super) fn body(
             continue;
         };
         let layout = graph.composition(vertex).map_err(|_| "a composition has no layout")?;
-        if layout.members.iter().any(|member| member.holders.len() > 1) {
-            return Err("a composition that is a member of a composition is not generated yet".into());
-        }
         if !layout.takes_turns(graph) {
             return Err("a composition whose members can move at the same time is not generated yet".into());
         }
@@ -551,12 +550,24 @@ pub(super) fn body(
                 elapsed.is_some_and(|field| graph.bindings.iter().any(|binding| reads(&binding.value, *field)))
             })
             .map(|clock| (clock, allocate("began", "", lang, &mut used)));
+        let seen = {
+            let mut inner: Vec<graph::VertexId> = Vec::new();
+            for holder in layout.members.iter().flat_map(|member| member.holders.iter().skip(1)) {
+                if !inner.contains(holder) {
+                    inner.push(*holder);
+                }
+            }
+            (inner.into_iter())
+                .map(|holder| (holder, allocate(graph.label(holder), "actions", lang, &mut used)))
+                .collect()
+        };
         composed.push(Composed {
             address: step.address.clone(),
             layout,
             members,
             began,
             actions: allocate("actions", "", lang, &mut used),
+            seen,
             moving: allocate("moving", "", lang, &mut used),
             choice: allocate("choice", "", lang, &mut used),
             kept,
@@ -2374,9 +2385,23 @@ impl Emitter<'_> {
                     .filter(|composed| site.within(&composed.address))
                     .max_by_key(|composed| composed.address.indexes().len())
                     .ok_or("`context.actions` is read inside a composition")?;
+                // a composition that is a member sees its own actions, so the reader takes the list of the one it is in
+                let mut around = match *owner {
+                    ElementId::Vertex(vertex) => Some(vertex),
+                    ElementId::Edge(edge) | ElementId::Connection(edge, _) => self.graph.edges[edge.0].source.vertex(),
+                    ElementId::Split(split) => self.graph.splits[split.0].source.vertex(),
+                    ElementId::Join(join) => self.graph.joins[join.0].target.vertex(),
+                };
+                let mut list = &composed.actions;
+                while let Some(vertex) = around {
+                    if let Some((_, name)) = composed.seen.iter().find(|(holder, _)| *holder == vertex) {
+                        list = name;
+                        break;
+                    }
+                    around = self.graph.containers.get(&ElementId::Vertex(vertex)).copied();
+                }
                 // each action makes a new list, so the one read here stays as it is
-                let actions =
-                    Expr::Name(composed.actions.clone()).read(Dependency::Variable(format!("step {}", composed.address)));
+                let actions = Expr::Name(list.clone()).read(Dependency::Variable(format!("step {}", composed.address)));
                 index(actions, &path[1..])
             }
             Value::Context {
@@ -2948,6 +2973,17 @@ impl Emitter<'_> {
                     let mut reads = HashSet::new();
                     let mut provides = Vec::new();
                     let mut code = Vec::new();
+                    // a timer between two steps takes its time here, and as a state its composition times it
+                    let state = |timer: &graph::VertexId| {
+                        (self.composed.iter().flat_map(|composed| &composed.layout.members))
+                            .any(|member| member.states.contains(timer))
+                    };
+                    if let Some(timer) = step.element.vertex().filter(|timer| !state(timer))
+                        && let Some(held) = self.hold(timer, at)?
+                    {
+                        reads.extend(code::references(std::slice::from_ref(&held)));
+                        code.push(held);
+                    }
                     for inner in step.inside.iter().flat_map(|inside| &inside.parts) {
                         let operation = self.part(inner, frame, at, moved)?;
                         reads.extend(operation.reads);
@@ -2984,6 +3020,48 @@ impl Emitter<'_> {
             Part::Join(join) => self.join(join, frame, at, moved),
             _ => Err("this part of a plan is not printed yet".into()),
         }
+    }
+
+    // What a timer a member is in does before what waits on it goes: the run takes that much time.
+    // A rate is a time that varies around its pace, and a duration is exact.
+    fn hold(&self, timer: graph::VertexId, at: &At) -> Result<Option<Statement>, String> {
+        let graph = self.graph;
+        if !crate::providers::time::timer(graph, timer) || !at.direct {
+            return Ok(None);
+        }
+        let stated = |key: &str| {
+            (graph.vertices[timer.0].props.iter())
+                .copied()
+                .find(|id| graph.bindings[id.0].path == [key])
+        };
+        let mut here = at.clone();
+        here.reader = self.site_of(ElementId::Vertex(timer));
+        let context = Expr::from("context");
+        if let Some(rate) = stated("rate") {
+            let Value::Str(rate) = resolved(graph, &graph.bindings[rate.0].value) else {
+                return Err("a rate of a timer that is computed is not generated yet".into());
+            };
+            let pace = crate::providers::time::rate(rate)?;
+            let mean = (1_000.0 / pace).round() / 1_000.0;
+            return Ok(Some(Statement::Evaluate(Expr::call(
+                context.member("pause"),
+                vec![Expr::number(mean)],
+            ))));
+        }
+        let Some(duration) = stated("duration") else {
+            return Ok(None);
+        };
+        let seconds = match stated("unit").map(|unit| resolved(graph, &graph.bindings[unit.0].value)) {
+            None => 1.0,
+            Some(Value::Str(unit)) => crate::providers::time::unit(unit)?,
+            Some(_) => return Err("a unit of a timer that is computed is not generated yet".into()),
+        };
+        let length = self.binding(duration, &here, &mut Vec::new())?;
+        let length = match seconds == 1.0 {
+            true => length,
+            false => Expr::call("_arithmetic", vec![Expr::string("*"), length, Expr::number(seconds)]),
+        };
+        Ok(Some(Statement::Evaluate(Expr::call(context.member("wait"), vec![length]))))
     }
 
     // A composition: each member is held in the state it is in, and a loop takes the one step a
@@ -3172,32 +3250,14 @@ impl Emitter<'_> {
             code.push(mutable(name, Expr::Null));
         }
         code.push(mutable(&composed.actions, Expr::Array(Vec::new())));
+        for (_, name) in &composed.seen {
+            code.push(mutable(name, Expr::Array(Vec::new())));
+        }
         for (index, member) in layout.members.iter().enumerate() {
             code.push(mutable(&composed.members[index], Expr::string(label(member.start))));
             code.extend(arrivals.get(&member.start).cloned().unwrap_or_default());
         }
-        // how many seconds a component whose rate is timed takes to move, on average
-        let pace = |member: &graph::Member| {
-            (graph.vertices[member.graph.0].props.iter())
-                .map(|id| &graph.bindings[id.0])
-                .find(|binding| binding.path == ["rate"])
-                .and_then(|binding| match resolved(graph, &binding.value) {
-                    Value::Str(rate) => crate::providers::time::rate(rate).ok(),
-                    _ => None,
-                })
-                .filter(|_| at.direct)
-                .map(|pace| (1_000.0 / pace).round() / 1_000.0)
-        };
-        // the first timed move takes no time, so the clock of the composition starts there
-        if layout.members.iter().any(|member| pace(member).is_some()) {
-            code.push(Statement::Evaluate(Expr::call(
-                Expr::from("context").member(match self.lang {
-                    ScorerLang::Python => "first_move",
-                    ScorerLang::Typescript => "firstMove",
-                }),
-                vec![],
-            )));
-        }
+        let hold = |timer: graph::VertexId| self.hold(timer, at);
         if let Some((_, began)) = &composed.began {
             code.push(Statement::Variable(Variable::Declare {
                 name: began.clone(),
@@ -3212,31 +3272,93 @@ impl Emitter<'_> {
         for (index, member) in layout.members.iter().enumerate() {
             for state in &member.states {
                 let own: Vec<&graph::Move> = (member.moves.get(state).into_iter().flatten())
-                    .filter(|step| step.role != graph::Role::Accept)
+                    .filter(|step| matches!(step.role, graph::Role::Internal | graph::Role::Emit))
                     .collect();
                 if own.is_empty() {
                     continue;
                 }
+                if member.passive() {
+                    return Err("a graph that times actions and also moves by itself is not generated yet".into());
+                }
                 let mut here = at.clone();
                 here.reader = self.site_of(ElementId::Vertex(*state));
                 let mut steps = Vec::new();
+                // for a step that is timed, where the member that times it has an edge for it
+                let mut open: HashMap<graph::EdgeId, Expr> = HashMap::new();
                 for step in &own {
                     let edge = &graph.edges[step.edge.0];
                     let mut taken = Vec::new();
+                    // the member that times the action waits its time out, and goes with it
+                    let timers: &[usize] = match step.role {
+                        graph::Role::Emit => layout.timers(index, &edge.kind),
+                        _ => &[],
+                    };
+                    for &timer in timers {
+                        let mut timed = Vec::new();
+                        let mut anywhere = true;
+                        for from in &layout.members[timer].states {
+                            let timing = layout.timing(graph, timer, *from, &edge.kind);
+                            let [way] = timing.as_slice() else {
+                                if timing.is_empty() {
+                                    anywhere = false;
+                                    continue;
+                                }
+                                return Err("a state that times one action by several edges is not generated yet".into());
+                            };
+                            if property(way.edge, "guard").is_some() {
+                                return Err("a guard on a timed action is not generated yet".into());
+                            }
+                            let mut goes: Vec<Statement> = hold(*from)?.into_iter().collect();
+                            goes.extend(arrive(timer, way.to));
+                            timed.push((is_in(timer, *from), goes));
+                        }
+                        if !anywhere {
+                            let ready = (timed.iter().map(|(at, _)| at.clone()))
+                                .reduce(|all, at| all.binary(BinOp::Or, at))
+                                .unwrap_or(Expr::Bool(false));
+                            let ready = match open.remove(&step.edge) {
+                                Some(others) => others.binary(BinOp::And, ready),
+                                None => ready,
+                            };
+                            open.insert(step.edge, ready);
+                        }
+                        // the time passes before the action is made, so what it reads tells the time it happens
+                        match timed.len() {
+                            1 if anywhere => taken.extend(timed.remove(0).1),
+                            _ => taken.extend(first_of(
+                                timed.into_iter().map(|(at, goes)| (Some(at), goes)).collect(),
+                                Vec::new(),
+                            )),
+                        }
+                    }
                     if step.role == graph::Role::Emit {
                         // the action is computed where the member is, and then both members go on
-                        let mut entry = vec![
-                            ("kind".to_owned(), Expr::string(&edge.kind)),
-                            ("component".to_owned(), Expr::string(label(member.graph))),
-                        ];
+                        let mut fields = Vec::new();
                         for field in &edge.fields {
                             let [name] = graph.bindings[field.0].path.as_slice() else {
                                 continue;
                             };
-                            entry.push((name.clone(), self.binding(*field, &here, &mut Vec::new())?));
+                            fields.push((name.clone(), self.binding(*field, &here, &mut Vec::new())?));
                         }
-                        let so_far = Expr::Spread(Box::new(Expr::Name(composed.actions.clone())));
-                        taken.push(assign(&composed.actions, Expr::Array(vec![so_far, Expr::Object(entry)])));
+                        // each composition that sees the action adds it, said by the member it holds
+                        let outer = member.holders[0];
+                        for witness in layout.witnesses(index, layout.partner(index, &edge.kind)) {
+                            let list = match composed.seen.iter().find(|(holder, _)| *holder == witness) {
+                                Some((_, name)) => name,
+                                None if witness == outer => &composed.actions,
+                                None => continue,
+                            };
+                            let mut entry = vec![
+                                ("kind".to_owned(), Expr::string(&edge.kind)),
+                                (
+                                    "component".to_owned(),
+                                    Expr::string(label(layout.within(graph, witness, index))),
+                                ),
+                            ];
+                            entry.extend(fields.iter().cloned());
+                            let so_far = Expr::Spread(Box::new(Expr::Name(list.clone())));
+                            taken.push(assign(list, Expr::Array(vec![so_far, Expr::Object(entry)])));
+                        }
                         taken.extend(arrive(index, step.to));
                         if let Some(partner) = layout.partner(index, &edge.kind) {
                             let mut accepted = Vec::new();
@@ -3274,12 +3396,16 @@ impl Emitter<'_> {
                     label(*state)
                 ));
                 let mut condition = |edge: graph::EdgeId| -> Result<Option<Expr>, String> {
+                    let ready = open.get(&edge).cloned();
                     let Some(guard) = property(edge, "guard") else {
-                        return Ok(None);
+                        return Ok(ready);
                     };
                     let holds = Expr::call("_boolean", vec![self.binding(guard, &here, &mut Vec::new())?]);
                     reads.extend(holds.references());
-                    Ok(Some(holds))
+                    Ok(Some(match ready {
+                        Some(ready) => ready.binary(BinOp::And, holds),
+                        None => holds,
+                    }))
                 };
                 let body = if weighted {
                     // a step is drawn by its weight among those whose guards hold
@@ -3312,11 +3438,10 @@ impl Emitter<'_> {
                     }
                     first_of(alternatives, vec![stuck])
                 };
-                // a component whose rate is timed takes time before it moves
+                // a state that is a timer holds what leaves it until its time is up
                 let mut body = body;
-                if let Some(mean) = pace(member) {
-                    let pause = Expr::call(Expr::from("context").member("pause"), vec![Expr::number(mean)]);
-                    body.insert(0, Statement::Evaluate(pause));
+                if let Some(held) = hold(*state)? {
+                    body.insert(0, held);
                 }
                 states.push((Some(is_in(index, *state)), body));
             }

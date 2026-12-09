@@ -85,7 +85,6 @@
 } {
     input: {value: [{role: "system", content: self.props.system}, ...context.actions]},
     metadata: {value: {model: "claude-sonnet-4-5"}},
-    wait: {value: len(context.actions) == 1 ? 0 : range(8, 45)},
     duration: {value: range(0.6, 1.6)},
 })
     -|:extends|->(llm);

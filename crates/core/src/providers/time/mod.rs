@@ -1,10 +1,12 @@
-//! The time provider: when a shape's traces begin, and how long its components take to move.
+//! The time provider: the clock of a composition, the timers that say how long things take,
+//! and how often an agent is started.
 //!
-//! An [`arrivals`](SCHEMA) vertex stands beside an agent and says how often its
-//! traces arrive and how that varies over the clock. A `clock` vertex in a
-//! composition lets its components state a rate in time. The provider lowers nothing.
-//! It joins a provider that lowers a model through [`With`](super::With), and a
-//! host reads what a shape states with [`arrivals`].
+//! A `clock` vertex in a composition is its timeline. A [`timer`](SCHEMA) vertex is a stretch
+//! of that time: as a state of a component it holds what leaves it until its time is up, and a
+//! component that times the actions of the others gives them their timing. A graph whose timer
+//! loops through `start` says how often the agent it leads to begins. The provider lowers
+//! nothing. It joins a provider that lowers a model through [`With`](super::With), and a host
+//! reads what a shape states with [`starts`].
 
 pub mod skill;
 
@@ -28,10 +30,10 @@ impl super::Bundle for Bundle {
 pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     id: "time",
     name: "Time",
-    definitions: &[],
-    vertices: &["arrivals", "clock"],
-    // the edge from arrivals to the agent they start
-    edges: &["control"],
+    definitions: &[STARTING],
+    vertices: &["timer", "clock", "graph"],
+    // the edge from a graph that starts an agent to the agent, and the action its timer loops through
+    edges: &["control", "start"],
     splits: &[],
     joins: &[],
     transitions: &[],
@@ -39,25 +41,34 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     context: &[NOW, ELAPSED],
     functions: &[],
     kinds: KINDS,
-    // arrivals start an agent, so a shape that declares this gets the agent provider too
+    // a graph starts an agent, so a shape that declares this gets the agent provider too
     requires: &[crate::providers::agent::lowering::SCHEMA.id],
     joined: &[],
 };
 
+/// The action a timer loops through to start the agent its graph leads to.
+pub const START: &str = "start";
+
+const STARTING: bts_lang::semantics::Source = bts_lang::semantics::Source {
+    name: "time.bt",
+    text: "+(start:edge)-|:extends|->(action);",
+};
+
 // marks the kind, so a kind an author derives from it is found as well
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Arriving;
+struct Timing;
 
-static ARRIVALS: LazyLock<VertexKind> = LazyLock::new(|| {
-    ext::vertex("arrivals")
+static TIMER: LazyLock<VertexKind> = LazyLock::new(|| {
+    ext::vertex("timer")
         .extends(kinds::Vertex)
-        .describes(Arriving)
+        .describes(Timing)
         .closed()
-        .summary("How often the traces of the agent it leads to begin. `rate` is a number over a unit, as in \"20/h\", with ms, s, m, h or d. `dist` says how busy each moment is: uniform, daily, weekly, business, or an expression over hour, weekday, day and t.")
+        .summary("A stretch of time. State `rate`, a number over a unit as in \"2/m\", for a time that varies around that pace, or `duration` with a `unit` of ms, s, m, h or d for a time that is exact. As a state of a component, a step of the component that leaves it waits until its time is up, an action it emits or a `control` edge. In a graph that times the actions of other components, an action written on an edge out of it happens once its time is up. Between two steps of a flow, the next step starts that much later. On a timer that loops through `start`, `dist` says how busy each moment is: uniform, daily, weekly, business, or an expression over hour, weekday, day and t.")
         .property("rate", T::String)
-        .required()
+        .property("duration", T::Number)
+        .property("unit", T::String)
+        .default("s")
         .property("dist", T::String)
-        .default("uniform")
         .build()
 });
 
@@ -75,7 +86,7 @@ static CLOCK: LazyLock<VertexKind> = LazyLock::new(|| {
         .extends(kinds::Vertex)
         .describes(Ticking)
         .closed()
-        .summary("The clock of the composition it is written in, and of the compositions inside that one. With a clock, a component whose `rate` is text such as \"2/m\" takes time to move: a number over ms, s, m, h or d. A rate that is a number stays a weight and takes no time. Read `now` for the time of day in UTC, as text such as \"2026-03-04T09:15:02.118Z\", and `elapsed` for the seconds since the composition started. Each tells the time where the span that holds the value has got to. A read stands by itself as a field or as an entry of one, and is written inside the composition.")
+        .summary("The clock of the composition it is written in, and of the compositions inside that one. Every timer in the composition measures against it. Read `now` for the time of day in UTC, as text such as \"2026-03-04T09:15:02.118Z\", and `elapsed` for the seconds since the composition started. Each tells the time where the span that holds the value has got to. A read stands by itself as a field or as an entry of one, and is written inside the composition.")
         .field("now", T::String)
         .value("context.now")
         .field("elapsed", T::Number)
@@ -226,20 +237,79 @@ fn stands(model: &Model, diags: &mut Diags) {
 }
 
 /// The kinds of the time provider.
-pub const KINDS: &[fn() -> KindDef] = &[|| ARRIVALS.clone().into(), || CLOCK.clone().into()];
+pub const KINDS: &[fn() -> KindDef] = &[|| TIMER.clone().into(), || CLOCK.clone().into()];
 
-/// How often the traces of one agent begin, as a shape states it.
+/// Whether a vertex is a timer.
+pub fn timer(model: &Model, vertex: VertexId) -> bool {
+    model.vertices[vertex.0].def.detail::<Timing>().is_some()
+}
+
+/// How long one visit to a timer takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Span {
+    /// A time that varies, this many times a second on average.
+    Rate(f64),
+    /// This many seconds, exactly.
+    Fixed(f64),
+}
+
+/// How long a timer takes, from the properties it states once they are computed.
+pub fn span<'a>(stated: impl Fn(&str) -> Option<Stated<'a>>) -> Result<Span, String> {
+    const ONE: &str = "a timer states a `rate`, as in `rate: \"2/m\"`, or a `duration`, and not both";
+    match (stated("rate"), stated("duration")) {
+        (Some(Stated::Text(text)), None) => rate(text).map(Span::Rate),
+        (Some(_), None) => Err("`rate` is text such as \"2/m\"".to_owned()),
+        (None, Some(Stated::Number(length))) => {
+            let seconds = match stated("unit") {
+                None => 1.0,
+                Some(Stated::Text(text)) => unit(text)?,
+                Some(_) => return Err("`unit` is ms, s, m, h or d".to_owned()),
+            };
+            match length.is_finite() && length >= 0.0 {
+                true => Ok(Span::Fixed(length * seconds)),
+                false => Err("`duration` is a number that is zero or more".to_owned()),
+            }
+        }
+        (None, Some(_)) => Err("`duration` is a number".to_owned()),
+        _ => Err(ONE.to_owned()),
+    }
+}
+
+/// A property of a timer, computed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Stated<'a> {
+    /// Text.
+    Text(&'a str),
+    /// A number.
+    Number(f64),
+    /// Anything else.
+    Other,
+}
+
+/// The seconds in a unit of time: ms, s, m, h or d.
+pub fn unit(text: &str) -> Result<f64, String> {
+    match text {
+        "ms" => Ok(0.001),
+        "s" => Ok(1.0),
+        "m" => Ok(60.0),
+        "h" => Ok(3_600.0),
+        "d" => Ok(86_400.0),
+        _ => Err("`unit` is ms, s, m, h or d".to_owned()),
+    }
+}
+
+/// How often one agent is started, as a shape states it.
 #[derive(Debug, Clone)]
-pub struct Arrivals {
-    /// The agent whose traces these are.
+pub struct Starts {
+    /// The agent that is started.
     pub agent: VertexId,
-    /// Traces in a second.
+    /// Starts in a second.
     pub rate: f64,
     /// How busy each moment of the window is.
     pub distribution: Distribution,
 }
 
-/// Traces in a second, from a number over a unit such as `20/h` or `0.5/m`.
+/// Times in a second, from a number over a unit such as `20/h` or `0.5/m`.
 pub fn rate(text: &str) -> Result<f64, String> {
     let units = [("/ms", 0.001), ("/s", 1.0), ("/m", 60.0), ("/h", 3_600.0), ("/d", 86_400.0)];
     let Some((number, seconds)) = (units.iter()).find_map(|(unit, seconds)| Some((text.strip_suffix(unit)?, seconds))) else {
@@ -254,18 +324,6 @@ pub fn rate(text: &str) -> Result<f64, String> {
     Ok(number / seconds)
 }
 
-fn stated(model: &Model) -> impl Iterator<Item = VertexId> + '_ {
-    (model.vertices.iter().enumerate())
-        .filter(|(_, vertex)| vertex.def.detail::<Arriving>().is_some())
-        .map(|(index, _)| VertexId(index))
-}
-
-fn leads(model: &Model, vertex: VertexId) -> impl Iterator<Item = (EdgeId, &bts_lang::Edge)> + '_ {
-    (model.edges.iter().enumerate())
-        .filter(move |(_, edge)| edge.source == ElementId::Vertex(vertex))
-        .map(|(index, edge)| (EdgeId(index), edge))
-}
-
 fn fail(range: SrcRange, what: impl Into<String>) -> Diag {
     Diag {
         when: DiagPhase::Validation,
@@ -274,56 +332,118 @@ fn fail(range: SrcRange, what: impl Into<String>) -> Diag {
     }
 }
 
-// one arrivals vertex, read: the agent it starts and what it states, or where it is wrong
-fn read(model: &Model, vertex: VertexId) -> Result<Arrivals, Diag> {
-    let declared = &model.vertices[vertex.0];
-    let prop = |key: &str| {
-        (declared.props.iter())
-            .map(|id| &model.bindings[id.0])
-            .find(|binding| binding.path == [key])
+fn within(model: &Model, element: ElementId, graph: VertexId) -> bool {
+    let mut at = model.containers.get(&element);
+    while let Some(holder) = at {
+        if *holder == graph {
+            return true;
+        }
+        at = model.containers.get(&ElementId::Vertex(*holder));
+    }
+    false
+}
+
+// the timers of a graph that loop through `start`, each with the edge that does
+fn looping(model: &Model, graph: VertexId) -> impl Iterator<Item = (VertexId, EdgeId)> + '_ {
+    (model.edges.iter().enumerate())
+        .filter(move |(index, edge)| model.derives(&edge.kind, START) && within(model, ElementId::Edge(EdgeId(*index)), graph))
+        .filter_map(|(index, edge)| Some((edge.source.vertex()?, EdgeId(index))))
+}
+
+// the graphs that start something: each holds an edge that is a `start`, and is in no other graph
+fn starting(model: &Model) -> Vec<VertexId> {
+    let mut graphs = Vec::new();
+    for (index, edge) in model.edges.iter().enumerate() {
+        if !model.derives(&edge.kind, START) {
+            continue;
+        }
+        let mut at = model.containers.get(&ElementId::Edge(EdgeId(index))).copied();
+        while let Some(holder) = at {
+            match model.containers.get(&ElementId::Vertex(holder)) {
+                Some(around) => at = Some(*around),
+                None => break,
+            }
+        }
+        if let Some(graph) = at.filter(|graph| !graphs.contains(graph)) {
+            graphs.push(graph);
+        }
+    }
+    graphs
+}
+
+fn leads(model: &Model, vertex: VertexId) -> impl Iterator<Item = (EdgeId, &bts_lang::Edge)> + '_ {
+    (model.edges.iter().enumerate())
+        .filter(move |(index, edge)| {
+            edge.source == ElementId::Vertex(vertex) && !within(model, ElementId::Edge(EdgeId(*index)), vertex)
+        })
+        .map(|(index, edge)| (EdgeId(index), edge))
+}
+
+// a property of a vertex that is written as text or a number that does not change
+fn written<'a>(model: &'a Model, vertex: VertexId, key: &str) -> Option<(SrcRange, Stated<'a>)> {
+    let binding = (model.vertices[vertex.0].props.iter())
+        .map(|id| &model.bindings[id.0])
+        .find(|binding| binding.path == [key])?;
+    let stated = match &binding.value {
+        Value::Str(text) => Stated::Text(text),
+        Value::Num(bts_lang::Number::Int(number)) => Stated::Number(*number as f64),
+        Value::Num(bts_lang::Number::Float(number)) => Stated::Number(*number),
+        _ => Stated::Other,
     };
-    let text = |key: &str| match prop(key) {
-        None => Ok(None),
-        Some(binding) => match &binding.value {
-            Value::Str(text) => Ok(Some((binding.range, text.as_str()))),
-            _ => Err(fail(
-                binding.range,
-                format!("`{key}` is written as a string that does not change"),
-            )),
-        },
+    Some((binding.range, stated))
+}
+
+// one graph that starts an agent, read: the agent and how often, or where it is wrong
+fn read(model: &Model, graph: VertexId) -> Result<Starts, Diag> {
+    let declared = &model.vertices[graph.0];
+    const LOOP: &str = "a graph that starts an agent has one timer that leads back to itself through `start`, as in `(between:timer{rate: \"20/h\"})-|:start|->(between)`";
+    let mut loops = looping(model, graph);
+    let (Some((timer, edge)), None) = (loops.next(), loops.next()) else {
+        return Err(fail(declared.range, LOOP));
     };
-    let Some((at, stated)) = text("rate")? else {
-        return Err(fail(declared.range, "arrivals state a `rate`, as in `rate: \"20/h\"`"));
+    if !self::timer(model, timer) || model.edges[edge.0].target != ElementId::Vertex(timer) {
+        return Err(fail(model.edges[edge.0].range, LOOP));
+    }
+    let rate = match written(model, timer, "rate") {
+        Some((at, Stated::Text(text))) => rate(text).map_err(|what| fail(at, what))?,
+        Some((at, _)) => return Err(fail(at, "`rate` is written as a string that does not change")),
+        None => {
+            return Err(fail(
+                model.vertices[timer.0].range,
+                "a timer that starts an agent states a `rate`, as in `rate: \"20/h\"`",
+            ));
+        }
     };
-    let rate = rate(stated).map_err(|what| fail(at, what))?;
-    let distribution = match text("dist")? {
-        // arrivals come at random moments, evenly likely across the window
+    let distribution = match written(model, timer, "dist") {
+        // starts come at random moments, evenly likely across the window
         None => "uniform".parse().expect("the uniform preset parses"),
-        Some((at, stated)) => stated
+        Some((at, Stated::Text(text))) => text
             .parse()
             .map_err(|error: crate::mocking::data::RateError| fail(at, error.to_string()))?,
+        Some((at, _)) => return Err(fail(at, "`dist` is written as a string that does not change")),
     };
-    let mut targets = leads(model, vertex);
+    const ONE: &str = "a graph that starts an agent leads to one agent with one `control` edge";
+    let mut targets = leads(model, graph);
     let (Some((_, edge)), None) = (targets.next(), targets.next()) else {
-        return Err(fail(declared.range, "arrivals lead to one agent with one `control` edge"));
+        return Err(fail(declared.range, ONE));
     };
     let agent = (edge.target.vertex()).filter(|agent| model.vertices[agent.0].def.detail::<Role>() == Some(&Role::Agent));
     let (Some(agent), true) = (agent, edge.def.control().is_some() && edge.def.call().is_none()) else {
-        return Err(fail(edge.range, "arrivals lead to one agent with one `control` edge"));
+        return Err(fail(edge.range, ONE));
     };
-    Ok(Arrivals {
+    Ok(Starts {
         agent,
         rate,
         distribution,
     })
 }
 
-/// What a shape states about when the traces of each agent begin, in the order written.
+/// How often each agent is started, as a shape states it, in the order written.
 ///
 /// Empty when the shape states none. A compiled shape reads without a failure, since
 /// compiling it checks each one.
-pub fn arrivals(model: &Model) -> Result<Vec<Arrivals>, Diag> {
-    stated(model).map(|vertex| read(model, vertex)).collect()
+pub fn starts(model: &Model) -> Result<Vec<Starts>, Diag> {
+    starting(model).into_iter().map(|graph| read(model, graph)).collect()
 }
 
 impl super::Contributor for Bundle {
@@ -331,59 +451,108 @@ impl super::Contributor for Bundle {
         SCHEMA
     }
 
-    /// The arrivals of a shape, the edge from each to its agent, and its clocks.
+    /// The clocks and timers of a shape, and each graph that starts an agent with what is in it.
     fn elements(&self, model: &Model) -> Vec<ElementId> {
         let mut elements: Vec<ElementId> = (model.vertices.iter().enumerate())
-            .filter(|(_, vertex)| vertex.def.detail::<Ticking>().is_some())
+            .filter(|(_, vertex)| vertex.def.detail::<Ticking>().is_some() || vertex.def.detail::<Timing>().is_some())
             .map(|(index, _)| ElementId::Vertex(VertexId(index)))
             .collect();
-        for vertex in stated(model) {
-            elements.push(ElementId::Vertex(vertex));
-            elements.extend(leads(model, vertex).map(|(edge, _)| ElementId::Edge(edge)));
+        for graph in starting(model) {
+            elements.push(ElementId::Vertex(graph));
+            elements.extend(leads(model, graph).map(|(edge, _)| ElementId::Edge(edge)));
+            elements.extend(looping(model, graph).map(|(_, edge)| ElementId::Edge(edge)));
         }
         elements
     }
 
-    /// Each arrivals vertex states a rate and leads to one agent, an agent is started by one of them at most,
-    /// a timed rate has a clock in reach, and a read of a clock stands by itself.
+    /// Each timer states how long it takes, a timer in a composition has a clock in reach, each graph
+    /// that starts an agent leads to one, an agent is started by one of them at most, and a read of a
+    /// clock stands by itself.
     fn walked(&self, model: &Model) -> Diags {
         let mut diags = model.unsupported(&SCHEMA, &self.elements(model));
         let mut started = Vec::new();
-        for vertex in stated(model) {
-            match read(model, vertex) {
+        for graph in starting(model) {
+            match read(model, graph) {
                 Err(diag) => diags.push(diag),
                 Ok(read) if started.contains(&read.agent) => diags.push(fail(
-                    model.vertices[vertex.0].range,
-                    "this agent already has arrivals, and an agent is started by one of them",
+                    model.vertices[graph.0].range,
+                    "this agent is already started by another graph, and an agent is started by one",
                 )),
                 Ok(read) => started.push(read.agent),
             }
         }
-        // a rate written as text is timed, and takes a clock in the composition or in one around it
         for (index, vertex) in model.vertices.iter().enumerate() {
-            let timed = (vertex.props.iter())
-                .map(|id| &model.bindings[id.0])
-                .find(|binding| binding.path == ["rate"] && vertex.def.detail::<Arriving>().is_none());
-            let Some((at, Value::Str(text))) = timed.map(|binding| (binding.range, &binding.value)) else {
+            let id = VertexId(index);
+            if vertex.def.detail::<Timing>().is_none() {
+                // a rate in time is a timer's to state
+                if let Some((at, Stated::Text(_))) = written(model, id, "rate") {
+                    diags.push(fail(
+                        at,
+                        "a rate here is a number, the weight a component moves with, and a rate in time is stated on a `timer`",
+                    ));
+                }
                 continue;
-            };
-            if let Err(what) = rate(text) {
-                diags.push(fail(at, what));
             }
-            let mut around = model.containers.get(&ElementId::Vertex(VertexId(index)));
-            let mut kept = false;
+            // what is written as it stands is checked here, and what is computed is checked when it is
+            let fixed = |key: &str| written(model, id, key).filter(|(_, stated)| *stated != Stated::Other);
+            let computed = ["rate", "duration", "unit"]
+                .iter()
+                .any(|key| written(model, id, key).is_some_and(|(_, stated)| stated == Stated::Other));
+            if !computed && let Err(what) = span(|key| fixed(key).map(|(_, stated)| stated)) {
+                diags.push(fail(vertex.range, what));
+            }
+            if let Some((at, Stated::Text(text))) = fixed("dist")
+                && let Err(error) = text.parse::<Distribution>()
+            {
+                diags.push(fail(at, error.to_string()));
+            }
+            // a timer in a composition measures against the clock of that composition or of one around it
+            let mut around = model.containers.get(&ElementId::Vertex(id));
+            let (mut composed, mut kept) = (false, false);
             while let Some(holder) = around {
+                composed |= model.composes(*holder);
                 kept |= (model.vertices.iter().enumerate()).any(|(inside, vertex)| {
                     vertex.def.detail::<Ticking>().is_some()
                         && model.containers.get(&ElementId::Vertex(VertexId(inside))) == Some(holder)
                 });
                 around = model.containers.get(&ElementId::Vertex(*holder));
             }
-            if !kept {
+            if composed && !kept {
                 diags.push(fail(
-                    at,
-                    "a rate written as text is timed, and takes a `(clock:clock)` in the composition or in one around it",
+                    vertex.range,
+                    "a timer in a composition measures against its clock, so write a `(clock:clock)` in the composition or in one around it",
                 ));
+            }
+        }
+        // a timer that is a state holds a step of its component or an action it times, and one of the two
+        let mut seen = Vec::new();
+        for holder in (0..model.vertices.len()).map(VertexId).filter(|id| model.composes(*id)) {
+            let Ok(layout) = model.composition(holder) else {
+                continue;
+            };
+            for member in &layout.members {
+                for state in member.states.iter().filter(|state| timer(model, **state)) {
+                    if seen.contains(state) {
+                        continue;
+                    }
+                    seen.push(*state);
+                    let role = |wanted: fn(bts_lang::Role) -> bool| {
+                        (member.moves.get(state).into_iter().flatten()).any(|step| wanted(step.role))
+                    };
+                    let own = role(|role| matches!(role, bts_lang::Role::Internal | bts_lang::Role::Emit));
+                    let times = role(|role| role == bts_lang::Role::Time);
+                    let what = match (own, times) {
+                        (false, false) => {
+                            "nothing waits on this timer, since an action a component accepts and an exit take no time: \
+                             time the action from a graph of its own, or leave the timer by a `control` edge"
+                        }
+                        (true, true) => {
+                            "this timer holds both a step of its component and an action it times, so write them from two states"
+                        }
+                        _ => continue,
+                    };
+                    diags.push(fail(model.vertices[state.0].range, what));
+                }
             }
         }
         stands(model, &mut diags);

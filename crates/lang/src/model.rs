@@ -643,6 +643,8 @@ pub struct Description {
     pub emits: Vec<String>,
     /// The action kinds an element accepts as a member of a composition.
     pub accepts: Vec<String>,
+    /// The action kinds an element times as a member of a composition.
+    pub times: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -742,6 +744,7 @@ impl KindParts {
                 rejects: Vec::new(),
                 emits: Vec::new(),
                 accepts: Vec::new(),
+                times: Vec::new(),
             },
             base: None,
             element: None,
@@ -2277,6 +2280,11 @@ impl Model {
 // once. A state where a member emits a shared action the other cannot accept is
 // illegal. A member that is itself a composition is laid out as its own members,
 // which composition being associative allows.
+//
+// A member may also time an action, as a component cooperates on an activity it
+// does not perform in a stochastic process algebra. The action then happens only
+// where the member that times it has an edge for it, and that member moves with
+// it. Timing an action is no part in it: the action is not hidden by being timed.
 
 /// What an edge of a member is to the composition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2287,6 +2295,8 @@ pub enum Role {
     Emit,
     /// An action the member accepts.
     Accept,
+    /// An action of other members that the member times.
+    Time,
 }
 
 /// One edge out of a state of a member.
@@ -2321,8 +2331,20 @@ pub struct Member {
     pub emits: BTreeSet<String>,
     /// Every action kind the member accepts.
     pub accepts: BTreeSet<String>,
+    /// Every action kind the member times.
+    pub times: BTreeSet<String>,
     // for each action kind the member emits, the member that accepts it, or nothing when it leaves the composition
     pub(crate) partners: BTreeMap<String, usize>,
+    // for each action kind the member emits, the members that time it, one in each composition around it at most
+    pub(crate) timers: BTreeMap<String, Vec<usize>>,
+}
+
+impl Member {
+    /// Whether the member only times what the others do. Such a member does not
+    /// hold a composition open, so it needs no exit.
+    pub fn passive(&self) -> bool {
+        self.emits.is_empty() && self.accepts.is_empty() && !self.times.is_empty()
+    }
 }
 
 /// A composition laid out as its members.
@@ -2349,6 +2371,46 @@ impl Layout {
         (self.members[member].moves.get(&state).into_iter().flatten())
             .filter(|step| step.role == Role::Accept && model.derives(action, &model.edges[step.edge.0].kind))
             .collect()
+    }
+
+    /// The members that time an action a member emits, the one nearest to it first.
+    pub fn timers(&self, member: usize, action: &str) -> &[usize] {
+        self.members[member].timers.get(action).map_or(&[], Vec::as_slice)
+    }
+
+    /// The edges by which a member times an action from a state.
+    pub fn timing(&self, model: &Model, member: usize, state: VertexId, action: &str) -> Vec<&Move> {
+        (self.members[member].moves.get(&state).into_iter().flatten())
+            .filter(|step| step.role == Role::Time && model.derives(action, &model.edges[step.edge.0].kind))
+            .collect()
+    }
+
+    /// Where the members stand after one of them takes a step of its own, once for each
+    /// way the others can go with it: the member that accepts an action and the member
+    /// members that time it. Nothing when one of those has no edge for the action where it is.
+    pub fn after(&self, model: &Model, state: &[VertexId], member: usize, step: &Move) -> Vec<Vec<VertexId>> {
+        let mut moved = state.to_vec();
+        moved[member] = step.to;
+        let mut reached = vec![moved];
+        if step.role != Role::Emit {
+            return reached;
+        }
+        let action = &model.edges[step.edge.0].kind;
+        let accepts =
+            (self.partner(member, action)).map(|partner| (partner, self.accepting(model, partner, state[partner], action)));
+        let times = (self.timers(member, action).iter()).map(|&timer| (timer, self.timing(model, timer, state[timer], action)));
+        for (other, ways) in accepts.into_iter().chain(times) {
+            reached = (reached.iter())
+                .flat_map(|before| {
+                    ways.iter().map(|way| {
+                        let mut both = before.clone();
+                        both[other] = way.to;
+                        both
+                    })
+                })
+                .collect();
+        }
+        reached
     }
 
     /// Whether an edge accepts an action that can come from outside the composition.
@@ -2392,22 +2454,9 @@ impl Layout {
             for (index, member) in self.members.iter().enumerate() {
                 let steps = member.moves.get(&state[index]).into_iter().flatten();
                 let mut moves = false;
-                for step in steps.filter(|step| step.role != Role::Accept) {
-                    moves = true;
-                    let mut after = state.clone();
-                    after[index] = step.to;
-                    let action = &model.edges[step.edge.0].kind;
-                    let partner = (step.role == Role::Emit).then(|| self.partner(index, action)).flatten();
-                    let next = match partner {
-                        None => vec![after],
-                        Some(partner) => (self.accepting(model, partner, state[partner], action).into_iter())
-                            .map(|accept| {
-                                let mut both = after.clone();
-                                both[partner] = accept.to;
-                                both
-                            })
-                            .collect(),
-                    };
+                for step in steps.filter(|step| matches!(step.role, Role::Internal | Role::Emit)) {
+                    let next = self.after(model, &state, index, step);
+                    moves |= !next.is_empty();
                     for after in next {
                         if seen.insert(after.clone()) {
                             pending.push(after);

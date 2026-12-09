@@ -281,6 +281,14 @@ impl VertexBuilder {
         self
     }
 
+    /// Declares an action kind an element times as a member of a composition.
+    pub fn times(mut self, action: &str) -> Self {
+        if !self.0.description.times.iter().any(|known| known == action) {
+            self.0.description.times.push(action.to_owned());
+        }
+        self
+    }
+
     /// Lets an element carry content fields the kind does not declare.
     pub fn open(mut self) -> Self {
         self.0.description.open = true;

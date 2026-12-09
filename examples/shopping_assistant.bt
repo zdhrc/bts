@@ -171,6 +171,15 @@
     -|:emits|->(agent_act)
     -|:accepts|->(user_act);
 
+# how long the shopper takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "3/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
 (storefront:agent {input: talk.opened, output: conversation.output});
 (storefront)-|:control|->(conversation:task{name: "shopping_conversation"} {
     input: storefront.input,
@@ -199,8 +208,10 @@
                 -|:control{guard: need.value.kind == "pack"}|->(:given{value: {sku: "PK-1180", label: "the Harbor 18 daypack", price: 59}}),
                 -|:control{guard: need.value.kind != "pack"}|->(:given{value: {sku: "TN-0377", label: "the Sparrow two-person tent", price: 65}}),
             ],
-        # the time the conversation keeps, which a rate written as text is counted in
+        # the time the conversation keeps, which every timer measures against
         (clock:clock),
-        (visitor:shopper{rate: "3/m"}),
+        (visitor:shopper),
+        # how long the shopper takes to write
+        (keys:typing),
         (clerk:assistant),
     );

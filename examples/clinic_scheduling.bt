@@ -154,6 +154,15 @@
     -|:emits|->(agent_act)
     -|:accepts|->(user_act);
 
+# how long the patient takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "3/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
 (front_desk:agent {input: talk.opened, output: conversation.output});
 (front_desk)-|:control|->(conversation:task{name: "scheduling_conversation"} {
     input: front_desk.input,
@@ -186,8 +195,10 @@
             ],
         (morning:entity)
             -|:control|->(:given{value: {id: "slot_0840", date: "2026-12-10", time: "08:40", part: "morning", clinician: "Dr. Imani"}}),
-        # the time the conversation keeps, which a rate written as text is counted in
+        # the time the conversation keeps, which every timer measures against
         (clock:clock),
-        (caller:patient{rate: "3/m"}),
+        (caller:patient),
+        # how long the patient takes to write
+        (keys:typing),
         (desk:scheduler),
     );

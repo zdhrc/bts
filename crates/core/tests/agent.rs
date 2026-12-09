@@ -4491,8 +4491,27 @@ fn a_composition_gives_a_span_for_each_state_of_a_member_that_emits_one() {
     }
 }
 
+// how long the caller takes to speak: the first thing it says is at once, each later one takes a while
+const TYPING: &str = r#"
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:caller_says|->(composing:timer{rate: "2/m"})
+            -|:caller_says|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(caller_says);
+"#;
+
+// the caller of the composed shape, timed by a graph beside it on the clock of the composition
+fn paced(source: &str) -> String {
+    source.replace("(shop:agent {", &format!("{TYPING}(shop:agent {{")).replace(
+        "(visitor:caller),",
+        "(clock:clock),\n        (visitor:caller),\n        (keys:typing),",
+    )
+}
+
 #[test]
-fn a_component_with_a_timed_rate_takes_time_to_move() {
+fn a_graph_that_times_what_a_component_says_gives_it_time_to_move() {
     // the desk's steps take a second and a half each, and the caller takes half a minute or so to speak
     let timed = COMPOSED
         .replace(
@@ -4503,11 +4522,8 @@ fn a_component_with_a_timed_rate_takes_time_to_move() {
             "content: \"Yes, until ${hours.output.until}.\"},",
             "content: \"Yes, until ${hours.output.until}.\"}, duration: 1.5,",
         )
-        .replace("content: \"Goodbye.\"},", "content: \"Goodbye.\"}, duration: 1.5,")
-        .replace(
-            "(visitor:caller),",
-            "(clock:clock),\n        (visitor:caller{rate: \"2/m\"}),",
-        );
+        .replace("content: \"Goodbye.\"},", "content: \"Goodbye.\"}, duration: 1.5,");
+    let timed = paced(&timed);
     let batch = one_trace(&timed);
     let seconds = |from: std::time::SystemTime, to: std::time::SystemTime| to.duration_since(from).unwrap().as_secs_f64();
     let [call, hours, first, second] = &batch.events[..] else {
@@ -4533,14 +4549,32 @@ fn a_component_with_a_timed_rate_takes_time_to_move() {
         assert!(start(3) > 3.0, "{details}");
         assert!(took(0) >= start(3) + 1.5, "{details}");
     }
-    // a rate that is a number is a weight and takes no time, with a clock or without one
-    let weighed = timed.replace("rate: \"2/m\"", "rate: 2");
+    // a timer that states a duration takes exactly that long, in the unit it states
+    let exact = timed.replace("rate: \"2/m\"", "duration: 0.5, unit: \"m\"");
+    let batch = one_trace(&exact);
+    let thanks = seconds(batch.events[2].end, batch.events[3].start);
+    assert!((30.0..30.1).contains(&thanks), "{thanks}");
+    for details in generated_runs(&lower(&exact).unwrap(), "shop") {
+        let spans = details["spans"].as_array().unwrap();
+        assert_eq!(spans[3]["start"].as_f64(), Some(33.0), "{details}");
+    }
+    // a rate on a component is a number, a weight that takes no time
+    let weighed = timed.replace("(visitor:caller),", "(visitor:caller{rate: 2}),");
     let batch = one_trace(&weighed);
     assert!(seconds(batch.events[0].start, batch.events[1].start) < 0.1);
-    // a timed rate takes a clock, and a rate that is no rate is refused where it is written
+    // a timer in a composition takes a clock, and what a timer states is checked where it is written
     for (source, message) in [
-        (timed.replace("(clock:clock),\n", ""), "takes a `(clock:clock)`"),
+        (timed.replace("(clock:clock),\n", ""), "write a `(clock:clock)`"),
         (timed.replace("2/m", "2/w"), "rate must end in"),
+        (timed.replace("rate: \"2/m\"", "rate: \"2/m\", duration: 3"), "and not both"),
+        (
+            timed.replace("rate: \"2/m\"", "duration: 3, unit: \"w\""),
+            "`unit` is ms, s, m, h or d",
+        ),
+        (
+            timed.replace("(visitor:caller),", "(visitor:caller{rate: \"2/m\"}),"),
+            "stated on a `timer`",
+        ),
     ] {
         let errors = compile_module_with_provider(
             Source {
@@ -4558,11 +4592,7 @@ fn a_component_with_a_timed_rate_takes_time_to_move() {
 
 #[test]
 fn a_clock_tells_the_time_where_the_value_lands() {
-    let read = COMPOSED
-        .replace(
-            "(visitor:caller),",
-            "(clock:clock),\n        (visitor:caller{rate: \"2/m\"}),",
-        )
+    let read = paced(COMPOSED)
         .replace(
             "output: {open: true, until: \"six\"}}",
             "output: {open: true, until: \"six\", at: clock.now, since: clock.elapsed}}",
@@ -4641,6 +4671,161 @@ fn a_clock_tells_the_time_where_the_value_lands() {
         .unwrap_or_else(|errors| errors);
         assert!(errors.iter().any(|diag| diag.what.contains(message)), "{message} {errors:#?}");
     }
+}
+
+#[test]
+fn timing_is_layered_and_a_timer_stands_between_two_steps() {
+    // the caller with its typing, the desk with its outbox, and the line between the two that times them both
+    let layered = COMPOSED
+        .replace(
+            "(shop:agent {",
+            &format!(
+                r#"{TYPING}
++(sending:graph
+    -|:entry|->(queued:timer{{duration: 500, unit: "ms"}})
+        -|:desk_says|->(queued),
+    (queued)-|:exit|->,
+)
+    -|:times|->(desk_says);
++(line:graph
+    -|:entry|->(carrying:timer{{duration: 2}})
+        -|:caller_says|->(carrying),
+    (carrying)-|:desk_says|->(carrying),
+    (carrying)-|:exit|->,
+)
+    -|:times|->(caller_says)
+    -|:times|->(desk_says);
+(shop:agent {{"#
+            ),
+        )
+        .replace(
+            "        (visitor:caller),\n        (front:desk),",
+            r#"        (clock:clock),
+        (caller_side:composition
+            (visitor:caller),
+            (keys:typing),
+        ),
+        (desk_side:composition
+            (front:desk),
+            (outbox:sending),
+        ),
+        (wire:line),"#,
+        )
+        .replace(
+            "(talk).(visitor).(heard).answer",
+            "(talk).(caller_side).(visitor).(heard).answer",
+        );
+    let seconds = |from: std::time::SystemTime, to: std::time::SystemTime| to.duration_since(from).unwrap().as_secs_f64();
+    let batch = one_trace(&layered);
+    let [call, hours, first, second] = &batch.events[..] else {
+        panic!("four spans")
+    };
+    // the first thing said takes the two seconds of the line and no typing
+    let opening = seconds(call.start, hours.start);
+    assert!((2.0..2.1).contains(&opening), "{opening}");
+    // the reply takes the line too, which is longer than the outbox, and then the caller types
+    assert!(seconds(first.end, second.start) > 2.0);
+    let output = call.output.as_ref().unwrap().project(&()).unwrap();
+    assert_eq!(output["turns"], json!(4));
+    assert_eq!(output["heard"], json!("Yes, until six."));
+    for details in generated_runs(&lower(&layered).unwrap(), "shop") {
+        let spans = details["spans"].as_array().unwrap();
+        assert_eq!(spans[1]["start"].as_f64(), Some(2.0), "{details}");
+        assert_eq!(details["output"]["turns"], json!(4), "{details}");
+        assert_eq!(details["output"]["heard"], json!("Yes, until six."), "{details}");
+    }
+    // an action is timed once in each composition
+    let twice = layered.replace("        (wire:line),", "        (wire:line),\n        (other:line),");
+    let errors = compile_module_with_provider(
+        Source {
+            name: "agent.bt",
+            text: &twice,
+        },
+        &SELECTED.schema(),
+        false,
+    )
+    .map(|_| Vec::new())
+    .unwrap_or_else(|errors| errors);
+    assert!(
+        errors
+            .iter()
+            .any(|diag| diag.what.contains("timed by both `wire` and `other`")),
+        "{errors:#?}"
+    );
+
+    // between two steps of a flow a timer makes the next one start that much later
+    let flow = r#"
+(desk:agent {input: "a form", output: handle.output});
+(desk)-|:control|->(handle:task{name: "handle"} {input: desk.input, output: review.output})
+    -|:calls|->(intake:task{name: "intake"} {input: desk.input, output: "read", duration: 1})
+        -|:control|->(queue:timer{duration: 3, unit: "m"})
+        -|:control|->(review:task{name: "review"} {input: intake.output, output: "signed", duration: 1});
+"#;
+    let batch = one_trace(flow);
+    let [handle, intake, review] = &batch.events[..] else {
+        panic!("three spans")
+    };
+    let queued = seconds(intake.end, review.start);
+    assert!((180.0..180.1).contains(&queued), "{queued}");
+    // the span around them lasts through it
+    assert!(seconds(handle.start, handle.end) > 182.0);
+    for details in generated_runs(&lower(flow).unwrap(), "desk") {
+        let spans = details["spans"].as_array().unwrap();
+        assert_eq!(spans[2]["start"].as_f64(), Some(181.0), "{details}");
+    }
+    // a duration that is computed is in its unit too
+    let computed = flow.replace("duration: 3, unit", "duration: 1.5 * 2, unit");
+    for details in generated_runs(&lower(&computed).unwrap(), "desk") {
+        let spans = details["spans"].as_array().unwrap();
+        assert_eq!(spans[2]["start"].as_f64(), Some(181.0), "{details}");
+    }
+
+    // a timer that nothing waits on, one that holds two things, and timing with nothing to time are errors
+    let paced = paced(COMPOSED);
+    let typing = "        -|:caller_says|->(composing:timer{rate: \"2/m\"})\n            -|:caller_says|->(composing),";
+    for (source, what) in [
+        (
+            paced.replace("(waiting:vertex)", "(waiting:timer{duration: 3})"),
+            "nothing waits on this timer",
+        ),
+        (
+            paced.replace(
+                &format!("{typing}\n    (composing)-|:exit|->,"),
+                &format!("{typing}\n    (composing)-|:control|->(ready),\n    (ready)-|:exit|->,"),
+            ),
+            "this timer holds both a step of its component and an action it times",
+        ),
+    ] {
+        assert_ne!(source, paced);
+        let errors = compile_module_with_provider(
+            Source {
+                name: "agent.bt",
+                text: &source,
+            },
+            &SELECTED.schema(),
+            false,
+        )
+        .map(|graph| SELECTED.walked(&graph))
+        .unwrap_or_else(|errors| errors);
+        assert!(errors.iter().any(|diag| diag.what.contains(what)), "{what}: {errors:#?}");
+    }
+    let alone = paced.replace("        (visitor:caller),\n        (keys:typing),", "        (keys:typing),");
+    assert_ne!(alone, paced);
+    let errors = compile_module_with_provider(
+        Source {
+            name: "agent.bt",
+            text: &alone,
+        },
+        &SELECTED.schema(),
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|diag| diag.what == "`caller_says` is timed by `keys`, and no member beside it emits it"),
+        "{errors:#?}"
+    );
 }
 
 // a customer and an assistant whose turns depend on who the customer is

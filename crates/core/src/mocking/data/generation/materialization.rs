@@ -624,9 +624,7 @@ fn layout(
         if events[child].kind == EventKind::Scorer {
             scorers.push(child);
         } else {
-            // a child that waits starts that much later, and its parent lasts through the wait
-            let after = reached(&events[child].begins, opened, places, ends).ok_or_else(overflow)?;
-            let start = (after.checked_add(events[child].wait.unwrap_or_default())).ok_or_else(overflow)?;
+            let start = reached(&events[child].begins, opened, places, ends).ok_or_else(overflow)?;
             layout(events, last_descendants, places, child, start, starts, ends)?;
             // children can overlap, so the parent lasts through whichever ends last
             tail = tail.max((ends[child].checked_add(pause(places[child], 2, 1, 8))).ok_or_else(overflow)?);
@@ -903,7 +901,6 @@ mod tests {
                 },
                 scores: None,
                 duration: None,
-                wait: None,
                 begins: Moment::Opened,
                 timed: false,
             }]),
@@ -965,44 +962,6 @@ mod tests {
         assert_eq!(root.end.duration_since(root.start).unwrap(), Duration::from_secs(60));
         // the single trace anchors so its computed extent ends at now
         assert_eq!(root.end, now);
-    }
-
-    #[test]
-    fn a_span_that_waits_starts_that_much_later() {
-        let source = r#"(t_root:task{name: "t"} {input: t.input});
-(a:task{name: "a"} {duration: 2});
-(b:task{name: "b"} {duration: 2, wait: 30});
-(c:task{name: "c"} {duration: 2, wait: 0});
-(t:agent {input: null, output: null});
-(t)-|:control|->(t_root)-|:calls|->(a)-|:control|->(b)-|:control|->(c);"#;
-        let events = materialize(
-            plan(compile(source).unwrap(), 1, 0).unwrap(),
-            Duration::from_secs(3_600),
-            Distribution::Even,
-            UNIX_EPOCH + Duration::from_secs(7_200),
-        )
-        .unwrap();
-        let [root, a, b, c] = &events.events[..] else {
-            panic!("four spans")
-        };
-        // the wait is added to the few milliseconds that pass between any two steps
-        let waited = b.start.duration_since(a.end).unwrap();
-        assert!(
-            (Duration::from_millis(30_001)..=Duration::from_millis(30_012)).contains(&waited),
-            "{waited:?}"
-        );
-        // a wait of zero changes nothing, and neither wait changes how long a span itself lasts
-        let between = c.start.duration_since(b.end).unwrap();
-        assert!(between <= Duration::from_millis(12), "{between:?}");
-        assert_eq!(b.end.duration_since(b.start).unwrap(), Duration::from_secs(2));
-        // the parent lasts through the wait
-        assert!(root.end.duration_since(root.start).unwrap() > Duration::from_secs(36));
-        // a wait below zero fails the run where it is written
-        let error = plan(compile(&source.replace("wait: 30", "wait: 0 - 1")).unwrap(), 1, 0).unwrap_err();
-        assert!(
-            error.to_string().contains("wait is not a number of seconds from zero up"),
-            "{error}"
-        );
     }
 
     #[test]

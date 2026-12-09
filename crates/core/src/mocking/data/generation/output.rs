@@ -43,8 +43,6 @@ pub(super) struct EventPlan {
     pub(super) scores: Option<JsonMap<String, JsonValue>>,
     // total span duration; none takes the materializer's default slot
     pub(super) duration: Option<Duration>,
-    // the time that passes before the span starts, after what it begins after
-    pub(super) wait: Option<Duration>,
     // what the span begins after
     pub(super) begins: Moment,
     // whether a field holds a read of a clock, which is filled in when the times are known
@@ -509,7 +507,11 @@ impl<'a> Reader<'a> {
             (_, true) => Moment::Opened,
             // a component that took time to move arrives that much later
             (Occurred::Move { waited, .. }, _) if !waited.is_zero() => Moment::Later(Box::new(after.clone()), *waited),
-            _ => after.clone(),
+            // a timer between two steps makes what follows it start that much later
+            _ => match outcome.held.iter().find(|(held, _)| *held == occurrence) {
+                Some((_, took)) if !took.is_zero() => Moment::Later(Box::new(after.clone()), *took),
+                _ => after.clone(),
+            },
         };
         let over = match &happened.what {
             Occurred::Instances => {
@@ -700,9 +702,9 @@ impl<'a> Reader<'a> {
                         }
                         // a field of the span that could not be computed fails the trace, any other field is not read
                         let read: &[&str] = match kind {
-                            EventKind::Scorer => &["score", "reason", "duration", "wait"],
+                            EventKind::Scorer => &["score", "reason", "duration"],
                             _ => &[
-                                "input", "output", "expected", "error", "metadata", "metrics", "tags", "duration", "wait",
+                                "input", "output", "expected", "error", "metadata", "metrics", "tags", "duration",
                             ],
                         };
                         if let Some((_, failure)) = happened.failed.iter().find(|(field, _)| read.contains(&field.as_str())) {
@@ -721,7 +723,6 @@ impl<'a> Reader<'a> {
                             (self.fields(occurrence, vertex)?, None)
                         };
                         let duration = self.seconds(occurrence, vertex, "duration", false, ErrorKind::DurationOutOfRange)?;
-                        let wait = self.seconds(occurrence, vertex, "wait", true, ErrorKind::WaitOutOfRange)?;
                         self.events.push(EventPlan {
                             root: self.root,
                             parent,
@@ -730,7 +731,6 @@ impl<'a> Reader<'a> {
                             fields,
                             scores,
                             duration,
-                            wait,
                             begins: after.clone(),
                             // a scorer's input is what its span holds, marks and all
                             timed: match (kind, parent) {
@@ -1091,7 +1091,6 @@ pub(super) fn plan_case_data(model: &Model, case: &Case, seed: u64) -> Result<Pl
         },
         scores: None,
         duration: None,
-        wait: None,
         begins: Moment::Opened,
         timed: false,
     };
@@ -1148,7 +1147,6 @@ pub enum ErrorKind {
     ScoreOutOfRange,
     ScorerReasonNotString,
     DurationOutOfRange,
-    WaitOutOfRange,
     InvalidCall,
     ClampBoundsOutOfOrder,
     EmptySplitSeparator,
@@ -1185,7 +1183,6 @@ impl fmt::Display for ErrorKind {
             Self::ScoreOutOfRange => "synthetic scorer score is not a number between 0 and 1",
             Self::ScorerReasonNotString => "synthetic scorer reason is not a string",
             Self::DurationOutOfRange => "duration is not a positive number of seconds",
-            Self::WaitOutOfRange => "wait is not a number of seconds from zero up",
             Self::InvalidCall => "invalid provider function call",
             Self::ClampBoundsOutOfOrder => "clamp bounds are out of order",
             Self::EmptySplitSeparator => "split separator is empty",

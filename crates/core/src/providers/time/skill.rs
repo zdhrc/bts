@@ -1,42 +1,101 @@
 //! What the time provider tells authors.
 
-pub const WORKFLOW: &str = r#"## Traffic over time
+pub const WORKFLOW: &str = r#"## Timers
 
-Real traffic is uneven. A support desk is busy on weekday mornings and quiet at night, and a batch job runs when its schedule says. State how often an agent's traces begin, and how that varies, where the agent is written, so the shape carries its own traffic and a run needs no rate of its own.
+Declare the provider with `(time:provider);`. A `timer` vertex is a stretch of time. It states how long it takes in one of two ways:
 
-Declare the provider with `(time:provider);`. Write one `arrivals` vertex for each agent and lead from it to the agent with a `control` edge:
+- `rate` is a number over a unit, as in `rate: "2/m"`, with `ms`, `s`, `m`, `h` or `d`. The time varies around that pace and is drawn on each visit, short more often than long.
+- `duration` is an exact length, with a `unit` of `ms`, `s`, `m`, `h` or `d` that is seconds when left out. It may be an expression, as in `duration: range(30, 240)`.
+
+Between two steps of a flow, a timer makes the next step start that much later:
 
 ```
-(time:provider);
-
-(traffic:arrivals{
-    rate: "20/h",
-    dist: "business",
-})
-    -|:control|->(desk);
+(intake)
+    -|:control|->(queue:timer{
+        duration: range(2, 10),
+        unit: "m",
+    })
+    -|:control|->(review);
 ```
 
-`rate` is a number over a unit, with `ms`, `s`, `m`, `h` or `d`. It is the average over the window a run covers. `dist` says how busy each moment is. Left out it is `uniform`. `daily` rises and falls over a day, `weekly` is quieter at the weekend, and `business` is busiest in weekday working hours. It also takes an expression over `hour`, `weekday`, `day` and `t`, as in `"1 + 0.8 * sin(2 * pi * hour / 24)"`. The clock is UTC.
+## Timing a composition
 
-A run that states its own count or rate uses that for every agent and leaves the shape's arrivals aside. An agent with no arrivals needs the run to state one.
+The components of a composition take turns, and by themselves they take no time to do it. Timing is a graph of its own. Its states are timers, its edges are the actions of the other components, and its definition says which actions it times with `-|:times|->`:
 
-## Time inside a composition
+```
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:customer_says|->(composing:timer{rate: "2/m"})
+            -|:customer_says|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(customer_says);
+```
 
-The components of a composition take turns, and by themselves they take no time to do it. Write a `clock` in the composition and give a component a `rate` in time, and that component takes time before each move:
+Compose it with the components it times, beside a `clock`:
 
 ```
 (talk:composition
     (clock:clock),
-    (caller:customer{rate: "2/m"}),
+    (caller:customer),
     (desk:assistant),
+    (keys:typing),
 );
 ```
 
-The caller above speaks twice a minute on average, so about half a minute passes before each thing it says. The time is drawn for each move, short more often than long. The desk has no rate in time, so it answers at once and takes only as long as its spans last. The first timed move of a composition takes no time, so a conversation opens when its trace does.
+An action that is timed happens when the component that emits it, the one that accepts it and the timing graph are all ready. The timing graph is ready where it has an edge for the action, and the action waits until the timer that edge leaves has run out. Above, `ready` is a plain vertex, so the first thing the customer says is at once. Each later one leaves `composing` and takes about half a minute. The desk is timed by nothing, so it answers at once and takes only as long as its spans last.
 
-A `rate` that is a number stays a weight: it says which component moves when several can, and takes no time. When several timed components can move, they all run at once and the first to finish moves. A clock also keeps time for the compositions inside its own. A rate in time with no clock around it is an error.
+A timing graph is defined once and composed wherever that timing applies, so two conversations that hold a `typing` share one profile. It times any action kind derived from the one it names. It takes no part in the action: the action is still seen by the composition, and a component that times an action neither emits nor accepts it. It needs no exit of its own to let the composition finish. It is composed beside the component that emits the action, in the same composition, and timing an action that no component beside it emits is an error.
 
-Use this for the time a person takes to read and reply in a conversation held in one trace.
+When several timed actions can happen, their timers run at once and the first to finish goes. The others keep the time they have left while their action stays possible, and give it up when it does not. A step that waits on no timer goes first and takes no time. A `rate` on a component is a number, a weight that says which component moves when several can.
+
+A timer may also be a state of a component itself. A step of the component that leaves that state waits until its time is up, which is an action it emits or a `control` edge. An action the component accepts and an exit take no time, so a timer left only by those is an error. A timer holds either a step of its component or an action it times, and not both.
+
+A timer in a composition measures against a `clock` in that composition or in one around it. Without one it is an error.
+
+## Layering
+
+A composition can be a component of another, so timing can be given at each level: one timing graph for each side, and another for the two together.
+
+```
+(talk:composition
+    (clock:clock),
+    (caller_side:composition
+        (caller:customer),
+        (keys:typing),
+    ),
+    (desk_side:composition
+        (desk:assistant),
+        (outbox:sending),
+    ),
+    (wire:line),
+);
+```
+
+An action is timed once in each composition. An action timed at two levels waits for both.
+
+## Starting an agent
+
+Real traffic is uneven. A support desk is busy on weekday mornings and quiet at night. State how often an agent starts where the agent is written, so the shape carries its own traffic and a run needs no rate of its own. A graph whose timer leads back to itself through `start` starts the agent it leads to, once each time round:
+
+```
++(opening_hours:graph
+    -|:entry|->(between:timer{
+        rate: "20/h",
+        dist: "business",
+    })
+        -|:start|->(between),
+    (between)-|:exit|->,
+)
+    -|:times|->(start);
+
+(shift:opening_hours)
+    -|:control|->(desk);
+```
+
+`rate` is the average over the window a run covers. `dist` says how busy each moment is. Left out it is `uniform`. `daily` rises and falls over a day, `weekly` is quieter at the weekend, and `business` is busiest in weekday working hours. It also takes an expression over `hour`, `weekday`, `day` and `t`, as in `"1 + 0.8 * sin(2 * pi * hour / 24)"`. The clock is UTC.
+
+A run that states its own count or rate uses that for every agent and leaves what the shape states aside. An agent that nothing starts needs the run to state one.
 
 ## Reading the clock
 
@@ -67,15 +126,18 @@ Read a clock inside its composition. For how long the whole composition took, re
 })
     -|:calls|->(talk:composition {took: clock.elapsed}
         (clock:clock),
-        (caller:customer{rate: "2/m"}),
+        (caller:customer),
         (desk:assistant),
+        (keys:typing),
     );
 ```
 "#;
 
 pub const DEFINITIONS: &str = r#"## Time graph definitions
 
-An `arrivals` vertex is no step of an agent and emits nothing. It leads to one agent, and an agent is started by one of them at most.
+A `timer` vertex states a `rate` or a `duration`, and not both. It emits no span.
+
+A graph that times actions states each with `-|:times|->`. The `start` action is the time provider's own. A graph whose timer loops through `start` is no step of an agent. It leads to one agent with one `control` edge, and an agent is started by one such graph at most.
 
 A `clock` vertex is written in a composition. It is no component and takes no action. It holds `now` and `elapsed`, which are read by name as `clock.now` and `clock.elapsed`.
 "#;
