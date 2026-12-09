@@ -750,6 +750,9 @@ impl<'src> Parser<'src> {
                     paths.push(self.parse_path(false)?);
                 } else if header.kind == "set" {
                     vertices.push(self.parse_graph_vertex()?);
+                } else if self.check(token!(LParen)) && self.typed_header(self.index + 1) {
+                    // a declaration inside another kind is a graph the vertex holds
+                    paths.push(self.parse_path(false)?);
                 } else {
                     members.push(self.parse_expr()?);
                 }
@@ -1008,7 +1011,25 @@ impl<'src> Parser<'src> {
         while !self.check(token!(RBrace)) && !self.eof() {
             let range = self.peek().range;
             let key = self.expect(token!(Ident(value)), ErrorKind::ExpectedIdentifier)?;
-            fields.push(self.parse_attr(key, range)?);
+            // a key that goes on into the value it names assigns that place
+            if self.check(token!(LBrack)) || self.check(token!(Dot)) {
+                let head = Expr::new(ExprKind::Ref { path: vec![key.clone()] }, range);
+                let place = self.postfix(head)?;
+                self.expect(token!(Colon), ErrorKind::UnexpectedToken)?;
+                let value = self.parse_expr()?;
+                let range = self.range(range.start, value.range.end);
+                let kind = ExprKind::Place {
+                    place: Box::new(place),
+                    value: Box::new(value),
+                };
+                fields.push(Attr {
+                    key,
+                    value: Expr::new(kind, range),
+                    range,
+                });
+            } else {
+                fields.push(self.parse_attr(key, range)?);
+            }
             if self.consume(token!(Comma)).is_none() && !self.check(token!(RBrace)) {
                 self.errors.push(Error::new(ErrorKind::ExpectedFieldComma, self.peek().range));
                 return None;

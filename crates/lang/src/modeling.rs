@@ -210,6 +210,8 @@ struct Modeler {
     inner_paths: Vec<(VertexId, RawPath)>,
     sets: BTreeMap<VertexId, Vec<Anchor>>,
     fields: HashMap<(ElementId, bool), Vec<ast::Attr>>,
+    // the guard and the body of each edge that accepts a call in a graph a keeping vertex holds
+    served: BTreeMap<EdgeId, (Option<ast::Expr>, Vec<ast::Attr>)>,
     memberships: Vec<(VertexId, Vec<ast::Expr>)>,
     raw_edges: Vec<RawEdge>,
     raw_splits: Vec<RawSplit>,
@@ -265,6 +267,7 @@ impl Modeler {
             inner_paths: Vec::new(),
             sets: BTreeMap::new(),
             fields: HashMap::new(),
+            served: BTreeMap::new(),
             memberships: Vec::new(),
             raw_edges: Vec::new(),
             raw_splits: Vec::new(),
@@ -1087,6 +1090,9 @@ impl Modeler {
                     }
                     self.graph_paths(id, &vertex.paths);
                     self.container = outer;
+                } else if !vertex.paths.is_empty() {
+                    let what = format!("a `{}` holds no graphs, so nothing is declared inside it", vertex.header.kind);
+                    self.errors.extend(error(vertex.range, what));
                 }
                 Anchor::Vertex(id)
             }
@@ -1154,8 +1160,18 @@ impl Modeler {
                 self.edge_state.push(0);
                 self.model.edges[id.0].name = self.instance_name(header, element);
                 self.kind(element, header.kind_range);
-                self.fields(element, true, header.props.as_deref().unwrap_or(&[]));
-                self.fields(element, false, header.body.as_deref().map_or(&[][..], |body| body));
+                let props = header.props.as_deref().unwrap_or(&[]);
+                let body = header.body.as_deref().map_or(&[][..], |body| body);
+                if self.model.kind_of(element).derives(kinds::Action) && self.keeper(element).is_some() {
+                    // what an edge of a keeper's graph says of a call is written onto the step that calls
+                    let guard = props.iter().find(|attr| attr.key == "guard").map(|attr| attr.value.clone());
+                    let rest: Vec<ast::Attr> = props.iter().filter(|attr| attr.key != "guard").cloned().collect();
+                    self.fields(element, true, &rest);
+                    self.served.insert(id, (guard, body.to_vec()));
+                } else {
+                    self.fields(element, true, props);
+                    self.fields(element, false, body);
+                }
                 id
             })
             .collect()
@@ -2052,6 +2068,12 @@ impl Modeler {
                     value: Value::DefinitionRef { target, range },
                     bindings: Vec::new(),
                 }))
+            }
+            // what a keeping vertex holds is what the environment says it is when it is read
+            Cursor::Element(ElementId::Vertex(vertex))
+                if self.model.vertices[vertex.0].def.container().is_some_and(|held| held.keeps()) =>
+            {
+                Ok(Cursor::Context(ElementId::Vertex(vertex), vec![name.to_owned()]))
             }
             Cursor::Element(ElementId::Vertex(vertex)) => Ok(Cursor::Slot(Slot {
                 owner: ElementId::Vertex(vertex),
@@ -6229,6 +6251,856 @@ impl Modeler {
     }
 }
 
+// One edge that asks, with the names its values go by.
+struct Request {
+    edge: EdgeId,
+    target: VertexId,
+    // the key its values are kept under on the vertex that asks
+    key: String,
+    guarded: bool,
+    // the names that stand for the vertex that asks and the one that is asked, in what is written for them
+    asker: String,
+    asked: String,
+    range: SrcRange,
+}
+
+// runs on an expression and everything inside it, innermost first
+fn each_expr(expr: &mut ast::Expr, run: &mut dyn FnMut(&mut ast::Expr)) {
+    match &mut expr.kind {
+        ExprKind::Port(port) => {
+            if let ast::PortDirection::Give(value) = &mut port.direction {
+                each_expr(value, run);
+            }
+        }
+        ExprKind::GraphRef { target, .. } | ExprKind::GraphMember { target, .. } => each_expr(target, run),
+        ExprKind::Template(parts) => {
+            for part in parts {
+                if let ast::TemplatePart::Ref { expr, .. } = part {
+                    each_expr(expr, run);
+                }
+            }
+        }
+        ExprKind::Array(items) | ExprKind::Func { args: items, .. } => {
+            for item in items {
+                each_expr(item, run);
+            }
+        }
+        ExprKind::Object(items) => {
+            for item in items {
+                match item {
+                    ast::ObjectItem::Attr(attr) => each_expr(&mut attr.value, run),
+                    ast::ObjectItem::Spread(value) => each_expr(value, run),
+                }
+            }
+        }
+        ExprKind::Index { target, index }
+        | ExprKind::Place {
+            place: target,
+            value: index,
+        } => {
+            each_expr(target, run);
+            each_expr(index, run);
+        }
+        ExprKind::Slice { target, start, end } => {
+            each_expr(target, run);
+            for bound in [start, end].into_iter().flatten() {
+                each_expr(bound, run);
+            }
+        }
+        ExprKind::Spread(value) | ExprKind::Unary { operand: value, .. } => each_expr(value, run),
+        ExprKind::For {
+            collection,
+            key,
+            body,
+            cond,
+            ..
+        } => {
+            each_expr(collection, run);
+            each_expr(body, run);
+            for part in [key, cond].into_iter().flatten() {
+                each_expr(part, run);
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            each_expr(lhs, run);
+            each_expr(rhs, run);
+        }
+        ExprKind::Cond { cond, then, otherwise } => {
+            each_expr(cond, run);
+            each_expr(then, run);
+            each_expr(otherwise, run);
+        }
+        _ => {}
+    }
+    run(expr);
+}
+
+fn read(path: &[&str], range: SrcRange) -> ast::Expr {
+    let path = path.iter().map(|key| (*key).to_owned()).collect();
+    ast::Expr::new(ExprKind::Ref { path }, range)
+}
+
+// a list of one value when a condition holds, and an empty one when it does not
+fn when(cond: ast::Expr, value: ast::Expr, range: SrcRange) -> ast::Expr {
+    let kind = ExprKind::Cond {
+        cond: Box::new(cond),
+        then: Box::new(ast::Expr::new(ExprKind::Array(vec![value]), range)),
+        otherwise: Box::new(ast::Expr::new(ExprKind::Array(Vec::new()), range)),
+    };
+    ast::Expr::new(kind, range)
+}
+
+impl Modeler {
+    // The vertex that keeps what it holds through a run, when an element is inside a graph it holds.
+    fn keeper(&self, element: ElementId) -> Option<VertexId> {
+        let mut around = self.model.containers.get(&element).copied().or(self.container);
+        while let Some(vertex) = around {
+            if self.model.vertices[vertex.0].def.container().is_some_and(|held| held.keeps()) {
+                return Some(vertex);
+            }
+            around = self.model.containers.get(&ElementId::Vertex(vertex)).copied();
+        }
+        None
+    }
+
+    // A step that a keeping vertex answers is given what the vertex's graphs say about its action.
+    // Each edge that accepts the action offers a guard, what it changes and what it answers, written
+    // onto the step in the step's own terms. The environment picks the offer the keeper's state
+    // allows when the step is arrived at, and the step's answer is what it is told.
+    fn serves(&mut self) {
+        let mut steps = Vec::new();
+        for (index, vertex) in self.model.vertices.iter().enumerate() {
+            if let Some(words) = vertex.def.detail::<crate::ext::Serving>().copied() {
+                steps.push((VertexId(index), words));
+            }
+        }
+        for (step, words) in steps {
+            let owner = ElementId::Vertex(step);
+            let props = self.fields.get(&(owner, true)).cloned().unwrap_or_default();
+            let Some(of) = props.iter().find(|attr| attr.key == words.of) else {
+                continue;
+            };
+            let holder = match &of.value.kind {
+                ExprKind::Ref { path } if path.len() == 1 => match self.model.names.get(&path[0]) {
+                    Some(ElementId::Vertex(holder)) => Some(*holder),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(holder) =
+                holder.filter(|holder| self.model.vertices[holder.0].def.container().is_some_and(|held| held.keeps()))
+            else {
+                continue;
+            };
+            let action = match props
+                .iter()
+                .find(|attr| attr.key == words.action)
+                .map(|attr| &attr.value.kind)
+            {
+                Some(ExprKind::Str(name)) => name.clone(),
+                _ => {
+                    let what = format!(
+                        "a step a `{}` answers states its `{}` as text that does not change",
+                        self.model.vertices[holder.0].kind, words.action
+                    );
+                    self.errors.extend(error(of.range, what));
+                    continue;
+                }
+            };
+            // what the keeper holds by name: its fields and the graphs it is made of
+            let mut held: BTreeSet<String> = (self.fields.get(&(ElementId::Vertex(holder), false)).into_iter().flatten())
+                .map(|attr| attr.key.clone())
+                .collect();
+            let fields = held.clone();
+            let members: Vec<VertexId> = (self.model.containers.iter())
+                .filter(|(element, around)| **around == holder && matches!(element, ElementId::Vertex(_)))
+                .filter_map(|(element, _)| element.vertex())
+                .collect();
+            held.extend(members.iter().filter_map(|member| self.model.vertices[member.0].name.clone()));
+            let mut offered: Vec<EdgeId> = (self.served.keys().copied())
+                .filter(|edge| {
+                    self.model.edges[edge.0].kind == action
+                        && (self.model.containers.get(&ElementId::Edge(*edge))).is_some_and(|member| members.contains(member))
+                })
+                .collect();
+            offered.sort();
+            let Some(first) = offered.first().map(|edge| self.model.edges[edge.0].range) else {
+                let what = format!(
+                    "no graph of `{}` accepts `{action}`, so nothing answers this step",
+                    self.model.label(holder)
+                );
+                self.errors.extend(error(of.range, what));
+                continue;
+            };
+            let (asker, keeper) = (format!("serves {}", step.0), format!("keeper {}", step.0));
+            let named = |this: &Self, state: ElementId| match state {
+                ElementId::Vertex(state) => {
+                    (this.model.vertices[state.0].name.clone()).unwrap_or_else(|| format!("state {}", state.0))
+                }
+                _ => String::new(),
+            };
+            let text = |value: &str, range| ast::Expr::new(ExprKind::Str(value.to_owned()), range);
+            let entry = |key: &str, value: ast::Expr| {
+                let range = value.range;
+                ast::ObjectItem::Attr(ast::Attr {
+                    key: key.to_owned(),
+                    value,
+                    range,
+                })
+            };
+            // a call can be refused when an edge guards or refuses, or when the graph has another state to be in
+            let moves = (self.served.keys())
+                .filter(|edge| {
+                    (self.model.containers.get(&ElementId::Edge(**edge))).is_some_and(|member| members.contains(member))
+                })
+                .any(|edge| self.model.edges[edge.0].source != self.model.edges[edge.0].target);
+            let mut fails = moves;
+            let mut offers = Vec::new();
+            for edge in offered {
+                let range = self.model.edges[edge.0].range;
+                let (guard, body) = self.served[&edge].clone();
+                // the names that stand for the step and the keeper hold wherever the edge is written
+                let mut written = range;
+                for part in guard
+                    .iter()
+                    .map(|guard| guard.range)
+                    .chain(body.iter().map(|attr| attr.range))
+                {
+                    written.start = written.start.min(part.start);
+                    written.end = written.end.max(part.end);
+                }
+                let scope = RuleBindings {
+                    range: written,
+                    values: Rc::new(BTreeMap::from([
+                        (asker.clone(), vec![owner]),
+                        (keeper.clone(), vec![ElementId::Vertex(holder)]),
+                    ])),
+                };
+                self.rule_fields.entry(owner).or_default().push(scope);
+                // a name of the action is what the step is asked with, and a name the keeper holds is the keeper's
+                let mut own = |expr: &mut ast::Expr| {
+                    each_expr(expr, &mut |expr| {
+                        if let ExprKind::Ref { path } = &mut expr.kind {
+                            if path[0] == action {
+                                path.splice(0..1, [asker.clone(), words.takes.to_owned()]);
+                            } else if held.contains(&path[0]) {
+                                path.insert(0, keeper.clone());
+                            }
+                        }
+                    });
+                };
+                let (mut reply, mut refusal, mut writes) = (None, None, Vec::new());
+                for attr in body {
+                    let named = key_range(&attr);
+                    let mut value = attr.value;
+                    match value.kind {
+                        ExprKind::Place { place, value: given } => {
+                            // the place as the keys that lead to it, the keeper's field first
+                            let mut keys = Vec::new();
+                            let mut at = *place;
+                            let head = loop {
+                                match at.kind {
+                                    ExprKind::Index { target, index } => {
+                                        keys.push(*index);
+                                        at = *target;
+                                    }
+                                    ExprKind::Ref { path } => break path,
+                                    _ => break Vec::new(),
+                                }
+                            };
+                            if head.first().is_none_or(|name| !held.contains(name) || name == &action) {
+                                let what = format!("a change is made to something `{}` holds", self.model.label(holder));
+                                self.errors.extend(error(attr.range, what));
+                                continue;
+                            }
+                            keys.extend(head.iter().rev().map(|key| text(key, attr.range)));
+                            keys.reverse();
+                            let mut given = *given;
+                            own(&mut given);
+                            keys.iter_mut().skip(head.len()).for_each(&mut own);
+                            let path = ast::Expr::new(ExprKind::Array(keys), attr.range);
+                            writes.push(ast::Expr::new(ExprKind::Array(vec![path, given]), attr.range));
+                        }
+                        _ if attr.key == words.reply => {
+                            own(&mut value);
+                            reply = Some(value);
+                        }
+                        _ if attr.key == words.error => {
+                            own(&mut value);
+                            refusal = Some(value);
+                        }
+                        // a field the keeper holds, named whole, is given a new value
+                        _ if fields.contains(&attr.key) => {
+                            own(&mut value);
+                            let path = ast::Expr::new(ExprKind::Array(vec![text(&attr.key, named)]), named);
+                            writes.push(ast::Expr::new(ExprKind::Array(vec![path, value]), attr.range));
+                        }
+                        _ => {
+                            let what = format!(
+                                "an edge that accepts a call states `{}`, `{}` and what it changes of what `{}` holds, as in `stock[item].count: 3`",
+                                words.reply,
+                                words.error,
+                                self.model.label(holder)
+                            );
+                            self.errors.extend(error(named, what));
+                        }
+                    }
+                }
+                let null = || ast::Expr::new(ExprKind::Null, range);
+                let flag = |value: bool| ast::Expr::new(ExprKind::Bool(value), range);
+                // an edge that only says what went wrong refuses the call when it is taken
+                let refuses = reply.is_none() && writes.is_empty() && refusal.is_some();
+                fails |= refuses || guard.is_some();
+                let edge = &self.model.edges[edge.0];
+                let place = |taken: bool, reply: ast::Expr, refusal: ast::Expr, writes: Vec<ast::Expr>| {
+                    let member = (self.model.containers.get(&edge.source))
+                        .and_then(|member| self.model.vertices[member.0].name.clone())
+                        .unwrap_or_default();
+                    ast::Expr::new(
+                        ExprKind::Object(vec![
+                            entry("member", text(&member, range)),
+                            entry("from", text(&named(self, edge.source), range)),
+                            entry("to", text(&named(self, edge.target), range)),
+                            entry("taken", flag(taken)),
+                            entry("refuses", flag(refuses)),
+                            entry("reply", reply),
+                            entry("error", refusal),
+                            entry("writes", ast::Expr::new(ExprKind::Array(writes), range)),
+                        ]),
+                        range,
+                    )
+                };
+                let offer = match guard {
+                    None => place(true, reply.unwrap_or_else(null), refusal.unwrap_or_else(null), writes),
+                    Some(mut guard) => {
+                        own(&mut guard);
+                        let (taken, passed) = match refuses {
+                            true => (
+                                place(true, null(), refusal.unwrap_or_else(null), Vec::new()),
+                                place(false, null(), null(), Vec::new()),
+                            ),
+                            false => (
+                                place(true, reply.unwrap_or_else(null), null(), writes),
+                                place(false, null(), refusal.unwrap_or_else(null), Vec::new()),
+                            ),
+                        };
+                        let kind = ExprKind::Cond {
+                            cond: Box::new(guard),
+                            then: Box::new(taken),
+                            otherwise: Box::new(passed),
+                        };
+                        ast::Expr::new(kind, range)
+                    }
+                };
+                offers.push(offer);
+            }
+            // the offers are kept on the step, and what the step answers is what it is told of them
+            let slot = |key: &str| Slot {
+                owner,
+                property: false,
+                path: vec![key.to_owned()],
+            };
+            let mut attrs = self.fields.remove(&(owner, false)).unwrap_or_default();
+            // an answer that can be a refusal is kept whole, so what it gives and what went wrong are one answer
+            let answer = match fails {
+                true => vec![asker.as_str(), words.keeps.0, words.told],
+                false => vec!["context", words.told],
+            };
+            for gives in [words.gives.0, words.gives.1] {
+                let written = attrs.iter().position(|attr| attr.key == gives);
+                if self.defaults.remove(&slot(gives)).is_none()
+                    && let Some(at) = written
+                {
+                    let what = format!("`{}` answers this step, so it states no `{gives}`", self.model.label(holder));
+                    self.errors.extend(error(key_range(&attrs[at]), what));
+                }
+                attrs.retain(|attr| attr.key != gives);
+                if gives == words.gives.1 && !fails {
+                    continue;
+                }
+                let mut path = answer.clone();
+                path.push(gives);
+                attrs.push(ast::Attr {
+                    key: gives.to_owned(),
+                    value: read(&path, first),
+                    range: first,
+                });
+            }
+            let mut kept = vec![ast::Attr {
+                key: words.keeps.1.to_owned(),
+                value: ast::Expr::new(ExprKind::Array(offers), first),
+                range: first,
+            }];
+            if fails {
+                kept.push(ast::Attr {
+                    key: words.told.to_owned(),
+                    value: read(&["context", words.told], first),
+                    range: first,
+                });
+            }
+            self.defaults.remove(&slot(words.keeps.0));
+            match attrs.iter_mut().find(|attr| attr.key == words.keeps.0) {
+                Some(local) => match &mut local.value.kind {
+                    ExprKind::Object(items) => items.extend(kept.into_iter().map(ast::ObjectItem::Attr)),
+                    _ => self.errors.extend(error(
+                        local.range,
+                        format!("`{}` is written as an object here", words.keeps.0),
+                    )),
+                },
+                None => attrs.push(ast::Attr {
+                    key: words.keeps.0.to_owned(),
+                    value: ast::Expr::new(ExprKind::Object(kept.into_iter().map(ast::ObjectItem::Attr).collect()), first),
+                    range: first,
+                }),
+            }
+            self.fields.insert((owner, false), attrs);
+        }
+    }
+
+    // An edge of a kind that asks is written out as values. The vertex that asks keeps what names each
+    // request, whether it is made and what it asks with, and its output holds the requests. The vertex
+    // that is asked is given what was asked, and a read of the exchange is the list it stands for. So
+    // every consumer of the model meets values it already knows and nothing about asking.
+    fn asks(&mut self) {
+        let mut asking: BTreeMap<VertexId, (crate::ext::Asking, Vec<Request>)> = BTreeMap::new();
+        for (index, edge) in self.model.edges.iter().enumerate() {
+            let Some(words) = edge.def.detail::<crate::ext::Asking>().copied() else {
+                continue;
+            };
+            let source = match edge.source {
+                ElementId::Vertex(vertex) => Some(vertex),
+                ElementId::Split(split) => {
+                    let split = &self.model.splits[split.0];
+                    if split.def.derives(kinds::Each) {
+                        self.errors.extend(error(
+                            edge.range,
+                            format!("a `{}` edge cannot leave an `each` split", edge.kind),
+                        ));
+                        continue;
+                    }
+                    split.source.vertex()
+                }
+                _ => None,
+            };
+            let (Some(source), ElementId::Vertex(target)) = (source, edge.target) else {
+                self.errors
+                    .extend(error(edge.range, format!("a `{}` edge joins two vertices", edge.kind)));
+                continue;
+            };
+            if let Some(why) = (words.fits)(&self.model.vertices[source.0].def, &self.model.vertices[target.0].def) {
+                self.errors.extend(error(edge.range, why));
+                continue;
+            }
+            let requests = &mut asking.entry(source).or_insert_with(|| (words, Vec::new())).1;
+            let named = self.model.vertices[target.0].name.clone();
+            let mut key = named.unwrap_or_else(|| format!("request_{}", requests.len() + 1));
+            if requests.iter().any(|request| request.key == key) {
+                key = format!("{key}_{}", requests.len() + 1);
+            }
+            requests.push(Request {
+                edge: EdgeId(index),
+                target,
+                key,
+                guarded: false,
+                asker: format!("asks {index}"),
+                asked: format!("asked {index}"),
+                range: edge.range,
+            });
+        }
+        if asking.is_empty() {
+            return;
+        }
+        let slot = |owner: ElementId, key: &str| Slot {
+            owner,
+            property: false,
+            path: vec![key.to_owned()],
+        };
+        for (source, (words, requests)) in &mut asking {
+            let owner = ElementId::Vertex(*source);
+            let mut attrs = self.fields.remove(&(owner, false)).unwrap_or_default();
+            let mut kept = Vec::new();
+            let mut items = Vec::new();
+            let mut written = (attrs.iter().position(|attr| attr.key == words.gives)).map(|at| attrs.remove(at).value);
+            if self.defaults.remove(&slot(owner, words.gives)).is_some() {
+                written = None;
+            }
+            // What a request reads of the output of the step that asks is read before the output is whole.
+            // A part the author wrote is kept by its key and read from there, by the output as well.
+            let mut early = Vec::new();
+            let mut refused = Vec::new();
+            for request in requests.iter_mut() {
+                let range = request.range;
+                let (key, asker, asked) = (request.key.as_str(), request.asker.as_str(), request.asked.as_str());
+                let scope = RuleBindings {
+                    range,
+                    values: Rc::new(BTreeMap::from([
+                        (request.asker.clone(), vec![owner]),
+                        (request.asked.clone(), vec![ElementId::Vertex(request.target)]),
+                    ])),
+                };
+                let edge = ElementId::Edge(request.edge);
+                let target = ElementId::Vertex(request.target);
+                for element in [owner, target, edge] {
+                    self.rule_fields.entry(element).or_default().push(scope.clone());
+                }
+                // what the target is asked with is worked out where it is asked for
+                let mut given = self.fields.remove(&(target, false)).unwrap_or_default();
+                let mut asked_with = match given.iter().position(|attr| attr.key == words.takes.0) {
+                    Some(at) if !self.defaults.contains_key(&slot(target, words.takes.0)) => given.remove(at).value,
+                    Some(at) => {
+                        given.remove(at);
+                        ast::Expr::new(ExprKind::Object(Vec::new()), range)
+                    }
+                    None => ast::Expr::new(ExprKind::Object(Vec::new()), range),
+                };
+                each_expr(&mut asked_with, &mut |expr| {
+                    if let ExprKind::Ref { path } = &mut expr.kind
+                        && path[0] == "self"
+                    {
+                        path[0] = asked.to_owned();
+                        expr.range = range;
+                    }
+                });
+                let mut own = |expr: &mut ast::Expr, reader: ElementId, this: &Self| {
+                    let ExprKind::Ref { path } = &mut expr.kind else { return };
+                    let reads = match path[0].as_str() {
+                        "self" | "source" => reader == edge,
+                        name => matches!(this.named_cursor(name, Some(reader)), Some(Cursor::Element(found)) if found == owner),
+                    };
+                    if !reads || path.get(1).map(String::as_str) != Some(words.gives) {
+                        return;
+                    }
+                    let part = match (&mut written, path.get(2)) {
+                        (
+                            Some(ast::Expr {
+                                kind: ExprKind::Object(entries),
+                                ..
+                            }),
+                            Some(key),
+                        ) => entries.iter_mut().find_map(|entry| match entry {
+                            ast::ObjectItem::Attr(attr) if &attr.key == key => Some(attr),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    let Some(part) = part else {
+                        refused.push(expr.range);
+                        return;
+                    };
+                    let kept = read(&["self", "local", &part.key], part.range);
+                    if !early.iter().any(|attr: &ast::Attr| attr.key == part.key) {
+                        early.push(ast::Attr {
+                            key: part.key.clone(),
+                            value: std::mem::replace(&mut part.value, kept),
+                            range: part.range,
+                        });
+                    }
+                    path.splice(0..2, ["self".to_owned(), "local".to_owned()]);
+                };
+                each_expr(&mut asked_with, &mut |expr| own(expr, target, self));
+                self.defaults.remove(&slot(target, words.takes.0));
+                given.push(ast::Attr {
+                    key: words.takes.0.to_owned(),
+                    value: read(&[asker, "local", key, "arguments"], range),
+                    range,
+                });
+                self.fields(target, false, &given);
+                // and so is whether it is asked for at all
+                let mut props = self.fields.remove(&(edge, true)).unwrap_or_default();
+                if let Some(weight) = props.iter().find(|attr| attr.key == "weight") {
+                    let what = format!(
+                        "a `{}` edge is taken on a guard, so draw the chance on the step that asks and guard on it",
+                        self.model.edges[request.edge.0].kind
+                    );
+                    self.errors.extend(error(weight.range, what));
+                }
+                let mut entries = vec![("id", (words.id)(range))];
+                if let Some(at) = props.iter().position(|attr| attr.key == "guard") {
+                    let mut guard = props.remove(at).value;
+                    each_expr(&mut guard, &mut |expr| own(expr, edge, self));
+                    each_expr(&mut guard, &mut |expr| {
+                        if let ExprKind::Ref { path } = &mut expr.kind
+                            && path[0] == "source"
+                        {
+                            path[0] = "self".to_owned();
+                        }
+                    });
+                    entries.push(("called", guard));
+                    props.push(ast::Attr {
+                        key: "guard".to_owned(),
+                        value: read(&[asker, "local", key, "called"], range),
+                        range,
+                    });
+                    request.guarded = true;
+                }
+                self.fields(edge, true, &props);
+                entries.push(("arguments", asked_with));
+                let entries = (entries.into_iter())
+                    .map(|(key, value)| {
+                        ast::ObjectItem::Attr(ast::Attr {
+                            key: key.to_owned(),
+                            value,
+                            range,
+                        })
+                    })
+                    .collect();
+                kept.push(ast::Attr {
+                    key: key.to_owned(),
+                    value: ast::Expr::new(ExprKind::Object(entries), range),
+                    range,
+                });
+                let written = (words.request)(&crate::ext::Asked {
+                    id: read(&["self", "local", key, "id"], range),
+                    target: read(&[asked], range),
+                    value: read(&["self", "local", key, "arguments"], range),
+                    failed: None,
+                    range,
+                });
+                if request.guarded {
+                    let calls = format!("{key}_calls");
+                    kept.push(ast::Attr {
+                        key: calls.clone(),
+                        value: when(read(&["self", "local", key, "called"], range), written, range),
+                        range,
+                    });
+                    let spread = ExprKind::Spread(Box::new(read(&["self", "local", &calls], range)));
+                    items.push(ast::Expr::new(spread, range));
+                } else {
+                    items.push(written);
+                }
+            }
+            let range = requests[0].range;
+            for range in refused {
+                let what = "a request is part of the output of the step that asks, so it reads only a part of that output the step writes by name";
+                self.errors.extend(error(range, what));
+            }
+            early.append(&mut kept);
+            let kept = early;
+            attrs.push(ast::Attr {
+                key: words.gives.to_owned(),
+                value: (words.output)(written, items, range),
+                range,
+            });
+            self.keep(&mut attrs, kept, owner, range);
+            self.fields(owner, false, &attrs);
+        }
+        // a step that follows one that was asked and opens nothing itself carries the exchange on
+        let mut carried = Vec::new();
+        for (source, (words, requests)) in &asking {
+            for request in requests {
+                let after = (self.model.edges.iter())
+                    .filter(|edge| {
+                        edge.source == ElementId::Vertex(request.target) && edge.def.detail::<crate::ext::Asking>().is_none()
+                    })
+                    .map(|edge| edge.target);
+                let joined = (self.model.joins.iter())
+                    .filter(|join| {
+                        (join.inputs.iter()).any(|input| self.model.edges[input.0].target == ElementId::Vertex(request.target))
+                    })
+                    .map(|join| join.target);
+                for next in after.chain(joined).filter_map(|next| next.vertex()) {
+                    let opens = slot(ElementId::Vertex(next), words.opens);
+                    if (words.continues)(&self.model.vertices[next.0].def)
+                        && self.defaults.contains_key(&opens)
+                        && !carried.iter().any(|(vertex, _)| *vertex == next)
+                    {
+                        carried.push((next, *source));
+                    }
+                }
+            }
+        }
+        for (next, source) in carried {
+            let (words, requests) = &asking[&source];
+            let owner = ElementId::Vertex(next);
+            let range = requests[0].range;
+            let mut attrs = self.fields.remove(&(owner, false)).unwrap_or_default();
+            attrs.retain(|attr| attr.key != words.opens);
+            self.defaults.remove(&slot(owner, words.opens));
+            let mut kept = Vec::new();
+            let value = self.told(owner, source, words, requests, &mut kept);
+            attrs.push(ast::Attr {
+                key: words.opens.to_owned(),
+                value,
+                range,
+            });
+            self.keep(&mut attrs, kept, owner, range);
+            self.fields(owner, false, &attrs);
+        }
+        // a read of the exchange by its name is the list it stands for
+        let owners: Vec<_> = self.fields.keys().copied().collect();
+        for (owner, property) in owners {
+            let mut attrs = self.fields.remove(&(owner, property)).unwrap_or_default();
+            let mut kept = Vec::new();
+            let mut failed = Vec::new();
+            for attr in &mut attrs {
+                let mut read = false;
+                each_expr(&mut attr.value, &mut |expr| {
+                    // a list spread into the list around it is its items
+                    if let ExprKind::Array(items) = &mut expr.kind
+                        && read
+                    {
+                        let spread = std::mem::take(items);
+                        for item in spread {
+                            match item.kind {
+                                ExprKind::Spread(inner) if matches!(inner.kind, ExprKind::Array(_)) => {
+                                    let ExprKind::Array(inner) = inner.kind else { unreachable!() };
+                                    items.extend(inner);
+                                }
+                                _ => items.push(item),
+                            }
+                        }
+                        return;
+                    }
+                    let ExprKind::Ref { path } = &expr.kind else { return };
+                    if path.len() < 2 {
+                        return;
+                    }
+                    let source = match path[0].as_str() {
+                        "self" => owner.vertex(),
+                        name => match self.named_cursor(name, Some(owner)) {
+                            Some(Cursor::Element(ElementId::Vertex(vertex))) => Some(vertex),
+                            _ => None,
+                        },
+                    };
+                    let Some((source, (words, requests))) = source.and_then(|source| Some((source, asking.get(&source)?)))
+                    else {
+                        return;
+                    };
+                    if path[1] != words.told {
+                        return;
+                    }
+                    if path.len() > 2 || (owner.vertex().is_none() && requests.iter().any(|request| request.guarded)) {
+                        failed.push(expr.range);
+                        return;
+                    }
+                    *expr = self.told(owner, source, words, requests, &mut kept);
+                    read = true;
+                });
+            }
+            for range in failed {
+                self.errors.extend(error(
+                    range,
+                    "the exchange is a list that a step reads whole, index or spread it there",
+                ));
+            }
+            if kept.is_empty() {
+                self.fields.insert((owner, property), attrs);
+            } else {
+                let range = kept[0].range;
+                self.keep(&mut attrs, kept, owner, range);
+                self.fields(owner, property, &attrs);
+            }
+        }
+        let lowered: Vec<_> = self.slots.drain().collect();
+        self.retired.extend(lowered);
+    }
+
+    // The exchange of a vertex that asks, as a reader is told it: what opened it, what it asked for
+    // and what each target answered. A request that may not be made is kept on the reader as a list.
+    fn told(
+        &mut self,
+        reader: ElementId,
+        asker: VertexId,
+        words: &crate::ext::Asking,
+        requests: &[Request],
+        kept: &mut Vec<ast::Attr>,
+    ) -> ast::Expr {
+        let first = &requests[0];
+        let spread = ExprKind::Spread(Box::new(read(&[&first.asker, words.opens], first.range)));
+        let mut items = vec![
+            ast::Expr::new(spread, first.range),
+            read(&[&first.asker, words.gives], first.range),
+        ];
+        for request in requests {
+            let range = request.range;
+            let scopes = self.rule_fields.entry(reader).or_default();
+            if !scopes.iter().any(|scope| scope.values.contains_key(&request.asked)) {
+                scopes.push(RuleBindings {
+                    range,
+                    values: Rc::new(BTreeMap::from([
+                        (request.asker.clone(), vec![ElementId::Vertex(asker)]),
+                        (request.asked.clone(), vec![ElementId::Vertex(request.target)]),
+                    ])),
+                });
+            }
+            let target = (ElementId::Vertex(request.target), false);
+            let fails = (words.fails).filter(|field| {
+                self.fields
+                    .get(&target)
+                    .is_some_and(|attrs| attrs.iter().any(|attr| attr.key == *field))
+            });
+            let answer = (words.answer)(&crate::ext::Asked {
+                id: read(&[&request.asker, "local", &request.key, "id"], range),
+                target: read(&[&request.asked], range),
+                value: read(&[&request.asked, words.takes.1], range),
+                failed: fails.map(|field| read(&[&request.asked, field], range)),
+                range,
+            });
+            if request.guarded {
+                let answers = format!("{}_answers", request.key);
+                if !kept.iter().any(|attr| attr.key == answers) {
+                    kept.push(ast::Attr {
+                        key: answers.clone(),
+                        value: when(read(&[&request.asker, "local", &request.key, "called"], range), answer, range),
+                        range,
+                    });
+                }
+                let spread = ExprKind::Spread(Box::new(read(&["self", "local", &answers], range)));
+                items.push(ast::Expr::new(spread, range));
+            } else {
+                items.push(answer);
+            }
+        }
+        ast::Expr::new(ExprKind::Array(items), first.range)
+    }
+
+    // adds values a vertex keeps for its own expressions to the ones its author wrote
+    fn keep(&mut self, attrs: &mut Vec<ast::Attr>, kept: Vec<ast::Attr>, owner: ElementId, range: SrcRange) {
+        if kept.is_empty() {
+            return;
+        }
+        let local = Slot {
+            owner,
+            property: false,
+            path: vec!["local".to_owned()],
+        };
+        let written = (attrs.iter().position(|attr| attr.key == "local")).map(|at| attrs.remove(at));
+        let written = written.filter(|_| self.defaults.remove(&local).is_none());
+        let mut entries = match written.map(|attr| (attr.range, attr.value.kind)) {
+            None => Vec::new(),
+            Some((_, ExprKind::Object(entries))) => entries,
+            Some((range, _)) => {
+                self.errors.extend(error(
+                    range,
+                    "a step that asks keeps its requests in `local`, so write `local` as an object",
+                ));
+                Vec::new()
+            }
+        };
+        for attr in kept {
+            let taken = entries
+                .iter()
+                .any(|entry| matches!(entry, ast::ObjectItem::Attr(written) if written.key == attr.key));
+            if taken {
+                self.errors.extend(error(
+                    attr.range,
+                    format!(
+                        "`local.{}` is where this step keeps a request, so name the value another way",
+                        attr.key
+                    ),
+                ));
+                continue;
+            }
+            entries.push(ast::ObjectItem::Attr(attr));
+        }
+        attrs.push(ast::Attr {
+            key: "local".to_owned(),
+            value: ast::Expr::new(ExprKind::Object(entries), range),
+            range,
+        });
+    }
+}
+
 // Element ids index dense arrays. Rebuild those indices before lowering fields on the surviving graph.
 struct Surviving {
     ids: BTreeMap<ElementId, ElementId>,
@@ -6716,6 +7588,9 @@ fn model_once(
         }
     }
     modeler.apply_rules(&ast.rules);
+    // what a keeper answers is written first, so the step that asked is told when a call was refused
+    modeler.serves();
+    modeler.asks();
     modeler.lower_ports();
     modeler.lower_fields();
     modeler.lower_memberships();

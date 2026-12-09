@@ -2725,6 +2725,16 @@ pub trait Environment {
         Err("no provider here keeps time".to_owned())
     }
 
+    /// A value of a step the environment is told when the step is arrived at, before anything after it runs.
+    fn settles(&self, _step: VertexId) -> Option<BindingId> {
+        None
+    }
+
+    /// What a value of a step came to, told once where the step is arrived at.
+    fn settled(&self, _at: &Position, _step: VertexId, _value: &Datum) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Makes one draw. The answer is fixed by the position.
     fn draw(&self, at: &Position, draw: Draw<'_>) -> Result<Datum, String>;
 
@@ -3392,6 +3402,27 @@ impl<'a> Runner<'a> {
                     let refused = self.refused(detail, range(self.model, step.element));
                     return self.record(refused);
                 }
+            }
+        }
+        // what the environment is told of the step is worked out here, in the order steps are arrived at
+        if let ElementId::Vertex(vertex) = step.element
+            && let Some(binding) = self.environment.settles(vertex)
+        {
+            let told = Position {
+                run: self.run,
+                address: step.address.clone(),
+                rounds: self.rounds(occurrence),
+                binding: None,
+                draw: 0,
+            };
+            match self.force(occurrence, binding) {
+                Ok(value) => {
+                    if let Err(detail) = self.environment.settled(&told, vertex, &value) {
+                        let refused = self.refused(detail, range(self.model, step.element));
+                        return self.record(refused);
+                    }
+                }
+                Err(failure) => return self.record(failure),
             }
         }
         if let Some(inside) = &step.inside {

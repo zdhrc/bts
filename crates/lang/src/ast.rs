@@ -496,6 +496,13 @@ pub enum ExprKind {
     },
     /// A collection expanded into its surrounding container.
     Spread(Box<Expr>),
+    /// An entry that assigns a place inside the value its key names, as in `stock[item].count: 3`.
+    Place {
+        /// The place, written as a read of it.
+        place: Box<Expr>,
+        /// What the place is given.
+        value: Box<Expr>,
+    },
     /// A collection comprehension.
     For {
         /// Variable names introduced for each comprehension iteration.

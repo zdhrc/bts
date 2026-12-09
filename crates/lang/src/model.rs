@@ -565,6 +565,11 @@ pub mod traits {
         fn composes(&self) -> bool {
             false
         }
+        /// Whether the vertex keeps what it holds through a run and is not walked: its fields and the
+        /// states of its members are what the environment says they are when they are read.
+        fn keeps(&self) -> bool {
+            false
+        }
         /// Combines member outputs in their occurrence order.
         fn gather(&self, outputs: Vec<walking::Datum>) -> walking::Datum {
             walking::Datum::Array(outputs)

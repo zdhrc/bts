@@ -471,3 +471,88 @@ impl JoinBuilder {
         self
     }
 }
+
+/// How an edge kind has its source ask for its target, in the words of the provider that declares it.
+///
+/// A kind states this with [`describes`](EdgeBuilder::describes). The language then writes the
+/// request into the source and the answer into whatever reads the exchange, so both are
+/// ordinary values of the graph: the source's output names each target it asks for, the target
+/// is given what was asked, and a later step reads the whole exchange by one name.
+#[derive(Clone, Copy, Debug)]
+pub struct Asking {
+    /// The name a step reads the exchange by, as in `source.thread`.
+    pub told: &'static str,
+    /// The field of the source that opens the exchange and of a later step that continues it.
+    pub opens: &'static str,
+    /// The field of the source that holds its requests.
+    pub gives: &'static str,
+    /// The field of the target that holds what it is asked with and the one that holds what it answers.
+    pub takes: (&'static str, &'static str),
+    /// The field of the target that says what went wrong, when a target may fail.
+    pub fails: Option<&'static str>,
+    /// Why the kinds of a source and a target do not fit, when they do not.
+    pub fits: fn(&crate::KindDef, &crate::KindDef) -> Option<&'static str>,
+    /// Whether a step of a kind that follows a target and states no opening continues the exchange.
+    pub continues: fn(&crate::KindDef) -> bool,
+    /// What names one request, as a value drawn when the source runs.
+    pub id: fn(crate::SrcRange) -> crate::ast::Expr,
+    /// One request as the source's output holds it.
+    pub request: fn(&Asked) -> crate::ast::Expr,
+    /// The source's output, from what the author wrote there and the requests as items of a list.
+    pub output: fn(Option<crate::ast::Expr>, Vec<crate::ast::Expr>, crate::SrcRange) -> crate::ast::Expr,
+    /// What a target answered, as a later reader is told it.
+    pub answer: fn(&Asked) -> crate::ast::Expr,
+}
+
+/// How a step is answered by a vertex that keeps what it holds through a run.
+///
+/// A vertex kind states this with [`describes`](VertexBuilder::describes). A step of the kind names
+/// the keeper it calls and the action it calls with. Each edge of the keeper's graphs that accepts
+/// the action may guard on what the keeper holds, change it, and say what the step is answered.
+/// The language writes those offers onto the step, and the environment picks one where the step
+/// is arrived at and tells the step its answer.
+#[derive(Clone, Copy, Debug)]
+pub struct Serving {
+    /// The property of the step that names the keeper.
+    pub of: &'static str,
+    /// The property of the step that names the action it calls with.
+    pub action: &'static str,
+    /// The field of the step that holds what it is asked with.
+    pub takes: &'static str,
+    /// The fields of the step that hold what it answers and what went wrong.
+    pub gives: (&'static str, &'static str),
+    /// The field of the step the offers are kept in, and their key there.
+    pub keeps: (&'static str, &'static str),
+    /// The context key the step reads its answer by.
+    pub told: &'static str,
+    /// The entry of an edge that says what the step is answered.
+    pub reply: &'static str,
+    /// The entry of an edge that says what went wrong.
+    pub error: &'static str,
+}
+
+/// One request, in references a provider builds its values from.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    /// A read of the name of the request.
+    pub id: crate::ast::Expr,
+    /// A reference to the target.
+    pub target: crate::ast::Expr,
+    /// A read of what the target is asked with, or of what it answered.
+    pub value: crate::ast::Expr,
+    /// A read of what went wrong at the target, when the target says what can.
+    pub failed: Option<crate::ast::Expr>,
+    /// Where the request is written.
+    pub range: crate::SrcRange,
+}
+
+impl Asked {
+    /// A read of a path under the target, as in `target.props.name`.
+    pub fn of_target(&self, keys: &[&str]) -> crate::ast::Expr {
+        let mut read = self.target.clone();
+        if let crate::ast::ExprKind::Ref { path } = &mut read.kind {
+            path.extend(keys.iter().map(|key| (*key).to_owned()));
+        }
+        read
+    }
+}

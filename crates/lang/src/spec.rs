@@ -958,6 +958,11 @@ const LANGUAGE_RULES: &[RuleDesc] = &[
     },
     RuleDesc {
         tags: &[],
+        id: Id::new("graph.keeper"),
+        summary: "A provider may declare a vertex kind that keeps state, as an extended finite state machine keeps variables beside its states. Such a vertex is a keeper and is written like a composition. Its body states the variables it keeps and the value each starts with, written out in full with nothing read or drawn. Each declaration inside its parentheses is an instance of a graph kind or a state variable. A declaration inside the parentheses of any other vertex kind is an error. A graph of the keeper that accepts actions says how it behaves. A step that the provider says a keeper answers names an action as text, and the edges for that action in the keeper's graphs are offered to it in the order they are written. An offered edge is taken when its graph stands in the state the edge leaves and its guard holds. The body of such an edge is a guarded update. reply is what the step is answered with, error is what it is told went wrong, and every other entry changes a variable. An entry whose key is a variable gives it a new value. An entry whose key is a place inside one, a name followed by indexes and members as in stock[item].count, changes that place and makes it when it is not there. Inside the edge a variable is read by its bare name, a graph of the keeper by its name, and what the step asked with by the name of the action, as in take.count. Every value on the edge is worked out from what the keeper held before the edge was taken, then the changes are made together and the graph moves to the target of the edge. An edge whose body states only error refuses the step when it is taken and is passed over when its guard fails. Any other edge that states error answers with it when its guard fails, and one that states none is passed over. When no edge takes the step it is told the keeper cannot take it now. A step a keeper answers states neither what it is answered with nor what went wrong. A change written anywhere but on such an edge is an error. A graph of the keeper that accepts nothing and keeps time is a timing graph. It moves by the keeper's clock alone, each of its states states fields, and the name of the graph followed by a field reads what the state it stands in states, worked out where it is read, so every state states each field that is read. A step outside the keeper reads only that. A state that keeps time may state how far from the start of the clock it is entered, and it is entered once. What a keeper holds lives for one run: every run starts from what the body states, and the steps of a run reach the keeper in the order they start.",
+    },
+    RuleDesc {
+        tags: &[],
         id: Id::new("graph.vertex-set"),
         summary: "A vertex set contains distinct vertex declarations or references. An edge incident to a set is one short hyperedge. Its hyperedge accessor is true. A binary edge between ordinary vertices has hyperedge false. The filter property can test e.hyperedge and select can return e. An edge retains its declared kind. The explicit edge kind hyperedge requires at least one set endpoint. A representative vertex in an incidence graph has its own identity and matches (h:hyperedge). Directed hyperedges expose tail and head lists. Undirected hyperedges expose a vertices list. Control arriving at a set reaches each member.",
     },
@@ -2109,7 +2114,8 @@ steps = {edge}, [split | arms]
 arms = arm, {arm}
 arm = edge, steps | split
 vertex = "(", header, [body], [expression, {",", expression}, [","]], ")"  (* member lists belong to subgraph kinds *)
-graph = "(", [name, {index_binding}], (":graph" | ":composition"), [properties], [body], [graph_path, {",", graph_path}, [","]], ")"
+graph = "(", [name, {index_binding}], ":", holder, [properties], [body], [graph_path, {",", graph_path}, [","]], ")"
+holder = "graph" | "composition" | kind  (* a kind that holds graphs *)
 set = "(", [name, {index_binding}], ":set", [properties], vertex_operand, {",", vertex_operand}, [","], ")"
 vertex_operand = declaration | vertex_reference | family_visit  (* resolves to a vertex *)
 graph_path = ((endpoint | join | transition) | "-|", [name], ":entry", [properties], "|->", endpoint), steps, [graph_exit]
@@ -2131,7 +2137,8 @@ join = "[", join_input, {",", join_input}, [","], "]=|", plain_header, [body], "
 transition = "[", join_input, {",", join_input}, [","], "]=|", plain_header, [body], "|=>", outputs  (* the kind is transition or extends it *)
 join_input = edge_reference | pattern | vertex_operand, "-|", headers, "|->"
 fields = "{", [field, {",", field}, [","]], "}"
-field = identifier, ":", (expression | port)
+field = (identifier | place), ":", (expression | port)
+place = identifier, ("[", expression, "]" | ".", identifier), {"[", expression, "]" | ".", identifier}  (* only on an edge a keeper offers *)
 port = "~|", plain_header, [payload], "|~>"
      | "<~|", (plain_header, [port_source | port_inputs] | port_source | port_inputs), ("|~" | "|~>")
      | "<~|", "|~>"

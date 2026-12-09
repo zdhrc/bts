@@ -261,6 +261,14 @@ impl<'a> ExpressionModeler<'a> {
                 cond,
             } => self.fold_for(bindings, *collection, key, *body, cond, range),
             ast::ExprKind::Spread(_) => unreachable!("spreads only parse inside arrays and objects"),
+            ast::ExprKind::Place { place, .. } => {
+                self.reference_errors.push(Diag {
+                    when: DiagPhase::Validation,
+                    what: "only an edge that accepts a call changes what is held, so a key that goes on into a value is written there".to_owned(),
+                    r#where: place.range,
+                });
+                None
+            }
         }
     }
 
