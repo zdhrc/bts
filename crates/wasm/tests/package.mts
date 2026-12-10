@@ -18,11 +18,12 @@ function assert(condition: unknown, message: string): asserts condition {
 export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     await init({ module_or_path: bytes });
 
-    const source = '(a:agent {input: null, output: run.output}); (a)-|:control|->(run:task {input: a.input, output: "hello"});';
+    const providers = "(agent:provider); (braintrust:provider); ";
+    const source = providers + '(a:agent {input: null, output: run.output}); (a)-|:control|->(run:task {input: a.input, output: "hello"});';
     const validation = validate(source);
     assert(validation.valid && validation.diagnostics.length === 0, "valid source was rejected");
     const module = {
-        "agent.bt": "(dispatch:agent {input: null, output: request.output}); (dispatch)-|:control|->(request);",
+        "agent.bt": providers + "(dispatch:agent {input: null, output: request.output}); (dispatch)-|:control|->(request);",
         "request.bt": '(request:task {input: dispatch.input, output: "ready"});',
     };
     assert(validate(module).valid, "cross-file reference failed");
@@ -30,7 +31,7 @@ export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     const diagnostics = validate({ ...module, "z.bt": duplicate }).diagnostics;
     assert(diagnostics.some(d => d.source === "z.bt" && duplicate.slice(d.range.start, d.range.end) === "request"),
         "duplicate name lost its file or range");
-    const invalid = validate('(a:agent {input: null, output: missing.output});');
+    const invalid = validate(providers + '(a:agent {input: null, output: missing.output});');
     assert(!invalid.valid && invalid.diagnostics[0]?.phase === "validation", "missing semantic diagnostic");
     assert(typeof spec() === "object" && spec() !== null, "missing language reference");
     assert(skill().includes("generate(source, options)"), "missing browser guidance");
@@ -48,11 +49,11 @@ export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     assert(generated.value.event_count === 2 && generated.value.payload.events.length === 2, "missing events");
     assert(generated.value.payload.events.every(event => event.output === "hello"), "unexpected event output");
 
-    const rejected = generate('(a:agent {input: null, output: missing.output});', options);
+    const rejected = generate(providers + '(a:agent {input: null, output: missing.output});', options);
     if (rejected.ok) throw new Error("invalid source generated successfully");
     assert(rejected.error.stage === "compile" && rejected.error.diagnostics.length > 0, "missing operation error");
 
-    const built = build('(quality:scorer {score: 0.5});', {
+    const built = build(providers + '(quality:scorer {score: 0.5});', {
         project: "Package Check",
         lang: "typescript",
     });
@@ -69,6 +70,9 @@ export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
         files: { "hello_agent.mts": previous },
     };
     const agentSource = `
+(agent:provider);
+(braintrust:provider);
+(world:provider);
 (hello:agent {input: {name: "Ada"}, output: request.output});
 (hello)-|:control|->(request:task {input: hello.input, output: "Hello \${self.input.name}"});
 `;
