@@ -2842,6 +2842,8 @@ pub enum FailureKind {
     InvalidSample,
     /// Values that read each other in a circle.
     Circular,
+    /// A read inside a value that is null.
+    NullRead,
     /// A value of the wrong shape for where it is used.
     Shape,
     /// A read of a step that ran several times, from outside the iterations it ran in.
@@ -2873,6 +2875,9 @@ impl std::fmt::Display for FailureKind {
             Self::IndexOutOfBounds => "array index is out of bounds",
             Self::NonIntegerIndex => "array index is not an integer",
             Self::MissingKey => "object key is not present",
+            Self::NullRead => {
+                "this reads inside a value that is null here, and a step that was refused or did not run has no output, so check first, as in `step.error == null ? step.output.field : ...`"
+            }
             Self::NonIntegerSliceBound => "slice bound is not an integer",
             Self::NegativeSliceBound => "slice bound is negative",
             Self::NegativeCount => "the number of iterations is negative",
@@ -5098,6 +5103,7 @@ impl<'a> Runner<'a> {
                     Some((_, value)) => value,
                     None => return Err(self.failure(FailureKind::MissingKey, at)),
                 },
+                Datum::Null => return Err(self.failure(FailureKind::NullRead, at)),
                 _ => return Err(self.failure(FailureKind::Shape, at)),
             };
         }
@@ -5377,6 +5383,7 @@ impl<'a> Runner<'a> {
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| value)
                 .ok_or_else(|| self.failure(FailureKind::MissingKey, range)),
+            (Datum::Null, _) => Err(self.failure(FailureKind::NullRead, range)),
             _ => Err(self.failure(FailureKind::Shape, range)),
         }
     }

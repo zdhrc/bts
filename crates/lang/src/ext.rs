@@ -502,6 +502,48 @@ pub struct Asking {
     pub output: fn(Option<crate::ast::Expr>, Vec<crate::ast::Expr>, crate::SrcRange) -> crate::ast::Expr,
     /// What a target answered, as a later reader is told it.
     pub answer: fn(&Asked) -> crate::ast::Expr,
+    /// Where a source lists what it may ask for, when it does.
+    pub lists: Option<Listing>,
+}
+
+/// Where a step that asks lists the targets it may ask for.
+///
+/// The source and every step that carries its exchange on hold the list under `key` of `field`.
+#[derive(Clone, Copy, Debug)]
+pub struct Listing {
+    /// The field of the step that holds the list.
+    pub field: &'static str,
+    /// The key of the list in that field.
+    pub key: &'static str,
+    /// One target as the list holds it.
+    pub entry: fn(&Offered) -> crate::ast::Expr,
+}
+
+/// What a request can be asked with: each name, its type when one is declared, and whether it is required.
+pub type Parameters = Vec<(String, Option<&'static str>, bool)>;
+
+/// One target a step may ask for, as the step lists it.
+#[derive(Clone, Debug)]
+pub struct Offered {
+    /// A reference to the target.
+    pub target: crate::ast::Expr,
+    /// The properties the target states.
+    pub stated: Vec<String>,
+    /// What the target is asked with: each name, its type where one is known, and whether it is always given.
+    pub parameters: Parameters,
+    /// Where the request is written.
+    pub range: crate::SrcRange,
+}
+
+impl Offered {
+    /// A read of a path under the target, as in `target.props.name`.
+    pub fn of_target(&self, keys: &[&str]) -> crate::ast::Expr {
+        let mut read = self.target.clone();
+        if let crate::ast::ExprKind::Ref { path } = &mut read.kind {
+            path.extend(keys.iter().map(|key| (*key).to_owned()));
+        }
+        read
+    }
 }
 
 /// How a step is answered by a vertex that keeps what it holds through a run.
@@ -529,6 +571,8 @@ pub struct Serving {
     pub reply: &'static str,
     /// The entry of an edge that says what went wrong.
     pub error: &'static str,
+    /// The entry of an edge, the property of the keeper and the field of the step that say how long an answer takes.
+    pub lasts: &'static str,
 }
 
 /// One request, in references a provider builds its values from.

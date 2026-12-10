@@ -3397,6 +3397,11 @@ fn closed_roots_unknown_kinds_and_strict_properties_are_located_errors() {
             "parentheses name a vertex, group an expression with `${ }`",
             "(1 + 2)",
         ),
+        (
+            "(a:vertex {flag: true, x: self.flag ? (self.flag ? 1 : 2) : 3});".to_owned(),
+            "parentheses name a vertex, group an expression with `${ }`",
+            "(self.flag ? 1 : 2)",
+        ),
         // a property the language renamed names what took its place
         (
             "(a:vertex)-|:control{when: true}|->(b:vertex);".to_owned(),
@@ -5496,6 +5501,8 @@ fn endpoint_patterns_keep_junctions_scoped_members_and_indexed_edges() {
         [
             model.names["controls"],
             model.names["allows"],
+            roads[0],
+            roads[1],
             model.names["scoped"],
             model.names["copy"]
         ]

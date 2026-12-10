@@ -2310,6 +2310,15 @@ impl Modeler {
                             "parentheses name a vertex, group an expression with `${ }`",
                         ));
                     }
+                    // a condition that picks a vertex names one, and any other was meant as grouping
+                    ast::ExprKind::Cond { .. } if *kind == ast::GraphReferenceKind::Vertex => {
+                        let grouped = || error(expr.range, "parentheses name a vertex, group an expression with `${ }`");
+                        let cursor = self.cursor_in(target, owner, variables).map_err(|_| grouped())?;
+                        if self.element(cursor.clone(), expr.range).is_err() {
+                            return Err(grouped());
+                        }
+                        cursor
+                    }
                     _ => self.cursor_in(target, owner, variables)?,
                 };
                 self.graph_boundary(cursor, *kind, expr.range)
@@ -2532,14 +2541,26 @@ impl Modeler {
     }
 
     fn visible_from(&self, element: ElementId, owner: Option<ElementId>) -> bool {
-        if let Some(&home) = self.model.containers.get(&element) {
-            let mut reader = owner;
-            while reader != Some(ElementId::Vertex(home)) {
-                let Some(parent) = reader.and_then(|r| self.model.containers.get(&r)).copied() else {
-                    return false;
-                };
-                reader = Some(ElementId::Vertex(parent));
-            }
+        let Some(&home) = self.model.containers.get(&element) else {
+            return true;
+        };
+        let around = owner.and_then(|reader| self.model.containers.get(&reader)).copied();
+        let mut inner = Some(home);
+        while inner != around {
+            let Some(graph) = inner else {
+                break;
+            };
+            inner = self.model.containers.get(&ElementId::Vertex(graph)).copied();
+        }
+        if inner == around {
+            return true;
+        }
+        let mut reader = owner;
+        while reader != Some(ElementId::Vertex(home)) {
+            let Some(parent) = reader.and_then(|r| self.model.containers.get(&r)).copied() else {
+                return false;
+            };
+            reader = Some(ElementId::Vertex(parent));
         }
         true
     }
@@ -6261,6 +6282,9 @@ struct Request {
     // the names that stand for the vertex that asks and the one that is asked, in what is written for them
     asker: String,
     asked: String,
+    // the properties the target states and what it is asked with, for a step that lists its targets
+    stated: Vec<String>,
+    parameters: Vec<(String, Option<&'static str>, bool)>,
     range: SrcRange,
 }
 
@@ -6374,6 +6398,7 @@ impl Modeler {
                 steps.push((VertexId(index), words));
             }
         }
+        let mut timers = BTreeSet::new();
         for (step, words) in steps {
             let owner = ElementId::Vertex(step);
             let props = self.fields.get(&(owner, true)).cloned().unwrap_or_default();
@@ -6392,13 +6417,27 @@ impl Modeler {
             else {
                 continue;
             };
-            let action = match props
-                .iter()
-                .find(|attr| attr.key == words.action)
-                .map(|attr| &attr.value.kind)
-            {
-                Some(ExprKind::Str(name)) => name.clone(),
-                _ => {
+            // the name is the step's own, or the one its kind states for every step of the kind
+            let slot = Slot {
+                owner,
+                property: true,
+                path: vec![words.action.to_owned()],
+            };
+            let stated = match self.defaults.get(&slot) {
+                Some(Value::Str(name)) => Some(name.clone()),
+                Some(_) => None,
+                None => match props
+                    .iter()
+                    .find(|attr| attr.key == words.action)
+                    .map(|attr| &attr.value.kind)
+                {
+                    Some(ExprKind::Str(name)) => Some(name.clone()),
+                    _ => None,
+                },
+            };
+            let action = match stated {
+                Some(name) => name,
+                None => {
                     let what = format!(
                         "a step a `{}` answers states its `{}` as text that does not change",
                         self.model.vertices[holder.0].kind, words.action
@@ -6456,6 +6495,21 @@ impl Modeler {
                 .any(|edge| self.model.edges[edge.0].source != self.model.edges[edge.0].target);
             let mut fails = moves;
             let mut offers = Vec::new();
+            // how long an answer takes is said by the edge that gives it, or once by the keeper for every answer
+            let throughout = (self.fields.get(&(ElementId::Vertex(holder), true)).into_iter().flatten())
+                .find(|attr| attr.key == words.lasts)
+                .map(|attr| attr.value.clone());
+            let mut timed = throughout.is_some();
+            if let Some(throughout) = &throughout {
+                let scope = RuleBindings {
+                    range: throughout.range,
+                    values: Rc::new(BTreeMap::from([
+                        (asker.clone(), vec![owner]),
+                        (keeper.clone(), vec![ElementId::Vertex(holder)]),
+                    ])),
+                };
+                self.rule_fields.entry(owner).or_default().push(scope);
+            }
             for edge in offered {
                 let range = self.model.edges[edge.0].range;
                 let (guard, body) = self.served[&edge].clone();
@@ -6490,6 +6544,10 @@ impl Modeler {
                     });
                 };
                 let (mut reply, mut refusal, mut writes) = (None, None, Vec::new());
+                let mut lasting = throughout.clone();
+                if let Some(lasting) = &mut lasting {
+                    own(lasting);
+                }
                 for attr in body {
                     let named = key_range(&attr);
                     let mut value = attr.value;
@@ -6529,6 +6587,11 @@ impl Modeler {
                             own(&mut value);
                             refusal = Some(value);
                         }
+                        _ if attr.key == words.lasts => {
+                            own(&mut value);
+                            lasting = Some(value);
+                            timed = true;
+                        }
                         // a field the keeper holds, named whole, is given a new value
                         _ if fields.contains(&attr.key) => {
                             own(&mut value);
@@ -6566,6 +6629,7 @@ impl Modeler {
                             entry("reply", reply),
                             entry("error", refusal),
                             entry("writes", ast::Expr::new(ExprKind::Array(writes), range)),
+                            entry(words.lasts, lasting.clone().unwrap_or_else(null)),
                         ]),
                         range,
                     )
@@ -6626,6 +6690,17 @@ impl Modeler {
                     range: first,
                 });
             }
+            // a step that says how long it takes keeps its own word, and any other takes as long as its answer did
+            if timed && self.defaults.remove(&slot(words.lasts)).is_some() {
+                attrs.retain(|attr| attr.key != words.lasts);
+            }
+            if timed && !attrs.iter().any(|attr| attr.key == words.lasts) {
+                attrs.push(ast::Attr {
+                    key: words.lasts.to_owned(),
+                    value: read(&["context", words.told, words.lasts], first),
+                    range: first,
+                });
+            }
             let mut kept = vec![ast::Attr {
                 key: words.keeps.1.to_owned(),
                 value: ast::Expr::new(ExprKind::Array(offers), first),
@@ -6654,6 +6729,13 @@ impl Modeler {
                 }),
             }
             self.fields.insert((owner, false), attrs);
+            timers.insert((holder, words.lasts));
+        }
+        // the keeper's word on how long an answer takes now stands on each step, in the step's terms
+        for (holder, lasts) in timers {
+            if let Some(props) = self.fields.get_mut(&(ElementId::Vertex(holder), true)) {
+                props.retain(|attr| attr.key != lasts);
+            }
         }
     }
 
@@ -6704,6 +6786,8 @@ impl Modeler {
                 guarded: false,
                 asker: format!("asks {index}"),
                 asked: format!("asked {index}"),
+                stated: Vec::new(),
+                parameters: Vec::new(),
                 range: edge.range,
             });
         }
@@ -6730,7 +6814,6 @@ impl Modeler {
             let mut refused = Vec::new();
             for request in requests.iter_mut() {
                 let range = request.range;
-                let (key, asker, asked) = (request.key.as_str(), request.asker.as_str(), request.asked.as_str());
                 let scope = RuleBindings {
                     range,
                     values: Rc::new(BTreeMap::from([
@@ -6753,6 +6836,9 @@ impl Modeler {
                     }
                     None => ast::Expr::new(ExprKind::Object(Vec::new()), range),
                 };
+                let (stated, parameters) = self.asked_shape(request.target, &asked_with);
+                (request.stated, request.parameters) = (stated, parameters);
+                let (key, asker, asked) = (request.key.as_str(), request.asker.as_str(), request.asked.as_str());
                 each_expr(&mut asked_with, &mut |expr| {
                     if let ExprKind::Ref { path } = &mut expr.kind
                         && path[0] == "self"
@@ -6909,7 +6995,35 @@ impl Modeler {
                 }
             }
         }
-        for (next, source) in carried {
+        // every step of one exchange lists every target the exchange may ask for, as each call of a
+        // conversation is handed the same list
+        let opened = |mut step: VertexId| {
+            let mut seen = vec![step];
+            while let Some((_, source)) = carried.iter().find(|(next, _)| *next == step) {
+                if seen.contains(source) {
+                    break;
+                }
+                step = *source;
+                seen.push(step);
+            }
+            step
+        };
+        let steps: BTreeSet<VertexId> = (asking.keys().copied())
+            .chain(carried.iter().map(|(next, _)| *next))
+            .collect();
+        let mut listed = Vec::new();
+        for step in steps {
+            let first = opened(step);
+            let Some(listing) = asking.get(&first).and_then(|(words, _)| words.lists) else {
+                continue;
+            };
+            let all: Vec<&Request> = (asking.iter())
+                .filter(|(source, _)| opened(**source) == first)
+                .flat_map(|(_, (_, requests))| requests.iter())
+                .collect();
+            listed.push((step, listing, all));
+        }
+        for (next, source) in carried.clone() {
             let (words, requests) = &asking[&source];
             let owner = ElementId::Vertex(next);
             let range = requests[0].range;
@@ -6924,6 +7038,13 @@ impl Modeler {
                 range,
             });
             self.keep(&mut attrs, kept, owner, range);
+            self.fields(owner, false, &attrs);
+        }
+        for (step, listing, requests) in listed {
+            let owner = ElementId::Vertex(step);
+            let range = requests[0].range;
+            let mut attrs = self.fields.remove(&(owner, false)).unwrap_or_default();
+            self.list(&mut attrs, owner, listing, &requests, range);
             self.fields(owner, false, &attrs);
         }
         // a read of the exchange by its name is the list it stands for
@@ -7052,6 +7173,143 @@ impl Modeler {
             }
         }
         ast::Expr::new(ExprKind::Array(items), first.range)
+    }
+
+    // What a target states and what it is asked with. A target a keeper answers is asked with what
+    // its action declares, and any other with the names its arguments are written under.
+    fn asked_shape(&self, target: VertexId, asked: &ast::Expr) -> (Vec<String>, crate::ext::Parameters) {
+        let props = self.fields.get(&(ElementId::Vertex(target), true));
+        let stated: Vec<String> = (props.into_iter().flatten()).map(|attr| attr.key.clone()).collect();
+        let written: Vec<(&str, Option<&'static str>)> = match &asked.kind {
+            ExprKind::Object(entries) => (entries.iter())
+                .filter_map(|entry| match entry {
+                    ast::ObjectItem::Attr(attr) => Some((
+                        attr.key.as_str(),
+                        match &attr.value.kind {
+                            ExprKind::Str(_) => Some("string"),
+                            ExprKind::Num(_) => Some("number"),
+                            ExprKind::Bool(_) => Some("boolean"),
+                            ExprKind::Array(_) => Some("array"),
+                            ExprKind::Object(_) => Some("object"),
+                            _ => None,
+                        },
+                    )),
+                    ast::ObjectItem::Spread(_) => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let action = (self.model.vertices[target.0].def.detail::<crate::ext::Serving>()).and_then(|words| {
+            let props = props?;
+            props.iter().find(|attr| attr.key == words.of)?;
+            match &props.iter().find(|attr| attr.key == words.action)?.value.kind {
+                ExprKind::Str(name) => self.model.edges.iter().find(|edge| edge.kind == *name),
+                _ => None,
+            }
+        });
+        let declared = action
+            .map(|edge| &edge.def.description().fields)
+            .filter(|fields| !fields.is_empty());
+        let parameters = match declared {
+            Some(fields) => (fields.iter())
+                .map(|field| {
+                    let ty = match field.ty {
+                        FieldType::Any => None,
+                        ty => Some(ty.name()),
+                    };
+                    let given = field.required || written.iter().any(|(name, _)| *name == field.name);
+                    (field.name.clone(), ty, given)
+                })
+                .collect(),
+            None => written.iter().map(|(name, ty)| ((*name).to_owned(), *ty, true)).collect(),
+        };
+        (stated, parameters)
+    }
+
+    // writes the targets a step may ask for where its kind lists them, beside what the author wrote there
+    fn list(
+        &mut self,
+        attrs: &mut Vec<ast::Attr>,
+        owner: ElementId,
+        listing: crate::ext::Listing,
+        requests: &[&Request],
+        range: SrcRange,
+    ) {
+        // a target written twice under one name is listed once
+        let mut known = Vec::new();
+        let requests: Vec<&Request> = (requests.iter().copied())
+            .filter(|request| {
+                let name = self.model.vertices[request.target.0].name.clone();
+                let props = self.fields.get(&(ElementId::Vertex(request.target), true));
+                let stated = (props.into_iter().flatten())
+                    .find(|attr| attr.key == "name")
+                    .and_then(|attr| match &attr.value.kind {
+                        ExprKind::Str(text) => Some(text.clone()),
+                        _ => None,
+                    });
+                let key = stated.or(name).unwrap_or_else(|| request.asked.clone());
+                let fresh = !known.contains(&key);
+                known.push(key);
+                fresh
+            })
+            .collect();
+        for request in &requests {
+            let scopes = self.rule_fields.entry(owner).or_default();
+            if !scopes.iter().any(|scope| scope.values.contains_key(&request.asked)) {
+                scopes.push(RuleBindings {
+                    range: request.range,
+                    values: Rc::new(BTreeMap::from([(
+                        request.asked.clone(),
+                        vec![ElementId::Vertex(request.target)],
+                    )])),
+                });
+            }
+        }
+        let entries = (requests.iter())
+            .map(|request| {
+                (listing.entry)(&crate::ext::Offered {
+                    target: read(&[&request.asked], request.range),
+                    stated: request.stated.clone(),
+                    parameters: request.parameters.clone(),
+                    range: request.range,
+                })
+            })
+            .collect();
+        let item = ast::ObjectItem::Attr(ast::Attr {
+            key: listing.key.to_owned(),
+            value: ast::Expr::new(ExprKind::Array(entries), range),
+            range,
+        });
+        let slot = Slot {
+            owner,
+            property: false,
+            path: vec![listing.field.to_owned()],
+        };
+        let written = (attrs.iter().position(|attr| attr.key == listing.field)).map(|at| attrs.remove(at));
+        let written = written.filter(|_| self.defaults.remove(&slot).is_none());
+        let entries = match written.map(|attr| attr.value) {
+            None => vec![item],
+            Some(ast::Expr {
+                kind: ExprKind::Object(mut entries),
+                ..
+            }) => {
+                // a list the author wrote stands
+                let stated = |entry: &ast::ObjectItem| matches!(entry, ast::ObjectItem::Attr(attr) if attr.key == listing.key);
+                if !entries.iter().any(stated) {
+                    entries.push(item);
+                }
+                entries
+            }
+            Some(ast::Expr {
+                kind: ExprKind::Null, ..
+            }) => vec![item],
+            Some(other) => vec![ast::ObjectItem::Spread(other), item],
+        };
+        attrs.push(ast::Attr {
+            key: listing.field.to_owned(),
+            value: ast::Expr::new(ExprKind::Object(entries), range),
+            range,
+        });
     }
 
     // adds values a vertex keeps for its own expressions to the ones its author wrote
