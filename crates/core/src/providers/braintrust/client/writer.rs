@@ -1,3 +1,4 @@
+//! Writes events and uploads attachments to Braintrust.
 use super::attachments::Error as AttachmentError;
 use super::{Client, Response};
 pub use crate::providers::braintrust::mocking::data::traces::InsertResponse;
@@ -12,13 +13,14 @@ use serde::Deserialize;
 use std::fs;
 use std::io::Read;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{fmt, thread, time::Duration};
 
 // status reconciliation checks whether an uncertain upload reached storage
 const MAX_ATTACHMENT_RECONCILE_ATTEMPTS: u32 = 3;
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
 const MAX_ATTACHMENT_ERROR_CHARS: usize = 512;
+const MAX_ERROR_BODY_CHARS: usize = 2048;
 
 #[derive(Deserialize)]
 struct ProjectResponse {
@@ -89,10 +91,14 @@ impl<'config> Writer<'config> {
             if events.attachments.is_empty() {
                 source
             } else {
-                Error::new(ErrorKind::InsertAfterAttachments {
-                    uploaded: events.attachments.len(),
-                    source: Box::new(source),
-                })
+                let written = source.written;
+                Error {
+                    kind: ErrorKind::InsertAfterAttachments {
+                        uploaded: events.attachments.len(),
+                        source: Box::new(Error::new(source.kind)),
+                    },
+                    written,
+                }
             }
         })
     }
@@ -104,8 +110,11 @@ impl<'config> Writer<'config> {
         let mut slots: Vec<Option<Vec<String>>> = Vec::new();
         slots.resize_with(payloads.len(), || None);
         let slots = Mutex::new(slots);
+        let total: usize = payloads.iter().map(Payload::event_count).sum();
         let pending = Mutex::new(payloads.into_iter().enumerate().rev().collect::<Vec<_>>());
         let failed = AtomicBool::new(false);
+        // the rows Braintrust has acknowledged, which a failure reports
+        let written = AtomicUsize::new(0);
         // workers re-enter the caller's span so insert logs keep their place in the tree
         let span = tracing::Span::current();
 
@@ -114,7 +123,7 @@ impl<'config> Writer<'config> {
                 .map(|_| {
                     scope.spawn(|| {
                         let _guard = span.enter();
-                        self.drain(url, &pending, &slots, &failed)
+                        self.drain(url, &pending, &slots, &failed, &written)
                     })
                 })
                 .collect();
@@ -123,7 +132,11 @@ impl<'config> Writer<'config> {
                 .into_iter()
                 .try_for_each(|handle| handle.join().expect("writer worker panicked"))
         });
-        insert_result?;
+        // every worker has stopped, so the count is final
+        insert_result.map_err(|error| Error {
+            written: Some((written.load(Ordering::Relaxed), total)),
+            ..error
+        })?;
 
         let mut row_ids = Vec::new();
         for slot in slots.into_inner().unwrap() {
@@ -429,6 +442,7 @@ impl<'config> Writer<'config> {
         pending: &Mutex<Vec<(usize, Payload)>>,
         slots: &Mutex<Vec<Option<Vec<String>>>>,
         failed: &AtomicBool,
+        written: &AtomicUsize,
     ) -> Result<(), Error> {
         loop {
             // fail fast: leave remaining payloads unsent once any worker errors
@@ -438,7 +452,7 @@ impl<'config> Writer<'config> {
             let Some((index, payload)) = pending.lock().unwrap().pop() else {
                 return Ok(());
             };
-            match self.write_payload(url, payload) {
+            match self.write_payload(url, payload, written) {
                 Ok(row_ids) => slots.lock().unwrap()[index] = Some(row_ids),
                 Err(error) => {
                     failed.store(true, Ordering::Relaxed);
@@ -448,7 +462,7 @@ impl<'config> Writer<'config> {
         }
     }
 
-    fn write_payload(&self, url: &str, payload: Payload) -> Result<Vec<String>, Error> {
+    fn write_payload(&self, url: &str, payload: Payload, written: &AtomicUsize) -> Result<Vec<String>, Error> {
         let mut row_ids = Vec::with_capacity(payload.event_count());
         let mut pending = vec![payload];
 
@@ -456,7 +470,10 @@ impl<'config> Writer<'config> {
             let sent = tracing::info_span!("insert", events = payload.event_count(), bytes = payload.body_len)
                 .in_scope(|| self.send_with_retry(url, &payload));
             match sent {
-                Ok(inserted) => row_ids.extend(inserted.row_ids.into_vec()),
+                Ok(inserted) => {
+                    written.fetch_add(inserted.row_ids.len(), Ordering::Relaxed);
+                    row_ids.extend(inserted.row_ids.into_vec());
+                }
                 // the server's effective limit can sit below our cap; split and retry until it takes
                 Err(error) if error.should_split(payload.event_count()) => {
                     tracing::warn!(
@@ -476,10 +493,11 @@ impl<'config> Writer<'config> {
     }
 
     fn send_with_retry(&self, url: &str, payload: &Payload) -> Result<InsertResponse, Error> {
-        self.send(url, payload).map_err(|error| {
+        let (attempts, sent) = self.send(url, payload);
+        sent.map_err(|error| {
             if error.is_transient() {
                 Error::new(ErrorKind::RetriesExhausted {
-                    attempts: self.config.retry_attempts,
+                    attempts,
                     source: Box::new(error),
                 })
             } else {
@@ -488,22 +506,32 @@ impl<'config> Writer<'config> {
         })
     }
 
-    fn send(&self, url: &str, payload: &Payload) -> Result<InsertResponse, Error> {
-        let response = self
+    // the attempts made, and what came of the last one
+    fn send(&self, url: &str, payload: &Payload) -> (u32, Result<InsertResponse, Error>) {
+        let (attempts, response) = self
             .client
             .post(url)
             .header(CONTENT_TYPE.as_str(), "application/json")
             .body(payload.body())
             .retryable()
             .retry_base(self.backoff_base)
-            .send()
-            .map_err(|error| Error::new(ErrorKind::SendRequest(error)))?;
+            .send_counted();
+        (attempts, self.acknowledged(response, payload))
+    }
+
+    fn acknowledged(&self, response: Result<Response, super::Error>, payload: &Payload) -> Result<InsertResponse, Error> {
+        let response = response.map_err(|error| Error::new(ErrorKind::SendRequest(error)))?;
         let status = response.status();
 
         if !status.is_success() {
             let body = response
                 .text()
                 .unwrap_or_else(|error| format!("failed to read response body: {error}"));
+            // a proxy can answer with a whole page, and the start of it says enough
+            let body = match body.char_indices().nth(MAX_ERROR_BODY_CHARS) {
+                Some((end, _)) => format!("{}...", &body[..end]),
+                None => body,
+            };
             return Err(Error::new(ErrorKind::Rejected { status, body }));
         }
 
@@ -667,6 +695,8 @@ pub fn pack_stats(events: &EventBatch) -> Result<PackStats, Error> {
 #[derive(Debug)]
 pub struct Error {
     kind: ErrorKind,
+    // how many of the rows Braintrust acknowledged before an insert failed
+    written: Option<(usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -689,7 +719,7 @@ impl fmt::Display for ErrorKind {
             Self::Attachment(source) => source.fmt(formatter),
             Self::InsertAfterAttachments { uploaded, source } => write!(
                 formatter,
-                "{uploaded} attachment(s) uploaded, but log insertion failed: {source}; some log rows may have been inserted"
+                "{uploaded} attachment(s) uploaded, but log insertion failed: {source}"
             ),
             Self::BuildClient(source) => write!(formatter, "failed to build HTTP client: {source}"),
             Self::EncodeEvent(source) => write!(formatter, "failed to encode an event as JSON: {source}"),
@@ -710,6 +740,7 @@ impl fmt::Display for ErrorKind {
                     "Braintrust acknowledged {actual} rows, but {expected} events were submitted"
                 )
             }
+            Self::RetriesExhausted { attempts: 1, source } => write!(formatter, "insert failed after 1 attempt: {source}"),
             Self::RetriesExhausted { attempts, source } => {
                 write!(formatter, "insert failed after {attempts} attempts: {source}")
             }
@@ -719,7 +750,11 @@ impl fmt::Display for ErrorKind {
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.kind.fmt(formatter)
+        self.kind.fmt(formatter)?;
+        match self.written {
+            Some((written, total)) => write!(formatter, " ({written} of {total} rows were written)"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -740,7 +775,12 @@ impl std::error::Error for Error {
 
 impl Error {
     fn new(kind: ErrorKind) -> Self {
-        Self { kind }
+        Self { kind, written: None }
+    }
+
+    /// How many rows Braintrust acknowledged, and how many were sent, when an insert failed part way.
+    pub fn written(&self) -> Option<(usize, usize)> {
+        self.written
     }
 
     fn should_split(&self, event_count: usize) -> bool {
@@ -790,25 +830,16 @@ mod tests {
         config.api_url = api_url;
         config.request_timeout = Duration::from_secs(1);
         let model = compile(
-            r#"(send_root:task {name: "send"}) {input: send.input};
-(first:task {name: "first"}) {};
-(second:task {name: "second"}) {};
-(third:task {name: "third"}) {};
-(fourth:task {name: "fourth"}) {};
-(send:agent) {input: null, output: null};
-(send)-|:next|->(send_root)-|:calls|->(first)-|:next|->(second)-|:next|->(third)-|:next|->(fourth);"#,
+            r#"(send_root:task{name: "send"} {input: send.input});
+(first:task{name: "first"} {});
+(second:task{name: "second"} {});
+(third:task{name: "third"} {});
+(fourth:task{name: "fourth"} {});
+(send:agent {input: null, output: null});
+(send)-|:control|->(send_root)-|:calls|->(first)-|:control|->(second)-|:control|->(third)-|:control|->(fourth);"#,
         )
         .unwrap();
-        let events = data::generate(
-            model,
-            1,
-            Duration::from_secs(3_600),
-            Distribution::Linear,
-            SystemTime::now(),
-            0,
-            &Format,
-        )
-        .unwrap();
+        let events = data::generate(model, 1, Duration::from_secs(3_600), Distribution::Even, SystemTime::now(), 0).unwrap();
         let events = Format.encode(&events).unwrap();
 
         let inserted = write(&config, &events).unwrap();
@@ -830,21 +861,12 @@ mod tests {
         config.api_url = api_url;
         config.request_timeout = Duration::from_secs(1);
         let model = compile(
-            r#"(example_root:task {name: "example"}) {input: example.input};
-(example:agent) {input: null, output: null};
-(example)-|:next|->(example_root);"#,
+            r#"(example_root:task{name: "example"} {input: example.input});
+(example:agent {input: null, output: null});
+(example)-|:control|->(example_root);"#,
         )
         .unwrap();
-        let events = data::generate(
-            model,
-            1,
-            Duration::from_secs(3_600),
-            Distribution::Linear,
-            SystemTime::now(),
-            0,
-            &Format,
-        )
-        .unwrap();
+        let events = data::generate(model, 1, Duration::from_secs(3_600), Distribution::Even, SystemTime::now(), 0).unwrap();
         let events = Format.encode(&events).unwrap();
 
         let error = write(&config, &events).unwrap_err();
@@ -999,6 +1021,29 @@ mod tests {
 
         assert!(matches!(error.kind(), ErrorKind::RetriesExhausted { attempts: 4, .. }));
         assert!(error.to_string().contains("after 4 attempts"));
+    }
+
+    #[test]
+    fn a_failed_write_says_how_many_rows_were_written() {
+        let project_id = Uuid::new_v4();
+        // the pair is refused as too large and split, the first half is taken and the second is refused
+        let (api_url, _requests) = serve(vec![
+            (StatusCode::PAYLOAD_TOO_LARGE, "{}".to_owned()),
+            (StatusCode::OK, serde_json::json!({ "row_ids": ["1"] }).to_string()),
+            (StatusCode::UNPROCESSABLE_ENTITY, "x".repeat(5_000)),
+        ]);
+        let mut config = Braintrust::new("secret".to_owned(), project_id);
+        config.api_url = api_url;
+        config.write_concurrency = 1;
+        config.request_timeout = Duration::from_secs(5);
+        let events = event_batch(2, 0);
+
+        let error = write(&config, &events).unwrap_err();
+
+        assert_eq!(error.written(), Some((1, 2)));
+        assert!(error.to_string().ends_with("(1 of 2 rows were written)"), "{error}");
+        // a long answer is cut short
+        assert!(matches!(error.kind(), ErrorKind::Rejected { body, .. } if body.len() == MAX_ERROR_BODY_CHARS + 3));
     }
 
     #[test]

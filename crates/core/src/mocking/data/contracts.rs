@@ -1,14 +1,14 @@
-use super::{Attachment, EventBatch};
+//! What data generation reads and what delivery asks: the lowered model, a format and a sink.
+use super::{Attachment, EventBatch, EventKind};
 use serde_json::Value as JsonValue;
 use std::error::Error;
 
-/// Supplies the attachment representation used by value operations.
+/// Supplies the representation a format writes for an attachment.
+///
+/// Generation does not read it. An expression that looks inside an attachment
+/// sees [`Attachment::view`], whichever format the events are written in.
 pub trait AttachmentFormat {
     /// Projects attachment metadata without reading files or making requests.
-    /// Any JSON value can be projected for serialization and token counting.
-    /// Where source permits runtime selection, objects support string keys and
-    /// arrays support integer indexes and slices. Incompatible selections return
-    /// an evaluation error. Scalar projections cannot be indexed, sliced, or spread.
     /// Returns `None` when this format does not support attachments.
     fn attachment(&self, _attachment: &Attachment) -> Option<JsonValue> {
         None
@@ -40,366 +40,176 @@ pub trait Sink {
     fn send(&self, input: &Self::Input) -> Result<Self::Receipt, Self::Error>;
 }
 
-use crate::dsl::{Automation, Dataset, Experiment, Facet, Object, Scorer, SrcRange, Template, Value};
+use crate::mocking::Scorer;
 
-/// A provider-lowered execution model with resolved references.
-///
-/// Consumers evaluate remaining expressions using their own runtime context.
-/// Public fields permit inspection and transformation, but edits can invalidate
-/// reference indexes and type guarantees. A default model is empty.
+/// The compiled language model, its agent plans and scorers, and what providers added.
 #[derive(Debug, Clone, Default)]
 pub struct Model {
     /// Whether consumers must preserve the lowered progression order.
     pub ordered: bool,
-    /// Root trace definitions in declaration order.
-    pub traces: Vec<Trace>,
-    /// Scoped expressions to evaluate for each instance.
-    pub bindings: Vec<Binding>,
-    /// Resolved references indexed by [`RefId`].
-    pub refs: Vec<ResolvedRef>,
-    /// Callable agent declarations and their root trace entrypoints.
+    /// Selected agents and the vertices they enter.
     pub agents: Vec<Agent>,
     /// Reusable scorer definitions in declaration order.
     pub scorers: Vec<Scorer>,
-    /// Automation definitions in declaration order.
-    pub automations: Vec<Automation>,
-    /// Facet definitions in declaration order.
-    pub facets: Vec<Facet>,
-    /// Dataset definitions in declaration order.
-    pub datasets: Vec<Dataset>,
-    /// Experiment definitions in declaration order.
-    pub experiments: Vec<Experiment>,
+    /// What a provider standing on the one that lowered the model added to it.
+    pub added: Added,
     /// The functions the provider supplies, which calls in the model refer to.
     pub functions: &'static [crate::mocking::Function],
+    /// The language's own model with the plan of each agent, which data generation runs.
+    pub walked: std::sync::Arc<Walked>,
 }
 
-/// Identifies a block within one compiled model.
+/// What providers add to a lowered model, one value of each type.
 ///
-/// The identifier is not stable across recompilation or edits to source.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-pub struct NodeId(
-    /// The model-local identity assigned during compilation.
-    pub u32,
-);
+/// The provider that lowers a model knows its agents and scorers. A provider standing
+/// on it keeps what is its own here, under a type only it names.
+#[derive(Clone, Default)]
+pub struct Added(Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>);
 
-/// An index into [`Model::refs`], valid only for the model that owns it.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub struct RefId(
-    /// The index into the owning model’s reference table.
-    pub u32,
-);
-
-/// A checked route from a reference expression to a block or value.
-///
-/// Consumers first choose the module anchor or walk `up` enclosing scopes,
-/// then follow `steps`, read `accessor`, and apply `path` to the resulting value.
-/// Dynamic positions and indexes still require runtime evaluation.
-#[derive(Debug, Clone)]
-pub struct ResolvedRef {
-    /// An absolute trace anchor, or `None` for a reference relative to its use site.
-    pub module: Option<NodeId>,
-    /// How many enclosing scopes to walk before following the path.
-    pub up: usize,
-    /// Ordered steps to follow or evaluate.
-    pub steps: Vec<Step>,
-    /// What to read after following the block path.
-    pub accessor: Accessor,
-    /// Selections applied to the referenced field value.
-    pub path: Vec<Selection>,
-    /// The complete reference expression’s source location.
-    pub range: SrcRange,
+impl std::fmt::Debug for Added {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Added({})", self.0.len())
+    }
 }
 
-/// An index or slice applied to a referenced field value.
-#[derive(Debug, Clone)]
-pub enum Selection {
-    /// An element selection.
-    Index(Value),
-    /// A selection between optional bounds.
-    Slice {
-        /// The inclusive lower bound, or `None` to start at the beginning.
-        start: Option<Value>,
-        /// The exclusive upper bound, or `None` to continue to the end.
-        end: Option<Value>,
-    },
+impl Model {
+    /// What a provider added under a type of its own.
+    pub fn added<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.added.0.iter().find_map(|value| value.downcast_ref())
+    }
+
+    /// Keeps a value a provider adds, in place of any of the same type.
+    pub fn add<T: Send + Sync + 'static>(&mut self, value: T) {
+        self.added.0.retain(|known| !known.is::<T>());
+        self.added.0.push(std::sync::Arc::new(value));
+    }
 }
 
-/// One step through block instances on a resolved reference path.
-#[derive(Debug, Clone)]
-pub enum Step {
-    /// Selects a matching child block, optionally by runtime position.
-    Child {
-        /// Matching block identities in sibling order.
-        candidates: Vec<NodeId>,
-        /// An optional runtime expression selecting among matching siblings.
-        position: Option<Value>,
-    },
-    /// Selects one repeat iteration using an evaluated index.
-    Iteration(Value),
-    /// Selects the final iteration, or reads null when none ran.
-    Last,
-    /// Selects a repeat slice and follows the remaining path for every selected iteration.
-    Iterations {
-        /// The inclusive lower bound, or `None` to start at the beginning.
-        start: Option<Value>,
-        /// The exclusive upper bound, or `None` to continue to the end.
-        end: Option<Value>,
-    },
-}
-
-/// The block identity, field, or execution detail read at a reference target.
-#[derive(Debug, Clone)]
-pub enum Accessor {
-    /// Reads the payload record of a completed occurrence.
-    Record,
-    /// Returns the target block identity and kind without reading a payload field.
-    Block {
-        /// This block’s identity within the compiled model.
-        node: NodeId,
-        /// The kind of operation represented by this definition.
-        kind: &'static str,
-    },
-    /// Reads a payload field from the selected block.
-    Field(Field),
-    /// Reads the current iteration index of an enclosing repeat.
-    Index,
-    /// Reads the enclosing repeat count.
-    Count,
-    /// Reads the zero-based index of the selected choice alternative.
-    Chosen,
-    /// Reads whether a maybe block was included.
-    Included,
-    /// Reads a scoped expression declared by the selected block.
-    Binding(String),
-}
-
-/// A payload field that source expressions can reference.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
-pub enum Field {
-    /// The input field.
-    Input,
-    /// The output field.
-    Output,
-    /// The expected result field.
-    Expected,
-    /// The authored error field.
-    Error,
-    /// Additional named data.
-    Metadata,
-    /// Numeric measurements.
-    Metrics,
-    /// Authored labels.
-    Tags,
-}
-
-/// A scoped expression evaluated once per instance of its declaring block.
-///
-/// Constant variables are substituted during compilation and do not appear here.
-#[derive(Debug, Clone)]
-pub struct Binding {
-    /// The name the expression is declared and read under. Seeded draws depend on it.
-    pub name: String,
-    /// A readable name for consumers that print the expression. It has no effect on evaluation.
-    pub label: Option<String>,
-    /// The block the expression belongs to, which need not be the block that declares it.
-    /// A consumer that prints two expressions with one label tells them apart by it. It has no effect on evaluation.
-    pub owner: Option<NodeId>,
-    /// The value expression to inspect or evaluate.
-    pub value: Value,
-    /// Where the author wrote the element this expression belongs to, when a definition supplies the expression.
-    /// A failure inside the definition is reported there, since the author cannot change the definition.
-    pub origin: Option<SrcRange>,
-}
-
-/// A named root definition and the behavior nested beneath it.
-#[derive(Debug, Clone)]
-pub struct Trace {
-    /// This block’s identity within the compiled model.
-    pub node: NodeId,
-    /// The name written in source.
-    pub name: String,
-    /// Payload fields associated with this block.
-    pub fields: SpanFields,
-    /// Scoped expressions to evaluate for each instance.
-    pub bindings: Vec<Binding>,
-    /// Nested definitions in source order.
-    pub children: Vec<Child>,
-}
-
-/// A nested span or a block whose children a consumer expands at runtime.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone)]
-pub enum Child {
-    /// An ordinary nested span.
-    Span(Span),
-    /// A scorer definition or authored score.
-    Scorer(ScorerSpan),
-    /// A repeated sequence.
-    Repeat(Repeat),
-    /// One selected alternative.
-    Choice(Choice),
-    /// An optional sequence.
-    Maybe(Maybe),
-}
-
-/// An authored score attached to a generated trace or span.
-#[derive(Debug, Clone)]
-pub struct ScorerSpan {
-    /// This block’s identity within the compiled model.
-    pub node: NodeId,
-    /// The name written in source.
-    pub name: String,
-    /// The score expression to evaluate.
-    pub score: Value,
-    /// The score expression’s source location.
-    pub score_range: SrcRange,
-    /// An optional explanation expression and its source location.
-    pub reason: Option<(Value, SrcRange)>,
-    /// Scoped expressions to evaluate for each instance.
-    pub bindings: Vec<Binding>,
-}
-
-/// A named task, model call, tool call, or function within a trace.
-#[derive(Debug, Clone)]
-pub struct Span {
-    /// This block’s identity within the compiled model.
-    pub node: NodeId,
-    /// The name written in source.
-    pub name: String,
-    /// The identifier the step was declared under, which tells apart steps that share a name.
-    pub label: Option<String>,
-    /// The kind of operation represented by this definition.
-    pub kind: SpanKind,
-    /// Payload fields associated with this block.
-    pub fields: SpanFields,
-    /// Scoped expressions to evaluate for each instance.
-    pub bindings: Vec<Binding>,
-    /// Nested definitions in source order.
-    pub children: Vec<Child>,
-}
-
-/// Children repeated a runtime-selected number of times.
-#[derive(Debug, Clone)]
-pub struct Repeat {
-    /// This block’s identity within the compiled model.
-    pub node: NodeId,
-    #[allow(dead_code)]
-    /// The name written in source.
-    pub name: Option<String>,
-    /// The number of iterations to evaluate.
-    pub count: Value,
-    /// The count expression’s source location.
-    pub count_range: SrcRange,
-    /// When set, the count is unused and the children run as a loop.
-    pub again: Option<Again>,
-    /// Expressions evaluated separately for each iteration. The count is evaluated in the parent scope.
-    pub bindings: Vec<Binding>,
-    /// Nested definitions in source order.
-    pub children: Vec<Child>,
-}
-
-/// Turns a repeat into a loop that runs once and then again while a condition holds.
-#[derive(Debug, Clone)]
-pub struct Again {
-    /// Evaluated in the scope of the iteration that just ran.
-    pub condition: Value,
-    /// The most times the loop may run again, evaluated in the parent scope.
-    /// Running again past the limit is an error. Without a limit the bound is 10000.
-    pub limit: Option<Value>,
-    /// The source location of the element that loops back.
-    pub range: SrcRange,
-}
-
-/// Alternative children from which a consumer selects one per instance.
-#[derive(Debug, Clone)]
-pub struct Choice {
-    /// This block’s identity within the compiled model.
-    pub node: NodeId,
-    #[allow(dead_code)]
-    /// The name written in source.
-    pub name: Option<String>,
-    /// Scoped expressions to evaluate for each instance.
-    pub bindings: Vec<Binding>,
-    /// Nested definitions in source order.
-    pub children: Vec<Child>,
-}
-
-/// Children included according to a probability expression.
-#[derive(Debug, Clone)]
-pub struct Maybe {
-    /// This block’s identity within the compiled model.
-    pub node: NodeId,
-    #[allow(dead_code)]
-    /// The name written in source.
-    pub name: Option<String>,
-    /// The probability expression controlling inclusion.
-    pub chance: Value,
-    /// The probability expression’s source location.
-    pub chance_range: SrcRange,
-    /// Expressions evaluated only when the children are included.
-    pub bindings: Vec<Binding>,
-    /// Nested definitions in source order.
-    pub children: Vec<Child>,
-}
-
-/// The role assigned to an ordinary span.
-#[derive(Debug, Clone)]
-pub enum SpanKind {
-    /// A task span.
-    Task,
-    /// A language model call.
-    Llm,
-    /// A tool call.
-    Tool,
-    /// A function span.
-    Function,
-}
-
-/// Optional payload expressions and generation directives for a trace or span.
-///
-/// An absent field differs from a field explicitly set to [`Value::Null`].
+/// The model as the language compiled it, and what a walk of it needs.
 #[derive(Debug, Clone, Default)]
-pub struct SpanFields {
-    /// The authored input expression.
-    pub input: Option<Value>,
-    /// The authored output expression.
-    pub output: Option<Value>,
-    /// The expected result expression, if provided.
-    pub expected: Option<Value>,
-    /// An authored error value, if provided.
-    pub error: Option<Value>,
-    /// Additional named values attached to the definition.
-    pub metadata: Option<Object>,
-    /// Named numeric measurements.
-    pub metrics: Option<Object>,
-    /// Labels attached to the definition.
-    pub tags: Vec<Template>,
-    /// A duration expression in seconds and its source location. This is a generation directive.
-    pub duration: Option<(Value, SrcRange)>,
-    /// The seconds that pass before the span starts, and its source location. This is a generation directive.
-    pub wait: Option<(Value, SrcRange)>,
+pub struct Walked {
+    /// The compiled model.
+    pub graph: bts_lang::Model,
+    /// What contributors built beside the agents, and the context values they supply.
+    pub supplied: crate::providers::Supplied,
+    /// The agents, in declaration order.
+    pub agents: Vec<WalkedAgent>,
 }
 
-/// A named callable agent backed by a whole trace definition.
+/// One agent, laid out as a plan.
+#[derive(Debug, Clone)]
+pub struct WalkedAgent {
+    /// The agent vertex, the root of the plan.
+    pub vertex: bts_lang::VertexId,
+    /// The name the agent is called by.
+    pub name: String,
+    /// The step the agent enters, whose span is the root of each trace.
+    pub entry: bts_lang::VertexId,
+    /// The agent unfolded from its vertex.
+    pub plan: bts_lang::walking::Plan,
+}
+
+/// What a step is to a trace, which every consumer reads here.
+///
+/// A provider states it on a kind with `describes`, giving the [`EventKind`] of
+/// what a step of that kind emits: a span of one of four roles, or a score on the
+/// span of the step it runs inside. A kind that states none holds values and
+/// emits nothing.
+pub fn emits(graph: &bts_lang::Model, vertex: bts_lang::VertexId) -> Option<EventKind> {
+    graph.vertices[vertex.0].def.detail::<EventKind>().copied()
+}
+
+/// How many of the instances a split starts run at once.
+///
+/// They take turns unless the split says otherwise: `concurrency` gives how many
+/// run at a time, and `"all"` runs them all at once.
+pub fn at_once(graph: &bts_lang::Model, split: bts_lang::SplitId) -> usize {
+    let stated = (graph.splits[split.0].props.iter())
+        .map(|id| &graph.bindings[id.0])
+        .find(|binding| binding.path == ["concurrency"])
+        .map(|binding| &binding.value);
+    match stated {
+        Some(bts_lang::Value::Num(bts_lang::Number::Int(count))) if *count > 0 => *count as usize,
+        Some(bts_lang::Value::Str(all)) if all == "all" => usize::MAX,
+        _ => 1,
+    }
+}
+
+/// The kind of span a step emits, when it emits one of its own.
+pub fn span_kind(graph: &bts_lang::Model, vertex: bts_lang::VertexId) -> Option<EventKind> {
+    emits(graph, vertex).filter(|kind| *kind != EventKind::Scorer)
+}
+
+/// The name a step's span is written under.
+///
+/// It is the step's `name` property, or the name the step is declared by, or one
+/// made from its kind. A name that is not a constant string is no name, and where
+/// it is written is given back.
+pub fn span_name(graph: &bts_lang::Model, vertex: bts_lang::VertexId) -> Result<String, bts_lang::SrcRange> {
+    let declared = &graph.vertices[vertex.0];
+    for id in &declared.props {
+        let binding = &graph.bindings[id.0];
+        if binding.path == ["name"] {
+            return match &binding.value {
+                bts_lang::Value::Str(name) => Ok(name.clone()),
+                _ => Err(binding.range),
+            };
+        }
+    }
+    Ok(declared
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("{}_{}", declared.kind, vertex.0)))
+}
+
+/// The systems outside the agents that tools answer for, which a provider adds to the model it lowers.
+#[derive(Debug, Clone, Default)]
+pub struct Systems(pub Vec<System>);
+
+/// One system outside an agent. A generated agent reaches it through a module of its own.
+#[derive(Debug, Clone)]
+pub struct System {
+    /// The name the system goes by, which names its module.
+    pub name: String,
+    /// The span names of the tools that answer for it.
+    pub tools: Vec<String>,
+    /// What each tool is for, in its own words, by span name.
+    pub described: Vec<(String, String)>,
+    /// What the system holds that is written out in full, by field name.
+    pub held: Vec<(String, serde_json::Value)>,
+}
+
+/// A named callable agent and its entry vertex.
 #[derive(Debug, Clone)]
 pub struct Agent {
     /// The name written in source.
     pub name: String,
-    /// A resolved reference to the whole trace this agent executes.
-    pub entrypoint: RefId,
-    /// The value returned by the agent independently of emitted span outputs.
-    pub output: Value,
+    /// The language vertex the agent enters.
+    pub entry: bts_lang::VertexId,
 }
 
-/// A runtime index or count made available by the enclosing trace or repeat.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum CtxRef {
-    /// The zero-based trace index.
-    TraceIndex,
-    /// The zero-based index of the innermost repeat.
-    RepeatIndex,
-    /// The index within a specific enclosing repetition group.
-    RepeatIndexAt(NodeId),
-    /// The count of the innermost repeat.
-    RepeatCount,
+/// One named input case, optionally derived from modeled traces or spans.
+///
+/// Its input, and what is expected, its metadata and its tags, are the fields of its vertex.
+#[derive(Debug, Clone)]
+pub struct Case {
+    /// The case vertex in the compiled model.
+    pub vertex: bts_lang::VertexId,
+    /// The name written in source.
+    pub name: String,
+    /// The source used to create the case.
+    pub source: CaseSource,
+}
+
+/// The authored source from which a consumer creates a case.
+#[derive(Debug, Clone)]
+pub enum CaseSource {
+    /// Input supplied directly by the case, in the `input` field of its vertex.
+    Inline,
+    /// An entire trace, named by the step its agent enters.
+    Trace(bts_lang::VertexId),
+    /// One span an agent always arrives at, with what it holds.
+    Span(bts_lang::VertexId),
+    /// An ordered group of traces and spans, each named by its step.
+    Group(Vec<bts_lang::VertexId>),
 }

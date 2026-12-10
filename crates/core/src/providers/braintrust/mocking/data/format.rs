@@ -1,3 +1,4 @@
+//! Braintrust's representation of generated events and attachment references.
 use crate::mocking::data::{self, Attachment, AttachmentFormat, EventKind, Value};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
@@ -182,10 +183,9 @@ mod tests {
             compile(source).unwrap(),
             1,
             Duration::from_secs(3600),
-            data::Distribution::Linear,
+            data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             42,
-            &Format,
         )
         .unwrap()
     }
@@ -193,10 +193,10 @@ mod tests {
     #[test]
     fn preserves_event_order_timestamps_and_optional_wire_fields() {
         let batch = generate(
-            r#"(example_root:task {name: "example"}) {duration: 2, expected: "4", error: {message: "timeout"}, tags: ["chat", "prod"], input: example.input};
-(step:task {name: "step"}) {input: "question", duration: 1};
-(example:agent) {input: null, output: null};
-(example)-|:next|->(example_root)-|:calls|->(step);"#,
+            r#"(example_root:task{name: "example"} {duration: 2, expected: "4", error: {message: "timeout"}, tags: ["chat", "prod"], input: example.input});
+(step:task{name: "step"} {input: "question", duration: 1});
+(example:agent {input: null, output: null});
+(example)-|:control|->(example_root)-|:calls|->(step);"#,
         );
         let encoded = Format.encode(&batch).unwrap();
         let json = serde_json::to_value(&encoded).unwrap();
@@ -222,33 +222,32 @@ mod tests {
     }
 
     #[test]
-    fn projects_attachment_fields_and_token_counts_with_braintrust_encoding() {
+    fn an_attachment_is_read_by_its_own_fields_and_written_as_braintrust_writes_it() {
         let batch = generate(
-            r#"(example_root:task {name: "example"}) {input: example.input, output: self.input ["type"], metrics: {count: tokens([self.input])}};
-(example:agent) {input: attachment("report.txt", "text/plain"), output: example_root.output};
-(example)-|:next|->(example_root);"#,
+            r#"(example_root:task{name: "example"} {input: example.input, output: self.input ["filename"], metrics: {count: tokens([self.input])}});
+(example:agent {input: attachment("report.txt", "text/plain"), output: example_root.output});
+(example)-|:control|->(example_root);"#,
         );
-        let attachment = Format.attachment(&batch.attachments[0]).unwrap();
+        let read = batch.attachments[0].view();
         let expected_tokens = tiktoken_rs::o200k_base()
             .unwrap()
-            .encode_ordinary(&json!([attachment.clone()]).to_string())
+            .encode_ordinary(&json!([read]).to_string())
             .len();
-        assert_eq!(
-            batch.events[0].output.as_ref().and_then(Value::as_str),
-            Some("braintrust_attachment")
-        );
+        assert_eq!(batch.events[0].output.as_ref().and_then(Value::as_str), Some("report.txt"));
         assert_eq!(batch.events[0].metrics["count"].as_u64(), Some(expected_tokens as u64));
         let encoded = Format.encode(&batch).unwrap();
-        assert_eq!(encoded.events[0].input, Some(attachment));
+        let written = Format.attachment(&batch.attachments[0]).unwrap();
+        assert_eq!(written["type"], "braintrust_attachment");
+        assert_eq!(encoded.events[0].input, Some(written));
         assert!(matches!(batch.events[0].input, Some(Value::Attachment(_))));
     }
 
     #[test]
     fn attachment_reuse_does_not_rewrite_ordinary_json_with_the_same_marker_and_key() {
         let mut batch = generate(
-            r#"(example_root:task {name: "example"}) {input: example.input, output: {type: "braintrust_attachment", filename: "report.txt", content_type: "text/plain", key: self.input ["key"]}};
-(example:agent) {input: attachment("report.txt", "text/plain"), output: example_root.output};
-(example)-|:next|->(example_root);"#,
+            r#"(example_root:task{name: "example"} {input: example.input, output: {type: "braintrust_attachment", filename: "report.txt", content_type: "text/plain", key: self.input ["key"]}});
+(example:agent {input: attachment("report.txt", "text/plain"), output: example_root.output});
+(example)-|:control|->(example_root);"#,
         );
         let original = batch.attachments[0].key.clone();
         batch.reuse_attachments(&HashMap::from([(original.clone(), "stored".to_owned())]));

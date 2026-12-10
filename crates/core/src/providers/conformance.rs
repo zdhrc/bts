@@ -13,7 +13,7 @@ use bts_lang::{Construct, spec::SPEC};
 ///
 /// - Its schema id is its bundle id, and both the id and the name are present.
 /// - Its definition sources have distinct names and compile with no user source.
-/// - Every kind its schema lists is a language primitive, a construct root or a kind
+/// - Every kind its schema lists is a built-in kind, a construct root or a kind
 ///   it defines, and belongs to the construct it is listed under.
 /// - Its guidance mentions every kind it defines, as a whole word.
 /// - Every function its schema declares is named once, is not a built-in function,
@@ -39,6 +39,20 @@ pub fn check<P: Contributor>(provider: &P) -> Vec<String> {
         }
     }
 
+    // a provider built on another has it joined beneath, so its kinds are there to extend
+    let own = [(schema.id, schema.requires)];
+    let joined: Vec<(&str, &[&str])> = (schema.joined.iter()).map(|part| (part.id, part.requires)).collect();
+    let parts = if joined.is_empty() { &own[..] } else { &joined[..] };
+    for (index, (id, requires)) in parts.iter().enumerate() {
+        for required in *requires {
+            if !parts[..index].iter().any(|(earlier, _)| earlier == required) {
+                problems.push(format!(
+                    "provider `{id}` requires the provider `{required}`, which is not joined beneath it"
+                ));
+            }
+        }
+    }
+
     let empty = Source {
         name: "<conformance>",
         text: "",
@@ -57,27 +71,40 @@ pub fn check<P: Contributor>(provider: &P) -> Vec<String> {
         }
     };
 
+    // a name is either a property or a field, so a body is never read as properties
+    for kind in &model.kinds {
+        for field in &kind.fields {
+            if kind.props.iter().any(|prop| prop.name == field.name) {
+                problems.push(format!(
+                    "kind `{}` declares `{}` as both a property and a field",
+                    kind.name, field.name
+                ));
+            }
+        }
+    }
+
     let listed = [
-        (Construct::Node, schema.nodes),
+        (Construct::Vertex, schema.vertices),
         (Construct::Edge, schema.edges),
-        (Construct::Fork, schema.forks),
-        (Construct::Junction, schema.junctions),
+        (Construct::Split, schema.splits),
+        (Construct::Join, schema.joins),
+        (Construct::Transition, schema.transitions),
     ];
     for (construct, kinds) in listed {
         for kind in kinds {
             let defined = (model.kind_names.get(*kind)).map(|id| model.kinds[id.0].construct);
-            let primitive = (SPEC.primitives.iter())
-                .find(|primitive| primitive.name == *kind)
-                .map(|primitive| primitive.construct);
-            let found = match (defined, primitive) {
+            let builtin = (SPEC.kinds.iter())
+                .find(|builtin| builtin.name == *kind)
+                .map(|builtin| builtin.construct);
+            let found = match (defined, builtin) {
                 (Some(defined), _) => Some(defined.name()),
-                (None, Some(primitive)) => Some(primitive),
-                (None, None) if *kind == construct.name() => Some(construct.name()),
+                (None, Some(builtin)) => Some(builtin),
+                (None, None) if *kind == bts_lang::kinds::root(construct).name() => Some(construct.name()),
                 (None, None) => None,
             };
             match found {
                 None => problems.push(format!(
-                    "{} kind `{kind}` is neither a primitive nor defined by the provider",
+                    "{} kind `{kind}` is neither a built-in kind nor defined by the provider",
                     construct.name()
                 )),
                 Some(found) if found != construct.name() => {

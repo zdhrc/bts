@@ -1,5 +1,7 @@
+//! What code emission asks of a language and of a target.
 use super::codebase::{CodebaseContext, CodebasePlan};
-use crate::dsl::Value;
+use crate::mocking::Function;
+use bts_lang::{Model as Graph, Value, VertexId};
 
 /// The inputs for one scorer function.
 pub struct Item<'m> {
@@ -9,6 +11,10 @@ pub struct Item<'m> {
     pub slug: &'m str,
     pub score: &'m Value,
     pub steps: &'m [ScorerStep],
+    /// The model the scorer was written in. Its expressions read the scorer's own fields there.
+    pub graph: &'m Graph,
+    /// What runs each function the expressions call.
+    pub functions: &'m [Function],
 }
 
 /// Emits functions for a supported language.
@@ -45,6 +51,8 @@ pub struct Judge<'a> {
     pub model: &'a str,
     pub prompt: &'a Value,
     pub options: &'a [JudgeOption],
+    /// The model the judge was written in. Its prompt reads the scorer's own fields there.
+    pub graph: &'a Graph,
 }
 
 /// Adds integration-specific source and codebase conventions to emitted code.
@@ -85,7 +93,9 @@ pub fn arg_name(arg: ScorerArg) -> &'static str {
 /// Adds agent instrumentation and package conventions without requiring scorer-only targets to implement them.
 pub trait AgentTarget: Target {
     /// Source implementing the generated runtime's span hooks in the selected language.
-    fn tracing(&self, lang: ScorerLang) -> &str;
+    ///
+    /// A target that returns `None` keeps no trace, and its agents take no logger.
+    fn tracing(&self, lang: ScorerLang) -> Option<&str>;
 
     /// Plans agent, evaluation, and supporting source files against caller-supplied existing files.
     /// Source names are paths relative to the codebase root.
@@ -98,8 +108,14 @@ pub trait AgentTarget: Target {
 }
 
 /// A reusable scorer definition for a code generation or deployment consumer.
+///
+/// Its expressions are the language's own, as written on the scorer's vertex. A read
+/// of one of the scorer's fields is followed in the model, and `context.input`,
+/// `output`, `expected` and `metadata` are what the caller passes in.
 #[derive(Debug, Clone)]
 pub struct Scorer {
+    /// The scorer's vertex in the language model, which its expressions are read against.
+    pub vertex: VertexId,
     /// The name written in source.
     pub name: String,
     /// The requested output language, or `None` to let the consumer choose.
@@ -142,7 +158,7 @@ pub enum ScorerKind {
 
 /// A conditional scorer branch. Nested steps run before its own score.
 #[derive(Debug, Clone)]
-pub struct When {
+pub struct Guarded {
     /// The condition controlling this expression or branch.
     pub cond: Value,
     /// The score expression to evaluate.
@@ -155,9 +171,9 @@ pub struct When {
 #[derive(Debug, Clone)]
 pub enum ScorerStep {
     /// A conditional scorer branch.
-    When(When),
+    Guarded(Guarded),
     /// A repeated sequence.
-    Repeat {
+    Instances {
         /// The number of iterations to evaluate.
         count: Value,
         /// Ordered steps to follow or evaluate.

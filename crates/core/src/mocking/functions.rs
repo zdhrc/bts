@@ -7,7 +7,7 @@
 //! [`Function::runs`] says so before anything is generated.
 
 use super::ScorerLang;
-use super::data::{AttachmentFormat, UnsupportedAttachment, Value};
+use super::data::{UnsupportedAttachment, Value};
 use rand::Rng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::borrow::Cow;
@@ -89,7 +89,6 @@ pub type Evaluate = fn(&[Value], &mut Evaluation<'_>) -> Result<Value, EvaluateE
 /// What an evaluator may use besides its arguments.
 pub struct Evaluation<'a> {
     pub(crate) rng: &'a mut Xoshiro256PlusPlus,
-    pub(crate) format: &'a dyn AttachmentFormat,
     pub(crate) seed: u64,
     pub(crate) trace_index: usize,
 }
@@ -105,9 +104,9 @@ impl Evaluation<'_> {
         random_text(charset, length, self.rng)
     }
 
-    /// Presents a value the way the selected format writes it.
-    pub fn project(&self, value: &Value) -> Result<serde_json::Value, UnsupportedAttachment> {
-        value.project(self.format)
+    /// Presents a value as an expression reads it, whichever format it is written in.
+    pub fn view(&self, value: &Value) -> serde_json::Value {
+        value.view()
     }
 
     /// Presents a value as plain data, which no attachment has.
@@ -140,8 +139,6 @@ pub(crate) fn random_text(charset: &[u8], length: usize, rng: &mut Xoshiro256Plu
 pub enum EvaluateError {
     /// An argument has the wrong shape for its position.
     Shape,
-    /// The selected format cannot present an attachment among the arguments.
-    UnsupportedAttachment,
     /// The arguments are not valid for the function, with the reason.
     Invalid(Cow<'static, str>),
 }
@@ -195,6 +192,14 @@ pub struct Helper {
     /// A call then passes the operation, the arguments as one list, and the random
     /// source when the helper takes one.
     pub operation: Option<&'static str>,
+    /// The module the definition stands in, when it needs a package a project may not have.
+    ///
+    /// The runtime every agent shares is whole whichever agents are built, so a helper
+    /// in it costs every project what it imports. One that names a module stands there
+    /// instead, and the module is written only for the agents that call the helper.
+    pub module: Option<&'static str>,
+    /// A helper that gives in one call an object a step would build from calls of this one.
+    pub whole: Option<Whole>,
     /// The text several helpers of one provider are defined in, included once.
     pub runtime: Option<Runtime>,
     /// The name scorer code calls, which takes what an agent's call takes.
@@ -341,6 +346,22 @@ impl Helper {
     }
 }
 
+/// An object whose fields are each one call of a helper, with their sum, as one call.
+///
+/// A step that builds exactly this object calls `name` with the arguments of the
+/// calls, in the order of `fields`. The helper's text defines `name` beside it.
+#[derive(Clone, Copy, Debug)]
+pub struct Whole {
+    /// The name of the function in the runtime text.
+    pub name: &'static str,
+    /// The name generated code reads it by.
+    pub reads_as: &'static str,
+    /// The fields that each hold one call of the helper, in the order of the arguments.
+    pub fields: &'static [&'static str],
+    /// The field that holds the sum of the others.
+    pub total: &'static str,
+}
+
 /// The text several helpers share, which generated code carries once.
 ///
 /// Two helpers share a runtime when they name the same one.
@@ -354,7 +375,16 @@ pub struct Runtime {
     /// also defines the helpers agents call, over the agent runtime's own
     /// functions. A scorer file gets the text that stands alone.
     pub source: fn(ScorerLang, bool) -> String,
+    /// Data the runtime reads, which a project of agents keeps in a module of its own.
+    ///
+    /// It gives the name the data is held by and the text of that module for one
+    /// language. Where there is one, the text for an agent's runtime module reads
+    /// the name without defining it.
+    pub data: Option<Data>,
 }
+
+/// Gives the name a runtime's data is held by and the text of its module for one language.
+pub type Data = fn(ScorerLang) -> (&'static str, String);
 
 impl PartialEq for Runtime {
     fn eq(&self, other: &Self) -> bool {

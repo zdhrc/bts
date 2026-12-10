@@ -1,4 +1,4 @@
-use crate::cmd::Distribution;
+//! The `check perf` command: runs generation without writing and reports phase timings.
 use crate::config::parse_duration;
 use crate::data;
 use crate::diag::SourceDiags;
@@ -11,50 +11,52 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use std::{fmt, fs, io};
+use std::{fmt, io};
 use tracing::span;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 
 #[derive(Debug, clap::Args)]
-#[command(about = "run the generation pipeline without writing and report phase timings")]
+#[command(about = "Run the generation pipeline without writing and report phase timings.")]
 pub struct Args {
-    /// The source file to check. Use `-` to read standard input.
+    /// The source file or module directory to check. Use `-` to read standard input.
     #[arg(value_name = "PATH")]
     path: PathBuf,
 
     /// The number of top-level traces to generate.
-    #[arg(long, value_name = "TRACES")]
+    #[arg(long, value_name = "TRACES", value_parser = crate::cmd::parse_count)]
     count: NonZeroUsize,
 
     /// The time window over which to spread traces, such as `1h` or `30m`.
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     over: Duration,
 
-    /// How to distribute traces over the time window.
-    #[arg(long, value_name = "SHAPE", value_enum, default_value_t)]
-    dist: Distribution,
+    /// How busy each moment of the window is: `uniform`, `daily`, `weekly`, `business`, or an expression
+    /// over `hour`, `weekday`, `day` and `t`, such as `1 + 0.8 * sin(2 * pi * hour / 24)`. The clock is UTC.
+    #[arg(long, value_name = "RATE", value_parser = crate::cmd::parse_distribution, default_value = "uniform")]
+    dist: data::Distribution,
 
     /// The seed for random values. If omitted, a random seed is chosen and printed.
     #[arg(long, value_name = "SEED")]
     seed: Option<u64>,
 
     /// How many times to run generation. More runs reduce timing variation.
-    #[arg(long, value_name = "N", default_value_t = NonZeroUsize::MIN)]
+    #[arg(long, value_name = "N", value_parser = crate::cmd::parse_count, default_value_t = NonZeroUsize::MIN)]
     iterations: NonZeroUsize,
 }
 
 impl Args {
     pub fn run(self) -> Result<(), Error> {
-        let (source_name, source) = if self.path == Path::new("-") {
-            let source = io::read_to_string(io::stdin()).map_err(Error::ReadStdin)?;
-            ("<stdin>".to_owned(), source)
+        let source = if self.path == Path::new("-") {
+            crate::source::Module::single(
+                "<stdin>".to_owned(),
+                io::read_to_string(io::stdin()).map_err(Error::ReadStdin)?,
+            )
         } else {
-            let source = fs::read_to_string(&self.path).map_err(|source| Error::Read {
+            crate::source::Module::read(&self.path).map_err(|source| Error::Read {
                 path: self.path.clone(),
                 source,
-            })?;
-            (self.path.display().to_string(), source)
+            })?
         };
         let seed = match self.seed {
             Some(seed) => seed,
@@ -75,26 +77,18 @@ impl Args {
             for _ in 0..self.iterations.get() {
                 let started = Instant::now();
                 let model = tracing::info_span!("compile")
-                    .in_scope(|| crate::providers::SELECTED.compile_module(&source, false))
+                    .in_scope(|| crate::providers::SELECTED.compile_declared(&source.files(), false))
                     .map_err(|diags| Error::Invalid {
-                        details: SourceDiags::new(&source_name, &source, diags),
+                        details: SourceDiags::module(&source, diags),
                     })?;
-                let events = data::generate(
-                    model,
-                    self.count.get(),
-                    self.over,
-                    self.dist.into(),
-                    SystemTime::now(),
-                    seed,
-                    &crate::providers::SELECTED.format(),
-                )
-                .map_err(|error| match error {
-                    // show expression errors with their line and column
-                    data::Error::Plan(plan_error) => Error::FailedGeneration {
-                        details: SourceDiags::new(&source_name, &source, vec![plan_error.into()]),
-                    },
-                    other => Error::Generate(other),
-                })?;
+                let events = data::generate(model, self.count.get(), self.over, self.dist.clone(), SystemTime::now(), seed)
+                    .map_err(|error| match error {
+                        // show expression errors with their line and column
+                        data::Error::Plan(plan_error) => Error::FailedGeneration {
+                            details: SourceDiags::module(&source, vec![plan_error.into()]),
+                        },
+                        other => Error::Generate(other),
+                    })?;
                 let encoded = crate::providers::SELECTED.format().encode(&events).map_err(Error::Format)?;
                 let stats = crate::client::writer::pack_stats(&encoded).map_err(Error::Pack)?;
                 recorder.record("total", started.elapsed());
@@ -312,7 +306,7 @@ impl fmt::Display for Error {
         match self {
             Self::Read { path, source } => write!(formatter, "could not read {}: {source}", path.display()),
             Self::ReadStdin(source) => write!(formatter, "could not read stdin: {source}"),
-            Self::Invalid { details } => write!(formatter, "shape is invalid:\n{details}"),
+            Self::Invalid { details } => write!(formatter, "cannot generate traces from this shape:\n{details}"),
             Self::FailedGeneration { details } => write!(formatter, "generation failed:\n{details}"),
             Self::Generate(source) => source.fmt(formatter),
             Self::Format(source) => source.fmt(formatter),

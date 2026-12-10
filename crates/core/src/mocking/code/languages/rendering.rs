@@ -1,7 +1,7 @@
 //! Render functions, expressions, and runtime support into target-language source.
 
-use crate::dsl::ScorerLang;
 use crate::mocking::Helper;
+use crate::mocking::ScorerLang;
 
 use crate::mocking::code::lowering::code::{Expr, Function, Statement, Variable};
 
@@ -10,12 +10,15 @@ pub(in crate::mocking::code) fn expression(value: &Expr, lang: ScorerLang) -> St
 }
 
 fn expression_at(value: &Expr, lang: ScorerLang, context: u8) -> String {
-    use crate::dsl::{BinOp, UnaryOp};
+    use crate::mocking::{BinOp, UnaryOp};
     let python = lang == ScorerLang::Python;
     let render = |value: &Expr| expression(value, lang);
     let at = |value: &Expr, context| expression_at(value, lang, context);
     let (text, precedence) = match value {
         Expr::Name(name) => (name.clone(), 10),
+        Expr::Op(op) => (op_name(*op, lang).into(), 10),
+        // a hole stands only while functions are compared, and none is left to print
+        Expr::Hole => (String::new(), 10),
         Expr::Number(number) => (number.clone(), if number.starts_with('-') { 8 } else { 10 }),
         Expr::String(text) => (serde_json::to_string(text).unwrap(), 10),
         Expr::Bool(value) => (
@@ -149,7 +152,8 @@ fn expression_at(value: &Expr, lang: ScorerLang, context: u8) -> String {
                     }
                     let key = if !python && identifier(key) && key != "__proto__" {
                         key.clone()
-                    } else if !python {
+                    } else if !python && key == "__proto__" {
+                        // a plain "__proto__" key would set the prototype
                         format!("[{}]", serde_json::to_string(key).unwrap())
                     } else {
                         serde_json::to_string(key).unwrap()
@@ -349,10 +353,18 @@ pub(in crate::mocking::code) fn function(function: &Function, lang: ScorerLang, 
         .as_ref()
         .map(|value| format!("{}{value}", if lang == ScorerLang::Python { " -> " } else { ": " }))
         .unwrap_or_default();
+    let doc = (function.doc.as_deref()).map(|text| text.replace("*/", "* /").replace(&"\"".repeat(3), &"'".repeat(3)));
     let mut source = match lang {
-        ScorerLang::Python => format!("{asynchronous}def {}({parameters}){returns}:\n", function.name),
+        ScorerLang::Python => format!(
+            "{asynchronous}def {}({parameters}){returns}:\n{}",
+            function.name,
+            (doc.iter())
+                .map(|text| format!("{:width$}{quotes}{text}{quotes}\n", "", quotes = "\"".repeat(3)))
+                .collect::<String>()
+        ),
         ScorerLang::Typescript => format!(
-            "{}{asynchronous}function {}({parameters}){returns} {{\n",
+            "{}{}{asynchronous}function {}({parameters}){returns} {{\n",
+            (doc.iter()).map(|text| format!("/** {text} */\n")).collect::<String>(),
             if function.exported { "export " } else { "" },
             function.name
         ),
@@ -394,10 +406,6 @@ pub(in crate::mocking::code) fn statements(
                 expression(value, lang),
                 if lang == ScorerLang::Python { "" } else { ";" }
             )),
-            Statement::Break => source.push_str(&format!(
-                "{indent}break{}\n",
-                if lang == ScorerLang::Python { "" } else { ";" }
-            )),
             Statement::If {
                 condition,
                 then_body,
@@ -426,6 +434,19 @@ pub(in crate::mocking::code) fn statements(
                         source.push_str(&format!("{indent}}}"));
                     }
                     source.push('\n');
+                }
+            }
+            Statement::Repeat { condition, body } => {
+                let condition = expression(condition, lang);
+                if lang == ScorerLang::Python {
+                    source.push_str(&format!("{indent}while True:\n"));
+                    source.push_str(&block(body, lang, width, indentation + width));
+                    let inner = " ".repeat(indentation + width);
+                    source.push_str(&format!("{inner}if not ({condition}):\n{inner}{}break\n", " ".repeat(width)));
+                } else {
+                    source.push_str(&format!("{indent}do {{\n"));
+                    source.push_str(&block(body, lang, width, indentation + width));
+                    source.push_str(&format!("{indent}}} while ({condition});\n"));
                 }
             }
             Statement::ForRange { index, count, body } => {
@@ -470,7 +491,7 @@ fn returns(body: &[Statement]) -> bool {
         Statement::If {
             then_body, else_body, ..
         } => returns(then_body) || returns(else_body),
-        Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => returns(body),
+        Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => returns(body),
         _ => false,
     })
 }
@@ -500,7 +521,7 @@ def _pick(count, random_source):
     return int(_draw(random_source) * count)
 
 
-def _include(chance, random_source):
+def _chance(chance, random_source):
     if type(chance) not in (int, float) or not 0 <= chance <= 1:
         raise ValueError("chance must be a number in [0, 1]")
     return _draw(random_source) < chance
@@ -525,6 +546,10 @@ def _lazy(evaluate):
             state = 2
         return value
     return read
+
+
+def _sequence(start, end):
+    return list(range(_integer(start), _integer(end) + 1))
 
 
 def _count(value):
@@ -623,7 +648,7 @@ function _pick(count: number, randomSource: () => number): number {
     return Math.floor(_draw(randomSource) * count);
 }
 
-function _include(chance: unknown, randomSource: () => number): boolean {
+function _chance(chance: unknown, randomSource: () => number): boolean {
     chance = _num(chance);
     if (typeof chance !== "number" || !(chance >= 0 && chance <= 1)) {
         throw new RangeError("chance must be a number in [0, 1]");
@@ -653,6 +678,11 @@ function _lazy<T>(evaluate: () => T): () => T {
 }
 
 
+function _sequence(start: unknown, end: unknown): number[] {
+    const first = _integer(start);
+    return Array.from({length: _integer(end) - first + 1}, (_, index) => first + index);
+}
+
 function _count(value: unknown): number {
     const result = _integer(value);
     if (result < 0) throw new RangeError("count/index must be nonnegative");
@@ -667,6 +697,7 @@ function _len(value: unknown): number {
 }
 
 function _index<T>(value: T[], key: unknown): T;
+function _index<T>(value: Record<string, T>, key: unknown): T;
 function _index(value: unknown, key: unknown): unknown;
 function _index(value: unknown, key: unknown): unknown {
     if (Array.isArray(value)) {
@@ -769,24 +800,97 @@ def remainder(left, right): return _arithmetic("%", left, right)
 def divide(left, right): return _arithmetic("/", left, right)
 
 
+class Clock:
+    """The clock a system keeps. It starts the first time a run reads it and runs on from there."""
+    def __init__(self): self.started = None
+
+
+# when a run begins: the time its caller gives, or the clock on the wall
+def _instant(now):
+    import datetime
+    import time
+
+    if now is None: return time.time()
+    if isinstance(now, datetime.datetime): return now.timestamp()
+    if type(now) is str: return datetime.datetime.fromisoformat(now.replace("Z", "+00:00")).timestamp()
+    return _num(now)
+
+
+# a value as it stands now, which later changes to where it was read from do not reach
+def _snapshot(value):
+    if isinstance(value, dict): return {key: _snapshot(item) for key, item in value.items()}
+    if isinstance(value, list): return [_snapshot(item) for item in value]
+    return value
+
+
+# the state a graph of timers stands in once its clock has run this many seconds
+def _standing(table, start, elapsed, name):
+    state, entered = start, 0.0
+    for step in range(1000000):
+        # the same draws every time, so a state reached once is reached again
+        draw = _random.Random(name + ":" + str(step))
+        held = table[state]
+        leaves = entered + (held["duration"] if "duration" in held else draw.expovariate(held["rate"]) if "rate" in held else 0.0)
+        # the states it can still move to, each with when it does
+        moves = []
+        for to in held["then"]:
+            after = table[to].get("after")
+            if after is None: moves.append((to, leaves))
+            elif leaves <= after: moves.append((to, after))
+        if not moves: return state
+        to, at = moves[draw.randrange(len(moves))]
+        if at > elapsed: return state
+        state, entered = to, at
+    raise RuntimeError(name + " moves without taking any time, so its state is never settled")
+
+
 class ExecutionContext:
-    def __init__(self, logger, random_source):
+%traced
+    def __init__(self, logger, random_source, now=None):
         self.logger, self.random = logger, random_source
+%plain
+    def __init__(self, random_source, now=None):
+        self.random = random_source
+%end
         self.current = None
         self.records = []
+        # seconds into the run, as the spans report it
+        self.clock = 0.0
+        # when the run began
+        self.began = _instant(now)
 
+    def parallel(self, lanes=None): return Parallel(self, lanes)
+    # the time of day where the run has got to, in UTC
+    def now(self):
+        import datetime
+
+        at = datetime.datetime.fromtimestamp(self.began + self.clock, datetime.timezone.utc)
+        return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    # the seconds the run has taken since a reading of its clock
+    def elapsed(self, since): return round(self.clock - since, 3)
+    # the seconds a system's clock has run, which starts when the first run reads it
+    def since(self, clock):
+        if clock.started is None: clock.started = self.began
+        return self.began + self.clock - clock.started
+    # the time a timer takes, drawn around a mean number of seconds
+    def pause(self, mean): self.clock += _sample("exponential", [mean], self.random)
+    # the time a timer takes when it is exact
+    def wait(self, seconds): self.clock += max(_num(seconds), 0)
     def choose(self, options): return options[_pick(len(options), self.random)]
     def weighted_choice(self, options, weights): return _weighted(weights, [lambda value=value: value for value in options], self.random)
     def pick(self, count): return _pick(count, self.random)
-    def chance(self, probability): return _include(probability, self.random)
+    def chance(self, probability): return _chance(probability, self.random)
     def random_text(self, alphabet, length): return _random_text(alphabet, length, self.random)
     def sample(self, distribution, parameters): return _sample(distribution, parameters, self.random)
 
     def trace(self, name, kind, key=None):
+%traced
         span = Span(name, kind, self.current, self.logger, key)
+%plain
+        span = Span(name, kind, self.current, key)
+%end
         span.context, span.parent = self, self.current
-        if kind not in ("repeat", "choice", "maybe"):
-            self.records.append(span)
+        self.records.append(span)
         return span
 
     def finish(self, output):
@@ -798,51 +902,98 @@ class ExecutionContext:
                 parent = parent.parent
             rows.append({"name": span.name, "type": span.kind, "parent": indices.get(parent),
                          **{key: _value(value) for key, value in span.fields.items()}})
-        children = [0.0] * len(rows)
-        for index in reversed(range(len(rows))):
-            row = rows[index]
-            row["duration"] = max(row.get("duration", 0.1), children[index])
-            if row["parent"] is not None:
-                children[row["parent"]] += row["duration"]
+            if span.kind == "llm": rows[-1].update({key: _chat(rows[-1][key]) for key in ("input", "output") if key in rows[-1]})
+        for span, row in zip(self.records, rows):
+            row["start"], row["duration"] = span.start, span.lasts()
+            # a scorer runs once its span is over
+            if span.kind == "scorer" and row["parent"] is not None:
+                row["start"] = rows[row["parent"]]["start"] + rows[row["parent"]]["duration"]
         return {"output": _value(output), "spans": rows}
 
 
+class Parallel:
+    """Branches that run at once in the time a run reports. Each begins where the first did, or when a lane is free."""
+    def __init__(self, context, lanes=None):
+        self.context, self.lanes = context, lanes
+        self.began, self.ends = context.clock, []
+
+    def done(self):
+        self.ends.append(self.context.clock)
+        behind = len(self.ends) - self.lanes if self.lanes else -1
+        self.context.clock = self.ends[behind] if behind >= 0 else self.began
+
+    def wait(self, count=None):
+        if not self.ends: return
+        ends = sorted(self.ends)
+        self.context.clock = ends[-1] if count is None else ends[min(max(int(count), 1), len(ends)) - 1]
+        # the span these ran in lasts through the slowest of them
+        span = self.context.current
+        if span is not None: span.latest = max(span.latest, ends[-1])
+
+
 class Span:
+%traced
     def __init__(self, name, kind, parent=None, logger=None, key=None):
+%plain
+    def __init__(self, name, kind, parent=None, key=None):
+%end
         self.name, self.kind = name, kind
         self.parent, self.key = parent, key
         if parent is not None and key is not None: parent.children[key] = self
-        self.fields, self.children, self.iterations = {}, {}, []
+        self.fields, self.children = {}, {}
+        self.start, self.took, self.latest = 0.0, None, 0.0
+%traced
         self.opened = parent.opened if parent is not None else []
         self.span = parent.span if parent is not None else logger
-        self.owns_span = kind not in ("repeat", "choice", "maybe") and self.span is not None
+        self.owns_span = self.span is not None
         self.ended = False
         if self.owns_span:
             self.span = start_trace(self.span, name, kind)
             self.opened.append(self)
+%end
 
     def __enter__(self):
-        if getattr(self, "context", None) is not None: self.context.current = self
+        if getattr(self, "context", None) is not None:
+            self.context.current, self.start = self, self.context.clock
         return self
     def __exit__(self, kind, error, traceback):
+%traced
         try:
             if error is not None: self.fail(error)
         finally:
             self.close()
-            if getattr(self, "context", None) is not None: self.context.current = self.parent
+            self.leave()
+%plain
+        self.leave()
+%end
         return False
 
+    def leave(self):
+        context = getattr(self, "context", None)
+        if context is None: return
+        self.took = self.lasts()
+        # a scorer runs beside the run and takes none of its time
+        context.current, context.clock = self.parent, self.start if self.kind == "scorer" else self.start + self.took
+
+    def lasts(self):
+        if self.took is not None: return self.took
+        return max(self.context.clock - self.start, self.latest - self.start, self.fields.get("duration", 0.1))
+
     def __getattr__(self, key):
-        if key in ("input", "output", "expected", "error", "metadata", "metrics", "tags", "chosen", "included"):
+        if key in ("input", "output", "expected", "error", "metadata", "metrics", "tags"):
             return _read(self, key)
         raise AttributeError(key)
 
     def log(self, **fields):
         fields = {key: _value(value) for key, value in fields.items()}
         self.fields.update(fields)
+        usage = _model_usage(self.kind, self.fields)
+        if usage is not None: self.fields["metrics"] = fields["metrics"] = usage
+        if self.kind == "llm": fields = {key: _chat(value) if key in ("input", "output") else value for key, value in fields.items()}
         for key in ("metadata", "metrics"):
             if key in fields and not isinstance(fields[key], dict): raise TypeError(key + " must be an object")
         if "tags" in fields and (not isinstance(fields["tags"], list) or any(type(tag) is not str for tag in fields["tags"])): raise TypeError("tags must be strings")
+%traced
         if self.owns_span and not self.ended:
             log_trace(self.span, {k: v for k, v in fields.items() if k != "duration"})
 
@@ -856,12 +1007,46 @@ class Span:
 
     def close_all(self):
         for scope in reversed(self.opened): scope.close()
+%end
 
 
 
 def _force(value):
     return value() if callable(value) else value
 
+
+# A model call reports its messages as a chat API takes them: whatever else the agent keeps on a
+# message stays with the agent.
+def _chat(value):
+    keys = ("role", "content", "name", "tool_calls", "tool_call_id")
+    def message(item):
+        if isinstance(item, dict) and type(item.get("role")) is str: return {key: item[key] for key in item if key in keys}
+        return item
+    return [message(item) for item in value] if isinstance(value, list) else message(value)
+
+
+# What a model call reports besides its counts, where the step logged neither: how much of the prompt
+# was read from a cache, and how long the first token took.
+def _model_usage(kind, fields):
+    metrics = fields.get("metrics")
+    if kind != "llm" or not isinstance(metrics, dict): return None
+    usage = dict(metrics)
+    prompt, completion, duration = usage.get("prompt_tokens"), usage.get("completion_tokens"), fields.get("duration")
+    if "prompt_cached_tokens" not in usage and type(prompt) is int:
+        # the system messages a prompt opens with are the part a provider caches
+        messages = fields.get("input")
+        messages = [item if isinstance(item, dict) else {} for item in messages] if isinstance(messages, list) else []
+        sizes = [len(item["content"]) if isinstance(item.get("content"), str) else 0 for item in messages]
+        lead = 0
+        for item, size in zip(messages, sizes):
+            if item.get("role") != "system": break
+            lead += size
+        usage["prompt_cached_tokens"] = prompt * lead // sum(sizes) if lead else 0
+    if "time_to_first_token" not in usage and type(completion) is int and type(duration) in (int, float):
+        # the first token takes most of a short reply and little of a long one
+        share = min(max(12 / (12 + completion), 0.08), 0.9)
+        usage["time_to_first_token"] = int(duration * share * 1000 + 0.5) / 1000
+    return usage
 
 def _value(value):
     value = _force(value)
@@ -871,12 +1056,16 @@ def _value(value):
 
 
 def _read(scope, key):
+%traced
     try:
         value = _force(scope.fields.get(key))
         return value
     except Exception as error:
         scope.fail(error)
         raise
+%plain
+    return _force(scope.fields.get(key))
+%end
 
 
 def _child(scope, key):
@@ -887,64 +1076,13 @@ def _at(scope, read):
     return None if scope is None else read(scope)
 
 
-def _repeat(count, build, name):
-    count = _count(count)
-    scope = Span(name, "repeat")
-    scope.iterations = [build(index, count) for index in range(count)]
-    return scope
-
-
-def _loop(parent, key, build, name, limit):
-    scope = Span(name, "repeat")
-    parent.children[key] = scope
-    limit = None if limit is None else _count(limit)
-    index = 0
-    while True:
-        iteration = build(index, index + 1)
-        scope.iterations.append(iteration)
-        if not _boolean(_read(iteration, "again")): break
-        if limit is not None and index >= limit: raise ValueError("cycle max_traversals exceeded")
-        if limit is None and index + 1 >= 10000: raise ValueError("graph execution budget exceeded (10000 traversals)")
-        index += 1
-    return scope
-
-
-def _iteration(scope, index):
-    return _index(scope.iterations, index)
-
-
-def _last(scope):
-    return scope.iterations[-1]
-
-
 def _duration(value):
     value = _num(value)
     if value <= 0: raise ValueError("duration must be positive")
     return value
 
 
-def _history(span, target_key, group_key):
-    def group(node):
-        while node is not None:
-            if node.kind == "repeat" and node.key == group_key: return node
-            node = node.parent
-        return None
-    current = group(span)
-    if current is None or span.context is None: raise ValueError("history requires an active repetition group")
-    result = []
-    for candidate in span.context.records:
-        if candidate is span: break
-        previous = group(candidate)
-        if candidate.key == target_key and previous is not None and previous is not current and previous.parent is current.parent:
-            result.append(_occurrence(candidate))
-    return result
-
-
-def _occurrence(span):
-    return {key: _value(_read(span, key)) for key in ("input", "output", "expected", "metadata")}
-
-
-def _fork_pick(branches, random_source):
+def _split_pick(branches, random_source):
     weights = []
     for branch in branches:
         values = [_num(value) for value in branch]
@@ -975,7 +1113,7 @@ def _emissions(kind, inputs, order, rounds, keys, count):
     def spread(value, shared):
         value = _value(value)
         if rounds is None or shared: return [value] * total
-        if not isinstance(value, list) or len(value) != total: raise ValueError("junction arrivals do not match their rounds")
+        if not isinstance(value, list) or len(value) != total: raise ValueError("join arrivals do not match their iterations")
         return value
     rows = []
     for item in inputs:
@@ -996,16 +1134,16 @@ def _emissions(kind, inputs, order, rounds, keys, count):
             if not arrived[turn]: continue
             arrival = {"edge": edge, "value": values[turn]}
             found = group(None if keys is None else keys[turn])
-            if kind == "merge":
+            if kind == "multimerge":
                 emissions.append([arrival])
-            elif kind == "first":
+            elif kind == "discriminator":
                 if found["emitted"]: continue
                 emissions.append([arrival])
-            elif kind == "accumulate":
+            elif kind == "synchronize":
                 found["queues"][position].append(arrival)
                 if not all(found["queues"]): continue
                 emissions.append([queue.pop(0) for queue in found["queues"]])
-            elif kind == "quorum":
+            elif kind == "partial":
                 if found["emitted"]: continue
                 if all(seen != position for seen, _ in found["seen"]): found["seen"].append((position, arrival))
                 if len(found["seen"]) < count: continue
@@ -1015,21 +1153,62 @@ def _emissions(kind, inputs, order, rounds, keys, count):
                 continue
             found["emitted"] = True
     for found in groups:
-        if kind == "accumulate" and (not found["emitted"] or any(found["queues"])):
-            raise ValueError("accumulate group closed with a missing listed input")
-        if kind == "quorum" and not found["emitted"]:
-            raise ValueError("quorum group closed without enough distinct inputs")
+        if kind == "synchronize" and (not found["emitted"] or any(found["queues"])):
+            raise ValueError("synchronize group closed with a missing listed input")
+        if kind == "partial" and not found["emitted"]:
+            raise ValueError("partial join closed without enough distinct inputs")
         if kind == "reduce": emissions.append([item for _, item in found["seen"]])
     return emissions
 
 
+def _firings(rule, arrivals, inputs, count, keyed, in_order):
+    count = 0 if count is None else _count(count)
+    groups, firings = [], []
+    def group(key):
+        for found in groups:
+            if type(found["key"]) is type(key) and found["key"] == key: return found
+        groups.append({"key": key, "queues": [[] for _ in range(inputs)], "seen": [], "emitted": False})
+        return groups[-1]
+    if not keyed: group(None)
+    for item in _value(arrivals):
+        position = item["input"]
+        arrival = {"edge": item["edge"], "value": item["value"]}
+        found = group(item["key"] if keyed else None)
+        if rule == "each":
+            firings.append([arrival])
+        elif rule == "discriminator":
+            if found["emitted"]: continue
+            firings.append([arrival])
+        elif rule == "every":
+            found["queues"][position].append(arrival)
+            if not all(found["queues"]): continue
+            firings.append([queue.pop(0) for queue in found["queues"]])
+        elif rule == "count":
+            if found["emitted"]: continue
+            if all(seen != position for seen, _ in found["seen"]): found["seen"].append((position, arrival))
+            if len(found["seen"]) < count: continue
+            firings.append([item for _, item in sorted(found["seen"], key=lambda seen: seen[0])])
+        else:
+            found["seen"].append((position, arrival))
+            continue
+        found["emitted"] = True
+    for found in groups:
+        if rule == "every" and (not found["emitted"] or any(found["queues"])):
+            raise ValueError("synchronize group closed with a missing listed input")
+        if rule == "count" and not found["emitted"]:
+            raise ValueError("partial join closed without enough distinct inputs")
+        if rule == "fold":
+            seen = found["seen"] if in_order else sorted(found["seen"], key=lambda seen: seen[0])
+            firings.append([item for _, item in seen])
+    return firings
+
+
 def _require_arrivals(ready):
-    if ready is not True: raise ValueError("accumulate group closed with a missing listed input")
+    if ready is not True: raise ValueError("synchronize group closed with a missing listed input")
     return 1
 
 
 def _score_span(span, parent, name, score, reason):
-    while parent.kind in ("repeat", "choice", "maybe"): parent = parent.parent
     score = _num(score)
     if not 0 <= score <= 1: raise ValueError("score must be between zero and one")
     if reason is not None and not isinstance(reason, str): raise TypeError("scorer reason must be a string")
@@ -1046,34 +1225,45 @@ def _agent_result(details, output):
 
 def _details(root):
     spans = []
-    def visit(scope, parent):
-        if scope.kind in ("choice", "maybe", "repeat"):
-            return sum(visit(_force(child), parent) for child in scope.children.values()) + sum(visit(iteration, parent) for iteration in scope.iterations)
+    def visit(scope, parent, start):
+%traced
         try:
             fields = {key: _value(_read(scope, key)) for key in scope.fields}
         except Exception as error:
             scope.fail(error)
             raise
+%plain
+        fields = {key: _value(_read(scope, key)) for key in scope.fields}
+%end
         scope.log(**fields)
+        if "metrics" in fields: fields["metrics"] = scope.fields["metrics"]
         for key in ("metadata", "metrics"):
             if key in fields and not isinstance(fields[key], dict): raise TypeError(key + " must be an object")
         if "tags" in fields and (not isinstance(fields["tags"], list) or any(type(tag) is not str for tag in fields["tags"])):
             raise TypeError("tags must be strings")
         index = len(spans)
-        span = {"name": scope.name, "type": scope.kind, "parent": parent, **fields}
+        span = {"name": scope.name, "type": scope.kind, "parent": parent, **fields, "start": start}
         spans.append(span)
-        children_duration = sum(visit(_force(child), index) for child in scope.children.values())
+        children_duration = 0.0
+        for child in scope.children.values():
+            children_duration += visit(_force(child), index, start + children_duration)
         span["duration"] = max(fields.get("duration", 0.1), children_duration)
+%traced
         scope.close()
         return span["duration"]
     try:
-        visit(root, None)
+        visit(root, None, 0.0)
         return {"output": _value(_read(root, "output")), "spans": spans}
     except Exception as error:
         root.fail(error)
         raise
     finally:
         root.close_all()
+%plain
+        return span["duration"]
+    visit(root, None, 0.0)
+    return {"output": _value(_read(root, "output")), "spans": spans}
+%end
 "#;
 
     pub(in crate::mocking::code) const TS_RUNTIME: &str = r#"
@@ -1100,22 +1290,100 @@ function checked_number(value: number): number { return _num(value); }
 function remainder(left: unknown, right: unknown): number { return _arithmetic("%", left, right); }
 function divide(left: unknown, right: unknown): number { return _arithmetic("/", left, right); }
 
+// The clock a system keeps. It starts the first time a run reads it and runs on from there.
+class Clock { started: number | null = null; }
+
+// when a run begins: the time its caller gives, or the clock on the wall
+function _instant(now: Date | string | number | null): number {
+    if (now === null) return Date.now();
+    const at = now instanceof Date ? now.getTime() : typeof now === "string" ? Date.parse(now) : now;
+    if (!Number.isFinite(at)) throw new RangeError("now must be a time");
+    return at;
+}
+
+// draws that are the same every time for the same text
+function _drawn(text: string): () => number {
+    let seed = 2166136261;
+    for (let index = 0; index < text.length; index++) seed = Math.imul(seed ^ text.charCodeAt(index), 16777619);
+    return () => {
+        seed = (seed + 0x6D2B79F5) | 0;
+        let mixed = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+        return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+// a value as it stands now, which later changes to where it was read from do not reach
+function _snapshot<T>(value: T): T {
+    return structuredClone(value);
+}
+
+// the state a graph of timers stands in once its clock has run this many seconds
+function _standing(table: Record<string, {after?: number, duration?: number, rate?: number, then: string[]}>, start: string, elapsed: number, name: string): string {
+    let state = start, entered = 0;
+    for (let step = 0; step < 1000000; step++) {
+        // the same draws every time, so a state reached once is reached again
+        const draw = _drawn(name + ":" + step);
+        const held = table[state];
+        const leaves = entered + (held.duration ?? (held.rate === undefined ? 0 : -Math.log(1 - draw()) / held.rate));
+        // the states it can still move to, each with when it does
+        const moves: [string, number][] = [];
+        for (const to of held.then) {
+            const after = table[to].after;
+            if (after === undefined) moves.push([to, leaves]);
+            else if (leaves <= after) moves.push([to, after]);
+        }
+        if (moves.length === 0) return state;
+        const [to, at] = moves[Math.floor(draw() * moves.length)];
+        if (at > elapsed) return state;
+        state = to; entered = at;
+    }
+    throw new RangeError(name + " moves without taking any time, so its state is never settled");
+}
+
 class ExecutionContext {
     current: Span | null = null;
     records: Span[] = [];
+    // seconds into the run, as the spans report it
+    clock = 0;
+    parallel(lanes: number | null = null): Parallel { return new Parallel(this, lanes); }
+    // when the run began, in milliseconds
+    began: number;
+    // the time of day where the run has got to, in UTC
+    now(): string { return new Date(this.began + this.clock * 1000).toISOString(); }
+    // the seconds the run has taken since a reading of its clock
+    elapsed(since: number): number { return _float(Math.round((this.clock - since) * 1000) / 1000); }
+    // the seconds a system's clock has run, which starts when the first run reads it
+    since(clock: Clock): number {
+        clock.started ??= this.began;
+        return (this.began - clock.started) / 1000 + this.clock;
+    }
+    // the time a timer takes, drawn around a mean number of seconds
+    pause(mean: number): void { this.clock += _num(_sample("exponential", [mean], this.random)); }
+    // the time a timer takes when it is exact
+    wait(seconds: unknown): void { this.clock += Math.max(_num(seconds), 0); }
+%traced
     logger: any;
     random: () => number;
-    constructor(logger: any, random: () => number) { this.logger = logger; this.random = random; }
+    constructor(logger: any, random: () => number, now: Date | string | number | null = null) { this.logger = logger; this.random = random; this.began = _instant(now); }
+%plain
+    random: () => number;
+    constructor(random: () => number, now: Date | string | number | null = null) { this.random = random; this.began = _instant(now); }
+%end
     choose<T>(options: T[]): T { return options[_pick(options.length, this.random)]; }
     weightedChoice<T>(options: T[], weights: number[]): T { return _weighted(weights, options.map(value => () => value), this.random) as T; }
     pick(count: number): number { return _pick(count, this.random); }
-    chance(probability: number): boolean { return _include(probability, this.random); }
+    chance(probability: number): boolean { return _chance(probability, this.random); }
     randomText(alphabet: string, length: number): string { return _random_text(alphabet, length, this.random); }
     sample(distribution: string, parameters: number[]): number { return _sample(distribution, parameters, this.random); }
     trace(name: string, kind: string, key: string | null = null): Span {
+%traced
         const span = new Span(name, kind, this.current, this.logger, key);
+%plain
+        const span = new Span(name, kind, this.current, key);
+%end
         span.context = this; span.parent = this.current;
-        if (!["repeat", "choice", "maybe"].includes(kind)) this.records.push(span);
+        this.records.push(span);
         return span;
     }
     finish(output: unknown): {output: unknown, spans: Record<string, any>[]} {
@@ -1123,15 +1391,39 @@ class ExecutionContext {
         const rows: Record<string, any>[] = this.records.map(span => {
             let parent = span.parent;
             while (parent !== null && !indices.has(parent)) parent = parent.parent;
+            const told = (key: string, value: unknown) => span.kind === "llm" && (key === "input" || key === "output") ? _chat(value) : value;
             return {name: span.name, type: span.kind, parent: parent === null ? null : indices.get(parent),
-                ...Object.fromEntries(Object.entries(span.fields).map(([key, value]) => [key, _serialize(value)]))};
+                ...Object.fromEntries(Object.entries(span.fields).map(([key, value]) => [key, told(key, _serialize(value))]))};
         });
-        const children = Array(rows.length).fill(0);
-        for (let index = rows.length - 1; index >= 0; index--) {
-            const row = rows[index]; row.duration = Math.max(row.duration ?? 0.1, children[index]);
-            if (row.parent !== null) children[row.parent] += row.duration;
-        }
+        this.records.forEach((span, index) => {
+            const row = rows[index]; row.start = span.start; row.duration = span.lasts();
+            // a scorer runs once its span is over
+            if (span.kind === "scorer" && row.parent !== null) row.start = rows[row.parent].start + rows[row.parent].duration;
+        });
         return {output: _serialize(output), spans: rows};
+    }
+}
+
+// Branches that run at once in the time a run reports. Each begins where the first did, or when a lane is free.
+class Parallel {
+    context: ExecutionContext;
+    lanes: number | null;
+    began: number;
+    ends: number[] = [];
+    constructor(context: ExecutionContext, lanes: number | null = null) { this.context = context; this.lanes = lanes; this.began = context.clock; }
+    done(): void {
+        this.ends.push(this.context.clock);
+        const behind = this.lanes ? this.ends.length - this.lanes : -1;
+        this.context.clock = behind >= 0 ? this.ends[behind] : this.began;
+    }
+    wait(count: unknown = null): void {
+        if (this.ends.length === 0) return;
+        const ends = [...this.ends].sort((left, right) => left - right);
+        const last = ends[ends.length - 1];
+        this.context.clock = count === null ? last : ends[Math.min(Math.max(Math.trunc(Number(count)), 1), ends.length) - 1];
+        // the span these ran in lasts through the slowest of them
+        const span = this.context.current;
+        if (span !== null) span.latest = Math.max(span.latest, last);
     }
 }
 
@@ -1141,9 +1433,24 @@ class Span {
     parent: Span | null = null;
     fields: Record<string, unknown> = Object.create(null);
     children: Record<string, Span | (() => Span)> = Object.create(null);
-    iterations: Span[] = [];
     name: string;
     kind: string;
+    start = 0;
+    took: number | null = null;
+    latest = 0;
+    enter(): void { if (this.context !== null) { this.context.current = this; this.start = this.context.clock; } }
+    leave(): void {
+        if (this.context === null) return;
+        this.took = this.lasts();
+        // a scorer runs beside the run and takes none of its time
+        this.context.current = this.parent; this.context.clock = this.kind === "scorer" ? this.start : this.start + this.took;
+    }
+    lasts(): number {
+        if (this.took !== null) return this.took;
+        const own = this.fields.duration == null ? 0.1 : _num(this.fields.duration);
+        return Math.max((this.context?.clock ?? this.start) - this.start, this.latest - this.start, own);
+    }
+%traced
     span: any;
     ownsSpan: boolean;
     ended = false;
@@ -1153,18 +1460,30 @@ class Span {
         if (parent !== null && key !== null) parent.children[key] = this;
         this.span = parent?.span ?? logger;
         this.opened = parent?.opened ?? [];
-        this.ownsSpan = !["repeat", "choice", "maybe"].includes(kind) && this.span != null;
+        this.ownsSpan = this.span != null;
         if (this.ownsSpan) {
             this.span = startTrace(this.span, name, kind);
             this.opened.push(this);
         }
     }
     run<T>(work: () => T): T {
-        if (this.context !== null) this.context.current = this;
+        this.enter();
         try {return work();} catch(error) {this.fail(error);throw error;} finally {
-            this.close(); if (this.context !== null) this.context.current = this.parent;
+            this.close(); this.leave();
         }
     }
+%plain
+    constructor(name: string, kind: string, parent: Span | null = null, key: string | null = null) {
+        this.name = name; this.kind = kind; this.parent = parent; this.key = key;
+        if (parent !== null && key !== null) parent.children[key] = this;
+    }
+    run<T>(work: () => T): T {
+        this.enter();
+        try {return work();} finally {
+            this.leave();
+        }
+    }
+%end
     get input(): any {return _read(this,"input");}
     get output(): any {return _read(this,"output");}
     get expected(): any {return _read(this,"expected");}
@@ -1172,20 +1491,55 @@ class Span {
     get metadata(): any {return _read(this,"metadata");}
     get metrics(): any {return _read(this,"metrics");}
     get tags(): any {return _read(this,"tags");}
-    get chosen(): any {return _read(this,"chosen");}
-    get included(): any {return _read(this,"included");}
     log(fields: Record<string, any>): void {
         fields = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, _value(value)]));
         Object.assign(this.fields, fields);
+        const usage = _modelUsage(this.kind, this.fields);
+        if (usage !== null) this.fields.metrics = fields.metrics = usage;
+        if (this.kind === "llm") fields = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, key === "input" || key === "output" ? _chat(value) : value]));
         for(const key of ["metadata", "metrics"]) if(key in fields && (fields[key]===null || typeof fields[key]!=="object" || Array.isArray(fields[key]))) throw new TypeError(key+" must be an object");
         if("tags" in fields && (!Array.isArray(fields.tags) || fields.tags.some((tag:unknown)=>typeof tag!=="string"))) throw new TypeError("tags must be strings");
+%traced
         if (this.ownsSpan && !this.ended) logTrace(this.span, _serialize(Object.fromEntries(Object.entries(fields).filter(([key])=>key!=="duration"))));
     }
     fail(error: unknown): void {if(this.ownsSpan && !this.ended) logTrace(this.span, {error: error instanceof Error ? error.message : String(error)});}
     close(): void {if(this.ownsSpan && !this.ended){this.ended=true; endTrace(this.span);}}
     closeAll(): void {for(const scope of [...this.opened].reverse())scope.close();}
+%plain
+    }
+%end
 }
 function _force(value: unknown): any { return typeof value === "function" ? value() : value; }
+// A model call reports its messages as a chat API takes them: whatever else the agent keeps on a
+// message stays with the agent.
+function _chat(value: unknown): unknown {
+    const keys = ["role", "content", "name", "tool_calls", "tool_call_id"];
+    const message = (item: any) => item !== null && typeof item === "object" && !Array.isArray(item) && typeof item.role === "string"
+        ? Object.fromEntries(Object.entries(item).filter(([key]) => keys.includes(key))) : item;
+    return Array.isArray(value) ? value.map(message) : message(value);
+}
+// What a model call reports besides its counts, where the step logged neither: how much of the prompt
+// was read from a cache, and how long the first token took.
+function _modelUsage(kind: string, fields: Record<string, any>): Record<string, any> | null {
+    const metrics = fields.metrics;
+    if (kind !== "llm" || metrics === null || typeof metrics !== "object" || Array.isArray(metrics)) return null;
+    const usage: Record<string, any> = {...metrics};
+    if (!("prompt_cached_tokens" in usage) && Number.isInteger(usage.prompt_tokens)) {
+        // the system messages a prompt opens with are the part a provider caches
+        const messages: any[] = (Array.isArray(fields.input) ? fields.input : []).map((item: any) => item !== null && typeof item === "object" ? item : {});
+        const sizes = messages.map(item => typeof item.content === "string" ? Array.from(item.content).length : 0);
+        let lead = 0;
+        for (let index = 0; index < messages.length && messages[index].role === "system"; index++) lead += sizes[index];
+        usage.prompt_cached_tokens = lead ? Math.floor(usage.prompt_tokens * lead / sizes.reduce((sum, size) => sum + size, 0)) : 0;
+    }
+    if (!("time_to_first_token" in usage) && Number.isInteger(usage.completion_tokens) && typeof fields.duration === "number") {
+        // the first token takes most of a short reply and little of a long one
+        const share = Math.min(Math.max(12 / (12 + usage.completion_tokens), 0.08), 0.9);
+        usage.time_to_first_token = Math.floor(fields.duration * share * 1000 + 0.5) / 1000;
+    }
+    return usage;
+}
+
 function _value(value: unknown): any {
     value = _force(value);
     if (value instanceof _Float) return value;
@@ -1201,60 +1555,20 @@ function _serialize(value: unknown): any {
     return value;
 }
 function _read(scope: Span, key: string): any {
+%traced
     try {return _force(scope.fields[key] ?? null);} catch(error) {scope.fail(error); throw error;}
+%plain
+    return _force(scope.fields[key] ?? null);
+%end
 }
-function _child(scope: Span, key: string): Span | null { return _force(scope.children[key]) ?? null; }
+function _child(scope: Span | null, key: string): Span | null { return scope === null ? null : (_force(scope.children[key]) ?? null); }
 function _at(scope: Span | null, read: (scope: Span) => unknown): unknown { return scope === null ? null : read(scope); }
-function _repeat(count: unknown, build: (index: number, count: number) => Span, name: string): Span {
-    const length = _count(count);
-    const scope = new Span(name, "repeat");
-    scope.iterations = Array.from({length}, (_, index) => build(index, length));
-    return scope;
-}
-function _loop(parent: Span, key: string, build: (index: number, count: number) => Span, name: string, limit: unknown): Span {
-    const scope = new Span(name, "repeat");
-    parent.children[key] = scope;
-    const most = limit === null ? null : _count(limit);
-    for (let index = 0; ; index++) {
-        const iteration = build(index, index + 1);
-        scope.iterations.push(iteration);
-        if (!_boolean(_read(iteration, "again"))) break;
-        if (most !== null && index >= most) throw new Error("cycle max_traversals exceeded");
-        if (most === null && index + 1 >= 10000) throw new Error("graph execution budget exceeded (10000 traversals)");
-    }
-    return scope;
-}
-function _iteration(scope: Span, index: unknown): Span { return _index(scope.iterations, index) as Span; }
-function _last(scope: Span): Span { return scope.iterations[scope.iterations.length - 1]; }
 function _duration(value: unknown): number {
     const number = _num(value);
     if (number <= 0) throw new RangeError("duration must be positive");
     return number;
 }
-function _history(span: Span, targetKey: string, groupKey: string): Record<string, unknown>[] {
-    const group = (node: Span | null): Span | null => {
-        while (node !== null) {
-            if (node.kind === "repeat" && node.key === groupKey) return node
-            node = node.parent
-        }
-        return null
-    }
-    const current = group(span)
-    if (current === null || span.context === null) throw new Error("history requires an active repetition group")
-    const result: Record<string, unknown>[] = []
-    for (const candidate of span.context.records) {
-        if (candidate === span) break
-        const previous = group(candidate)
-        if (candidate.key === targetKey && previous !== null && previous !== current && previous.parent === current.parent) result.push(_occurrence(candidate))
-    }
-    return result
-}
-
-function _occurrence(span: Span): Record<string, unknown> {
-    return Object.fromEntries(["input", "output", "expected", "metadata"].map(key => [key, _value(_read(span, key))]))
-}
-
-function _fork_pick(branches: unknown[][], randomSource: () => number): number {
+function _split_pick(branches: unknown[][], randomSource: () => number): number {
     const weights = branches.map(branch => {
         const values = branch.map(_num)
         if (values.some(value => !Number.isFinite(value) || value < 0 || value !== values[0])) {
@@ -1289,7 +1603,7 @@ function _emissions(kind: string, inputs: {edge: unknown, arrived: unknown, valu
     const spread = (source: unknown, shared: boolean): unknown[] => {
         const value = _value(source)
         if (rounds === null || shared) return Array.from({length: total}, () => value)
-        if (!Array.isArray(value) || value.length !== total) throw new Error("junction arrivals do not match their rounds")
+        if (!Array.isArray(value) || value.length !== total) throw new Error("join arrivals do not match their iterations")
         return value
     }
     const rows = inputs.map(item => ({
@@ -1327,16 +1641,16 @@ function _emissions(kind: string, inputs: {edge: unknown, arrived: unknown, valu
             if (!row.arrived[turn]) continue
             const arrival = {edge: row.edge, value: row.values[turn]}
             const found = group(groupKeys === null ? null : groupKeys[turn])
-            if (kind === "merge") {
+            if (kind === "multimerge") {
                 emissions.push([arrival])
-            } else if (kind === "first") {
+            } else if (kind === "discriminator") {
                 if (found.emitted) continue
                 emissions.push([arrival])
-            } else if (kind === "accumulate") {
+            } else if (kind === "synchronize") {
                 found.queues[position].push(arrival)
                 if (found.queues.some(queue => queue.length === 0)) continue
                 emissions.push(found.queues.map(queue => queue.shift()!))
-            } else if (kind === "quorum") {
+            } else if (kind === "partial") {
                 if (found.emitted) continue
                 if (found.seen.every(([seen]) => seen !== position)) found.seen.push([position, arrival])
                 if (found.seen.length < needed) continue
@@ -1349,22 +1663,82 @@ function _emissions(kind: string, inputs: {edge: unknown, arrived: unknown, valu
         }
     }
     for (const found of groups) {
-        if (kind === "accumulate" && (!found.emitted || found.queues.some(queue => queue.length > 0))) {
-            throw new Error("accumulate group closed with a missing listed input")
+        if (kind === "synchronize" && (!found.emitted || found.queues.some(queue => queue.length > 0))) {
+            throw new Error("synchronize group closed with a missing listed input")
         }
-        if (kind === "quorum" && !found.emitted) throw new Error("quorum group closed without enough distinct inputs")
+        if (kind === "partial" && !found.emitted) throw new Error("partial join closed without enough distinct inputs")
         if (kind === "reduce") emissions.push(found.seen.map(([, item]) => item))
     }
     return emissions
 }
 
+function _firings(rule: string, arrivals: unknown, inputs: number, count: unknown, keyed: boolean, inOrder: boolean): Arrival[][] {
+    const needed = count === null ? 0 : _count(count)
+    type Group = {key: unknown, queues: Arrival[][], seen: [number, Arrival][], emitted: boolean}
+    const groups: Group[] = []
+    const firings: Arrival[][] = []
+    const same = (left: unknown, right: unknown): boolean => {
+        if (Array.isArray(left) || Array.isArray(right)) {
+            return Array.isArray(left) && Array.isArray(right) && left.length === right.length && left.every((item, index) => same(item, right[index]))
+        }
+        if (left !== null && right !== null && typeof left === "object" && typeof right === "object") {
+            const keys = Object.keys(left as object)
+            return keys.length === Object.keys(right as object).length && keys.every(name => name in (right as object) && same((left as any)[name], (right as any)[name]))
+        }
+        return left === right
+    }
+    const group = (key: unknown): Group => {
+        let found = groups.find(candidate => same(candidate.key, key))
+        if (found === undefined) {
+            found = {key, queues: Array.from({length: inputs}, () => []), seen: [], emitted: false}
+            groups.push(found)
+        }
+        return found
+    }
+    if (!keyed) group(null)
+    for (const item of _value(arrivals) as {input: number, edge: unknown, value: unknown, key?: unknown}[]) {
+        const position = item.input
+        const arrival = {edge: item.edge, value: item.value}
+        const found = group(keyed ? item.key : null)
+        if (rule === "each") {
+            firings.push([arrival])
+        } else if (rule === "discriminator") {
+            if (found.emitted) continue
+            firings.push([arrival])
+        } else if (rule === "every") {
+            found.queues[position].push(arrival)
+            if (found.queues.some(queue => queue.length === 0)) continue
+            firings.push(found.queues.map(queue => queue.shift()!))
+        } else if (rule === "count") {
+            if (found.emitted) continue
+            if (found.seen.every(([seen]) => seen !== position)) found.seen.push([position, arrival])
+            if (found.seen.length < needed) continue
+            firings.push([...found.seen].sort((left, right) => left[0] - right[0]).map(([, kept]) => kept))
+        } else {
+            found.seen.push([position, arrival])
+            continue
+        }
+        found.emitted = true
+    }
+    for (const found of groups) {
+        if (rule === "every" && (!found.emitted || found.queues.some(queue => queue.length > 0))) {
+            throw new Error("synchronize group closed with a missing listed input")
+        }
+        if (rule === "count" && !found.emitted) throw new Error("partial join closed without enough distinct inputs")
+        if (rule === "fold") {
+            const seen = inOrder ? found.seen : [...found.seen].sort((left, right) => left[0] - right[0])
+            firings.push(seen.map(([, kept]) => kept))
+        }
+    }
+    return firings
+}
+
 function _require_arrivals(ready: unknown): number {
-    if (ready !== true) throw new Error("accumulate group closed with a missing listed input")
+    if (ready !== true) throw new Error("synchronize group closed with a missing listed input")
     return 1
 }
 
 function _score_span(span: Span, parent: Span, name: string, score: unknown, reason: unknown): void {
-    while (["repeat", "choice", "maybe"].includes(parent.kind)) parent = parent.parent!
     const value = _num(score)
     if (value < 0 || value > 1) throw new RangeError("score must be between zero and one")
     if (reason !== null && typeof reason !== "string") throw new TypeError("scorer reason must be a string")
@@ -1384,32 +1758,40 @@ function _agent_result(details: any, output: unknown): any {
 }
 function _details(root: Span): {output: unknown, spans: Record<string, unknown>[]} {
     const spans: Record<string, unknown>[] = [];
-    function visit(scope: Span, parent: number | null): number {
-        if (["choice", "maybe", "repeat"].includes(scope.kind)) {
-            return Object.values(scope.children).reduce((sum, child) => sum + visit(_force(child), parent), 0)
-                + scope.iterations.reduce((sum, iteration) => sum + visit(iteration, parent), 0);
-        }
+    function visit(scope: Span, parent: number | null, start: number): number {
+%traced
         let fields: Record<string, any>;
         try {fields = Object.fromEntries(Object.keys(scope.fields).map(key => [key, _value(_read(scope, key))]));}
         catch(error){scope.fail(error);throw error;}
+%plain
+        const fields: Record<string, any> = Object.fromEntries(Object.keys(scope.fields).map(key => [key, _value(_read(scope, key))]));
+%end
         scope.log(fields);
+        if ("metrics" in fields) fields.metrics = scope.fields.metrics;
         for (const key of ["metadata", "metrics"]) {
             if (key in fields && (fields[key] === null || typeof fields[key] !== "object" || Array.isArray(fields[key]))) throw new TypeError(key + " must be an object");
         }
         if ("tags" in fields && (!Array.isArray(fields.tags) || fields.tags.some((tag: unknown) => typeof tag !== "string"))) throw new TypeError("tags must be strings");
         const index = spans.length;
-        spans.push({name: scope.name, type: scope.kind, parent, ..._serialize(fields)});
-        const childrenDuration = Object.values(scope.children).reduce((sum, child) => sum + visit(_force(child), index), 0);
+        spans.push({name: scope.name, type: scope.kind, parent, ..._serialize(fields), start});
+        const childrenDuration = Object.values(scope.children).reduce((sum, child) => sum + visit(_force(child), index, start + sum), 0);
         const duration = Math.max(fields.duration ?? 0.1, childrenDuration);
         spans[index].duration = duration;
+%traced
         scope.close();
         return duration;
     }
     try {
-        visit(root, null);
+        visit(root, null, 0);
         return {output: _serialize(_read(root, "output")), spans};
     } catch(error) {root.fail(error);throw error;}
     finally {root.closeAll();}
+%plain
+        return duration;
+    }
+    visit(root, null, 0);
+    return {output: _serialize(_read(root, "output")), spans};
+%end
 }
 "#;
 
@@ -1749,6 +2131,10 @@ function _uuid(randomSource: () => number): string {
 }
 
 pub(in crate::mocking::code) const PY_LANGUAGE: &str = r#"
+def _language_sequence(start, end):
+    if type(start) is not int or type(end) is not int: raise TypeError("an interval endpoint must be an integer")
+    return list(range(start, end + 1))
+
 def _language_float(value): return float(value)
 
 def _language_float_text(value):
@@ -1851,6 +2237,10 @@ class _LanguageFloat {
     constructor(value: number) { this.value = value; }
     valueOf(): number { return this.value; }
 }
+function _language_sequence(start: any, end: any): number[] {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) throw new TypeError("an interval endpoint must be an integer");
+    return Array.from({length: end - start + 1}, (_, index) => start + index);
+}
 function _language_float(value: number): any { return new _LanguageFloat(value); }
 function _language_float_text(value: number): string {
     if (!Number.isFinite(value)) throw new Error("non-finite render number");
@@ -1934,17 +2324,66 @@ function _language_sample(items: unknown, count: unknown, randomSource: () => nu
 
 use runtime::*;
 
+// The order the fields of each object are written in, wherever the agent writes one out.
+fn written_orders(agent: &crate::mocking::code::lowering::Agent) -> Vec<Vec<String>> {
+    use crate::mocking::code::lowering::code;
+    let mut orders: Vec<Vec<String>> = Vec::new();
+    let mut note = |value: &mut code::Expr| {
+        if let code::Expr::Object(fields) = value {
+            let keys: Vec<String> = fields.iter().map(|(key, _)| key.clone()).collect();
+            if keys.len() > 1 && !orders.contains(&keys) {
+                orders.push(keys);
+            }
+        }
+    };
+    for function in &agent.functions {
+        code::rewrite(&mut function.body.clone(), &mut note);
+    }
+    for (_, value) in &agent.constants {
+        code::rewrite_expr(&mut value.clone(), &mut note);
+    }
+    orders
+}
+
+// The fields of a type in the order the agent writes them: as an object with just these fields is
+// written, and failing that by where each field first stands in any object.
+fn written_order<'k>(keys: impl Iterator<Item = &'k String>, orders: &[Vec<String>]) -> Vec<&'k String> {
+    let mut keys: Vec<&String> = keys.collect();
+    let whole = (orders.iter()).find(|order| order.len() == keys.len() && keys.iter().all(|key| order.contains(key)));
+    let place = |key: &String| match whole {
+        Some(order) => order.iter().position(|written| written == key),
+        None => orders
+            .iter()
+            .filter_map(|order| order.iter().position(|written| written == key))
+            .min(),
+    };
+    keys.sort_by_key(|key| place(key).unwrap_or(usize::MAX));
+    keys
+}
+
 fn contract_type(
     schema: &serde_json::Value,
     lang: ScorerLang,
     name: &str,
+    orders: &[Vec<String>],
     declarations: &mut Vec<String>,
     known: &mut Vec<(serde_json::Value, String)>,
 ) -> String {
     if let Some((_, name)) = known.iter().find(|(existing, _)| existing == schema) {
         return name.clone();
     }
-    let base = name.to_string();
+    // a message is the same thing wherever it is held, so it is named for what it is
+    let message = (schema["properties"].as_object()).is_some_and(|fields| {
+        fields.len() == 2
+            && ["role", "content"]
+                .iter()
+                .all(|key| fields.get(*key) == Some(&serde_json::json!({"type":"string"})))
+    });
+    let base = if message {
+        "ChatMessage".to_string()
+    } else {
+        name.to_string()
+    };
     let mut name = base.clone();
     let mut suffix = 2;
     while known.iter().any(|(_, existing)| existing == &name) {
@@ -1956,17 +2395,18 @@ fn contract_type(
     if let Some(items) = schema.get("anyOf").and_then(serde_json::Value::as_array) {
         return format!(
             "{} | {}",
-            contract_type(&items[0], lang, name, declarations, known),
+            contract_type(&items[0], lang, name, orders, declarations, known),
             if python { "None" } else { "null" }
         );
     }
     match schema["type"].as_str() {
         Some("string") => if python { "str" } else { "string" }.into(),
+        Some("integer") => if python { "int" } else { "number" }.into(),
         Some("number") => if python { "int | float" } else { "number" }.into(),
         Some("boolean") => if python { "bool" } else { "boolean" }.into(),
         Some("null") => if python { "None" } else { "null" }.into(),
         Some("array") => {
-            let item = contract_type(&schema["items"], lang, &format!("{name}Item"), declarations, known);
+            let item = contract_type(&schema["items"], lang, &format!("{name}Item"), orders, declarations, known);
             if python {
                 format!("list[{item}]")
             } else {
@@ -1975,11 +2415,12 @@ fn contract_type(
         }
         Some("object") => {
             let fields = schema["properties"].as_object().unwrap();
-            let members: Vec<_> = fields
+            let keys = written_order(fields.keys(), orders);
+            let members: Vec<_> = keys
                 .iter()
-                .map(|(key, value)| {
+                .map(|key| {
                     let field_type = contract_type(
-                        value,
+                        &fields[*key],
                         lang,
                         &key.split('_')
                             .map(|part| {
@@ -1990,6 +2431,7 @@ fn contract_type(
                                     .unwrap_or_default()
                             })
                             .collect::<String>(),
+                        orders,
                         declarations,
                         known,
                     );
@@ -2013,7 +2455,7 @@ fn contract_type(
                 } else {
                     members
                         .iter()
-                        .zip(fields.keys())
+                        .zip(&keys)
                         .map(|(member, key)| format!("    {key}: {}", member.split_once(": ").unwrap().1))
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -2031,19 +2473,220 @@ fn contract_type(
     }
 }
 
+// The helpers an agent calls by name read as ordinary library functions, and a provider's helpers
+// read by the names the provider gives them.
+fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'static str)> {
+    let names = if lang == ScorerLang::Python {
+        [
+            ("_index", "item_at"),
+            ("_trim", "trim_text"),
+            ("_compose", "compose_text"),
+            ("_text", "format_value"),
+            ("_duration", "duration_seconds"),
+            ("checked_number", "checked_number"),
+            ("validate_input", "validate_input"),
+            ("_array", "as_list"),
+            ("_uuid", "new_uuid"),
+            ("_range", "sample_range"),
+            ("_sequence", "integer_interval"),
+            ("_fold", "fold_items"),
+            ("_agent_result", "agent_result"),
+            ("_slice", "slice_items"),
+            ("_len", "length_of"),
+            ("_count", "as_count"),
+            ("_equal", "values_equal"),
+            ("_arithmetic", "calculate"),
+            ("_require_arrivals", "require_arrivals"),
+            ("_emissions", "group_arrivals"),
+            ("_firings", "join_firings"),
+            ("_select", "select_option"),
+            ("_weighted", "weighted_option"),
+            ("_num", "as_number"),
+            ("_boolean", "as_boolean"),
+            ("_integer", "as_integer"),
+            ("_floor", "round_down"),
+            ("_ceil", "round_up"),
+            ("_round", "round_number"),
+            ("_abs", "absolute"),
+            ("_clamp", "clamp"),
+            ("_standing", "standing"),
+            ("_snapshot", "copy_of"),
+        ]
+    } else {
+        [
+            ("_index", "itemAt"),
+            ("_trim", "trimText"),
+            ("_compose", "composeText"),
+            ("_text", "formatValue"),
+            ("_duration", "durationSeconds"),
+            ("checked_number", "checkedNumber"),
+            ("validate_input", "validateInput"),
+            ("_array", "asList"),
+            ("_uuid", "newUuid"),
+            ("_range", "sampleRange"),
+            ("_sequence", "integerInterval"),
+            ("_fold", "foldItems"),
+            ("_agent_result", "agentResult"),
+            ("_slice", "sliceItems"),
+            ("_len", "lengthOf"),
+            ("_count", "asCount"),
+            ("_equal", "valuesEqual"),
+            ("_arithmetic", "calculate"),
+            ("_require_arrivals", "requireArrivals"),
+            ("_emissions", "groupArrivals"),
+            ("_firings", "joinFirings"),
+            ("_select", "selectOption"),
+            ("_weighted", "weightedOption"),
+            ("_num", "asNumber"),
+            ("_boolean", "asBoolean"),
+            ("_integer", "asInteger"),
+            ("_floor", "roundDown"),
+            ("_ceil", "roundUp"),
+            ("_round", "roundNumber"),
+            ("_abs", "absolute"),
+            ("_clamp", "clamp"),
+            ("_standing", "standing"),
+            ("_snapshot", "copyOf"),
+        ]
+    };
+    let mut names = names.to_vec();
+    names.extend(helpers.iter().filter_map(|helper| Some((helper.name, helper.reads_as?))));
+    names.extend(
+        helpers
+            .iter()
+            .filter_map(|helper| helper.whole.map(|whole| (whole.name, whole.reads_as))),
+    );
+    names
+}
+
+// The name an operation's helper reads by in generated code.
+fn op_name(op: crate::mocking::code::lowering::code::Op, lang: ScorerLang) -> &'static str {
+    (library_names(lang, &[]).into_iter())
+        .find(|(name, _)| *name == op.name())
+        .map_or(op.name(), |(_, reads_as)| reads_as)
+}
+
+// A text with every helper in it called by the name it reads as.
+fn renamed(source: &str, names: &[(&str, &str)]) -> String {
+    let mut output = String::new();
+    let mut word = String::new();
+    for c in source.chars().chain(std::iter::once('\n')) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word.push(c);
+        } else {
+            output.push_str(
+                names
+                    .iter()
+                    .find(|(old, _)| old == &word)
+                    .map(|(_, new)| *new)
+                    .unwrap_or(&word),
+            );
+            word.clear();
+            output.push(c);
+        }
+    }
+    output
+}
+
+/// The runtime module the agents of a project share.
+///
+/// It is whole whichever agents are built, so that building one agent leaves the module
+/// the others import as it was. `helpers` are those of every function the providers have.
+pub(in crate::mocking::code) fn runtime(lang: ScorerLang, tracing: Option<&str>, helpers: &[Helper]) -> String {
+    // a template keeps the lines from `%traced` only for a target that traces, and those from `%plain` only for one that does not
+    let kept = |template: &str| -> String {
+        let mut keep = true;
+        let mut text = String::new();
+        for line in template.lines() {
+            match line {
+                "%traced" => keep = tracing.is_some(),
+                "%plain" => keep = tracing.is_none(),
+                "%end" => keep = true,
+                _ if keep => {
+                    text.push_str(line);
+                    text.push('\n');
+                }
+                _ => {}
+            }
+        }
+        text
+    };
+    let tracing = tracing.unwrap_or_default();
+    let base = match lang {
+        ScorerLang::Python => format!("{PYTHON_HELPERS}\n{}\n{tracing}", kept(PY_RUNTIME)),
+        ScorerLang::Typescript => format!("{TYPESCRIPT_HELPERS}\n{}\n{tracing}", kept(TS_RUNTIME)),
+    };
+    let names = library_names(lang, helpers);
+    // a helper that stands in a module of its own is not part of the runtime every agent shares
+    let shared: Vec<Helper> = (helpers.iter()).filter(|helper| helper.module.is_none()).copied().collect();
+    format!(
+        "{}\n{}",
+        renamed(&base, &names),
+        renamed(&runtime_helpers(lang, &shared), &names)
+    )
+}
+
+/// The text of the helpers that stand in one module of their own, called as the runtime calls them.
+pub(in crate::mocking::code) fn module(lang: ScorerLang, name: &str, helpers: &[Helper]) -> String {
+    let text: String = (helpers.iter())
+        .filter(|helper| helper.module == Some(name))
+        .map(|helper| helper.text)
+        .collect();
+    renamed(&text, &library_names(lang, helpers))
+}
+
+/// The functions of one agent, the types it declares, and those of them its functions name.
+///
+/// The module that holds the functions imports what they read, which the assembly writes.
 pub(in crate::mocking::code) fn agent(
     agent: &crate::mocking::code::lowering::Agent,
     lang: ScorerLang,
-    types_module: &str,
-    tracing: &str,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, Vec<String>) {
+    let (functions, types, named) = written(agent, lang);
+    let source = match lang {
+        ScorerLang::Python => format!("{functions}\nif __name__ == \"__main__\":\n    print(run())\n"),
+        ScorerLang::Typescript => format!("{functions}\nif (import.meta.main) console.log(run());\n"),
+    };
+    (source, types, named)
+}
+
+/// The module that stands in for a system outside an agent, and the agent's types it names.
+pub(in crate::mocking::code) fn outside(
+    system: &crate::mocking::code::lowering::Outside,
+    agent: &crate::mocking::code::lowering::Agent,
+    lang: ScorerLang,
+) -> (String, Vec<String>) {
+    let module = crate::mocking::code::lowering::Agent {
+        functions: system.functions.clone(),
+        constants: system.constants.clone(),
+        helpers: agent.helpers.clone(),
+        contracts: agent.contracts.clone(),
+        systems: Vec::new(),
+    };
+    let (mut functions, _, named) = written(&module, lang);
+    // a table a call changes holds whatever a call puts in it
+    if lang == ScorerLang::Typescript {
+        for name in &system.open {
+            functions = functions.replacen(
+                &format!("const {name} = "),
+                &format!("const {name}: Record<string, any> = "),
+                1,
+            );
+        }
+    }
+    (functions, named)
+}
+
+// The constants and functions of a module, the types they are declared with, and those of them it names.
+fn written(agent: &crate::mocking::code::lowering::Agent, lang: ScorerLang) -> (String, Option<String>, Vec<String>) {
     let mut declarations = Vec::new();
     if !agent.contracts.is_empty() && lang == ScorerLang::Python {
         declarations.push("from typing import Any, TypedDict".into());
     }
     let mut known = Vec::new();
+    let orders = written_orders(agent);
     for (name, schema) in &agent.contracts {
-        let kind = contract_type(schema, lang, name, &mut declarations, &mut known);
+        let kind = contract_type(schema, lang, name, &orders, &mut declarations, &mut known);
         if &kind != name {
             declarations.push(if lang == ScorerLang::Python {
                 format!("{name} = {kind}")
@@ -2079,82 +2722,7 @@ pub(in crate::mocking::code) fn agent(
             line.split_once(" = ").map(|(name, _)| name.to_string())
         })
         .collect();
-    // The helpers an agent calls by name read as ordinary library functions.
-    let names = if lang == ScorerLang::Python {
-        [
-            ("_index", "item_at"),
-            ("_trim", "trim_text"),
-            ("_compose", "compose_text"),
-            ("_text", "format_value"),
-            ("_duration", "duration_seconds"),
-            ("checked_number", "checked_number"),
-            ("validate_input", "validate_input"),
-            ("_array", "as_list"),
-            ("_uuid", "new_uuid"),
-            ("_range", "sample_range"),
-            ("_history", "step_history"),
-            ("_fold", "fold_items"),
-            ("_agent_result", "agent_result"),
-            ("_slice", "slice_items"),
-            ("_len", "length_of"),
-            ("_count", "as_count"),
-            ("_equal", "values_equal"),
-            ("_arithmetic", "calculate"),
-            ("_require_arrivals", "require_arrivals"),
-            ("_emissions", "group_arrivals"),
-            ("_select", "select_option"),
-            ("_weighted", "weighted_option"),
-            ("_num", "as_number"),
-            ("_boolean", "as_boolean"),
-            ("_integer", "as_integer"),
-            ("_floor", "round_down"),
-            ("_ceil", "round_up"),
-            ("_round", "round_number"),
-            ("_abs", "absolute"),
-            ("_clamp", "clamp"),
-        ]
-    } else {
-        [
-            ("_index", "itemAt"),
-            ("_trim", "trimText"),
-            ("_compose", "composeText"),
-            ("_text", "formatValue"),
-            ("_duration", "durationSeconds"),
-            ("checked_number", "checkedNumber"),
-            ("validate_input", "validateInput"),
-            ("_array", "asList"),
-            ("_uuid", "newUuid"),
-            ("_range", "sampleRange"),
-            ("_history", "stepHistory"),
-            ("_fold", "foldItems"),
-            ("_agent_result", "agentResult"),
-            ("_slice", "sliceItems"),
-            ("_len", "lengthOf"),
-            ("_count", "asCount"),
-            ("_equal", "valuesEqual"),
-            ("_arithmetic", "calculate"),
-            ("_require_arrivals", "requireArrivals"),
-            ("_emissions", "groupArrivals"),
-            ("_select", "selectOption"),
-            ("_weighted", "weightedOption"),
-            ("_num", "asNumber"),
-            ("_boolean", "asBoolean"),
-            ("_integer", "asInteger"),
-            ("_floor", "roundDown"),
-            ("_ceil", "roundUp"),
-            ("_round", "roundNumber"),
-            ("_abs", "absolute"),
-            ("_clamp", "clamp"),
-        ]
-    };
-    // a provider's helpers read by the names the provider gives them
-    let mut names = names.to_vec();
-    names.extend(
-        agent
-            .helpers
-            .iter()
-            .filter_map(|helper| Some((helper.name, helper.reads_as?))),
-    );
+    let names = library_names(lang, &agent.helpers);
     let mut functions = agent.functions.clone();
     for function in &mut functions {
         crate::mocking::code::lowering::code::rewrite(&mut function.body, &mut |value| {
@@ -2170,60 +2738,19 @@ pub(in crate::mocking::code) fn agent(
         .map(|item| function(item, lang, 4))
         .collect::<Vec<_>>()
         .join("\n");
-    let imports = type_names
-        .iter()
+    // constants the functions read by name stand above them
+    let constants: String = (agent.constants.iter())
+        .map(|(name, value)| match lang {
+            ScorerLang::Python => format!("{name} = {}\n\n", expression(value, lang)),
+            ScorerLang::Typescript => format!("const {name} = {};\n\n", expression(value, lang)),
+        })
+        .collect();
+    let functions = format!("{constants}{functions}");
+    // the types the functions name, which the module imports beside its runtime
+    let named: Vec<String> = (type_names.into_iter())
         .filter(|name| crate::mocking::code::planning::mentions(&functions, name))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    let declarations = if imports.is_empty() {
-        String::new()
-    } else if lang == ScorerLang::Python {
-        format!("if __package__:\n    from .{types_module} import {imports}\nelse:\n    from {types_module} import {imports}\n")
-    } else {
-        format!("import type {{{imports}}} from \"./{types_module}.mts\";\n")
-    };
-    let declarations = if lang == ScorerLang::Python && crate::mocking::code::planning::mentions(&functions, "Any") {
-        format!("from typing import Any\n{declarations}")
-    } else {
-        declarations
-    };
-    let helpers = match lang {
-        ScorerLang::Python => format!("{PYTHON_HELPERS}\n{PY_RUNTIME}\n{tracing}"),
-        ScorerLang::Typescript => format!("{TYPESCRIPT_HELPERS}\n{TS_RUNTIME}\n{tracing}"),
-    };
-    let extra = runtime_helpers(lang, &agent.helpers);
-    let rename = |source: &str| {
-        let mut output = String::new();
-        let mut word = String::new();
-        for c in source.chars().chain(std::iter::once('\n')) {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                word.push(c);
-            } else {
-                output.push_str(
-                    names
-                        .iter()
-                        .find(|(old, _)| old == &word)
-                        .map(|(_, new)| *new)
-                        .unwrap_or(&word),
-                );
-                word.clear();
-                output.push(c);
-            }
-        }
-        output
-    };
-    let helpers = rename(&helpers);
-    let extra = rename(&extra);
-    let source = match lang {
-        ScorerLang::Python => format!(
-            "# Generated by bts; edits will be overwritten.\n{helpers}\n{extra}\n_MISSING = object()\n\n{declarations}\n\n{functions}\nif __name__ == \"__main__\":\n    print(run())\n"
-        ),
-        ScorerLang::Typescript => format!(
-            "// Generated by bts; edits will be overwritten.\n{helpers}\n{extra}\nconst _MISSING = Symbol(\"omitted input\");\n\n{declarations}\n\n{functions}\nif (import.meta.main) console.log(run());\n"
-        ),
-    };
-    (source, types)
+        .collect();
+    (functions, types, named)
 }
 fn runtime_helpers(lang: ScorerLang, helpers: &[Helper]) -> String {
     let base = match lang {

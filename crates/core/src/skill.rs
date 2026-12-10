@@ -1,9 +1,7 @@
+//! Renders the agent skill from the language spec and what a provider contributes.
 use crate::providers::Contributor;
 use bts_lang::spec::{FuncDesc, RuleDesc, Spec as DslSpec};
 use std::fmt::Write as _;
-const EXAMPLES_PREAMBLE: &str = "These shapes are not hard and fast rules; they are examples to provoke your imagination. \
-Steal the structure, replace the content, and expand along the axis each one names.";
-
 /// A selectable section of a generated skill.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Part {
@@ -52,17 +50,22 @@ pub fn assemble<P: Contributor>(
                 for contributor in &contributors {
                     let schema = contributor.schema;
                     output.push_str(contributor.guidance.definitions);
+                    for build in schema.kinds {
+                        render_kind(&mut output, &build());
+                    }
                     for definition in schema.definitions {
                         output.push_str(&fenced_code("bts", definition.text.trim()));
                     }
-                    if !schema.functions.is_empty() {
+                    // a function the provider's own kinds compute with is not one an author calls
+                    let callable = |function: &&bts_lang::FunctionDesc| !function.doc.tags.contains(&"private");
+                    if schema.functions.iter().any(|function| callable(&function)) {
                         writeln!(output, "\n## {} functions\n", schema.name).unwrap();
                         writeln!(
                             output,
                             "The provider contributes these functions. Call them like the functions of the language.\n"
                         )
                         .unwrap();
-                        for function in schema.functions {
+                        for function in schema.functions.iter().filter(callable) {
                             render_function(&mut output, &function.doc);
                         }
                     }
@@ -100,6 +103,22 @@ pub fn reference(spec: &DslSpec) -> String {
         writeln!(output).unwrap();
     }
 
+    writeln!(output, "## Concept-to-bts table\n").unwrap();
+    writeln!(output, "| Concept | Legal spelling | Identity or value | Constraint |").unwrap();
+    writeln!(output, "| --- | --- | --- | --- |").unwrap();
+    for concept in spec.surface.concepts {
+        writeln!(
+            output,
+            "| {} | {} | {} | {} |",
+            concept.name,
+            inline_code(concept.spelling).replace('|', "\\|"),
+            concept.result,
+            concept.constraint.replace('|', "\\|"),
+        )
+        .unwrap();
+    }
+    writeln!(output).unwrap();
+
     writeln!(output, "## Expression forms\n").unwrap();
     for expression in spec.expressions {
         writeln!(output, "### {}\n", inline_code(expression.id.as_str())).unwrap();
@@ -122,11 +141,11 @@ pub fn reference(spec: &DslSpec) -> String {
         }
     }
 
-    writeln!(output, "## Graph primitives\n").unwrap();
-    for primitive in spec.primitives {
-        writeln!(output, "### {} ({})\n", inline_code(primitive.name), primitive.construct).unwrap();
-        writeln!(output, "{}\n", primitive.summary).unwrap();
-        for (label, keys) in [("Provides", primitive.provides), ("Requires", primitive.requires)] {
+    writeln!(output, "## Built-in kinds\n").unwrap();
+    for builtin in spec.kinds {
+        writeln!(output, "### {} ({})\n", inline_code(builtin.name), builtin.construct).unwrap();
+        writeln!(output, "{}\n", builtin.summary).unwrap();
+        for (label, keys) in [("Provides", builtin.provides), ("Requires", builtin.requires)] {
             if !keys.is_empty() {
                 let listed: Vec<_> = keys
                     .iter()
@@ -146,7 +165,6 @@ pub fn reference(spec: &DslSpec) -> String {
 
     if !spec.examples.is_empty() {
         writeln!(output, "## Complete examples\n").unwrap();
-        writeln!(output, "{EXAMPLES_PREAMBLE}\n").unwrap();
         for example in spec.examples {
             let validity = if example.valid { "Valid" } else { "Invalid" };
             writeln!(output, "### {}: {}\n", validity, example.summary).unwrap();
@@ -158,6 +176,111 @@ pub fn reference(spec: &DslSpec) -> String {
     }
 
     output
+}
+
+// The entries a kind adds or changes. Its base and attached schemas describe the rest.
+fn render_kind(output: &mut String, kind: &bts_lang::KindDef) {
+    use bts_lang::{ArrayElem, Number, Value};
+    fn constant(value: &Value) -> Option<serde_json::Value> {
+        Some(match value {
+            Value::Null => serde_json::Value::Null,
+            Value::Bool(value) => (*value).into(),
+            Value::Str(value) => value.clone().into(),
+            Value::Num(Number::Int(value)) => (*value).into(),
+            Value::Num(Number::Float(value)) => (*value).into(),
+            Value::Array(array) => array
+                .elem
+                .iter()
+                .map(|entry| match entry {
+                    ArrayElem::Item(value) => constant(value),
+                    ArrayElem::Spread(_) => None,
+                })
+                .collect::<Option<Vec<_>>>()?
+                .into(),
+            Value::Object(object) => object
+                .elem
+                .iter()
+                .map(|field| Some((field.key.clone(), constant(&field.value)?)))
+                .collect::<Option<serde_json::Map<_, _>>>()?
+                .into(),
+            _ => return None,
+        })
+    }
+    fn contract(field: &bts_lang::FieldSchema, expr: Option<&str>) -> String {
+        let mut terms = vec![field.ty.name().to_owned()];
+        if field.required {
+            terms.push("required".to_owned());
+        }
+        if let Some(role) = &field.role {
+            terms.push(format!("{role} role"));
+        }
+        if let Some(value) = &field.default {
+            terms.push(constant(value).map_or_else(
+                || "has a default".to_owned(),
+                |value| format!("defaults to {}", inline_code(&value.to_string())),
+            ));
+        }
+        if let Some(expr) = expr {
+            terms.push(format!("computed from {}", inline_code(expr)));
+        }
+        terms.join(", ")
+    }
+    let desc = kind.description();
+    let base = kind.base();
+    writeln!(output, "\n### {} ({})\n", inline_code(kind.name()), desc.construct.name()).unwrap();
+    if let Some(base) = base {
+        writeln!(output, "Extends {}.\n", inline_code(base.name())).unwrap();
+    }
+    for name in kind.attachments() {
+        if !base.is_some_and(|base| base.attachments().contains(name)) {
+            writeln!(output, "Attaches {}.\n", inline_code(name)).unwrap();
+        }
+    }
+    if !desc.summary.is_empty() {
+        writeln!(output, "{}\n", desc.summary).unwrap();
+    }
+    let inherited = base.map(|base| base.description());
+    if desc.construct == bts_lang::Construct::Vertex && inherited.is_none_or(|base| base.open != desc.open) {
+        let fields = if desc.open {
+            "Additional content fields are allowed"
+        } else {
+            "Content fields must be declared"
+        };
+        writeln!(output, "{fields}.\n").unwrap();
+    }
+    if let Some(direction) = desc.direction
+        && inherited.is_none_or(|base| base.direction != desc.direction)
+    {
+        let direction = match direction {
+            bts_lang::Directions::Directed => "directed",
+            bts_lang::Directions::Undirected => "undirected",
+            bts_lang::Directions::Either => "directed or undirected",
+        };
+        writeln!(output, "Edges are {direction}.\n").unwrap();
+    }
+    for (label, entries, inherited, computed, provided) in [
+        ("Property", &desc.properties, inherited.map(|d| &d.properties), false, false),
+        ("Field", &desc.fields, inherited.map(|d| &d.fields), true, false),
+        ("Provides", &desc.provides, inherited.map(|d| &d.provides), true, true),
+        ("Requires", &desc.requires, inherited.map(|d| &d.requires), false, false),
+    ] {
+        for field in entries {
+            let expr = |kind: &bts_lang::KindDef| computed.then(|| kind.expression(&field.name, provided)).flatten();
+            let text = contract(field, expr(kind));
+            if let Some(inherited) = inherited.and_then(|entries| entries.iter().find(|entry| entry.name == field.name))
+                && contract(inherited, base.and_then(expr)) == text
+            {
+                continue;
+            }
+            let name = if matches!(label, "Provides" | "Requires") {
+                format!("context.{}", field.name)
+            } else {
+                field.name.clone()
+            };
+            writeln!(output, "- {label} {} ({text})", inline_code(&name)).unwrap();
+        }
+    }
+    output.push('\n');
 }
 
 fn render_function(output: &mut String, function: &FuncDesc) {
@@ -212,7 +335,7 @@ fn fenced_code(language: &str, value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::braintrust::Bundle as Braintrust;
+    use crate::providers::braintrust::PROVIDER as Braintrust;
     use bts_lang::spec::SPEC as DSL_SPEC;
     #[test]
     fn renders_the_language_spec_without_interface_dependencies() {
@@ -231,14 +354,20 @@ mod tests {
             assert!(skill.contains(function.syntax));
             assert!(skill.contains(function.summary));
         }
-        for primitive in DSL_SPEC.primitives {
-            assert!(skill.contains(primitive.name));
-            assert!(skill.contains(primitive.summary));
+        for builtin in DSL_SPEC.kinds {
+            assert!(skill.contains(builtin.name));
+            assert!(skill.contains(builtin.summary));
         }
         assert!(skill.contains(crate::providers::braintrust::skill::WORKFLOW));
         assert!(skill.contains(crate::providers::braintrust::skill::PRESENTATION));
         assert!(!reference(&DSL_SPEC).contains("## Authoring realistic Braintrust data"));
-        assert!(skill.contains(EXAMPLES_PREAMBLE));
+        assert!(skill.contains("### `llm` (vertex)"));
+        assert!(skill.contains("computed from `{"));
+        assert!(skill.contains("Field `cases` (array, required)"));
+        for concept in DSL_SPEC.surface.concepts {
+            assert!(skill.contains(&inline_code(concept.spelling).replace('|', "\\|")));
+            assert!(skill.contains(concept.result));
+        }
         for example in DSL_SPEC.examples {
             assert!(skill.contains(example.summary));
             assert!(skill.contains(example.note));

@@ -1,3 +1,4 @@
+//! Sends an encoded batch to Braintrust.
 use super::Batch;
 use crate::mocking::data;
 use crate::providers::braintrust::client::{Client, writer};

@@ -1,3 +1,4 @@
+//! Generates traces and writes them to the logs of a project.
 use super::Batch;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -461,17 +462,16 @@ mod tests {
         use crate::mocking::data::Format as _;
         let events = data::generate(
             crate::providers::braintrust::mocking::compile(
-                r#"(run_root:task {name: "run"}) {output: "hello", input: run.input};
-(run:agent) {input: null, output: run_root.output};
-(run)-|:next|->(run_root);"#,
+                r#"(run_root:task{name: "run"} {output: "hello", input: run.input});
+(run:agent {input: null, output: run_root.output});
+(run)-|:control|->(run_root);"#,
             )
             .unwrap(),
             count,
             Duration::from_secs(60),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(3600),
             42,
-            &Format,
         )
         .unwrap();
         Format.encode(&events).unwrap()
@@ -567,18 +567,19 @@ mod tests {
         let written = run(
             Request {
                 model: crate::providers::braintrust::mocking::compile(
-                    r#"(run_root:task {name: "run"}) {output: "hello", input: run.input};
-(run:agent) {input: null, output: run_root.output};
-(run)-|:next|->(run_root);"#,
+                    r#"(run_root:task{name: "run"} {output: "hello", input: run.input});
+(run:agent {input: null, output: run_root.output});
+(run)-|:control|->(run_root);"#,
                 )
                 .unwrap(),
                 count: 2,
                 over: Duration::from_secs(60),
-                distribution: Distribution::Linear,
+                distribution: Distribution::Even,
                 until: UNIX_EPOCH + Duration::from_secs(3600),
                 seed: 42,
                 filter: &WriteFilter::default(),
                 source: Path::new("shape.bt"),
+                streams: Vec::new(),
             },
             &client,
         )

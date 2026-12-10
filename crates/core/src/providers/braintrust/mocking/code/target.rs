@@ -1,9 +1,11 @@
-use super::{ManifestError, evaluation, manifests, registrations, tracing};
-use crate::dsl::{Model, Scorer, ScorerLang};
+//! The Braintrust build target: where each file goes and what a project needs beside it.
+use super::{ManifestError, evaluation, registrations, tracing};
 use crate::mocking::code::{
-    self, AgentTarget, Assembly, CodeGroup, CodebaseContext, CodebaseFile, CodebasePlan, CodebaseRemoval, Judge, Module,
-    SourceFile, Target, planning,
+    self, AgentTarget, Assembly, CodeGroup, CodebaseContext, CodebaseFile, CodebasePlan, Judge, Module, SourceFile, Target,
+    planning,
 };
+use crate::mocking::{Model, Scorer, ScorerLang};
+use crate::providers::agent::manifests;
 use crate::providers::braintrust::naming::slugify;
 use std::fmt;
 
@@ -61,26 +63,20 @@ impl Target for CodeTarget {
     fn judge(&self, judge: Judge<'_>) -> Result<SourceFile, Error> {
         Ok(SourceFile {
             name: planning::source_name(judge.slug, judge.lang),
-            contents: registrations::judge(
-                judge.lang,
-                &self.project,
-                judge.name,
-                judge.slug,
-                judge.model,
-                judge.prompt,
-                judge
-                    .options
-                    .iter()
-                    .map(|option| (option.label.as_str(), option.score))
-                    .collect(),
-            ),
+            contents: registrations::judge(&self.project, &judge),
             slugs: vec![judge.slug.to_owned()],
             lang: judge.lang,
         })
     }
 
     fn codebase(&self, assembly: &Assembly, context: &CodebaseContext<'_>) -> Result<CodebasePlan, Error> {
-        let mut files = manifests::plan(assembly, context).map_err(Error::Manifest)?;
+        let mut files = manifests::plan(
+            assembly,
+            context,
+            &[("braintrust", "braintrust>=0.39,<1"), ("pydantic", "pydantic>=2,<3")],
+            &[("braintrust", "^3.30.0"), ("zod", "^4.0.0")],
+        )
+        .map_err(Error::Manifest)?;
         files.extend(assembly.files.iter().map(|file| CodebaseFile {
             path: std::path::Path::new("src/scorers").join(&file.name),
             contents: file.contents.clone(),
@@ -103,8 +99,8 @@ impl CodeTarget {
 }
 
 impl AgentTarget for CodeTarget {
-    fn tracing(&self, lang: ScorerLang) -> &str {
-        tracing::runtime(lang)
+    fn tracing(&self, lang: ScorerLang) -> Option<&str> {
+        Some(tracing::runtime(lang))
     }
 
     fn agent_codebase(
@@ -113,49 +109,38 @@ impl AgentTarget for CodeTarget {
         lang: ScorerLang,
         context: &CodebaseContext<'_>,
     ) -> Result<CodebasePlan, Error> {
-        let modules = sources.iter().map(|source| source.name.clone()).collect::<Vec<_>>();
-        // the token helper is the only generated code that imports a tokenizer
-        let tokens = sources
-            .iter()
-            .any(|source| source.contents.contains("import tiktoken") || source.contents.contains("\"js-tiktoken\""));
-        let mut files = manifests::plan_agents(&modules, lang, context, tokens).map_err(Error::Manifest)?;
+        // braintrust itself, and what the scorers and judges built beside the agent import
+        let has = |suffix: &str| sources.iter().any(|source| source.name.ends_with(suffix));
+        let mut dependencies = Vec::new();
+        match lang {
+            ScorerLang::Python => {
+                dependencies.push(("braintrust", "braintrust>=0.39,<1"));
+                if has("_scorer.py") {
+                    dependencies.push(("pydantic", "pydantic>=2,<3"));
+                }
+                if has("_judge.py") {
+                    dependencies.extend([("autoevals", "autoevals>=0.4,<0.5"), ("openai", "openai>=2,<3")]);
+                }
+            }
+            ScorerLang::Typescript => {
+                dependencies.push(("braintrust", "^3.30.0"));
+                if has(".scorer.ts") {
+                    dependencies.push(("zod", "^4.0.0"));
+                }
+                if has(".judge.ts") {
+                    dependencies.extend([("autoevals", "^0.4.1"), ("zod", "^4.0.0")]);
+                }
+            }
+        }
+        let mut files = manifests::plan_agents(sources, lang, context, &dependencies).map_err(Error::Manifest)?;
         files.extend(sources.iter().map(|source| CodebaseFile {
             path: source.name.clone().into(),
             contents: source.contents.clone(),
             slugs: source.slugs.clone(),
         }));
-        let mut removals = Vec::new();
-        let mut candidates = std::collections::BTreeSet::new();
-        for source in sources {
-            if let Some(name) = source
-                .name
-                .strip_prefix("src/agents/")
-                .or_else(|| source.name.strip_prefix("src/evals/"))
-            {
-                candidates.insert(std::path::PathBuf::from(name));
-                if source.name.starts_with("src/agents/")
-                    && let Some((stem, extension)) = name.rsplit_once('.')
-                {
-                    candidates.insert(format!("{stem}_agent.{extension}").into());
-                }
-            }
-        }
-        for path in candidates {
-            if let Some(contents) = context.files.read(&path).map_err(|source| {
-                Error::Manifest(ManifestError::Read {
-                    path: context.root.join(&path),
-                    source,
-                })
-            })? {
-                let lowercase = contents.to_ascii_lowercase();
-                if lowercase.starts_with("# generated by bts;") || lowercase.starts_with("// generated by bts;") {
-                    removals.push(CodebaseRemoval {
-                        path,
-                        expected: contents,
-                    });
-                }
-            }
-        }
+        // the sources and what they replace are placed as the agent target places them
+        let removals =
+            crate::providers::agent::replaced(sources, &["src/agents/", "src/evals/"], context).map_err(Error::Manifest)?;
         Ok(CodebasePlan { files, removals })
     }
 }
@@ -197,7 +182,7 @@ mod tests {
     #[test]
     fn emits_sdk_registrations_for_code_and_judge() {
         let model = compile(include_str!("../../../../../tests/fixtures/building.bt")).unwrap();
-        let built = assemble(&model.scorers, None, &Languages, &CodeTarget::new("demo-project")).unwrap();
+        let built = assemble(&model, &model.scorers, None, &Languages, &CodeTarget::new("demo-project")).unwrap();
         assert_eq!(built.files.len(), 3);
         let code = &built.files[1].contents;
         assert!(code.contains("project.scorers.create("));
@@ -214,6 +199,7 @@ mod tests {
     fn emits_typescript_sdk_registrations() {
         let model = compile(include_str!("../../../../../tests/fixtures/building.bt")).unwrap();
         let built = assemble(
+            &model,
             &model.scorers,
             Some(ScorerLang::Typescript),
             &Languages,
@@ -230,10 +216,10 @@ mod tests {
     #[test]
     fn callable_names_preserve_registrations_without_keywords_or_file_collisions() {
         let model = compile(
-            r#"("class":scorer) {score: 1};
-("foo":scorer) {score: 1};
-("foo-scorer":scorer) {score: 1};
-("123 Quality":scorer) {score: 1};"#,
+            r#"("class":scorer {score: 1});
+("foo":scorer {score: 1});
+("foo-scorer":scorer {score: 1});
+("123 Quality":scorer {score: 1});"#,
         )
         .unwrap();
         let target = CodeTarget::new("test-project");
@@ -257,7 +243,7 @@ mod tests {
                 ],
             ),
         ] {
-            let assembly = assemble(&model.scorers, Some(lang), &Languages, &target).unwrap();
+            let assembly = assemble(&model, &model.scorers, Some(lang), &Languages, &target).unwrap();
             assert_eq!(assembly.files.len(), expected.len() * 2);
             for (slug, implementation, registration) in expected {
                 let callable = assembly.files.iter().find(|file| file.name == implementation).unwrap();
@@ -294,11 +280,11 @@ mod writing_tests {
     };
 
     fn assemble(
-        scorers: &[crate::dsl::Scorer],
+        model: &crate::mocking::Model,
         lang: Option<ScorerLang>,
         project: &str,
     ) -> Result<Assembly, code::AssemblyError<code::EmitError, Error>> {
-        code::assemble(scorers, lang, &Languages, &CodeTarget::new(project))
+        code::assemble(model, &model.scorers, lang, &Languages, &CodeTarget::new(project))
     }
 
     fn build(
@@ -329,7 +315,7 @@ mod writing_tests {
     #[test]
     fn writes_code_and_judge_scorers() {
         let model = compile(include_str!("../../../../../tests/fixtures/building.bt")).unwrap();
-        let assembly = assemble(&model.scorers, None, "test-project").unwrap();
+        let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir();
 
         let built = build(&assembly, &out, |_, _| unreachable!()).unwrap();
@@ -359,8 +345,8 @@ mod writing_tests {
 
     #[test]
     fn packs_scorers_sharing_a_file_stem() {
-        let model = compile(include_str!("../../../../../../../examples/code_scorer.bt")).unwrap();
-        let assembly = assemble(&model.scorers, None, "test-project").unwrap();
+        let model = compile(include_str!("../../../../../tests/fixtures/code_scorer.bt")).unwrap();
+        let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir();
 
         let built = build(&assembly, &out, |_, _| unreachable!()).unwrap();
@@ -378,8 +364,8 @@ mod writing_tests {
 
     #[test]
     fn creates_the_output_directory() {
-        let model = compile(include_str!("../../../../../../../examples/code_scorer.bt")).unwrap();
-        let assembly = assemble(&model.scorers, None, "test-project").unwrap();
+        let model = compile(include_str!("../../../../../tests/fixtures/code_scorer.bt")).unwrap();
+        let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir().join("nested");
 
         let built = build(&assembly, &out, |_, _| unreachable!()).unwrap();
@@ -394,8 +380,8 @@ mod writing_tests {
 
     #[test]
     fn reports_diff_before_replacing_and_skips_identical_files() {
-        let model = compile("(\"s\":scorer) {score: 0.5};").unwrap();
-        let assembly = assemble(&model.scorers, None, "test-project").unwrap();
+        let model = compile("(\"s\":scorer {score: 0.5});").unwrap();
+        let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir();
         let path = out.join("src/scorers/s_scorer.py");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -436,9 +422,9 @@ mod agent_tests {
     #[test]
     fn plans_agents_from_virtual_files_and_only_removes_generated_legacy_files() {
         let model = compile(
-            r#"(t_root:task {name: "t"}) {output: "hello", input: hello.input};
-(hello:agent) {input: null, output: t_root.output};
-(hello)-|:next|->(t_root);"#,
+            r#"(t_root:task{name: "t"} {output: "hello", input: hello.input});
+(hello:agent {input: null, output: t_root.output});
+(hello)-|:control|->(t_root);"#,
         )
         .unwrap();
         let target = CodeTarget::new("");
@@ -491,9 +477,9 @@ dependencies = ["braintrust==0.40.0", "requests>=2"]
     fn an_agent_that_counts_tokens_depends_on_a_tokenizer() {
         // an llm step counts its own tokens, so the shape never names the function
         let model = compile(
-            r#"(counted:agent) {input: "hi", output: reply.output};
-(counted)-|:next|->(request:task) {input: counted.input, output: reply.output};
-(request)-|:calls|->(reply:llm {name: "reply"}) {input: request.input, output: "hello"};"#,
+            r#"(counted:agent {input: "hi", output: reply.output});
+(counted)-|:control|->(request:task {input: counted.input, output: reply.output});
+(request)-|:calls|->(reply:llm{name: "reply"} {input: request.input, output: "hello"});"#,
         )
         .unwrap();
         let target = CodeTarget::new("");
@@ -522,15 +508,16 @@ dependencies = ["braintrust==0.40.0", "requests>=2"]
             "{}{}",
             include_str!("../../../../../tests/fixtures/agent.bt"),
             r#"
-(one:case) {input: {patient_id: "p-123"}};
-(cases:dataset) {cases: [(one)]};
-(quality:scorer) {score: 1};
-(customer_support:experiment) {dataset: (cases), task: (request), scorers: [(quality)]};
+(one:case {input: {patient_id: "p-123"}});
+(cases:dataset {cases: [(one)]});
+(quality:scorer {score: 1});
+(customer_support:experiment {dataset: (cases), task: (request), scorers: [(quality)]});
 "#
         );
         let model = compile(&source).unwrap();
         let target = CodeTarget::new("test-project");
         let scorer_assembly = code::assemble(
+            &model,
             &model.scorers,
             Some(ScorerLang::Typescript),
             &code::languages::Languages,

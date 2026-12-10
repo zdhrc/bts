@@ -1,10 +1,11 @@
+//! The `write` commands, which generate data from a shape and send it to Braintrust.
 mod experiments;
 mod traces;
 
 use std::fmt;
 
 #[derive(Debug, clap::Args)]
-#[command(about = "generate and write synthetic Braintrust data")]
+#[command(about = "Generate and write synthetic Braintrust data.")]
 pub struct Args {
     #[command(subcommand)]
     command: Cmd,

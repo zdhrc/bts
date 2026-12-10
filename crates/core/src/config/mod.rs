@@ -1,3 +1,4 @@
+//! The settings of a project, read from `.bt/bts/config.toml`.
 mod init;
 pub use init::{InitError, initialize};
 

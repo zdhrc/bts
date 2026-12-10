@@ -1,3 +1,4 @@
+//! Turns source text into tokens.
 use crate::diag::{Diag, DiagPhase, Diags, SrcRange};
 use std::{fmt, iter::Peekable, str::CharIndices};
 
@@ -32,16 +33,17 @@ pub(super) enum TokenKind {
 
     Comma,
     Dot,
+    Interval,
     Ellipsis,
     Equals,
     FatArrow,
     Arrow,
-    CycleArrow,
+    GiveOpen,
+    TakeOpen,
+    SameName,
+    GiveClose,
+    TakeClose,
     Upstream,
-    Tilde,
-    Junction,
-    PatternOpen,
-    PatternClose,
     At,
     Semicolon,
 
@@ -136,15 +138,28 @@ impl<'src> Lexer<'src> {
             ',' => tokens.push(Token::new(TokenKind::Comma, idx, idx + ch.len_utf8())),
             ';' => tokens.push(Token::new(TokenKind::Semicolon, idx, idx + 1)),
             '@' => tokens.push(Token::new(TokenKind::At, idx, idx + 1)),
-            '~' => match self.lex_trailing('>') {
-                Some(end) => tokens.push(Token::new(TokenKind::CycleArrow, idx, end)),
-                None => tokens.push(Token::new(TokenKind::Tilde, idx, idx + 1)),
-            },
+            '~' if self.lex_trailing('|').is_some() => {
+                tokens.push(Token::new(TokenKind::GiveOpen, idx, idx + 2));
+            }
+            '<' if self.src[idx..].starts_with("<~|") => {
+                self.next();
+                self.next();
+                tokens.push(Token::new(TokenKind::TakeOpen, idx, idx + 3));
+            }
+            '<' if self.lex_trailing('~').is_some() => tokens.push(Token::new(TokenKind::SameName, idx, idx + 2)),
+            '|' if self.lex_trailing('~').is_some() => {
+                if let Some(end) = self.lex_trailing('>') {
+                    tokens.push(Token::new(TokenKind::GiveClose, idx, end));
+                } else {
+                    tokens.push(Token::new(TokenKind::TakeClose, idx, idx + 2));
+                }
+            }
+            '|' if self.src[idx..].starts_with("||~") => tokens.push(Token::new(TokenKind::Pipe, idx, idx + 1)),
             '$' if matches!(self.peek(), Some((_, '{'))) => {
                 self.next();
                 self.lex_interpolation(idx, None, tokens, errors);
             }
-            // ... spreads, a lone .. stays two dots so diagnostics point at real tokens
+            // three dots spread a collection and two form an interval
             '.' => {
                 if matches!(self.peek(), Some((_, '.'))) {
                     let (second, _) = self.next().expect("peeked character is present");
@@ -152,8 +167,7 @@ impl<'src> Lexer<'src> {
                         let (third, _) = self.next().expect("peeked character is present");
                         tokens.push(Token::new(TokenKind::Ellipsis, idx, third + '.'.len_utf8()));
                     } else {
-                        tokens.push(Token::new(TokenKind::Dot, idx, idx + ch.len_utf8()));
-                        tokens.push(Token::new(TokenKind::Dot, second, second + '.'.len_utf8()));
+                        tokens.push(Token::new(TokenKind::Interval, idx, second + 1));
                     }
                 } else {
                     tokens.push(Token::new(TokenKind::Dot, idx, idx + ch.len_utf8()));
@@ -169,6 +183,8 @@ impl<'src> Lexer<'src> {
             '*' => tokens.push(Token::new(TokenKind::Star, idx, idx + ch.len_utf8())),
             '/' => {
                 if matches!(self.peek(), Some((_, '/'))) {
+                    // the rest of the line is skipped, so one old comment is one error
+                    errors.push(Error::new(ErrorKind::OldComment, SrcRange::new(idx, idx + 2)));
                     self.skip_comment();
                 } else {
                     tokens.push(Token::new(TokenKind::Slash, idx, idx + ch.len_utf8()));
@@ -176,13 +192,10 @@ impl<'src> Lexer<'src> {
             }
             '#' => self.skip_comment(),
             '%' => tokens.push(Token::new(TokenKind::Percent, idx, idx + ch.len_utf8())),
-            '?' => match self.lex_trailing('<') {
-                Some(end) => {
-                    tokens.push(Token::new(TokenKind::PatternOpen, idx, end));
-                    self.lex_pattern(idx, tokens, errors);
-                }
-                None => tokens.push(Token::new(TokenKind::Question, idx, idx + 1)),
-            },
+            '?' if self.lex_trailing('<').is_some() => {
+                errors.push(Error::new(ErrorKind::OldPattern, SrcRange::new(idx, idx + 2)))
+            }
+            '?' => tokens.push(Token::new(TokenKind::Question, idx, idx + 1)),
             ':' => tokens.push(Token::new(TokenKind::Colon, idx, idx + ch.len_utf8())),
             '=' => match self.lex_paired(ch) {
                 Some(end) => tokens.push(Token::new(TokenKind::EqEq, idx, end)),
@@ -212,21 +225,11 @@ impl<'src> Lexer<'src> {
                     None => tokens.push(Token::new(TokenKind::Lt, idx, idx + ch.len_utf8())),
                 },
             },
-            '>' if matches!(self.peek(), Some((_, '>'))) => {
-                let end = self.lex_trailing('>').expect("peeked character is present");
-                tokens.push(Token::new(TokenKind::Junction, idx, end));
-            }
             '>' => match self.lex_trailing('=') {
                 Some(end) => tokens.push(Token::new(TokenKind::GtEq, idx, end)),
                 None => tokens.push(Token::new(TokenKind::Gt, idx, idx + ch.len_utf8())),
             },
 
-            // the last edge reference and a junction close meet as ||>>
-            '|' if self.src[idx..].starts_with("||>>") => {
-                self.next();
-                tokens.push(Token::new(TokenKind::Pipe, idx, idx + 1));
-                tokens.push(Token::new(TokenKind::Pipe, idx + 1, idx + 2));
-            }
             '&' => match self.lex_paired(ch) {
                 Some(end) => tokens.push(Token::new(TokenKind::AmpAmp, idx, end)),
                 None => {
@@ -309,42 +312,6 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    // the outer angle closes a pattern, arrows and nested values keep their own tokens
-    fn lex_pattern(&mut self, start: usize, tokens: &mut Tokens, errors: &mut Errors) {
-        let mut boundaries = Vec::new();
-        while let Some((idx, ch)) = self.next() {
-            if ch == '>' && boundaries.is_empty() {
-                tokens.push(Token::new(TokenKind::PatternClose, idx, idx + 1));
-                return;
-            }
-            let closer = match ch {
-                '(' => {
-                    boundaries.push(')');
-                    None
-                }
-                '[' => {
-                    boundaries.push(']');
-                    None
-                }
-                '{' => {
-                    boundaries.push('}');
-                    None
-                }
-                ')' | ']' | '}' => Some(ch),
-                '|' if matches!(self.peek(), Some((_, ']'))) => Some(']'),
-                _ => None,
-            };
-            if closer.is_some() && boundaries.last().copied() == closer {
-                boundaries.pop();
-            }
-            self.lex_token(idx, ch, tokens, errors);
-        }
-        errors.push(Error::new(
-            ErrorKind::UnterminatedPattern,
-            SrcRange::new(start, self.src.len()),
-        ));
-    }
-
     fn lex_string(&mut self, start: usize, tokens: &mut Tokens, errors: &mut Errors) {
         let mut end = start + '"'.len_utf8();
         let mut pieces = StringPieces::default();
@@ -377,6 +344,27 @@ impl<'src> Lexer<'src> {
                         }
                         _ => pieces.push(s_idx, '$'),
                     }
+                }
+                Some((s_idx, '\\')) => {
+                    end = s_idx + '\\'.len_utf8();
+                    // a backslash escapes a quote, itself, a newline, a tab or a carriage return
+                    let Some((e_idx, escaped)) = self.peek() else { continue };
+                    let stands_for = match escaped {
+                        '"' | '\\' => escaped,
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        _ => {
+                            errors.push(Error::new(
+                                ErrorKind::UnknownEscape(escaped),
+                                SrcRange::new(s_idx, e_idx + escaped.len_utf8()),
+                            ));
+                            continue;
+                        }
+                    };
+                    self.next();
+                    end = e_idx + escaped.len_utf8();
+                    pieces.push_str(s_idx, stands_for.encode_utf8(&mut [0; 4]), end);
                 }
                 Some((s_idx, c)) => {
                     pieces.push(s_idx, c);
@@ -700,6 +688,7 @@ impl<'src> Lexer<'src> {
                     end = n_idx + c.len_utf8();
                     self.next();
                 }
+                '.' if self.src[n_idx..].starts_with("..") => break,
                 '.' => {
                     decimals += 1;
                     value.push(n_ch);
@@ -850,11 +839,13 @@ pub(super) enum ErrorKind {
     UnknownToken,
     InvalidIdentToken,
     UnterminatedString,
+    UnknownEscape(char),
     ContentAfterMultilineOpener,
     ContentBeforeMultilineCloser,
     UnderindentedMultilineLine,
     UnterminatedInterpolation,
-    UnterminatedPattern,
+    OldPattern,
+    OldComment,
     InvalidNumber,
     UnpairedOperator(char),
 }
@@ -865,6 +856,10 @@ impl fmt::Display for ErrorKind {
             Self::UnknownToken => formatter.write_str("unknown token"),
             Self::InvalidIdentToken => formatter.write_str("invalid ident token"),
             Self::UnterminatedString => formatter.write_str("unterminated string"),
+            Self::UnknownEscape(escaped) => write!(
+                formatter,
+                "unknown escape `\\{escaped}`; a quoted string escapes `\\\"`, `\\\\`, `\\n`, `\\t` and `\\r`"
+            ),
             Self::ContentAfterMultilineOpener => {
                 formatter.write_str("multi-line string content must start on the line after the opening \"\"\"")
             }
@@ -873,7 +868,10 @@ impl fmt::Display for ErrorKind {
             }
             Self::UnderindentedMultilineLine => formatter.write_str("line is indented less than the closing \"\"\""),
             Self::UnterminatedInterpolation => formatter.write_str("unterminated interpolation"),
-            Self::UnterminatedPattern => formatter.write_str("unterminated pattern reference"),
+            Self::OldPattern => {
+                formatter.write_str("write a pattern between slashes and select a named vertex or edge after the closing slash")
+            }
+            Self::OldComment => formatter.write_str("`//` does not start a comment, write `#`"),
             Self::InvalidNumber => formatter.write_str("invalid number"),
             Self::UnpairedOperator(op) => write!(formatter, "stray `{op}`; did you mean `{op}{op}`?"),
         }
@@ -920,15 +918,16 @@ mod tests {
 
     #[test]
     fn lexes_graph_punctuation_with_exact_ranges() {
-        let source = "-> ~> ~ >> ?<> @ ; [ ] => <-";
+        let source = "-> ~| <~ <~| |~> |~ / @ ; [ ] => <-";
         let tokens = Lexer::new(source).lex().unwrap();
         let expected = [
             (TokenKind::Arrow, "->"),
-            (TokenKind::CycleArrow, "~>"),
-            (TokenKind::Tilde, "~"),
-            (TokenKind::Junction, ">>"),
-            (TokenKind::PatternOpen, "?<"),
-            (TokenKind::PatternClose, ">"),
+            (TokenKind::GiveOpen, "~|"),
+            (TokenKind::SameName, "<~"),
+            (TokenKind::TakeOpen, "<~|"),
+            (TokenKind::GiveClose, "|~>"),
+            (TokenKind::TakeClose, "|~"),
+            (TokenKind::Slash, "/"),
             (TokenKind::At, "@"),
             (TokenKind::Semicolon, ";"),
             (TokenKind::LBrack, "["),
@@ -972,8 +971,8 @@ mod tests {
     }
 
     #[test]
-    fn separates_a_junction_close_from_the_last_edge_reference() {
-        let tokens = Lexer::new("|edge||>> a || b").lex().unwrap();
+    fn separates_a_join_close_from_the_last_edge_reference() {
+        let tokens = Lexer::new("|edge|]=|:synchronize|=> a || b").lex().unwrap();
         let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
         assert_eq!(
             kinds,
@@ -981,8 +980,13 @@ mod tests {
                 TokenKind::Pipe,
                 TokenKind::Ident("edge".into()),
                 TokenKind::Pipe,
+                TokenKind::RBrack,
+                TokenKind::Equals,
                 TokenKind::Pipe,
-                TokenKind::Junction,
+                TokenKind::Colon,
+                TokenKind::Ident("synchronize".into()),
+                TokenKind::Pipe,
+                TokenKind::FatArrow,
                 TokenKind::Ident("a".into()),
                 TokenKind::PipePipe,
                 TokenKind::Ident("b".into()),
@@ -1004,7 +1008,7 @@ mod tests {
 
     #[test]
     fn retains_layout_positions_across_comments_strings_and_crlf() {
-        let source = "(a)\r\n    # comment\r\n    -|:next|->(b) {text: \"é\"}\r\n        ->(b);";
+        let source = "(a)\r\n    # comment\r\n    -|:control|->(b) {text: \"é\"}\r\n        ->(b);";
         let tokens = Lexer::new(source).lex().unwrap();
         for token in &tokens {
             let expected = source[..token.range.start].rfind('\n').map_or(0, |i| i + 1);
@@ -1048,7 +1052,7 @@ mod tests {
     #[test]
     fn rejects_numbers_with_multiple_dec_points() {
         assert_error_kinds("5.6.4.3", &[ErrorKind::InvalidNumber]);
-        assert_error_kinds("1..", &[ErrorKind::InvalidNumber]);
+        assert_error_kinds("1.", &[ErrorKind::InvalidNumber]);
     }
 
     #[test]
@@ -1112,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn lexes_ellipses_and_keeps_shorter_dot_runs_as_dots() {
+    fn distinguishes_spreads_from_intervals() {
         let tokens = Lexer::new("...x").lex().unwrap();
         assert_eq!(tokens[0].kind, TokenKind::Ellipsis);
         assert_eq!(tokens[0].range, SrcRange::new(0, 3));
@@ -1124,8 +1128,7 @@ mod tests {
             kinds,
             [
                 TokenKind::Ident("a".to_owned()),
-                TokenKind::Dot,
-                TokenKind::Dot,
+                TokenKind::Interval,
                 TokenKind::Ident("b".to_owned()),
                 TokenKind::Eof,
             ]
@@ -1314,6 +1317,41 @@ mod tests {
     }
 
     #[test]
+    fn escapes_in_a_quoted_string() {
+        let tokens = Lexer::new(r#""say \"hi\" at C:\\tmp\\ then\n\ta tab\r""#).lex().unwrap();
+        assert_eq!(
+            tokens[0].kind,
+            TokenKind::String("say \"hi\" at C:\\tmp\\ then\n\ta tab\r".to_owned())
+        );
+        assert_eq!(tokens[1].kind, TokenKind::Eof);
+
+        // a quote escaped beside a hole stays text of the template
+        let tokens = Lexer::new(r#""\"${index}\"""#).lex().unwrap();
+        let kinds = tokens.into_iter().map(|token| token.kind).collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            [
+                TokenKind::TemplateOpen,
+                TokenKind::TemplateChunk("\"".to_owned()),
+                TokenKind::InterpOpen,
+                TokenKind::Ident("index".to_owned()),
+                TokenKind::InterpClose,
+                TokenKind::TemplateChunk("\"".to_owned()),
+                TokenKind::TemplateClose,
+                TokenKind::Eof,
+            ]
+        );
+
+        // an escaped quote does not close the string, and no other character is escaped
+        assert_error_kinds(r#""a\""#, &[ErrorKind::UnterminatedString]);
+        assert_error_kinds(r#""a\d""#, &[ErrorKind::UnknownEscape('d')]);
+
+        // a multi-line string takes a backslash as written
+        let tokens = Lexer::new("\"\"\"\n\\d \\n\n\"\"\"").lex().unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::String("\\d \\n".to_owned()));
+    }
+
+    #[test]
     fn rejects_unterminated_interpolations() {
         // a quote inside a hole lexes as an inner string, so a malformed hole
         // reports every layer it breaks
@@ -1357,9 +1395,7 @@ mod tests {
 
     #[test]
     fn skips_comments_to_the_end_of_the_line() {
-        let tokens = Lexer::new("a = 1 # trailing\n// a full line\nb = 2 // another")
-            .lex()
-            .unwrap();
+        let tokens = Lexer::new("a = 1 # trailing\n# a full line\nb = 2 # another").lex().unwrap();
         let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
 
         assert_eq!(
@@ -1383,11 +1419,19 @@ mod tests {
 
         let tokens = Lexer::new(r##""a # b // c""##).lex().unwrap();
         assert_eq!(tokens[0].kind, TokenKind::String("a # b // c".to_owned()));
+
+        // a double slash is no comment, and the line it starts is reported once
+        let errors = Lexer::new("a = 1 // old\nb = 2 // older").lex().unwrap_err();
+        assert_eq!(errors.len(), 2);
+        assert!(
+            errors.iter().all(|error| error.to_string().contains("write `#`")),
+            "{errors:?}"
+        );
     }
 
     #[test]
     fn breaks_idents_at_comment_markers() {
-        let tokens = Lexer::new("foo# comment\nbar//comment").lex().unwrap();
+        let tokens = Lexer::new("foo# comment\nbar#comment").lex().unwrap();
         let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
 
         assert_eq!(
@@ -1579,34 +1623,3 @@ mod tests {
         assert_eq!(errors[0].range(), SrcRange::new(3, 4));
     }
 }
-
-// - lexes_empty_input_as_eof
-// - lexes_whitespace_as_eof
-// - lexes_ident
-// - lexes_ident_with_digits
-// - lexes_ident_with_underscore
-// - lexes_string_literal
-// - lexes_empty_string_literal
-// - lexes_number_literal
-// - lexes_decimal_number_literal
-// - lexes_lbrace
-// - lexes_rbrace
-// - lexes_lbrack
-// - lexes_rbrack
-// - lexes_equals
-// - lexes_comma
-// - lexes_simple_attr
-// - lexes_simple_block
-// - lexes_array
-// - lexes_object_attr
-// - lexes_fixture
-// - tracks_single_char_token_ranges
-// - tracks_ident_token_range
-// - tracks_string_literal_range
-// - tracks_number_literal_range
-// - tracks_eof_range
-// - rejects_unknown_token
-// - rejects_unterminated_string_literal
-// - rejects_number_with_multiple_decimal_points
-// - stops_number_before_identifier
-// - stops_ident_before_punctuation

@@ -1,3 +1,4 @@
+//! The `check` commands: a shape before it is generated from, and runs after they finish.
 mod logs;
 mod perf;
 mod syntax;
@@ -5,7 +6,7 @@ mod syntax;
 use std::fmt;
 
 #[derive(Debug, clap::Args)]
-#[command(about = "check a bts shape before generating from it, or inspect past runs")]
+#[command(about = "Check a bts shape before generating from it, or inspect past runs.")]
 pub struct Args {
     #[command(subcommand)]
     command: Cmd,

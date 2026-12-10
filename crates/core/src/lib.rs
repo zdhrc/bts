@@ -23,5 +23,3 @@ pub mod mocking;
 pub mod providers;
 pub mod selection;
 pub mod skill;
-
-use mocking as dsl;

@@ -1,3 +1,4 @@
+//! The `check logs` command: lists recent run logs, or renders one to read.
 use crate::logging;
 use serde_json::Value as JsonValue;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use std::{fmt, fs};
 const VERDICT_WIDTH: usize = 80;
 
 #[derive(Debug, clap::Args)]
-#[command(about = "list recent run logs, or render one to read")]
+#[command(about = "List recent run logs, or render one to read.")]
 pub struct Args {
     /// The run log to display, using its file name from the listing.
     #[arg(value_name = "RUN", conflicts_with = "last")]

@@ -1,64 +1,317 @@
-# the world an agent works in stands beside it, and the world provider builds it by walking
-# a walk is built by the steps under it, taken in the order written, and neither it nor its steps emit a span
+# A traveler asks an airline to move them to a later flight.
+# The booking and the schedule belong to the conversation, so every lookup and every reply quote one record.
+# The traveler holds which day they want and what they are willing to pay.
+# The agent holds the change policies, and rebooking is a graph used as a step with a fare graph nested inside it.
+# The same fare graph prices the change again before the card is charged.
+# The reservation system stands outside the agent and is mocked whole. It holds the seats left on
+# each later flight, so every ticket issued takes one, and once a flight is full the next traveler
+# who accepts the offer is told it sold out.
 
-# the policies the agent works under, defined once, each a step of the list
-# the fee is a sentence of its own, so it can differ from trace to trace and still be read by name
-(policies:list)
-    -|:next|->(fee:sentence)
-        -|:next|->(:part {subject: "a same-day change", verb: "cost"})
-        =|:weighted|=>[
-            -|:next {weight: 3}|->(:part {complement: "75 USD"}),
-            -|:next {weight: 1}|->(:part {complement: "50 USD"}),
-        ]
-    -|:next|->(window:policy {subject: "the change window", verb: "close", complement: "two hours before departure"})
-    -|:next|->(payment:policy {subject: "the fare difference", verb: "be", modal: "must", complement: "paid before the new ticket is issued"});
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+(time:provider);
 
-# the later flight the search finds: the date never changes, and the departure and its fare are drawn together
-(later:entity)
-    -|:next|->(:given {value: {date: "2026-11-20"}})
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(:given {value: {departs: "17:30", fare_difference: 1240.5}}),
-        -|:next {weight: 1}|->(:given {value: {departs: "19:05", fare_difference: 980}}),
-    ];
+# the messages the two sides exchange. An ask also carries the day it is about, as a parsed request would
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge {day: {type: "string"}})-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(decline:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(offer:edge)-|:extends|->(agent_act);
++(refuse:edge)-|:extends|->(agent_act);
++(confirm:edge)-|:extends|->(agent_act);
++(wrap_up:edge)-|:extends|->(agent_act);
 
-# the traveler writes in text messages, and each fork chooses one part of what they ask
-(traveler:persona {style: "text_message"})
-    -|:next|->(ask:sentence)
-        -|:next|->(:part {subject: "I", person: "first"})
-        =|:weighted|=>[
-            -|:next {weight: 2}|->(:part {modal: "can", form: "question"}),
-            -|:next {weight: 1}|->(:part {modal: "could", form: "question"}),
-            -|:next {weight: 1}|->(:part {modal: "must"}),
-        ]
-        =|:weighted|=>[
-            -|:next {weight: 1}|->(:part {verb: "change", complement: "my flight"}),
-            -|:next {weight: 1}|->(:part {verb: "switch", complement: "to a later flight"}),
-        ];
+# the traveler opens with the request and then says which day suits them
++(opener:graph
+    -|:entry|->(silent:vertex)
+        -|:request {text: change.text, about: ["flight"]}|->(asked:vertex)
+            -|:detail {text: day.text}|->(told:vertex)
+                -|:exit|->,
+)
+    -|:emits|->(say);
 
-# the agent reads the world by name
-(flight_change:agent) {input: {booking: "AB42"}, output: reply.output.content};
-(flight_change)-|:next|->(request:task {name: "flight-change"}) {
-    input: flight_change.input,
-    output: reply.output.content,
-    tags: ["flight-change"],
-};
-(request)-|:calls|->(search:tool {name: "search_flights"}) {
-        input: {booking: request.input.booking},
-        # the tool returns the flight the world holds, so the reply quotes the same one
-        output: later.attributes,
-    }
-    # what the agent says is a statement on its own path
-    -|:next|->(found:statement {subject: "I", person: "first", verb: "find", complement: "a later flight", tense: "past"})
-    # the reply relates two statements and formats what the search returned
-    -|:next|->(reply:llm {name: "Chat Completion"}) {
-        input: [
-            {role: "system", content: compose(["Follow the change policies.", policies.text])},
-            {role: "user", content: ask.text},
++(traveler:graph
+    # what the traveler wants, and the most they will pay for it
+    (wish:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 3}|->(:given{value: "today"}),
+            -|:control{weight: 2}|->(:given{value: "tomorrow"}),
         ],
-        output: {role: "assistant", content: format("{} It leaves on {} at {}. {}",
-            combine([found.clause, fee.clause], "and"),
-            format_date(search.output.date, {style: "long"}),
-            format_time(search.output.departs),
-            payment.text)},
-        metadata: {model: "gpt-4o-mini", provider: "openai"},
-    };
+    (limit:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:given{value: 400}),
+            -|:control{weight: 1}|->(:given{value: 120}),
+        ],
+    # the traveler writes in text messages, and each split chooses one part of what they say
+    (voice:persona{style: "text_message"})
+        -|:control|->(change:sentence)
+            -|:control|->(:part{subject: "I", person: "first"})
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:part{modal: "can", form: "question"}),
+                -|:control{weight: 1}|->(:part{modal: "could", form: "question"}),
+                -|:control{weight: 1}|->(:part{modal: "must"}),
+            ]
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:part{verb: "change", complement: "my flight"}),
+                -|:control{weight: 1}|->(:part{verb: "switch", complement: "to a later flight"}),
+            ]
+        -|:control|->(day:sentence)
+            =|:exclusive|=>[
+                -|:control{guard: wish.value == "today"}|->(:part{subject: "anything later today", verb: "work"}),
+                -|:control{guard: wish.value != "today"}|->(:part{subject: "tomorrow morning", verb: "suit", complement: "me better"}),
+            ]
+        -|:control|->(yes:statement{subject: "you", person: "second", form: "command", polite: true, verb: "book", complement: "it"})
+        -|:control|->(no:statement{subject: "that", verb: "be", complement: "more than I can spend"})
+        -|:control|->(stay:statement{subject: "I", person: "first", modal: "will", verb: "keep", complement: "the flight I have"}),
+
+    -|:entry|->(opening:vertex)
+        -|:calls|->(words:composition {text: paragraph(context.actions)}
+            (teller:opener),
+            (form:message),
+        ),
+    (opening)-|:ask {content: words.text, day: wish.value}|->(waiting:vertex)
+        -|:offer|->(deciding:vertex)
+            =|:exclusive|=>[
+                -|:accept{guard: schedule.attributes.fare_difference <= limit.value} {content: yes.text}|->(paying:vertex),
+                -|:decline{guard: schedule.attributes.fare_difference > limit.value} {content: paragraph([no.text, stay.text])}|->(leaving:vertex),
+            ],
+    (waiting)-|:refuse|->(resigned:vertex)
+        -|:decline {content: stay.text}|->(leaving),
+    (paying)-|:confirm|->(done:vertex)
+        -|:exit|->,
+    (leaving)-|:wrap_up|->(done),
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+# one reply of the agent: a model call, paced like a person reading and a model writing
++(reply:vertex{name: {default: "compose_reply"}} {
+    metadata: {value: {model: "gpt-4o-mini", provider: "openai"}},
+    duration: {value: range(0.5, 1.4)},
+})
+    -|:extends|->(llm);
+
+# what a tool can ask of the reservation system, each with what it is asked with
++(search_flights:edge {booking: {type: "string"}, day: {type: "string"}})
+    -|:extends|->(action);
++(issue_ticket:edge {booking: {type: "string"}, day: {type: "string"}})
+    -|:extends|->(action);
+
+# what the reservation system does with a call: a search reads the flight, a ticket takes a seat on it
++(inventory:graph
+    -|:entry|->(open:vertex)
+        -|:search_flights {reply: flights[search_flights.day]}|->(open),
+    (open)-|:issue_ticket{guard: flights[issue_ticket.day].seats > 0} {
+        flights[issue_ticket.day].seats: flights[issue_ticket.day].seats - 1,
+        issued: issued + 1,
+        reply: {
+            ticket: format("{}-R{}", issue_ticket.booking, issued + 1),
+            flight: flights[issue_ticket.day].flight,
+            status: "issued",
+        },
+        error: "that flight has no seats left",
+    }|->(open),
+)
+    -|:accepts|->(search_flights)
+    -|:accepts|->(issue_ticket);
+
+# the reservation system: the later flights with the seats left on each, and the tickets issued this run
+(reservations:system{name: "reservations"} {
+    flights: {
+        today: {flight: "AB 126", date: "2026-11-20", departs: "17:30", seats: 2},
+        tomorrow: {flight: "AB 102", date: "2026-11-21", departs: "07:15", seats: 1},
+    },
+    issued: 0,
+}
+    (seats:inventory),
+);
+
+# what a change costs: the fare difference the schedule holds and the fee the policies state
++(fare:graph
+    -|:entry|->(difference:tool{name: "price_difference"} {
+        input: {booking: booking.attributes.id, day: intent.output.day},
+        output: {fare_difference: schedule.attributes.fare_difference, currency: "USD"},
+    })
+        -|:control|->(total:tool{name: "apply_change_fee"} {
+            input: {fare_difference: difference.output.fare_difference, change_fee: tariff.value},
+            output: {change_fee: tariff.value, total: difference.output.fare_difference + tariff.value, currency: "USD"},
+        })
+            -|:exit|->,
+);
+
+# rebooking finds the later flight, prices it with a fare graph, and words the offer
++(rebooking:graph
+    -|:entry|->(search:tool{
+        name: "search_flights",
+        system: reservations,
+        description: "Find the later flight on the day the traveler asked for, with the seats left on it.",
+    } {
+        input: {booking: booking.attributes.id, day: intent.output.day},
+    })
+        -|:control|->(quote:fare)
+            -|:control|->(pitch:reply{name: "draft_offer"} {
+                input: [{role: "system", content: compose(["Follow the change policies.", policies.text])}, ...context.actions],
+                output: {
+                    role: "assistant",
+                    content: format(
+                        "{} It leaves on {} at {}. With the fare difference the total is {} USD. {}",
+                        found.text,
+                        format_date(search.output.date, {style: "long"}),
+                        format_time(search.output.departs),
+                        (quote).(total).output.total,
+                        payment.text,
+                    ),
+                },
+            })
+                -|:exit|->,
+);
+
+# ticketing prices the change again, charges the card and issues the ticket
++(ticketing:graph
+    -|:entry|->(recheck:fare)
+        -|:control|->(charge:tool{name: "charge_card"} {
+            input: {booking: booking.attributes.id, amount: (recheck).(total).output.total},
+            output: {status: "paid", amount: (recheck).(total).output.total},
+        })
+            # the system refuses when the last seat went to an earlier traveler
+            -|:control|->(issue:tool{
+                name: "issue_ticket",
+                system: reservations,
+                description: "Issue the new ticket and take a seat on the flight. Fails when the flight is full.",
+            } {
+                input: {booking: booking.attributes.id, day: intent.output.day},
+            })
+                -|:control|->(receipt:reply{name: "draft_receipt"} {
+                    input: [{role: "system", content: compose(["Follow the change policies.", policies.text])}, ...context.actions],
+                    output: {
+                        role: "assistant",
+                        content: issue.error == null
+                            ? format(
+                                "You're booked on flight {}. Ticket {} is in your email and the card was charged {} USD.",
+                                issue.output.flight,
+                                issue.output.ticket,
+                                charge.output.amount,
+                            )
+                            : format(
+                                "The last seat on that flight was just taken, so your original flight stands and the {} USD charge is being reversed.",
+                                charge.output.amount,
+                            ),
+                    },
+                })
+                    -|:exit|->,
+);
+
++(airline:graph
+    # the policies the agent works under. The fee varies, and the sentence that states it reads the same fact as the price
+    (tariff:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 3}|->(:given{value: 75}),
+            -|:control{weight: 1}|->(:given{value: 50}),
+        ],
+    (policies:list)
+        -|:control|->(fee:sentence)
+            -|:control|->(:part{subject: "a flight change", verb: "cost", complement: format("{} USD", tariff.value)})
+        -|:control|->(window:policy{subject: "the change window", verb: "close", complement: "two hours before departure"})
+        -|:control|->(payment:policy{subject: "the fare difference", verb: "be", modal: "must", complement: "paid before the new ticket is issued"}),
+    # what the agent found and what it costs, joined into one sentence
+    (found:compound{relation: "and"})
+        -|:control|->(:statement{subject: "I", person: "first", verb: "find", complement: "a later flight", tense: "past"})
+        -|:control|->(fee),
+
+    -|:entry|->(idle:vertex)
+        -|:ask|->(intent:llm{name: "extract_intent"} {
+            input: [
+                {role: "system", content: "Extract which day the traveler wants to fly."},
+                {role: "user", content: context.actions[0].content},
+            ],
+            output: {day: context.actions[0].day},
+            metadata: {model: "gpt-4o-mini", provider: "openai"},
+        })
+            -|:control|->(lookup:tool{name: "lookup_booking"} {
+                input: {booking: booking.attributes.id},
+                output: booking.attributes,
+            })
+                =|:exclusive|=>[
+                    -|:control{guard: lookup.output.window == "open"}|->(quoting:task{name: "rebooking_agent"} {
+                        input: intent.output,
+                        output: (change).(pitch).output.content,
+                    }),
+                    -|:control{guard: lookup.output.window != "open"}|->(refusing:reply {
+                        input: [{role: "system", content: compose(["Follow the change policies.", policies.text])}, ...context.actions],
+                        output: {
+                            role: "assistant",
+                            content: format(
+                                "Flight {} leaves at {}, so I can't move you now. {}",
+                                lookup.output.flight,
+                                format_time(lookup.output.departs),
+                                window.text,
+                            ),
+                        },
+                    }),
+                ],
+    (quoting)-|:calls|->(change:rebooking),
+    (quoting)-|:offer {content: quoting.output}|->(offered:vertex)
+        -|:accept|->(issuing:task{name: "ticketing_agent"} {
+            input: context.actions[len(context.actions) - 1].content,
+            output: (ticket).(receipt).output.content,
+        })
+            -|:calls|->(ticket:ticketing),
+    (issuing)-|:confirm {content: issuing.output}|->(closed:vertex)
+        -|:exit|->,
+    (offered)-|:decline|->(closing:reply {
+        input: [{role: "system", content: compose(["Follow the change policies.", policies.text])}, ...context.actions],
+        output: {role: "assistant", content: "Understood. Your seat on flight ${lookup.output.flight} is unchanged."},
+    })
+        -|:wrap_up {content: closing.output.content}|->(closed),
+    (refusing)-|:refuse {content: refusing.output.content}|->(refused:vertex)
+        -|:decline|->(closing),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+# how long the traveler takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "2/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
+(flight_change:agent {input: talk.opened, output: conversation.output});
+(flight_change)-|:control|->(conversation:task{name: "flight-change"} {
+    input: flight_change.input,
+    output: {message: talk.closed, turns: talk.turns},
+    metadata: {booking: (talk).(booking).attributes.id, wanted: (talk).(flyer).(wish).value},
+    tags: ["flight-change"],
+})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        # the booking as the airline holds it. Now and then the change window has already closed
+        (booking:entity)
+            -|:control|->(:given{value: {id: "AB42", flight: "AB 118", departs: "14:10"}})
+            =|:exclusive|=>[
+                -|:control{weight: 4}|->(:given{value: {window: "open"}}),
+                -|:control{weight: 1}|->(:given{value: {window: "closed"}}),
+            ],
+        # what moving costs: the fare difference is drawn for the conversation
+        (schedule:entity)
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:given{value: {fare_difference: 95}}),
+                -|:control{weight: 1}|->(:given{value: {fare_difference: 180}}),
+            ],
+        # the time the conversation keeps, which every timer measures against
+        (clock:clock),
+        (flyer:traveler),
+        # how long the traveler takes to write
+        (keys:typing),
+        (desk:airline),
+    );

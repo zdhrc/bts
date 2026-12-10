@@ -1,3 +1,4 @@
+//! The Braintrust credentials and the project selected with `bt switch`.
 use crate::config::{
     DEFAULT_MAX_ATTACHMENT_FILE_BYTES, DEFAULT_MAX_ATTACHMENT_TOTAL_BYTES, DEFAULT_MAX_ATTACHMENT_UPLOADS,
     DEFAULT_REQUEST_TIMEOUT, DEFAULT_WRITE_CONCURRENCY, project_root,

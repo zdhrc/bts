@@ -1,0 +1,329 @@
+# An inbound sales lead fills in a contact form, and an agent decides what happens next.
+# The lead is enriched, scored and routed: a strong fit gets a meeting, a possible fit joins a nurture
+# sequence, and the rest are archived with a polite reply.
+# The enrichment is a graph that holds two more graphs, a company profile and a contact profile, which
+# run in parallel and are joined. The score is a kind of its own that computes its output from its input.
+# The CRM stands outside the agent and is mocked whole. It holds the companies and contacts the
+# lookups read, and it remembers what was done with each lead, so a meeting slot is held once, a
+# contact joins a sequence once, and a lead who writes in again is told so.
+
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
+# who wrote in, drawn together so the company, the title and the size agree
+(lead:entity)
+    =|:exclusive|=>[
+        -|:control{weight: 2}|->(:given{value: {
+            name: "Priya Raman",
+            email: "priya@harborfreight.example",
+            company: "Harbor Freightways",
+            title: "VP of Operations",
+            seniority: "executive",
+            employees: 850,
+            industry: "logistics",
+            need: "routing for 40 depots",
+        }}),
+        -|:control{weight: 3}|->(:given{value: {
+            name: "Tom Okafor",
+            email: "tom@lanternbooks.example",
+            company: "Lantern Books",
+            title: "Operations Manager",
+            seniority: "manager",
+            employees: 60,
+            industry: "retail",
+            need: "delivery tracking for our web shop",
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            name: "Ali Demir",
+            email: "ali.demir@mailbox.example",
+            company: "none given",
+            title: "Student",
+            seniority: "individual",
+            employees: 1,
+            industry: "education",
+            need: "route planning for a class project",
+        }}),
+    ];
+
+# the first opening in the rep's calendar
+(opening:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: "Tuesday at 10"}),
+        -|:control{weight: 1}|->(:given{value: "Wednesday at 2"}),
+    ];
+
+# what the lead wrote in the form
+(inquiry:sentence {defaults: {subject: "we", person: "first", number: "plural"}})
+    -|:control|->(:part{complement: lead.attributes.need})
+    =|:exclusive|=>[
+        -|:control{weight: 2}|->(:part{verb: "need"}),
+        -|:control{weight: 1}|->(:part{verb: "look", aspect: "progressive", complement: format("for {}", lead.attributes.need)}),
+        -|:control{weight: 1}|->(:part{modal: "would", verb: "like", complement: format("a demo of {}", lead.attributes.need)}),
+    ];
+
+# what the rep's reply may say, one sentence for each way a lead can go
+(rep:persona{style: "professional"})
+    -|:control|->(invite:statement{
+        subject: "I",
+        person: "first",
+        aspect: "perfect",
+        verb: "hold",
+        complement: format("a 30 minute call for {}", opening.value),
+    })
+    -|:control|->(follow_up:statement{
+        subject: "I",
+        person: "first",
+        modal: "will",
+        verb: "send",
+        complement: "a short guide and check in next month",
+    })
+    -|:control|->(decline:statement{
+        subject: "our product",
+        verb: "be",
+        complement: "built for delivery teams so the free planner may suit you better",
+    });
+
+# what a tool can ask of the CRM, each with what it is asked with
++(match_company:edge {domain: {type: "string"}})
+    -|:extends|->(action);
++(get_firmographics:edge {company: {type: "string"}})
+    -|:extends|->(action);
++(lookup_contact:edge {email: {type: "string"}})
+    -|:extends|->(action);
++(hold_meeting:edge {slot: {type: "string"}, attendee: {type: "string"}})
+    -|:extends|->(action);
++(add_to_sequence:edge {email: {type: "string"}, sequence: {type: "string"}})
+    -|:extends|->(action);
++(archive_lead:edge {email: {type: "string"}, reason: {type: "string"}})
+    -|:extends|->(action);
+
+# what the CRM does with a call: lookups read its records, and each lead is acted on once
++(pipeline:graph
+    -|:entry|->(open:vertex)
+        -|:match_company {reply: domains[match_company.domain]}|->(open),
+    (open)-|:get_firmographics {reply: companies[get_firmographics.company]}|->(open),
+    (open)-|:lookup_contact {
+        contacts[lookup_contact.email].inquiries: contacts[lookup_contact.email].inquiries + 1,
+        reply: {
+            name: contacts[lookup_contact.email].name,
+            title: contacts[lookup_contact.email].title,
+            seniority: contacts[lookup_contact.email].seniority,
+            inquiries: contacts[lookup_contact.email].inquiries + 1,
+        },
+    }|->(open),
+    # a slot in the rep's calendar is held for one lead
+    (open)-|:hold_meeting{guard: calendar[hold_meeting.slot] == "free"} {
+        calendar[hold_meeting.slot]: hold_meeting.attendee,
+        reply: {slot: hold_meeting.slot, status: "held"},
+        error: "that slot is already held for another lead",
+    }|->(open),
+    # a contact is in one sequence at a time
+    (open)-|:add_to_sequence{guard: contacts[add_to_sequence.email].sequence == "none"} {
+        contacts[add_to_sequence.email].sequence: add_to_sequence.sequence,
+        reply: {status: "enrolled", next_touch_days: 30},
+        error: "this contact is already in a sequence",
+    }|->(open),
+    (open)-|:archive_lead {
+        contacts[archive_lead.email].archived: true,
+        archived: archived + 1,
+        reply: {status: "archived", archived: archived + 1},
+    }|->(open),
+)
+    -|:accepts|->(match_company)
+    -|:accepts|->(get_firmographics)
+    -|:accepts|->(lookup_contact)
+    -|:accepts|->(hold_meeting)
+    -|:accepts|->(add_to_sequence)
+    -|:accepts|->(archive_lead);
+
+# the CRM: the companies it knows by domain and by name, its contacts, the rep's calendar and a count
+(crm:system{name: "crm"} {
+    domains: {
+        "harborfreight.example": {company: "Harbor Freightways", matched: true},
+        "lanternbooks.example": {company: "Lantern Books", matched: true},
+        "mailbox.example": {company: "none given", matched: false},
+    },
+    companies: {
+        "Harbor Freightways": {employees: 850, industry: "logistics"},
+        "Lantern Books": {employees: 60, industry: "retail"},
+        "none given": {employees: 1, industry: "education"},
+    },
+    contacts: {
+        "priya@harborfreight.example": {
+            name: "Priya Raman",
+            title: "VP of Operations",
+            seniority: "executive",
+            inquiries: 0,
+            sequence: "none",
+            archived: false,
+        },
+        "tom@lanternbooks.example": {
+            name: "Tom Okafor",
+            title: "Operations Manager",
+            seniority: "manager",
+            inquiries: 0,
+            sequence: "none",
+            archived: false,
+        },
+        "ali.demir@mailbox.example": {
+            name: "Ali Demir",
+            title: "Student",
+            seniority: "individual",
+            inquiries: 0,
+            sequence: "none",
+            archived: false,
+        },
+    },
+    calendar: {"Tuesday at 10": "free", "Wednesday at 2": "free"},
+    archived: 0,
+}
+    (deals:pipeline),
+);
+
+# the company as the CRM knows it
++(company_profile:graph
+    -|:entry|->(match:tool{
+        name: "match_company",
+        system: crm,
+        description: "Find the company an email domain belongs to.",
+    } {
+        input: {domain: split(request.input.email, "@")[1]},
+        duration: range(0.1, 0.4),
+    })
+        -|:control|->(firmographics:tool{
+            name: "get_firmographics",
+            system: crm,
+            description: "Read the size and industry of a company.",
+        } {
+            input: {company: match.output.company},
+            duration: range(0.2, 0.6),
+        })
+            -|:exit|->,
+);
+
+# the person as the CRM knows them
++(contact_profile:graph
+    -|:entry|->(person:tool{
+        name: "lookup_contact",
+        system: crm,
+        description: "Read a contact by email and count the inquiry.",
+    } {
+        input: {email: request.input.email},
+        duration: range(0.1, 0.3),
+    })
+        -|:exit|->,
+);
+
+# enrichment: clean the address, look up both profiles at once, then make one record
++(enrichment:graph
+    -|:entry|->(clean:tool{name: "normalize_email"} {
+        input: request.input.email,
+        output: lower(trim(self.input)),
+        duration: 0.01,
+    })
+        =|:parallel|=>[
+            -|company_side:control|->(firm:company_profile),
+            -|contact_side:control|->(contact:contact_profile),
+        ]
+            [|company_side|, |contact_side|]=|:synchronize{observe: "result"}|=>(record:task{name: "merge_profiles"} {
+                input: {company: (firm).(firmographics).output, contact: (contact).(person).output},
+                output: {
+                    employees: self.input.company.employees,
+                    industry: self.input.company.industry,
+                    seniority: self.input.contact.seniority,
+                    title: self.input.contact.title,
+                },
+            })
+                -|:exit|->,
+);
+
+# a fit score states once how it is computed, and each instance writes its input alone
++(fit_score:vertex {
+    output: {
+        type: "object",
+        value: {
+            score: clamp(
+                ${self.input.employees >= 500 ? 45 : self.input.employees >= 50 ? 30 : 5}
+                    + ${self.input.seniority == "executive" ? 35 : self.input.seniority == "manager" ? 20 : 0}
+                    + ${self.input.industry == "logistics" ? 15 : self.input.industry == "retail" ? 10 : 0},
+                0,
+                100,
+            ),
+        },
+    },
+})
+    -|:extends|->(tool);
+
+# booking a meeting: find a slot, then hold it
++(meeting:graph
+    -|:entry|->(calendar:tool{name: "find_rep_availability"} {
+        input: {territory: lead.attributes.industry},
+        output: {slots: [opening.value]},
+    })
+        # the CRM refuses a slot that an earlier lead already holds
+        -|:control|->(booking:tool{
+            name: "hold_meeting",
+            system: crm,
+            description: "Hold a slot in the rep's calendar for a lead. Fails when the slot is taken.",
+        } {
+            input: {slot: calendar.output.slots[0], attendee: request.input.email},
+        })
+            -|:exit|->,
+);
+
+(qualifier:agent {
+    input: {email: lead.attributes.email, company: lead.attributes.company, message: inquiry.text},
+    output: request.output,
+});
+(qualifier)-|:control|->(request:task{name: "qualify_lead"} {
+    input: qualifier.input,
+    output: {route: grade.local.tier, score: grade.output.score, reply: reply.output.content},
+    metadata: {source: "contact_form"},
+    tags: ["sales", "inbound"],
+})
+    -|:calls|->(enrich:task{name: "enrich_lead"} {input: request.input.email, output: (profile).(record).output})
+        -|:calls|->(profile:enrichment);
+(enrich)-|:control|->(grade:fit_score{name: "score_fit"} {
+    input: enrich.output,
+    local: {tier: self.output.score >= 70 ? "meeting" : self.output.score >= 40 ? "nurture" : "archive"},
+})
+    =|:exclusive|=>[
+        -|strong:control{guard: grade.local.tier == "meeting"}|->(book:meeting),
+        -|possible:control{guard: grade.local.tier == "nurture"}|->(sequence:tool{
+            name: "add_to_sequence",
+            system: crm,
+            description: "Enroll a contact in a nurture sequence. Fails when the contact is already in one.",
+        } {
+            input: {email: request.input.email, sequence: "operations-guide"},
+        }),
+        -|weak:control{guard: grade.local.tier == "archive"}|->(archive:tool{
+            name: "archive_lead",
+            system: crm,
+            description: "Archive a lead with the reason it was not pursued.",
+        } {
+            input: {email: request.input.email, reason: "outside target accounts"},
+        }),
+    ]
+        [|strong|, |possible|, |weak|]=|:discriminator{observe: "result"}|=>(reply:llm{name: "draft_reply"} {
+            input: [
+                {role: "system", content: "Reply to an inbound lead in two sentences. Say what happens next."},
+                {role: "user", content: request.input.message},
+            ],
+            output: {
+                role: "assistant",
+                # a refusal from the CRM changes what the rep can promise
+                content: grade.local.tier == "meeting"
+                    ? (book).(booking).error == null
+                        ? invite.text
+                        : "That time has just been taken, so I will send you two other times today."
+                    : grade.local.tier == "nurture"
+                        ? sequence.error == null
+                            ? follow_up.text
+                            : "You already have our guide, so I will check in next month as planned."
+                        : decline.text,
+            },
+            metadata: {model: "claude-haiku-4-5", tier: grade.local.tier},
+            duration: range(0.5, 1.2),
+        });

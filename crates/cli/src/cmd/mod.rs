@@ -1,3 +1,4 @@
+//! The commands of the cli, the parsers their flags share and the error each returns.
 mod build;
 mod check;
 mod init;
@@ -8,24 +9,24 @@ mod write;
 
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, clap::ValueEnum)]
-enum Distribution {
-    #[default]
-    Linear,
-    Sine,
-}
-
-impl From<Distribution> for crate::data::Distribution {
-    fn from(value: Distribution) -> Self {
-        match value {
-            Distribution::Linear => Self::Linear,
-            Distribution::Sine => Self::Sine,
-        }
-    }
+// a preset name or an expression over the clock
+fn parse_distribution(value: &str) -> Result<crate::data::Distribution, String> {
+    value.parse().map_err(|error: crate::data::RateError| {
+        let presets: Vec<&str> = crate::data::RATE_PRESETS.iter().map(|(name, _)| *name).collect();
+        format!(
+            "{error}\nwrite one of {} or an expression such as `1 + 0.8 * sin(2 * pi * hour / 24)`",
+            presets.join(", ")
+        )
+    })
 }
 
 #[derive(Debug, clap::Parser)]
-#[command(name = "bts", version, about = "another synthetics generator", propagate_version = true)]
+#[command(
+    name = "bts",
+    version,
+    about = "A framework for turning graph definitions into behavior models.",
+    propagate_version = true
+)]
 pub struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -77,6 +78,14 @@ fn render_diags(source_name: &str, src: &str, diags: &bts_lang::Diags) -> String
         .map(|diag| diag.render(source_name, src))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// a count that says what it wants, where the number type would say what it is
+fn parse_count(value: &str) -> Result<std::num::NonZeroUsize, String> {
+    match value.parse::<usize>() {
+        Ok(count) => std::num::NonZeroUsize::new(count).ok_or_else(|| "write a whole number of 1 or more".to_owned()),
+        Err(_) => Err(format!("`{value}` is not a whole number of 1 or more")),
+    }
 }
 
 fn parse_selector(source: &str) -> Result<crate::selection::ResourceSelector, String> {
@@ -185,7 +194,7 @@ mod tests {
         assert!(parse_selector("trace.one").unwrap_err().starts_with("--select expects"));
         assert!(parse_selector("dataset[").unwrap_err().starts_with("--select:1:"));
         assert!(parse_filter("trace.output == 1").unwrap_err().starts_with("--filter:1:1:"));
-        assert!(parse_filter("block.kind ==").unwrap_err().starts_with("--filter:1:"));
+        assert!(parse_filter("part.kind ==").unwrap_err().starts_with("--filter:1:"));
     }
 
     #[test]

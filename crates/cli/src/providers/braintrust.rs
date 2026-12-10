@@ -1,3 +1,4 @@
+//! What the commands ask of Braintrust: its config, its client, and how a run is previewed and summarised.
 use super::{AgentAdapter, CodeAdapter, DataAdapter, TraceRun};
 use crate::{code, config::Settings};
 use bts_core::providers::braintrust;
@@ -151,7 +152,7 @@ impl AgentAdapter for Adapter {
         model: &bts_core::mocking::Model,
         seed: u64,
     ) -> Result<braintrust::mocking::code::CodeTarget, Error> {
-        let project = if model.experiments.is_empty() {
+        let project = if braintrust::resources(model).experiments.is_empty() {
             String::new()
         } else {
             <Self as CodeAdapter>::config(self)?
@@ -170,4 +171,16 @@ impl AgentAdapter for Adapter {
             .agent_assembly(model, lang, assembly)
             .map_err(|error| code::AgentError::Generation(error.to_string()))
     }
+}
+
+/// Keeps a model whose module declares Braintrust, for a command that sends to it.
+pub(crate) fn declared(model: bts_core::mocking::Model) -> Result<bts_core::mocking::Model, bts_lang::Diags> {
+    if model.walked.graph.providers.iter().any(|provider| provider == "braintrust") {
+        return Ok(model);
+    }
+    Err(vec![bts_lang::Diag {
+        when: bts_lang::DiagPhase::Validation,
+        what: "this sends to Braintrust, which the module does not declare, add `(braintrust:provider);`".to_owned(),
+        r#where: bts_lang::SrcRange::new(0, 0),
+    }])
 }

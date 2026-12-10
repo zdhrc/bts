@@ -1,0 +1,217 @@
+# A customer of a subscription product writes to support about a charge, over one to four messages.
+# Each message is a trace of its own, and the traces of one thread share a customer, a plan and an invoice.
+# The world is drawn once for a thread, so the invoice the customer names is the one the lookup returns.
+# The lookup is a graph used as a step, and the refund review that holds it is a graph too.
+# The billing system stands outside the agent and is mocked whole. It holds each invoice and the
+# refund opened for it, so the first message about an invoice opens a refund and every later one,
+# in this thread or another, is told one is already open.
+
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
+# a thread is one to four traces, and most threads are two or three messages long
+(thread:series{turns: 1, up_to: 4, weights: [2, 4, 3, 1]});
+
+# how the customer writes, the same for the whole thread
+(tone:fact{per: thread.number})
+    =|:exclusive|=>[
+        -|:control{weight: 2}|->(:given{value: "text_message"}),
+        -|:control{weight: 2}|->(:given{value: "conversational"}),
+        -|:control{weight: 1}|->(:given{value: "professional"}),
+    ];
+
+# what the thread is about, which the customer and the agent both speak to
+(topic:fact{per: thread.number})
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: "charged_twice"}),
+        -|:control{weight: 2}|->(:given{value: "charged_after_canceling"}),
+    ];
+
+(plan:entity{per: thread.number})
+    -|:control|->(:given{value: {name: "Team", seats: 12}})
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: {interval: "monthly", price: 49}}),
+        -|:control{weight: 1}|->(:given{value: {interval: "annual", price: 490}}),
+    ];
+
+# the invoice reads the plan it bills
+(invoice:entity{per: thread.number})
+    -|:control|->(:given{value: {amount: plan.attributes.price, currency: "USD"}})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: {id: "INV-20418", issued: "2026-10-02"}}),
+        -|:control{weight: 1}|->(:given{value: {id: "INV-20733", issued: "2026-10-17"}}),
+    ];
+
+# the plan and the invoice belong together, so each reads the other through the relation
+(billed:hyperedge);
+(billed)-|:incidence|-(plan);
+(billed)-|:incidence|-(invoice);
+
+# two rules are fixed and the refund window follows the plan
+(policies:list{per: thread.number})
+    -|:control|->(:policy{subject: "agents", number: "plural", modal: "must", verb: "check", complement: "the invoice first"})
+    -|:control|->(refund:sentence)
+        -|:control|->(:part{subject: "customers", number: "plural", modal: "can", verb: "request"})
+        =|:exclusive|=>[
+            -|:control{guard: plan.attributes.interval == "annual"}|->(:part{complement: "a refund within 30 days"}),
+            -|:control{guard: plan.attributes.interval == "monthly"}|->(:part{complement: "a refund within 14 days"}),
+        ]
+    -|:control|->(:policy{subject: "refunds", number: "plural", verb: "return", complement: "to the original card"});
+
+# what the customer says, one sentence for each turn of the thread
+(customer:persona{style: tone.value, per: thread.number})
+    -|:control|->(:sentence)
+        -|:control|->(:part{subject: "you", person: "second", verb: "charge", tense: "past"})
+        =|:exclusive|=>[
+            -|:control{guard: topic.value == "charged_twice"}|->(:part{complement: "me twice this month"}),
+            -|:control{guard: topic.value == "charged_after_canceling"}|->(:part{complement: "me after I canceled"}),
+        ]
+    -|:control|->(:sentence)
+        -|:control|->(:part{subject: "the invoice number", verb: "be", complement: invoice.attributes.id})
+    -|:control|->(:sentence {defaults: {form: "question"}})
+        -|:control|->(:part{subject: "you", person: "second", verb: "refund", complement: "the charge"})
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:part{modal: "can"}),
+            -|:control{weight: 1}|->(:part{modal: "could", polite: true}),
+        ]
+    -|:control|->(:sentence)
+        -|:control|->(:part{subject: "that", verb: "work", complement: "for me"});
+
+# what the agent replies, one sentence for each turn, on the same topic
+(helper:persona{per: thread.number})
+    -|:control|->(:sentence)
+        -|:control|->(:part{subject: "I", person: "first", modal: "can", verb: "look"})
+        =|:exclusive|=>[
+            -|:control{guard: topic.value == "charged_twice"}|->(:part{complement: "into the second charge"}),
+            -|:control{guard: topic.value == "charged_after_canceling"}|->(:part{complement: "into the charge after you canceled"}),
+        ]
+    -|:control|->(:sentence)
+        -|:control|->(:part{
+            subject: "I",
+            person: "first",
+            verb: "find",
+            tense: "past",
+            complement: format("invoice {} for {} dollars", invoice.attributes.id, invoice.attributes.amount),
+        })
+    -|:control|->(:sentence)
+        -|:control|->(:part{subject: "I", person: "first", modal: "will", verb: "refund", complement: "the charge to the original card"})
+    -|:control|->(:sentence)
+        -|:control|->(:part{subject: "you", person: "second", verb: "be", complement: "welcome"});
+
+# what a tool can ask of the billing system, each with what it is asked with
++(find_invoice:edge {invoice: {type: "string"}})
+    -|:extends|->(action);
++(open_refund:edge {invoice: {type: "string"}, interval: {type: "string"}, rule: {type: "string"}})
+    -|:extends|->(action);
+
+# what billing does with a call: an invoice is read freely and refunded once
++(ledger:graph
+    -|:entry|->(open:vertex)
+        -|:find_invoice {
+            invoices[find_invoice.invoice].lookups: invoices[find_invoice.invoice].lookups + 1,
+            reply: {
+                id: find_invoice.invoice,
+                issued: invoices[find_invoice.invoice].issued,
+                currency: invoices[find_invoice.invoice].currency,
+                refund: invoices[find_invoice.invoice].refund,
+            },
+        }|->(open),
+    (open)-|:open_refund{guard: invoices[open_refund.invoice].refund == "none"} {
+        invoices[open_refund.invoice].refund: "open",
+        refunds: refunds + 1,
+        reply: {eligible: true, rule: open_refund.rule, refund: refunds + 1},
+        error: "a refund is already open for this invoice",
+    }|->(open),
+)
+    -|:accepts|->(find_invoice)
+    -|:accepts|->(open_refund);
+
+# the billing system: each invoice, how often it was looked up and whether a refund is open for it
+(billing_system:system{name: "billing"} {
+    invoices: {
+        "INV-20418": {issued: "2026-10-02", currency: "USD", lookups: 0, refund: "none"},
+        "INV-20733": {issued: "2026-10-17", currency: "USD", lookups: 0, refund: "none"},
+    },
+    refunds: 0,
+}
+    (books:ledger),
+);
+
+# the account lookup, written once: the invoice, then the plan it bills
++(account_lookup:graph
+    -|:entry|->(find:tool{
+        name: "find_invoice",
+        system: billing_system,
+        description: "Look up an invoice by its number.",
+    } {
+        input: {invoice: invoice.attributes.id},
+        duration: range(0.08, 0.3),
+    })
+        # the plan is the customer's own, so it is read from the world and not from billing
+        -|:control|->(billing:tool{name: "get_plan"} {
+            input: {invoice: find.output.id},
+            output: invoice.related.billed[0],
+            duration: range(0.05, 0.2),
+        })
+            -|:exit|->,
+);
+
+# the refund review is one unit in the trace: a task that holds the lookup and checks the window
++(refund_review:graph
+    -|:entry|->(review:task{name: "review_refund"} {
+        input: handle.input.message,
+        output: {
+            invoice: (account).(find).output.id,
+            refund: window.error == null ? "opened" : "already open",
+            rule: refund.text,
+        },
+    })
+        -|:calls|->(account:account_lookup)
+            # billing opens one refund for an invoice and refuses a second
+            -|:control|->(window:tool{
+                name: "open_refund",
+                system: billing_system,
+                description: "Open a refund for an invoice inside its refund window. Fails when one is already open.",
+            } {
+                input: {
+                    invoice: (account).(find).output.id,
+                    interval: (account).(billing).output.interval,
+                    rule: refund.text,
+                },
+            }),
+    (review)-|:exit|->,
+);
+
+(support:agent {
+    input: {message: customer.said[thread.turn], earlier: customer.said[0:thread.turn]},
+    output: handle.output,
+});
+(support)-|:control|->(handle:task{name: "handle_message"} {
+    input: support.input,
+    output: reply.output.content,
+    metadata: {thread_id: thread.id, turn: thread.turn, topic: topic.value, plan: plan.attributes.interval},
+    tags: ["support", "billing"],
+})
+    -|:calls|->(check:refund_review)
+        -|:control|->(reply:llm{name: "chat_completion"} {
+            # the rules, every earlier turn with its reply, and the message of this turn
+            input: conversation({system: policies.text, user: customer.said, assistant: helper.said, turn: thread.turn}),
+            # a refund that is already open is said plainly, and anything else gets the reply for this turn
+            output: {
+                role: "assistant",
+                content: (check).(review).output.refund == "already open"
+                    ? format(
+                        "A refund for invoice {} is already open, so there is nothing more you need to do.",
+                        (check).(review).output.invoice,
+                    )
+                    : helper.said[thread.turn],
+            },
+            metadata: {
+                model: "claude-sonnet-4-5",
+                reviewed: (check).(review).output.invoice,
+                refund: (check).(review).output.refund,
+            },
+            duration: range(0.6, 1.8),
+        });

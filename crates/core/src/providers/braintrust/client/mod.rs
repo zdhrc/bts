@@ -1,3 +1,4 @@
+//! The HTTP client for Braintrust, with its retries and its limit on concurrent requests.
 mod api;
 pub use api::{ApiError, checked};
 pub(crate) use api::{get_objects, single};
@@ -185,9 +186,16 @@ impl Request {
         self
     }
     pub fn send(self) -> Result<Response, Error> {
+        self.send_counted().1
+    }
+    /// Sends the request and says how many attempts were made, whether or not one succeeded.
+    pub fn send_counted(self) -> (u32, Result<Response, Error>) {
         let start = Instant::now();
         for attempt in 1..=self.client.config.retry_attempts {
-            let _permit = self.client.acquire(start + self.client.config.retry_max_elapsed)?;
+            let _permit = match self.client.acquire(start + self.client.config.retry_max_elapsed) {
+                Ok(permit) => permit,
+                Err(error) => return (attempt - 1, Err(error)),
+            };
             let request = self.inner.try_clone().expect("client requests use replayable bodies");
             let request = request.timeout(
                 self.client
@@ -214,9 +222,10 @@ impl Request {
                 || attempt == self.client.config.retry_attempts
                 || start.elapsed() + delay >= self.client.config.retry_max_elapsed
             {
-                return result
+                let result = result
                     .map(|inner| Response { inner, _permit })
                     .map_err(|error| Error::Http(error.without_url()));
+                return (attempt, result);
             }
             tracing::warn!(attempt, ?delay, "Braintrust request will retry");
             drop(result);

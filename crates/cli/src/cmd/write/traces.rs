@@ -1,4 +1,4 @@
-use crate::cmd::Distribution;
+//! The `write traces` command.
 use crate::config::{Settings, parse_duration};
 use crate::data;
 use crate::diag::SourceDiags;
@@ -8,27 +8,27 @@ use bts_core::mocking::data::Format as _;
 use bts_core::providers::DataProvider;
 use bts_core::providers::Provider as _;
 use std::{
-    env, fmt, fs,
+    env, fmt,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Debug, clap::Args)]
-#[command(about = "generate synthetic traces from a bts shape and write them to Braintrust")]
+#[command(about = "Generate synthetic traces from a bts shape and write them to Braintrust.")]
 #[command(group = clap::ArgGroup::new("window").required(true).args(["over", "start"]))]
-#[command(group = clap::ArgGroup::new("volume").required(true).args(["count", "rate"]))]
+#[command(group = clap::ArgGroup::new("volume").args(["count", "rate"]))]
 pub struct Args {
-    /// The bts shape file to generate from.
+    /// The bts file or module directory to generate from.
     #[arg(long, value_name = "PATH")]
     from: PathBuf,
 
-    /// The number of top-level traces to generate.
-    #[arg(long, value_name = "TRACES")]
+    /// The number of top-level traces to generate. With neither this nor `--rate`, each agent takes the arrivals the shape states.
+    #[arg(long, value_name = "TRACES", value_parser = crate::cmd::parse_count)]
     count: Option<NonZeroUsize>,
 
     /// The trace rate over the window, such as `20/h` or `0.5/m`.
-    #[arg(long, value_name = "RATE", value_parser = parse_rate)]
+    #[arg(long, value_name = "RATE", value_parser = bts_core::providers::time::rate)]
     rate: Option<f64>,
 
     /// The time window ending now, such as `1h` or `30m`.
@@ -40,30 +40,32 @@ pub struct Args {
     offset: Option<Duration>,
 
     /// The window start, including a time zone offset, such as `2026-08-27T14:00:00Z`.
-    #[arg(long, value_name = "TIMESTAMP", value_parser = parse_timestamp, requires = "end")]
+    #[arg(long, value_name = "TIMESTAMP", value_parser = parse_timestamp, requires = "end", conflicts_with = "over")]
     start: Option<SystemTime>,
 
     /// The window end, including a time zone offset. Use with `--start`.
-    #[arg(long, value_name = "TIMESTAMP", value_parser = parse_timestamp, requires = "start")]
+    #[arg(long, value_name = "TIMESTAMP", value_parser = parse_timestamp, requires = "start", conflicts_with = "over")]
     end: Option<SystemTime>,
 
-    /// How to distribute traces over the time window.
-    #[arg(long, value_name = "SHAPE", value_enum, default_value_t)]
-    dist: Distribution,
+    /// How busy each moment of the window is: `uniform`, `daily`, `weekly`, `business`, or an expression
+    /// over `hour`, `weekday`, `day` and `t`, such as `1 + 0.8 * sin(2 * pi * hour / 24)`. The clock is UTC.
+    /// Left out, traces are evenly spaced with `--count`, or follow what the shape states with a rate.
+    #[arg(long, value_name = "RATE", value_parser = crate::cmd::parse_distribution)]
+    dist: Option<data::Distribution>,
 
     /// The seed for random values. If omitted, a random seed is chosen and printed.
     #[arg(long, value_name = "SEED")]
     seed: Option<u64>,
 
-    /// Select generated blocks by kind or name, for example `block.kind != "scorer"`.
+    /// Select plan parts by kind or name, for example `part.kind != "scorer"`.
     #[arg(long, value_name = "EXPR", value_parser = crate::cmd::parse_filter)]
     filter: Option<bts_core::selection::filter::WriteFilter>,
 
-    /// Print the Braintrust payload without writing it.
+    /// Print the Braintrust payload without writing it. Cannot be used with --json.
     #[arg(long)]
     dry_run: bool,
 
-    /// Print the final run summary as JSON on standard output.
+    /// Print the final run summary as JSON on standard output. Cannot be used with --dry-run.
     #[arg(long, conflicts_with = "dry_run")]
     json: bool,
 
@@ -93,8 +95,8 @@ impl Args {
         result
     }
 
-    // turn the flags into the count and time window used by core
-    fn resolve_run(&self) -> Result<(usize, Duration, SystemTime), data::request::Error> {
+    // turn the flags into the count and time window used by core, with no count when the shape is to say
+    fn resolve_run(&self) -> Result<(Option<usize>, Duration, SystemTime), data::request::Error> {
         use data::request::{self, Volume, Window};
         let window = match (self.over, self.start, self.end) {
             (Some(over), None, None) => Window::Relative {
@@ -104,12 +106,14 @@ impl Args {
             (None, Some(start), Some(end)) => Window::Absolute { start, end },
             _ => unreachable!("clap enforces exactly one window form"),
         };
+        let now = SystemTime::now();
         let volume = match (self.count, self.rate) {
             (Some(count), None) => Volume::Count(count),
             (None, Some(rate)) => Volume::Rate(rate),
-            _ => unreachable!("clap enforces exactly one volume form"),
+            (None, None) => return request::span(window, now).map(|(over, until)| (None, over, until)),
+            _ => unreachable!("clap enforces at most one volume form"),
         };
-        request::resolve(window, volume, SystemTime::now())
+        request::resolve(window, volume, now).map(|(count, over, until)| (Some(count), over, until))
     }
 
     fn execute<A: DataAdapter>(
@@ -125,16 +129,46 @@ impl Args {
             data::request::Error::NoTracesAtRate => TraceError::NoTracesAtRate,
             data::request::Error::InvalidRate => TraceError::Request(error),
         })?;
-        let source = fs::read_to_string(&self.from).map_err(|source| TraceError::ReadShape {
+        let source = crate::source::Module::read(&self.from).map_err(|source| TraceError::ReadShape {
             path: self.from.clone(),
             source,
         })?;
-        let source_name = self.from.display().to_string();
         let model = tracing::info_span!("compile")
-            .in_scope(|| crate::providers::SELECTED.compile_module(&source, false))
+            .in_scope(|| {
+                (crate::providers::SELECTED.compile_declared(&source.files(), false))
+                    .and_then(crate::providers::braintrust::declared)
+            })
             .map_err(|diags| TraceError::InvalidShape {
-                details: SourceDiags::new(&source_name, &source, diags),
+                details: SourceDiags::module(&source, diags),
             })?;
+        // a run that states no volume takes each agent's from the shape
+        let streams = match count {
+            Some(_) => Vec::new(),
+            None => {
+                let stated = bts_core::providers::time::starts(&model.walked.graph).unwrap_or_default();
+                let missing: Vec<String> = (model.walked.agents.iter())
+                    .filter(|agent| !stated.iter().any(|starts| starts.agent == agent.vertex))
+                    .map(|agent| agent.name.clone())
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(TraceError::NoVolume { agents: missing });
+                }
+                let streams = (stated.into_iter())
+                    .map(|starts| {
+                        Ok(data::Stream {
+                            agent: starts.agent,
+                            count: data::request::count(starts.rate, over)?,
+                            distribution: self.dist.clone().unwrap_or(starts.distribution),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, data::request::Error>>()
+                    .map_err(TraceError::Request)?;
+                if streams.iter().all(|stream| stream.count == 0) {
+                    return Err(TraceError::NoTracesAtRate);
+                }
+                streams
+            }
+        };
         let seed = match self.seed {
             Some(seed) => seed,
             None => {
@@ -149,17 +183,18 @@ impl Args {
         let format = provider.format();
         let request = data::Request {
             model,
-            count,
+            count: count.unwrap_or_default(),
             over,
-            distribution: self.dist.into(),
+            distribution: self.dist.clone().unwrap_or(data::Distribution::Even),
             until,
             seed,
             filter: self.filter.as_ref().unwrap_or(&default_filter),
             source: &self.from,
+            streams,
         };
         let prepare_error = |error| match error {
             data::PrepareError::Generate(data::Error::Plan(plan_error)) => TraceError::FailedGeneration {
-                details: SourceDiags::new(&source_name, &source, vec![plan_error.into()]),
+                details: SourceDiags::module(&source, vec![plan_error.into()]),
             },
             data::PrepareError::Generate(error) => TraceError::Generate(error),
             data::PrepareError::Attachments(source) => TraceError::ResolveAttachmentPaths {
@@ -167,7 +202,7 @@ impl Args {
                 source,
             },
         };
-        let events = data::prepare(request, &format).map_err(prepare_error)?;
+        let events = data::prepare(request).map_err(prepare_error)?;
         if self.dry_run {
             let encoded = tracing::info_span!("encode").in_scope(|| {
                 let batch = format.encode(&events).map_err(TraceError::Format)?;
@@ -204,31 +239,6 @@ fn parse_timestamp(value: &str) -> Result<SystemTime, String> {
         .map_err(|_| "timestamp must be RFC 3339 with an offset, like 2026-08-27T14:00:00Z".to_owned())
 }
 
-// traces per second from a <number>/<unit> literal like 20/h or 0.5/m
-fn parse_rate(value: &str) -> Result<f64, String> {
-    let (number, seconds) = if let Some(number) = value.strip_suffix("/ms") {
-        (number, 0.001)
-    } else if let Some(number) = value.strip_suffix("/s") {
-        (number, 1.0)
-    } else if let Some(number) = value.strip_suffix("/m") {
-        (number, 60.0)
-    } else if let Some(number) = value.strip_suffix("/h") {
-        (number, 3_600.0)
-    } else if let Some(number) = value.strip_suffix("/d") {
-        (number, 86_400.0)
-    } else {
-        return Err("rate must end in /ms, /s, /m, /h, or /d".to_owned());
-    };
-    let number = number
-        .parse::<f64>()
-        .map_err(|_| "rate must start with a number".to_owned())?;
-    if !number.is_finite() || number <= 0.0 {
-        return Err("rate must be greater than zero".to_owned());
-    }
-
-    Ok(number / seconds)
-}
-
 pub type Error = ExecutionError<braintrust::Adapter>;
 
 type ExecutionError<A> = TraceError<
@@ -244,6 +254,7 @@ pub enum TraceError<A, F, C, S> {
     EmptyWindow,
     OffsetOutOfRange,
     NoTracesAtRate,
+    NoVolume { agents: Vec<String> },
     ReadShape { path: PathBuf, source: std::io::Error },
     ResolveAttachmentPaths { path: PathBuf, source: std::io::Error },
     InvalidShape { details: SourceDiags },
@@ -263,6 +274,11 @@ impl<A: fmt::Display, F: fmt::Display, C: fmt::Display, S: fmt::Display> fmt::Di
             Self::EmptyWindow => formatter.write_str("window end must be after its start"),
             Self::OffsetOutOfRange => formatter.write_str("offset reaches further back than timestamps can represent"),
             Self::NoTracesAtRate => formatter.write_str("rate over this window rounds to zero traces"),
+            Self::NoVolume { agents } => write!(
+                formatter,
+                "nothing says how many traces to write: pass `--count` or `--rate`, or state how often {} starts in the shape",
+                agents.iter().map(|agent| format!("`{agent}`")).collect::<Vec<_>>().join(", ")
+            ),
             Self::ReadShape { path, source } => {
                 write!(formatter, "could not read shape {}: {source}", path.display())
             }
@@ -273,7 +289,7 @@ impl<A: fmt::Display, F: fmt::Display, C: fmt::Display, S: fmt::Display> fmt::Di
                     path.display()
                 )
             }
-            Self::InvalidShape { details } => write!(formatter, "shape is invalid:\n{details}"),
+            Self::InvalidShape { details } => write!(formatter, "cannot generate traces from this shape:\n{details}"),
             Self::FailedGeneration { details } => write!(formatter, "generation failed:\n{details}"),
             Self::Generate(source) => source.fmt(formatter),
             Self::Config(source) => source.fmt(formatter),
@@ -318,6 +334,7 @@ impl<A, F, C, S> From<crate::config::Error> for TraceError<A, F, C, S> {
 mod tests {
     use super::*;
     use crate::cmd::{Cli, Cmd};
+    use bts_core::providers::time::rate as parse_rate;
     use clap::Parser as _;
 
     fn parse_write(argv: &[&str]) -> Result<Args, clap::Error> {
@@ -347,7 +364,8 @@ mod tests {
         assert_eq!(args.from, PathBuf::from("simple.bt"));
         assert_eq!(args.count.unwrap().get(), 25);
         assert_eq!(args.over, Some(Duration::from_secs(3_600)));
-        assert_eq!(args.dist, Distribution::Linear);
+        // left out, so the shape's arrivals may say
+        assert!(args.dist.is_none());
         assert_eq!(args.seed, None);
         assert!(!args.dry_run);
         assert!(!args.json);
@@ -377,7 +395,7 @@ mod tests {
         );
 
         let (count, over, until) = args.resolve_run().unwrap();
-        assert_eq!(count, 3_600);
+        assert_eq!(count, Some(3_600));
         assert_eq!(over, Duration::from_secs(7_200));
         assert_eq!(until, args.end.unwrap());
     }
@@ -407,9 +425,9 @@ mod tests {
 
     #[test]
     fn requires_exactly_one_window_and_volume_form() {
-        // a member of each group is required
+        // a window is required, and the volume may be left to the shape's arrivals
         assert!(parse_write(&["bts", "write", "traces", "--from", "simple.bt", "--count", "1"]).is_err());
-        assert!(parse_write(&["bts", "write", "traces", "--from", "simple.bt", "--over", "1h"]).is_err());
+        assert!(parse_write(&["bts", "write", "traces", "--from", "simple.bt", "--over", "1h"]).is_ok());
 
         // the forms are mutually exclusive
         assert!(
@@ -556,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_the_sine_distribution() {
+    fn parses_a_rate_preset_and_a_rate_expression() {
         let args = parse_write(&[
             "bts",
             "write",
@@ -568,11 +586,26 @@ mod tests {
             "--over",
             "1h",
             "--dist",
-            "sine",
+            "business",
         ])
         .unwrap();
+        assert!(matches!(args.dist, Some(data::Distribution::Rate(_))));
 
-        assert_eq!(args.dist, Distribution::Sine);
+        let args = parse_write(&[
+            "bts",
+            "write",
+            "traces",
+            "--from",
+            "simple.bt",
+            "--count",
+            "25",
+            "--over",
+            "14d",
+            "--dist",
+            "1 + 0.8 * sin(2 * pi * hour / 24)",
+        ])
+        .unwrap();
+        assert!(matches!(args.dist, Some(data::Distribution::Rate(_))));
     }
 
     #[test]
@@ -617,7 +650,7 @@ mod tests {
                 "--over",
                 "1h",
                 "--dist",
-                "cosine",
+                "sine",
             ])
             .is_err()
         );

@@ -1,0 +1,388 @@
+# A guest at a film festival door cannot get in, and writes to the access desk in the festival app.
+# The wallet record and the access rules belong to the conversation.
+# Why the guest came is the guest's own, and it decides what they do when the screening is full.
+# The assistant answers from the rules through a retrieval graph, which sits inside the admission graph
+# and again inside the handoff to the door lead. Each of the three is a graph used as one step.
+# The box office stands outside the agent and is mocked whole. It holds the seats left for each
+# film and the door lead's queue, so the seats run out as guests reserve them, later guests are
+# sent to the rush line, and the queue refuses a second review. For half an hour while the doors
+# open it runs slow and takes no reservations, so a guest offered a seat then is refused it.
+
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+(time:provider);
+
+# the messages the two sides exchange
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(choose:edge)-|:extends|->(user_act);
++(press:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(decline:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(answer:edge)-|:extends|->(agent_act);
++(offer:edge)-|:extends|->(agent_act);
++(direct:edge)-|:extends|->(agent_act);
++(confirm:edge)-|:extends|->(agent_act);
++(hand_over:edge)-|:extends|->(agent_act);
++(wrap_up:edge)-|:extends|->(agent_act);
+
+# what a tool can ask of the box office, each with what it is asked with
++(lookup_seats:edge {film: {type: "string"}, performance: {type: "string"}})
+    -|:extends|->(action);
++(reserve_seat:edge {film: {type: "string"}, performance: {type: "string"}, wallet: {type: "number"}})
+    -|:extends|->(action);
++(queue_door_review:edge {wallet: {type: "number"}, venue: {type: "string"}, queue: {type: "string"}})
+    -|:extends|->(action);
+
+# how the box office keeps up: quick, then slow and closed to reservations for half an hour while the doors open
++(doors:graph
+    -|:entry|->(quiet:vertex {latency: range(0.09, 0.48), paused: false})
+        -|:control|->(rush:timer{
+            after: {amount: 1, unit: "h"},
+            duration: {amount: 30, unit: "m"},
+        } {latency: lognormal(1.2, 0.3), paused: true})
+            -|:control|->(quiet),
+);
+
+# what the box office does with a call: the first edge that can take it answers
++(ticketing:graph
+    -|:entry|->(open:vertex)
+        -|:lookup_seats {
+            reply: {tonight: seats[lookup_seats.film].tonight, saturday: seats[lookup_seats.film].saturday},
+        }|->(open),
+    # no seat is reserved while the doors open
+    (open)-|:reserve_seat{guard: health.paused} {
+        error: "reservations are paused while the doors open",
+    }|->(open),
+    # a seat is reserved while one is left
+    (open)-|:reserve_seat{guard: seats[reserve_seat.film].tonight > 0} {
+        seats[reserve_seat.film].tonight: seats[reserve_seat.film].tonight - 1,
+        reserved: reserved + 1,
+        reply: {status: "confirmed", confirmation: format("BW-{}-{}", reserve_seat.wallet, reserved + 1)},
+        error: "the last seat for tonight has just gone",
+    }|->(open),
+    # the door lead takes one review at a time, so the next is refused
+    (open)-|:queue_door_review{guard: len(reviews) < 1} {
+        reviews: [...reviews, queue_door_review.venue],
+        reply: {
+            status: "queued",
+            reference: format("BW-{}", queue_door_review.wallet),
+            desk: desks[queue_door_review.venue],
+        },
+        error: "the door lead's queue is full",
+    }|->(open),
+)
+    -|:accepts|->(lookup_seats)
+    -|:accepts|->(reserve_seat)
+    -|:accepts|->(queue_door_review);
+
+# the box office: the seats left for each film, where each house has its desk, and what it has done
+(box_office:system{name: "box_office", duration: health.latency} {
+    seats: {
+        "Under the Gantry": {tonight: 8, saturday: 7},
+        "Hollow Orchard": {tonight: 0, saturday: 7},
+        "Last Shift at the Lido": {tonight: 4, saturday: 7},
+    },
+    desks: {
+        "Pier Cinema": "blue podium",
+        "Beacon Hall": "box office window",
+        "Rialto": "lobby ticket desk",
+    },
+    reviews: [],
+    reserved: 0,
+}
+    (clock:clock),
+    (health:doors),
+    (counter:ticketing),
+);
+
+# the guest says what is happening, then why they came, then asks for a check.
+# The pass is named once, and after that the guest calls it "it"
++(arrival:graph
+    -|:entry|->(silent:vertex)
+        -|:current {text: stuck.text, about: [badge.value]}|->(described:vertex)
+            -|:outcome {text: want.text}|->(wished:vertex)
+                -|:detail {text: format("Could you check {} for me?", reference(context.actions, badge.value, "object"))}|->(told:vertex)
+                    -|:exit|->,
+)
+    -|:emits|->(say);
+
++(guest:graph
+    # why the guest is here
+    (goal:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 5}|->(:given{value: "film"}),
+            -|:control{weight: 3}|->(:given{value: "friends"}),
+            -|:control{weight: 2}|->(:given{value: "hurry"}),
+        ],
+    # the thing the guest keeps talking about
+    (badge:fact)
+        -|:control|->(:given{value: {
+            id: "pass",
+            label: "my pass",
+            pronouns: {subject: "it", object: "it", possessive_determiner: "its", possessive: "its"},
+        }}),
+    (voice:persona)
+        -|:control|->(stuck:statement{
+            subject: "the scanner at the door",
+            modal: "will",
+            polarity: "negative",
+            verb: "take",
+            complement: "my pass",
+        })
+        -|:control|->(want:sentence)
+            =|:exclusive|=>[
+                -|:control{guard: goal.value == "film"}|->(:part{
+                    subject: "I",
+                    person: "first",
+                    verb: "come",
+                    tense: "past",
+                    complement: format("to see {}", screening.attributes.film),
+                }),
+                -|:control{guard: goal.value == "friends"}|->(:part{
+                    subject: "my friends",
+                    number: "plural",
+                    verb: "be",
+                    complement: "already inside",
+                }),
+                -|:control{guard: goal.value == "hurry"}|->(:part{
+                    subject: "I",
+                    person: "first",
+                    verb: "have",
+                    complement: "a train to catch after the film",
+                }),
+            ]
+        -|:control|->(yes:statement{subject: "I", person: "first", modal: "will", verb: "take", complement: "the seat"})
+        -|:control|->(queue:statement{subject: "I", person: "first", modal: "will", verb: "wait", complement: "in the rush line"})
+        -|:control|->(person:statement{
+            subject: "someone at the door",
+            form: "question",
+            modal: "can",
+            verb: "help",
+            complement: "me get in",
+        })
+        -|:control|->(skip:statement{subject: "I", person: "first", modal: "will", verb: "leave", complement: "it for tonight"})
+        -|:control|->(thanks:statement{subject: "that", verb: "help"}),
+
+    -|:entry|->(opening:vertex)
+        -|:calls|->(words:composition {text: paragraph(context.actions)}
+            (teller:arrival),
+            (form:message),
+        ),
+    (opening)-|:ask {content: words.text}|->(waiting:vertex)
+        -|:answer|->(content:vertex)
+            -|:accept {content: thanks.text}|->(settled:vertex)
+                -|:wrap_up|->(done:vertex)
+                    -|:exit|->,
+    (waiting)-|:offer|->(tempted:vertex)
+        -|:choose {content: yes.text}|->(booked:vertex)
+            -|:confirm|->(content),
+    # with no seat to reserve, the goal decides: wait in line, ask for a person, or give up
+    (waiting)-|:direct|->(stranded:vertex)
+        =|:exclusive|=>[
+            -|:accept{guard: goal.value == "film"} {content: queue.text}|->(settled),
+            -|:press{guard: goal.value == "friends"} {content: person.text}|->(escalated:vertex),
+            -|:decline{guard: goal.value == "hurry"} {content: skip.text}|->(settled),
+        ],
+    (escalated)-|:hand_over|->(content),
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+# one reply of the desk: a model call grounded in the rules it was given
++(reply:vertex{name: {default: "compose_reply"}, grounding: {type: "array", required: true}} {
+    input: {value: [
+        {role: "system", content: compose(["Staff the festival access desk. Answer only from these rules.", paragraph(self.props.grounding)])},
+        ...context.actions,
+    ]},
+    metadata: {value: {model: "gpt-4o-mini", provider: "openai"}},
+    duration: {value: range(0.7, 1.9)},
+})
+    -|:extends|->(llm);
+
+# retrieval over the access rules: search with the guest's latest message, then drop the weakest passage
++(retrieval:graph
+    -|:entry|->(search:tool{name: "search_access_rules"} {
+        input: {query: context.actions[len(context.actions) - 1].content, top_k: 5},
+        output: {passages: rules.items, scores: [0.92, 0.84, 0.81, 0.77, 0.31]},
+        duration: lognormal(0.3, 0.3),
+    })
+        -|:control|->(rerank:tool{name: "rerank_passages"} {
+            input: {candidates: len(search.output.passages)},
+            output: {kept: search.output.passages[:4]},
+            duration: range(0.05, 0.15),
+        })
+            -|:exit|->,
+);
+
+# admission reads the wallet, grounds itself in the rules, and checks the seats that are left
++(admission:graph
+    -|:entry|->(pass:tool{name: "lookup_wallet"} {
+        input: {wallet: wallet.attributes.id, film: screening.attributes.film},
+        output: wallet.attributes,
+        duration: range(0.09, 0.48),
+    })
+        -|:control|->(grounding:retrieval)
+            -|:control|->(seats:tool{
+                name: "lookup_seats",
+                system: box_office,
+                description: "Count the seats left for a film tonight and on Saturday.",
+            } {
+                input: {film: screening.attributes.film, performance: "Friday 19:00"},
+            })
+                -|:exit|->,
+);
+
+# the handoff to the door lead grounds itself the same way, then queues the wallet for review
++(handoff:graph
+    -|:entry|->(grounding:retrieval)
+        -|:control|->(review:tool{
+            name: "queue_door_review",
+            system: box_office,
+            description: "Queue a wallet record for the door lead to review. Fails when the queue is full.",
+        } {
+            input: {wallet: wallet.attributes.id, venue: screening.attributes.house, queue: "door lead"},
+        })
+            -|:exit|->,
+);
+
++(assistant:graph
+    -|:entry|->(idle:vertex)
+        -|:ask|->(admitting:task{name: "admission_agent"} {
+            input: context.actions[0].content,
+            output: {
+                ticket: (admit).(pass).output.ticket,
+                seats: (admit).(seats).output.tonight,
+                rules: (admit).(grounding).(rerank).output.kept,
+            },
+        })
+            -|:calls|->(admit:admission),
+    # the wallet decides first: a guest with a ticket is shown where it is
+    (admitting)
+        =|:exclusive|=>[
+            -|:control{guard: admitting.output.ticket == "tonight"}|->(pointing:reply{grounding: admitting.output.rules} {
+                output: {
+                    role: "assistant",
+                    content: "Your wallet has a seat for ${screening.attributes.film} tonight. The door scans the ticket, not the pass, so open Tickets in the app and show that code.",
+                },
+            }),
+            -|:control{guard: admitting.output.ticket != "tonight"}|->(unticketed:vertex),
+        ],
+    # without a ticket, the seats that are left decide between an offer and the rush line
+    (unticketed)
+        =|:exclusive|=>[
+            -|:control{guard: admitting.output.seats > 0}|->(proposing:reply{grounding: admitting.output.rules} {
+                output: {
+                    role: "assistant",
+                    content: format(
+                        "Your pass is active but it has no ticket for tonight, which is why the scanner stops you. There are {} seats left for passholders. Shall I reserve one?",
+                        admitting.output.seats,
+                    ),
+                },
+            }),
+            -|:control{guard: admitting.output.seats <= 0}|->(sending:reply{grounding: admitting.output.rules} {
+                output: {
+                    role: "assistant",
+                    content: "Your pass is active but it has no ticket for tonight, and every seat is reserved. The rush line at the ${screening.attributes.rush} admits guests in order if seats are released.",
+                },
+            }),
+        ],
+    (pointing)-|:answer {content: pointing.output.content}|->(shown:vertex)
+        -|:accept|->(closing:reply{grounding: admitting.output.rules} {
+            output: {role: "assistant", content: "You're welcome. The desk is here until the last screening if anything changes."},
+        })
+            -|:wrap_up {content: closing.output.content}|->(closed:vertex)
+                -|:exit|->,
+    (proposing)-|:offer {content: proposing.output.content}|->(offered:vertex)
+        -|:choose|->(reserving:tool{
+            name: "reserve_seat",
+            system: box_office,
+            description: "Reserve a free seat for a passholder. Fails when no seat is left or while the doors open.",
+        } {
+            input: {film: screening.attributes.film, performance: "Friday 19:00", wallet: wallet.attributes.id},
+        })
+            -|:control|->(confirming:reply{grounding: admitting.output.rules} {
+                output: {
+                    role: "assistant",
+                    content: reserving.error == null
+                        ? "Booked. The ticket is in your wallet under Tickets, confirmation ${reserving.output.confirmation}."
+                        : "I'm sorry, I could not reserve it: ${reserving.error}. The rush line at the ${screening.attributes.rush} admits guests in order if seats are released.",
+                },
+            })
+                -|:confirm {content: confirming.output.content}|->(shown),
+    (sending)-|:direct {content: sending.output.content}|->(directed:vertex)
+        -|:accept|->(closing),
+    (directed)-|:decline|->(closing),
+    # a guest who asks for a person is handed to the door lead, who alone can admit without a ticket
+    (directed)-|:press|->(escalating:task{name: "door_lead_handoff"} {
+        input: context.actions[len(context.actions) - 1].content,
+        output: {review: (lead).(review).output, refused: (lead).(review).error, rules: (lead).(grounding).(rerank).output.kept},
+    })
+        -|:calls|->(lead:handoff),
+    (escalating)-|:control|->(referring:reply{grounding: escalating.output.rules} {
+        output: {
+            role: "assistant",
+            # a full queue is not joined, so the guest is sent to the door lead in person
+            content: escalating.output.refused == null
+                ? "I've sent your wallet record to the door lead at the ${escalating.output.review.desk}. Give them reference ${escalating.output.review.reference}. Only they can admit a guest without a ticket."
+                : "The door lead's queue is full right now, so I could not send your record ahead. Please ask for them at the ${screening.attributes.desk}. Only they can admit a guest without a ticket.",
+        },
+    })
+        -|:hand_over {content: referring.output.content}|->(shown),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+# how long the guest takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "2/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
+(access:agent {input: visit.opened, output: desk.output});
+(access)-|:control|->(desk:task{name: "access_desk"} {
+    input: access.input,
+    output: {message: visit.closed, turns: visit.turns},
+    metadata: {festival: "Breakwater Film Weekend", film: (visit).(screening).attributes.film, came_for: (visit).(visitor).(goal).value},
+})
+    -|:calls|->(visit:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        # the Friday evening screening the guest is standing outside
+        (screening:entity)
+            =|:exclusive|=>[
+                -|:control{weight: 3}|->(:given{value: {film: "Under the Gantry", house: "Pier Cinema", rush: "Water Street awning", desk: "blue podium"}}),
+                -|:control{weight: 2}|->(:given{value: {film: "Hollow Orchard", house: "Beacon Hall", rush: "east arcade", desk: "box office window"}}),
+                -|:control{weight: 2}|->(:given{value: {film: "Last Shift at the Lido", house: "Rialto", rush: "courtyard gate", desk: "lobby ticket desk"}}),
+            ],
+        # the guest's wallet: a weekend pass, with or without a ticket for tonight
+        (wallet:entity)
+            -|:control|->(:given{value: {id: 10482, credential: "weekend pass"}})
+            =|:exclusive|=>[
+                -|:control{weight: 5}|->(:given{value: {ticket: "none"}}),
+                -|:control{weight: 3}|->(:given{value: {ticket: "tonight"}}),
+            ],
+        # the festival's access rules, which retrieval searches
+        (rules:list)
+            -|:control|->(:policy{subject: "the door", verb: "scan", complement: "a ticket for the screening and not the pass"})
+            -|:control|->(:policy{subject: "a passholder", modal: "can", verb: "reserve", complement: "a free seat while seats remain"})
+            -|:control|->(:policy{subject: "the rush line", verb: "admit", complement: "guests in order when seats are released"})
+            -|:control|->(:policy{subject: "the door lead", verb: "decide", complement: "admission without a ticket"})
+            -|:control|->(:policy{subject: "a day pass", verb: "cover", complement: "the day printed on it"}),
+        # the time the conversation keeps, which every timer measures against
+        (clock:clock),
+        (visitor:guest),
+        # how long the guest takes to write
+        (keys:typing),
+        (counter:assistant),
+    );

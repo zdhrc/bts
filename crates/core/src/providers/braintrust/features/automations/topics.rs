@@ -1,15 +1,16 @@
-use crate::dsl;
+//! Reconciles facets, topic maps and Topics automations with a shape.
+use crate::mocking;
 use crate::providers::braintrust::client::{ApiError, checked as check_response, get_objects, single};
 use crate::providers::braintrust::state::{PendingOperation, ResourceKind, SyncState, TrackedResource};
+use crate::providers::braintrust::{AutomationKind, client::Client};
 use crate::selection;
-use crate::{dsl::AutomationKind, providers::braintrust::client::Client};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::{fmt, path::Path};
 
 /// A compiled model, source path, and state root for Topics reconciliation.
 pub struct Request<'a> {
-    pub model: &'a dsl::Model,
+    pub model: &'a mocking::Model,
     pub from: &'a Path,
     pub root: &'a Path,
     pub dry_run: bool,
@@ -142,7 +143,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
             if ids.contains_key(name) {
                 continue;
             }
-            let facet = model
+            let facet = crate::providers::braintrust::resources(model)
                 .facets
                 .iter()
                 .find(|facet| facet.name == *name)
@@ -230,7 +231,7 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
         let mut desired = existing.as_ref().map(|rule| rule["config"].clone()).unwrap_or_else(|| {
             json!({
                 "rerun_seconds": 86400,
-                "backfill_time_range": "1d",
+                "backfill_time_range": BACKFILL,
                 "relabel_overlap_seconds": 3600,
                 "data_scope": { "type": "project_logs" },
             })
@@ -449,8 +450,11 @@ pub fn run(args: Request<'_>, client: &Client, report: &mut dyn FnMut(Progress))
     Ok(())
 }
 
+// how far back topics read logs when an automation does not say
+const BACKFILL: &str = "1d";
+
 fn regeneration_start(config: &Value) -> Result<String, Error> {
-    let window = config["backfill_time_range"].as_str().unwrap_or("3d");
+    let window = config["backfill_time_range"].as_str().unwrap_or(BACKFILL);
     let seconds = crate::config::parse_duration(window).map_err(Error::Duration)?.as_secs();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

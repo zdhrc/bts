@@ -15,54 +15,12 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value as InputValue;
 use std::collections::BTreeMap;
 
+/// Marks a function the provider's own kinds compute with. No shape calls it.
+pub const PRIVATE: &str = "private";
+
 const CALL_RULES: &[RuleDesc] = &[FUNC_ARITY_RULE, FUNC_ARG_TYPES_RULE];
 
-// what `expression` and `expression_candidates` return, so reads into them are typed
 const TEXT: ResultShape = ResultShape::Scalar(FieldType::String);
-const NUMBER: ResultShape = ResultShape::Scalar(FieldType::Number);
-const STRINGS: ResultShape = ResultShape::Array(&TEXT);
-const MESSAGE: ResultShape = ResultShape::Object(&[
-    ("layout", TEXT),
-    ("recipe", TEXT),
-    ("forms", STRINGS),
-    ("organization", TEXT),
-    ("elaboration", TEXT),
-    ("sentence_shape", TEXT),
-    ("reference_style", TEXT),
-]);
-const SELECTION: ResultShape =
-    ResultShape::Object(&[("intent", TEXT), ("family", TEXT), ("pattern", TEXT), ("message", MESSAGE)]);
-const CONTEXT: ResultShape = ResultShape::Object(&[
-    ("established", STRINGS),
-    ("recent", ResultShape::Array(&SELECTION)),
-    ("topic", TEXT),
-    ("requested", STRINGS),
-    ("known", STRINGS),
-    ("offered", STRINGS),
-    ("allowed_acts", STRINGS),
-]);
-const EDIT: ResultShape = ResultShape::Object(&[
-    ("rule", TEXT),
-    ("replacement", TEXT),
-    ("stage", NUMBER),
-    ("range", ResultShape::Object(&[("start", NUMBER), ("end", NUMBER)])),
-]);
-const CANDIDATE: ResultShape = ResultShape::Object(&[
-    ("selection", SELECTION),
-    ("text", TEXT),
-    ("used_facts", STRINGS),
-    ("establishes", STRINGS),
-    ("probability", NUMBER),
-]);
-const EXPRESSION: ResultShape = ResultShape::Object(&[
-    ("text", TEXT),
-    ("base_text", TEXT),
-    ("selection", SELECTION),
-    ("used_facts", STRINGS),
-    ("context", CONTEXT),
-    ("edits", ResultShape::Array(&EDIT)),
-]);
-const CANDIDATES: ResultShape = ResultShape::Array(&CANDIDATE);
 // what `conversation` returns, so a read into one of its messages is typed
 const MESSAGES: ResultShape = ResultShape::Array(&ResultShape::Object(&[("role", TEXT), ("content", TEXT)]));
 
@@ -70,7 +28,7 @@ const MESSAGES: ResultShape = ResultShape::Array(&ResultShape::Object(&[("role",
 pub const DESCRIPTORS: &[FunctionDesc] = &[
     FunctionDesc {
         doc: FuncDesc {
-            tags: &[],
+            tags: &[PRIVATE],
             id: Id::new("func.realize"),
             name: "realize",
             syntax: "realize(sentence[, options])",
@@ -103,102 +61,7 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
     },
     FunctionDesc {
         doc: FuncDesc {
-            tags: &[],
-            id: Id::new("func.express"),
-            name: "express",
-            syntax: "express(source[, options])",
-            summary: "Generates English from author-approved expressions of an intent. source contains intent: nonempty identifier, families: nonempty array, constructions: array (default []), facts: [{id,text}] (default []), optional_details: fact IDs (default []), and protected: literal strings (default []). A construction is {id,predicate:{verb,complement?},weight:1,requires:[],excludes:[],mentions:[]}. Verb accepts the same known base string or explicit five forms as realize. Compatible verbs, objects, particles, and complements stay together as one construction. A family is {id,kind,weight:1,constructions:[],patterns:[],requires:[],excludes:[],context_requires:[],establishes:[],mentions:[],reason:null,text:null}. kind is request, desire, possibility, procedure, need, reason_request, follow_up, or authored. Built-in families use a selected action in request, first-person, or procedural constructions. Empty construction and pattern lists allow all compatible choices. requires and mentions need supplied fact IDs, excludes rejects supplied fact IDs, and context_requires needs established context markers. reason_request needs reason: a supplied fact ID. authored and follow_up need complete text and cannot specify constructions, patterns, or reason. follow_up also requires nonempty context_requires. Author-supplied alternatives are trusted to express the intended meaning. No semantic equivalence or hidden circumstances are inferred. Use render, realize, and ordinary bts choices to prepare domain-specific text and circumstances. options contains speaker, context, and repeat_penalty (default 0.25, range 0..1). speaker contains wording: vary style controls (default neutral), family_weights and pattern_weights: identifier-to-weight objects, greetings and closings: [{text,weight:1}], greeting_probability (0.5), closing_probability (0), detail_probability (0.5), and max_details (1, integer 0..16). All probabilities are in 0..1 and weights in 0..1000000. Profiles are ordinary values that can be sampled once and reused across turns. Greetings apply only with empty history. Optional supplied details are sampled without replacement until max_details or the first failed detail gate, excluding already expressed or established facts. context contains established: identifiers and recent: selection records, both default empty. Family and construction repeats within the same intent are multiplied by repeat_penalty, with zero excluding repeats. Selection normalizes weights by family, construction, and pattern, independent of vocabulary size. Evaluation fails if no positive-weight choice is eligible. No random draw is consumed for a sole choice or probability zero or one. Uses scoped seeded randomness and performs no network calls. For composable messages, source also accepts topic: an explicit topic or entity identifier and components: [{id,role,forms,mentions:[],requires:[],context_requires:[],slot:null,option:null}]. Roles are current, outcome, reason, constraint, answer, previous, replacement, acknowledgment, clarification, follow_up_request, and detail. Each form is {id,text,shape:complete,reference:explicit,weight:1,context_requires:[]}. Shapes are complete, fragments, clause, and value. Clauses and values must omit terminal punctuation and are only used in recipes requiring them. Use realize to prepare grammatical component text. Contextual forms require a topic and nonempty component or form context_requires. Family message is {layout,bindings:{role:component_id},relation:null,allow_apology:false,details:[]}. Layouts are request_only, request_reason, reason_request, outcome_request, current_desired, constraint_request, answer, correction, acknowledgment, clarification, and follow_up_request. current_desired and response layouts require kind structured with no text, reason, constructions, or patterns. Other layouts wrap a regular action family or authored request. reason_request family kind cannot also use message. Message plans cannot use source optional_details. details explicitly binds detail components, with no added facts. Cause links require relation cause on request_reason or reason_request layouts and declarative first-person actions. Contrast requires relation contrast on current_desired. Without those relationships only separate sentences are eligible. Apology variants require allow_apology on correction. Every binding must match the component role. Speaker maps organization (request_first, circumstance_first, outcome_first, current_then_desired, response), elaboration (minimal, relevant_context, detailed), sentence_shape (complete, short_sentences, fragments), and reference_style (explicit, contextual) independently weight applicable choices. Omitted weights are one, zero excludes. Organization and elaboration multiply family weights. Form weights normalize within each recipe and shape and reference preferences weight eligible recipes and forms. Message plans govern fragments and disable the separate surface fragment rewrite. Context additionally accepts topic, known fact IDs, requested slot IDs, offered option IDs, and allowed_acts (answer, correction, acknowledgment, clarification, follow_up_request), all empty or absent by default. Responses require matching topic and an explicitly allowed act. Answers and clarifications require a requested slot. Component option requires an offered option ID. Corrections require previous and replacement components with matching slots and nonempty, disjoint mentions, and previous facts must already be established. Components may use supplied facts or explicitly known facts. Context never derives meaning from agent text. Message expansion is limited to 16384 choices per family.",
-            examples: &[
-                r#"express({ intent: "change_flight", constructions: [{ id: "change", predicate: { verb: "change", complement: "my flight" } }], families: [{ id: "request", kind: "request" }, { id: "desire", kind: "desire" }] }, { speaker: { wording: { style: "conversational" } } })"#,
-            ],
-            rules: CALL_RULES,
-        },
-        params: &[
-            ParamDesc {
-                name: "value",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: false,
-                constant: false,
-                bounds: None,
-            },
-            ParamDesc {
-                name: "options",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: true,
-                constant: false,
-                bounds: None,
-            },
-        ],
-        returns: FieldType::String,
-        shape: None,
-    },
-    FunctionDesc {
-        doc: FuncDesc {
-            tags: &[],
-            id: Id::new("func.expression"),
-            name: "expression",
-            syntax: "expression(source[, options])",
-            summary: "Uses the same inputs and random choices as express and returns an object with text, base_text before surface styling, selection: {intent,family,construction,pattern}, used_facts, edits, and context. construction is null for authored and follow_up families. edits contain rule, range with UTF-8 byte start/end offsets relative to the text immediately before that edit, replacement, and stage. The returned context adds explicit family establishes and actually expressed fact IDs, then appends the selection to recent, retaining at most 32 entries. Input context is never mutated. Reuse a speaker value and pass the returned context to later turns explicitly. Nothing stores hidden conversation state. Composable selections also contain message: {layout,recipe,forms,organization,elaboration,sentence_shape,reference_style}, with forms recorded as component_id/form_id and each identifier escaping ~ as ~0 and / as ~1. Topic-scoped outputs add expressed facts to known. Answers consume their requested slot and responses consume allowed_acts. Corrections remove previous facts from known while retaining their historical mentions in established. A changed topic clears pending requested slots, offered options, and allowed acts. The caller supplies the next agent turn context explicitly.",
-            examples: &[r#"expression(settings.intent, { speaker: settings.speaker, context: settings.previous.context })"#],
-            rules: CALL_RULES,
-        },
-        params: &[
-            ParamDesc {
-                name: "value",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: false,
-                constant: false,
-                bounds: None,
-            },
-            ParamDesc {
-                name: "options",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: true,
-                constant: false,
-                bounds: None,
-            },
-        ],
-        returns: FieldType::Object,
-        shape: Some(EXPRESSION),
-    },
-    FunctionDesc {
-        doc: FuncDesc {
-            tags: &[],
-            id: Id::new("func.expression_candidates"),
-            name: "expression_candidates",
-            syntax: "expression_candidates(source[, options])",
-            summary: "Validates express inputs and lists applicable base realizations without consuming randomness. Each candidate contains selection, text, used_facts, establishes, and normalized probability. An empty array means no eligible positive-weight choice. Optional greetings, details, closings, and surface edits are not expanded. Pattern IDs can restrict families or configure speaker preferences: request_please, request_could_you, request_would_you, desire_would_like, desire_want, desire_looking_to, possibility_can_i, possibility_possible, possibility_able, procedure_how_do, procedure_how_can, procedure_go_about, need_need_to, reason_request_could_you, reason_request_please, authored, follow_up, and structured. Composable message candidates expand eligible component forms and include message selection metadata. The procedure_go_about pattern uses the supplied verb's present participle. Invalid IDs in a family's patterns or constructions fail. Speaker weight entries for unused IDs are allowed so profiles can be reused across scenarios.",
-            examples: &[r#"expression_candidates(settings.intent, { speaker: settings.speaker })"#],
-            rules: CALL_RULES,
-        },
-        params: &[
-            ParamDesc {
-                name: "value",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: false,
-                constant: false,
-                bounds: None,
-            },
-            ParamDesc {
-                name: "options",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: true,
-                constant: false,
-                bounds: None,
-            },
-        ],
-        returns: FieldType::Array,
-        shape: Some(CANDIDATES),
-    },
-    FunctionDesc {
-        doc: FuncDesc {
-            tags: &[],
+            tags: &[PRIVATE],
             id: Id::new("func.vary"),
             name: "vary",
             syntax: "vary(text_or_sentence[, options[, draws]])",
@@ -242,7 +105,7 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
     },
     FunctionDesc {
         doc: FuncDesc {
-            tags: &[],
+            tags: &[PRIVATE],
             id: Id::new("func.combine"),
             name: "combine",
             syntax: "combine(sentences, relation[, options])",
@@ -277,115 +140,6 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
             },
         ],
         returns: FieldType::String,
-        shape: None,
-    },
-    FunctionDesc {
-        doc: FuncDesc {
-            tags: &[],
-            id: Id::new("func.refer"),
-            name: "refer",
-            syntax: "refer(entity, context[, options])",
-            summary: "Returns an English name or an explicitly supplied pronoun without mutating context. Entity fields are id and label (required nonempty strings), person: first|second|third (third), number: singular|plural (singular), and optional pronouns {subject, object, possessive_determiner, possessive}, all four single-word strings. Context is {entities: entity array, mentioned: entity-id string array, facts: fact-id string array}, with every array defaulting to empty. Entity definitions and ids must agree, mentioned ids must have definitions, and context ids must be unique. Options are form: subject|object|possessive_determiner|possessive (subject) and style: auto|name|pronoun (auto). Auto uses a supplied pronoun only after introduction and when unambiguous among mentioned entities, otherwise the label. Name always uses the label. Pronoun requires introduction and an unambiguous supplied form or fails. No gender or entity identity is inferred.",
-            examples: &[r#"refer(settings.guest, settings.context)"#],
-            rules: CALL_RULES,
-        },
-        params: &[
-            ParamDesc {
-                name: "entity",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: false,
-                constant: false,
-                bounds: None,
-            },
-            ParamDesc {
-                name: "context",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: false,
-                constant: false,
-                bounds: None,
-            },
-            ParamDesc {
-                name: "options",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: true,
-                constant: false,
-                bounds: None,
-            },
-        ],
-        returns: FieldType::String,
-        shape: None,
-    },
-    FunctionDesc {
-        doc: FuncDesc {
-            tags: &[],
-            id: Id::new("func.remember"),
-            name: "remember",
-            syntax: "remember(context, entities[, facts])",
-            summary: "Returns a new context object with entities introduced and facts established. Context fields are entities (array of entities accepted by refer), mentioned (array of entity-id strings), and facts (array of fact-id strings), each defaulting to empty. Entities is an array of entity objects. The optional facts argument is an array of nonempty fact-id strings and defaults to []. Existing definitions are retained, identical entities and repeated facts are deduplicated, and conflicting definitions for one id fail. The input context is unchanged. Carry the returned value explicitly across turns. Starting from {} resets the conversation scope. Unknown fields and invalid context references fail during evaluation.",
-            examples: &[r#"remember({}, [settings.guest], ["arrival_time"])"#],
-            rules: CALL_RULES,
-        },
-        params: &[
-            ParamDesc {
-                name: "context",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: false,
-                constant: false,
-                bounds: None,
-            },
-            ParamDesc {
-                name: "entities",
-                accepts: &[FieldType::Array],
-                nullable: false,
-                optional: false,
-                constant: false,
-                bounds: None,
-            },
-            ParamDesc {
-                name: "facts",
-                accepts: &[FieldType::Array],
-                nullable: false,
-                optional: true,
-                constant: false,
-                bounds: None,
-            },
-        ],
-        returns: FieldType::Object,
-        shape: None,
-    },
-    FunctionDesc {
-        doc: FuncDesc {
-            tags: &[],
-            id: Id::new("func.unmentioned"),
-            name: "unmentioned",
-            syntax: "unmentioned(details, context)",
-            summary: "Returns an array of detail objects whose id is absent from context.facts, preserving source order and text. Each detail is exactly {id: string, text: string}, both nonempty and without surrounding whitespace or control characters. Context has the entities, mentioned, and facts arrays documented by refer, each defaulting to empty. Selection is deterministic and never changes context. Identical repeated details are deduplicated. Conflicting text for one id fails even if that fact was already established. Use remember to mark details established only after they have been communicated.",
-            examples: &[r#"unmentioned([{ id: "arrival_time", text: "Arrival is after midnight." }], settings.context)"#],
-            rules: CALL_RULES,
-        },
-        params: &[
-            ParamDesc {
-                name: "details",
-                accepts: &[FieldType::Array],
-                nullable: false,
-                optional: false,
-                constant: false,
-                bounds: None,
-            },
-            ParamDesc {
-                name: "context",
-                accepts: &[FieldType::Object],
-                nullable: false,
-                optional: false,
-                constant: false,
-                bounds: None,
-            },
-        ],
-        returns: FieldType::Array,
         shape: None,
     },
     FunctionDesc {
@@ -484,10 +238,38 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
     FunctionDesc {
         doc: FuncDesc {
             tags: &[],
+            id: Id::new("func.person"),
+            name: "person",
+            syntax: "person()",
+            summary: "Makes someone up: an object with `name`, `first`, `last` and an `email` that agrees with the name, at a domain that ends in `example`. In a step of a walk drawn `per` something it is the same person whenever the walk is the same, so a member of a population keeps a name. Anywhere else it is another person on every call.",
+            examples: &["person()"],
+            rules: CALL_RULES,
+        },
+        params: &[],
+        returns: FieldType::Object,
+        shape: Some(super::walk::PERSON_SHAPE),
+    },
+    FunctionDesc {
+        doc: FuncDesc {
+            tags: &[],
+            id: Id::new("func.company"),
+            name: "company",
+            syntax: "company()",
+            summary: "Makes a company up: an object with `name` and a `domain` that agrees with it and ends in `example`. In a step of a walk drawn `per` something it is the same company whenever the walk is the same. Anywhere else it is another company on every call.",
+            examples: &["company()"],
+            rules: CALL_RULES,
+        },
+        params: &[],
+        returns: FieldType::Object,
+        shape: Some(super::walk::COMPANY_SHAPE),
+    },
+    FunctionDesc {
+        doc: FuncDesc {
+            tags: &[],
             id: Id::new("func.merge"),
             name: "merge",
             syntax: "merge(base, objects)",
-            summary: "Makes one object from many. It starts from base and applies each object in order. A later key replaces an earlier one, and a null value or a null item changes nothing, so an object sets only what it states. Keys are merged one level deep. A walk uses it to add up what its steps give: merge(defaults, context.steps). Performs no random draws.",
+            summary: "Makes one object from many. It starts from base and applies each object in order. A later key replaces an earlier one. A null value replaces nothing, so an object sets only what it states, and a key first stated as null is kept as null. A null item changes nothing. Keys are merged one level deep. A walk uses it to add up what its steps give: merge(defaults, context.steps). Performs no random draws.",
             examples: &[r#"merge({ tense: "present", modal: null }, [{ modal: "can" }, { tense: null }])"#],
             rules: CALL_RULES,
         },
@@ -542,7 +324,7 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
             id: Id::new("func.paragraph"),
             name: "paragraph",
             syntax: "paragraph(sentences)",
-            summary: "Joins sentences into one message, with a space between them. A sentence that another follows and that does not end in a full stop, a question mark or an exclamation mark is given a full stop, so sentences written without one, as in a text message, do not run together. The last sentence is left as it is. Null and empty strings are skipped. A list uses it for its text. Performs no random draws.",
+            summary: "Joins sentences into one message, with a space between them. A sentence that another follows and that does not end in a full stop, a question mark or an exclamation mark is given a full stop, so sentences written without one, as in a text message, do not run together. The last sentence is left as it is. Null and empty strings are skipped. An item may also be something said, an object that holds its words as `text`, so `paragraph(context.actions)` in a composition is the message its members have said so far. A list uses it for its text. Performs no random draws.",
             examples: &[r#"paragraph(["someone hit my car", "i need to file a claim"])"#],
             rules: CALL_RULES,
         },
@@ -554,6 +336,76 @@ pub const DESCRIPTORS: &[FunctionDesc] = &[
             constant: false,
             bounds: None,
         }],
+        returns: FieldType::String,
+        shape: None,
+    },
+    FunctionDesc {
+        doc: FuncDesc {
+            tags: &[],
+            id: Id::new("func.mentioned"),
+            name: "mentioned",
+            syntax: "mentioned(said, thing)",
+            summary: "Whether anything said so far is about a thing. `said` is a list of things said, such as `context.actions` in a composition, and each says what it is about in `about`. A thing is a name, or an object that holds its name as `id`, and two things are the same when their names are. Something said with no `about` is about nothing. Performs no random draws.",
+            examples: &[r#"mentioned(context.actions, "pickup_hours")"#],
+            rules: CALL_RULES,
+        },
+        params: &[
+            ParamDesc {
+                name: "said",
+                accepts: &[FieldType::Array],
+                nullable: false,
+                optional: false,
+                constant: false,
+                bounds: None,
+            },
+            ParamDesc {
+                name: "thing",
+                accepts: &[FieldType::String, FieldType::Object],
+                nullable: false,
+                optional: false,
+                constant: false,
+                bounds: None,
+            },
+        ],
+        returns: FieldType::Boolean,
+        shape: None,
+    },
+    FunctionDesc {
+        doc: FuncDesc {
+            tags: &[],
+            id: Id::new("func.reference"),
+            name: "reference",
+            syntax: "reference(said, entity, form?)",
+            summary: "The words that refer to an entity after what has been said so far. An entity holds `id` and `label`, and may hold `pronouns` with `subject`, `object`, `possessive_determiner` and `possessive`. The result is the label until something said is about the entity, and its pronoun after, unless another entity said so far has the same pronoun or none, where the label is kept so the reference stays clear. `form` is `subject` by default, or `object`, `possessive_determiner` or `possessive`, and a possessive label takes an apostrophe. Performs no random draws.",
+            examples: &[r#"reference(context.actions, guest.value, "subject")"#],
+            rules: CALL_RULES,
+        },
+        params: &[
+            ParamDesc {
+                name: "said",
+                accepts: &[FieldType::Array],
+                nullable: false,
+                optional: false,
+                constant: false,
+                bounds: None,
+            },
+            ParamDesc {
+                name: "entity",
+                accepts: &[FieldType::Object],
+                nullable: false,
+                optional: false,
+                constant: false,
+                bounds: None,
+            },
+            ParamDesc {
+                name: "form",
+                accepts: &[FieldType::String],
+                nullable: false,
+                optional: true,
+                constant: false,
+                bounds: None,
+            },
+        ],
         returns: FieldType::String,
         shape: None,
     },
@@ -577,9 +429,12 @@ const fn function(name: &'static str, data: Evaluate, texts: bool, draws: fn(&[K
         draws: Some(draws),
         text: "",
         operation: Some(name),
+        module: None,
+        whole: None,
         runtime: Some(Runtime {
             name: "english",
             source: super::runtime::source,
+            data: Some(super::runtime::data),
         }),
         scorer: Some("_language_english"),
     };
@@ -597,14 +452,8 @@ const fn function(name: &'static str, data: Evaluate, texts: bool, draws: fn(&[K
 /// The flag says whether the function returns text, as its descriptor declares.
 pub static FUNCTIONS: &[Function] = &[
     function("realize", realize, true, never),
-    function("express", express, true, always),
-    function("expression", expression, false, always),
-    function("expression_candidates", expression_candidates, false, never),
     function("vary", vary, true, unless_handed_draws),
     function("combine", combine, true, never),
-    function("refer", refer, true, never),
-    function("remember", remember, false, never),
-    function("unmentioned", unmentioned, false, never),
     function("format_number", format_number, true, never),
     function("format_date", format_date, true, never),
     function("format_time", format_time, true, never),
@@ -612,8 +461,8 @@ pub static FUNCTIONS: &[Function] = &[
         name: "merge",
         check: None,
         data: Some(super::walk::merge),
-        python: Some(walked("_world_merge", "merge_objects", super::walk::PY_MERGE).known(merges, merged)),
-        typescript: Some(walked("_world_merge", "mergeObjects", super::walk::TS_MERGE).known(merges, merged)),
+        python: Some(scored(walked("_world_merge", "merge_objects", super::walk::PY_MERGE)).known(merges, merged)),
+        typescript: Some(scored(walked("_world_merge", "mergeObjects", super::walk::TS_MERGE)).known(merges, merged)),
     },
     Function {
         name: "conversation",
@@ -629,7 +478,21 @@ pub static FUNCTIONS: &[Function] = &[
         python: Some(walked("_world_paragraph", "join_sentences", PY_PARAGRAPH).known(joins, joined)),
         typescript: Some(walked("_world_paragraph", "joinSentences", TS_PARAGRAPH).known(joins, joined)),
     },
-    // what a weighted fork in a walk lowers to, which no author calls
+    Function {
+        name: "mentioned",
+        check: None,
+        data: Some(mentioned),
+        python: Some(walked("_world_mentioned", "was_mentioned", PY_MENTIONED)),
+        typescript: Some(walked("_world_mentioned", "wasMentioned", TS_MENTIONED)),
+    },
+    Function {
+        name: "reference",
+        check: None,
+        data: Some(reference),
+        python: Some(walked("_world_reference", "refer_to", PY_REFERENCE)),
+        typescript: Some(walked("_world_reference", "referTo", TS_REFERENCE)),
+    },
+    // what a weighted split in a walk lowers to, which no author calls
     Function {
         name: super::walk::PICK,
         check: None,
@@ -653,6 +516,36 @@ pub static FUNCTIONS: &[Function] = &[
         python: Some(seeded("_world_draws", "draws_for").known(super::walk::draws_fit, super::walk::draws_given)),
         typescript: Some(seeded("_world_draws", "drawsFor").known(super::walk::draws_fit, super::walk::draws_given)),
     },
+    // what the member a population draws lowers to
+    Function {
+        name: super::walk::MEMBER,
+        check: None,
+        data: Some(super::walk::member),
+        python: Some(seeded("_world_member", "member_drawn").known(super::walk::member_fits, super::walk::member_given)),
+        typescript: Some(seeded("_world_member", "memberDrawn").known(super::walk::member_fits, super::walk::member_given)),
+    },
+    // what a function that samples lowers to in a walk drawn `per` something
+    Function {
+        name: super::walk::SAMPLE,
+        check: None,
+        data: Some(super::walk::sample),
+        python: Some(seeded("_world_sample", "drawn_for").known(super::walk::sample_fits, super::walk::sample_given)),
+        typescript: Some(seeded("_world_sample", "drawnFor").known(super::walk::sample_fits, super::walk::sample_given)),
+    },
+    Function {
+        name: "person",
+        check: None,
+        data: Some(super::walk::person),
+        python: Some(made_up("_world_any_person", "any_person")),
+        typescript: Some(made_up("_world_any_person", "anyPerson")),
+    },
+    Function {
+        name: "company",
+        check: None,
+        data: Some(super::walk::company),
+        python: Some(made_up("_world_any_company", "any_company")),
+        typescript: Some(made_up("_world_any_company", "anyCompany")),
+    },
     // what the identifier of a series lowers to
     Function {
         name: super::walk::ID,
@@ -666,11 +559,6 @@ pub static FUNCTIONS: &[Function] = &[
 // a function that makes no choice
 fn never(_: &[Known]) -> bool {
     false
-}
-
-// a function that chooses among what it may say
-fn always(_: &[Known]) -> bool {
-    true
 }
 
 // `vary` takes its choices from the draws it is handed, and from the random stream without them
@@ -720,12 +608,22 @@ const fn seeded(name: &'static str, reads_as: &'static str) -> Helper {
         draws: Some(never),
         text: "",
         operation: None,
+        module: None,
+        whole: None,
         runtime: Some(Runtime {
             name: "world",
             source: super::walk::runtime,
+            data: None,
         }),
         scorer: None,
     }
+}
+
+// a helper that makes someone or something up from the random stream of the run, another on every call
+const fn made_up(name: &'static str, reads_as: &'static str) -> Helper {
+    let mut helper = seeded(name, reads_as);
+    helper.draws = None;
+    helper
 }
 
 // a helper a walk uses, defined by its own text
@@ -743,9 +641,62 @@ const fn walked(name: &'static str, reads_as: &'static str, text: &'static str) 
         draws: None,
         text,
         operation: None,
+        module: None,
+        whole: None,
         runtime: None,
         scorer: None,
     }
+}
+
+// `merge` also runs in a scorer, which reads a sentence as its grammar written out
+const fn scored(mut helper: Helper) -> Helper {
+    helper.runtime = Some(Runtime {
+        name: "world_merge",
+        source: merge_alone,
+        data: None,
+    });
+    helper.scorer = Some("_world_merge_alone");
+    // the runtime carries the text for an agent too
+    helper.text = "";
+    helper
+}
+
+// the text of `merge`: over the agent runtime's values in an agent, and standing alone in a scorer file
+fn merge_alone(lang: crate::mocking::ScorerLang, agent: bool) -> String {
+    if agent {
+        return match lang {
+            crate::mocking::ScorerLang::Python => super::walk::PY_MERGE,
+            crate::mocking::ScorerLang::Typescript => super::walk::TS_MERGE,
+        }
+        .to_owned();
+    }
+    match lang {
+        crate::mocking::ScorerLang::Python => {
+            r#"
+def _world_merge_alone(base, objects):
+    merged = dict(base)
+    for item in objects:
+        if item is None: continue
+        if not isinstance(item, dict): raise TypeError("merge: every item is an object or null")
+        merged.update({key: value for key, value in item.items() if value is not None or key not in merged})
+    return merged
+"#
+        }
+        crate::mocking::ScorerLang::Typescript => {
+            r#"
+function _world_merge_alone(base: Record<string, any>, objects: unknown[]): Record<string, any> {
+    const merged: Record<string, any> = { ...base };
+    for (const item of objects) {
+        if (item === null || item === undefined) continue;
+        if (typeof item !== "object" || Array.isArray(item)) throw new TypeError("merge: every item is an object or null");
+        for (const [key, value] of Object.entries(item)) if ((value ?? null) !== null || !(key in merged)) merged[key] = value ?? null;
+    }
+    return merged;
+}
+"#
+        }
+    }
+    .to_owned()
 }
 
 // an object, or nothing where an object may be left out
@@ -791,6 +742,8 @@ fn merged(args: &[Known]) -> Known {
         };
         for (key, value) in fields {
             let stated = match value {
+                // a null replaces nothing, and is kept where the key is new and the item is always there
+                Known::Null if always && !merged.contains_key(key) => Known::Null,
                 Known::Null => continue,
                 Known::Maybe(value) => match merged.remove(key) {
                     Some(kept) => kept.join((**value).clone()),
@@ -930,17 +883,25 @@ fn conversation(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, Evaluat
 }
 
 /// Evaluates `paragraph`: sentences joined so that none runs into the next.
+const PARAGRAPH_SHAPE: &str = "paragraph: takes a list of strings, or of things said that hold their words as text";
+
 fn paragraph(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
+    let unfit = || EvaluateError::Invalid(PARAGRAPH_SHAPE.into());
     let [Value::Array(items)] = args else {
-        return Err(EvaluateError::Invalid("paragraph: takes a list of strings".into()));
+        return Err(unfit());
     };
     let mut sentences = Vec::new();
     for item in items {
+        // something said holds its words as `text`
+        let item = match item {
+            Value::Object(said) => said.get("text").ok_or_else(unfit)?,
+            item => item,
+        };
         match item {
             Value::Null => {}
             Value::String(sentence) if sentence.is_empty() => {}
             Value::String(sentence) => sentences.push(sentence.as_str()),
-            _ => return Err(EvaluateError::Invalid("paragraph: takes a list of strings".into())),
+            _ => return Err(unfit()),
         }
     }
     let mut joined = String::new();
@@ -956,12 +917,226 @@ fn paragraph(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, EvaluateEr
     Ok(Value::String(joined))
 }
 
+const ABOUT_SHAPE: &str =
+    "takes a list of things said, each an object whose `about` is a list of names and of objects that hold `id`";
+const FORMS: [&str; 4] = ["subject", "object", "possessive_determiner", "possessive"];
+
+// the name of a thing: itself, or what it holds as `id`
+fn named(thing: &Value) -> Option<&str> {
+    match thing {
+        Value::String(name) => Some(name),
+        Value::Object(held) => match held.get("id") {
+            Some(Value::String(name)) => Some(name),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// everything said so far is about, in the order it was said
+fn about<'a>(said: &'a Value, function: &str) -> Result<Vec<&'a Value>, EvaluateError> {
+    let unfit = || EvaluateError::Invalid(format!("{function}: {ABOUT_SHAPE}").into());
+    let Value::Array(said) = said else { return Err(unfit()) };
+    let mut things = Vec::new();
+    for item in said {
+        let Value::Object(item) = item else { return Err(unfit()) };
+        match item.get("about") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(listed)) => {
+                if listed.iter().any(|thing| named(thing).is_none()) {
+                    return Err(unfit());
+                }
+                things.extend(listed);
+            }
+            Some(_) => return Err(unfit()),
+        }
+    }
+    Ok(things)
+}
+
+/// Evaluates `mentioned`: whether anything said so far is about a thing.
+fn mentioned(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
+    let [said, thing] = args else {
+        return Err(EvaluateError::Invalid("mentioned: takes what was said and a thing".into()));
+    };
+    let name = named(thing)
+        .ok_or_else(|| EvaluateError::Invalid("mentioned: a thing is a name or an object that holds `id`".into()))?;
+    Ok(Value::Bool(
+        about(said, "mentioned")?.iter().any(|thing| named(thing) == Some(name)),
+    ))
+}
+
+/// Evaluates `reference`: the label of an entity, or its pronoun once it has been mentioned and the pronoun is clear.
+fn reference(args: &[Value], _: &mut Evaluation<'_>) -> Result<Value, EvaluateError> {
+    let unfit = |what: &'static str| EvaluateError::Invalid(format!("reference: {what}").into());
+    let (said, entity, form) = match args {
+        [said, entity] => (said, entity, "subject"),
+        [said, entity, Value::String(form)] if FORMS.contains(&form.as_str()) => (said, entity, form.as_str()),
+        _ => return Err(unfit("form is subject, object, possessive_determiner or possessive")),
+    };
+    let held = match entity {
+        Value::Object(held) => held,
+        _ => return Err(unfit("an entity is an object that holds `id` and `label`")),
+    };
+    let (Some(Value::String(id)), Some(Value::String(label))) = (held.get("id"), held.get("label")) else {
+        return Err(unfit("an entity is an object that holds `id` and `label`"));
+    };
+    // the pronoun of an entity in this form, when it states one
+    let pronoun = |entity: &Value| match entity {
+        Value::Object(held) => match held.get("pronouns") {
+            Some(Value::Object(forms)) => match forms.get(form) {
+                Some(Value::String(word)) => Some(word.to_lowercase()),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    let things = about(said, "reference")?;
+    let own = pronoun(entity);
+    let introduced = things.iter().any(|thing| named(thing) == Some(id));
+    let clear = (things.iter())
+        .filter(|thing| matches!(thing, Value::Object(_)) && named(thing) != Some(id))
+        .all(|other| pronoun(other).is_some_and(|word| Some(word) != own));
+    if let (true, true, Some(Value::Object(forms))) = (introduced, clear && own.is_some(), held.get("pronouns"))
+        && let Some(Value::String(word)) = forms.get(form)
+    {
+        return Ok(Value::String(word.clone()));
+    }
+    Ok(Value::String(if form.starts_with("possessive") {
+        format!("{label}{}", if label.ends_with(['s', 'S']) { "'" } else { "'s" })
+    } else {
+        label.clone()
+    }))
+}
+
+// the Python text of `mentioned`.
+const PY_MENTIONED: &str = r#"
+def _world_mentioned(said, thing):
+    said, thing = _value(said), _value(thing)
+    shape = "mentioned: takes a list of things said, each an object whose `about` is a list of names and of objects that hold `id`"
+    def named(thing):
+        if isinstance(thing, str): return thing
+        if isinstance(thing, dict) and isinstance(thing.get("id"), str): return thing["id"]
+        return None
+    name = named(thing)
+    if name is None: raise TypeError("mentioned: a thing is a name or an object that holds `id`")
+    if not isinstance(said, list) or not all(isinstance(item, dict) for item in said): raise TypeError(shape)
+    for item in said:
+        listed = item.get("about")
+        if listed is None: continue
+        if not isinstance(listed, list) or any(named(other) is None for other in listed): raise TypeError(shape)
+        if any(named(other) == name for other in listed): return True
+    return False
+"#;
+
+// the Python text of `reference`.
+const PY_REFERENCE: &str = r#"
+def _world_reference(said, entity, form="subject"):
+    said, entity, form = _value(said), _value(entity), _value(form)
+    shape = "reference: takes a list of things said, each an object whose `about` is a list of names and of objects that hold `id`"
+    if form not in ("subject", "object", "possessive_determiner", "possessive"):
+        raise TypeError("reference: form is subject, object, possessive_determiner or possessive")
+    if not isinstance(entity, dict) or not isinstance(entity.get("id"), str) or not isinstance(entity.get("label"), str):
+        raise TypeError("reference: an entity is an object that holds `id` and `label`")
+    def named(thing):
+        if isinstance(thing, str): return thing
+        if isinstance(thing, dict) and isinstance(thing.get("id"), str): return thing["id"]
+        return None
+    def pronoun(thing):
+        forms = thing.get("pronouns") if isinstance(thing, dict) else None
+        word = forms.get(form) if isinstance(forms, dict) else None
+        return word if isinstance(word, str) else None
+    if not isinstance(said, list) or not all(isinstance(item, dict) for item in said): raise TypeError(shape)
+    things = []
+    for item in said:
+        listed = item.get("about")
+        if listed is None: continue
+        if not isinstance(listed, list) or any(named(other) is None for other in listed): raise TypeError(shape)
+        things.extend(listed)
+    own = pronoun(entity)
+    introduced = any(named(thing) == entity["id"] for thing in things)
+    others = [pronoun(thing) for thing in things if isinstance(thing, dict) and named(thing) != entity["id"]]
+    if introduced and own is not None and all(word is not None and word.lower() != own.lower() for word in others):
+        return own
+    label = entity["label"]
+    if form.startswith("possessive"): return label + ("'" if label.endswith(("s", "S")) else "'s")
+    return label
+"#;
+
+// the TypeScript text of `mentioned`.
+const TS_MENTIONED: &str = r#"
+function _world_mentioned(said: unknown, thing: unknown): boolean {
+    const shape = "mentioned: takes a list of things said, each an object whose `about` is a list of names and of objects that hold `id`";
+    const named = (thing: unknown): string | null => {
+        if (typeof thing === "string") return thing;
+        if (thing !== null && typeof thing === "object" && typeof (thing as Record<string, unknown>).id === "string") return (thing as Record<string, string>).id;
+        return null;
+    };
+    const name = named(_value(thing));
+    if (name === null) throw new TypeError("mentioned: a thing is a name or an object that holds `id`");
+    const given = _value(said);
+    if (!Array.isArray(given) || given.some((item) => item === null || typeof item !== "object" || Array.isArray(item))) throw new TypeError(shape);
+    for (const item of given) {
+        const listed = (item as Record<string, unknown>).about ?? null;
+        if (listed === null) continue;
+        if (!Array.isArray(listed) || listed.some((other) => named(other) === null)) throw new TypeError(shape);
+        if (listed.some((other) => named(other) === name)) return true;
+    }
+    return false;
+}
+"#;
+
+// the TypeScript text of `reference`.
+const TS_REFERENCE: &str = r#"
+function _world_reference(said: unknown, entity: unknown, form: unknown = "subject"): string {
+    const shape = "reference: takes a list of things said, each an object whose `about` is a list of names and of objects that hold `id`";
+    const given = _value(entity) as Record<string, unknown> | null, asked = _value(form);
+    if (typeof asked !== "string" || !["subject", "object", "possessive_determiner", "possessive"].includes(asked)) {
+        throw new TypeError("reference: form is subject, object, possessive_determiner or possessive");
+    }
+    if (given === null || typeof given !== "object" || typeof given.id !== "string" || typeof given.label !== "string") {
+        throw new TypeError("reference: an entity is an object that holds `id` and `label`");
+    }
+    const named = (thing: unknown): string | null => {
+        if (typeof thing === "string") return thing;
+        if (thing !== null && typeof thing === "object" && typeof (thing as Record<string, unknown>).id === "string") return (thing as Record<string, string>).id;
+        return null;
+    };
+    const pronoun = (thing: unknown): string | null => {
+        const forms = thing !== null && typeof thing === "object" ? (thing as Record<string, unknown>).pronouns : null;
+        const word = forms !== null && typeof forms === "object" ? (forms as Record<string, unknown>)[asked] : null;
+        return typeof word === "string" ? word : null;
+    };
+    const heard = _value(said);
+    if (!Array.isArray(heard) || heard.some((item) => item === null || typeof item !== "object" || Array.isArray(item))) throw new TypeError(shape);
+    const things: unknown[] = [];
+    for (const item of heard) {
+        const listed = (item as Record<string, unknown>).about ?? null;
+        if (listed === null) continue;
+        if (!Array.isArray(listed) || listed.some((other) => named(other) === null)) throw new TypeError(shape);
+        things.push(...listed);
+    }
+    const own = pronoun(given);
+    const introduced = things.some((thing) => named(thing) === given.id);
+    const others = things.filter((thing) => thing !== null && typeof thing === "object" && named(thing) !== given.id).map(pronoun);
+    if (introduced && own !== null && others.every((word) => word !== null && word.toLowerCase() !== own.toLowerCase())) return own;
+    const label = given.label;
+    if (asked.startsWith("possessive")) return label + (/[sS]$/.test(label) ? "'" : "'s");
+    return label;
+}
+"#;
+
 // the Python text of `paragraph`.
 const PY_PARAGRAPH: &str = r#"
 def _world_paragraph(sentences):
     sentences = _value(sentences)
-    if not isinstance(sentences, list) or not all(item is None or isinstance(item, str) for item in sentences):
-        raise TypeError("paragraph: takes a list of strings")
+    shape = "paragraph: takes a list of strings, or of things said that hold their words as text"
+    if not isinstance(sentences, list) or any(isinstance(item, dict) and "text" not in item for item in sentences):
+        raise TypeError(shape)
+    sentences = [item["text"] if isinstance(item, dict) else item for item in sentences]
+    if not all(item is None or isinstance(item, str) for item in sentences):
+        raise TypeError(shape)
     sentences = [item for item in sentences if item]
     joined = ""
     for index, sentence in enumerate(sentences):
@@ -976,10 +1151,15 @@ def _world_paragraph(sentences):
 const TS_PARAGRAPH: &str = r#"
 function _world_paragraph(sentences: unknown): string {
     const given = _value(sentences);
-    if (!Array.isArray(given) || !given.every((item) => item === null || typeof item === "string")) {
-        throw new TypeError("paragraph: takes a list of strings");
-    }
-    const kept: string[] = given.filter((item) => item !== null && item !== "");
+    const shape = "paragraph: takes a list of strings, or of things said that hold their words as text";
+    if (!Array.isArray(given)) throw new TypeError(shape);
+    const words = given.map((item) => {
+        if (item === null || typeof item !== "object" || Array.isArray(item)) return item;
+        if (!Object.hasOwn(item, "text")) throw new TypeError(shape);
+        return (item as Record<string, unknown>).text;
+    });
+    if (!words.every((item) => item === null || typeof item === "string")) throw new TypeError(shape);
+    const kept = words.filter((item) => item !== null && item !== "") as string[];
     return kept.map((sentence, index) => index + 1 < kept.length && !/[.?!]$/.test(sentence.trimEnd()) ? sentence + "." : sentence).join(" ");
 }
 "#;
@@ -1073,14 +1253,8 @@ function _world_conversation(said: unknown): { role: string; content: unknown; [
 #[derive(Clone, Copy)]
 enum Operation {
     Realize,
-    Express,
-    Expression,
-    ExpressionCandidates,
     Vary,
     Combine,
-    Refer,
-    Remember,
-    Unmentioned,
     FormatNumber,
     FormatDate,
     FormatTime,
@@ -1090,14 +1264,8 @@ impl Operation {
     fn name(self) -> &'static str {
         match self {
             Self::Realize => "realize",
-            Self::Express => "express",
-            Self::Expression => "expression",
-            Self::ExpressionCandidates => "expression_candidates",
             Self::Vary => "vary",
             Self::Combine => "combine",
-            Self::Refer => "refer",
-            Self::Remember => "remember",
-            Self::Unmentioned => "unmentioned",
             Self::FormatNumber => "format_number",
             Self::FormatDate => "format_date",
             Self::FormatTime => "format_time",
@@ -1116,14 +1284,8 @@ macro_rules! evaluators {
 
 evaluators! {
     realize => Realize,
-    express => Express,
-    expression => Expression,
-    expression_candidates => ExpressionCandidates,
     vary => Vary,
     combine => Combine,
-    refer => Refer,
-    remember => Remember,
-    unmentioned => Unmentioned,
     format_number => FormatNumber,
     format_date => FormatDate,
     format_time => FormatTime,
@@ -1184,32 +1346,13 @@ impl Default for EnglishVaryOptions {
 fn run_english<R: Rng + ?Sized>(operation: Operation, args: &[InputValue], rng: &mut R) -> Result<InputValue, String> {
     use Operation::*;
     let (min, max) = match operation {
-        Express | Expression | ExpressionCandidates | Realize | Vary | FormatNumber | FormatDate | FormatTime => (1, 2),
-        Combine | Refer | Remember => (2, 3),
-        Unmentioned => (2, 2),
+        Realize | Vary | FormatNumber | FormatDate | FormatTime => (1, 2),
+        Combine => (2, 3),
     };
     if !(min..=max).contains(&args.len()) {
         return Err(format!("expected {min} to {max} arguments"));
     }
     match operation {
-        Express | Expression | ExpressionCandidates => {
-            english_expression_shapes(&args[0], args.get(1))?;
-            let source = decode_english(&args[0])?;
-            let english_options = english_options(args.get(1))?;
-            match operation {
-                Express => english::express(&source, &english_options, rng)
-                    .map(InputValue::String)
-                    .map_err(english_error_message),
-                Expression => {
-                    serde_json::to_value(english::expression(&source, &english_options, rng).map_err(english_error_message)?)
-                        .map_err(english_error_message)
-                }
-                _ => serde_json::to_value(
-                    english::expression_candidates(&source, &english_options).map_err(english_error_message)?,
-                )
-                .map_err(english_error_message),
-            }
-        }
         Realize => {
             let sentence: Sentence = decode_english(&args[0])?;
             let english_options = english_options(args.get(1))?;
@@ -1254,27 +1397,6 @@ fn run_english<R: Rng + ?Sized>(operation: Operation, args: &[InputValue], rng: 
                 .map(InputValue::String)
                 .map_err(english_error_message)
         }
-        Refer => {
-            let entity = decode_english(&args[0])?;
-            let context = decode_english(&args[1])?;
-            let english_options = english_options(args.get(2))?;
-            english::discourse::refer(&entity, &context, &english_options)
-                .map(InputValue::String)
-                .map_err(english_error_message)
-        }
-        Remember => {
-            let context = decode_english(&args[0])?;
-            let entities: Vec<english::discourse::Entity> = decode_english(&args[1])?;
-            let facts: Vec<String> = english_options(args.get(2))?;
-            let context = english::discourse::remember(&context, &entities, &facts).map_err(english_error_message)?;
-            serde_json::to_value(context).map_err(english_error_message)
-        }
-        Unmentioned => {
-            let details: Vec<english::discourse::Detail> = decode_english(&args[0])?;
-            let context = decode_english(&args[1])?;
-            let selected = english::discourse::unmentioned(&details, &context).map_err(english_error_message)?;
-            serde_json::to_value(selected).map_err(english_error_message)
-        }
         FormatNumber => {
             let number = match &args[0] {
                 InputValue::String(value) => value.clone(),
@@ -1313,84 +1435,4 @@ fn english_options<T: DeserializeOwned + Default>(value: Option<&InputValue>) ->
 
 fn english_error_message(error: impl std::fmt::Display) -> String {
     error.to_string()
-}
-
-// Serde also accepts struct sequences. The DSL contract requires named objects.
-fn english_expression_shapes(source: &InputValue, english_options: Option<&InputValue>) -> Result<(), String> {
-    fn object(value: &InputValue) -> Result<(), String> {
-        if value.is_object() {
-            Ok(())
-        } else {
-            Err("expected an expression object".into())
-        }
-    }
-    fn objects(value: Option<&InputValue>) -> Result<(), String> {
-        if let Some(InputValue::Array(values)) = value {
-            for value in values {
-                object(value)?;
-            }
-        }
-        Ok(())
-    }
-    object(source)?;
-    for key in ["families", "facts", "constructions", "components"] {
-        objects(source.get(key))?;
-    }
-    if let Some(InputValue::Array(values)) = source.get("components") {
-        for value in values {
-            objects(value.get("forms"))?;
-        }
-    }
-    if let Some(InputValue::Array(values)) = source.get("families") {
-        for value in values {
-            if let Some(message) = value.get("message").filter(|v| !v.is_null()) {
-                object(message)?;
-                if let Some(bindings) = message.get("bindings") {
-                    object(bindings)?;
-                }
-            }
-        }
-    }
-    if let Some(InputValue::Array(values)) = source.get("constructions") {
-        for value in values {
-            if let Some(predicate) = value.get("predicate") {
-                object(predicate)?;
-                if let Some(verb) = predicate.get("verb")
-                    && !verb.is_string()
-                {
-                    object(verb)?;
-                }
-            }
-        }
-    }
-    if let Some(english_options) = english_options {
-        object(english_options)?;
-        if let Some(context) = english_options.get("context") {
-            object(context)?;
-            objects(context.get("recent"))?;
-            if let Some(InputValue::Array(recent)) = context.get("recent") {
-                for selection in recent {
-                    if let Some(message) = selection.get("message").filter(|v| !v.is_null()) {
-                        object(message)?;
-                    }
-                }
-            }
-        }
-        if let Some(speaker) = english_options.get("speaker") {
-            object(speaker)?;
-            for key in ["greetings", "closings"] {
-                objects(speaker.get(key))?;
-            }
-            if let Some(wording) = speaker.get("wording") {
-                object(wording)?;
-                for key in ["typos", "rendering"] {
-                    if let Some(value) = wording.get(key) {
-                        object(value)?;
-                    }
-                }
-                objects(wording.get("alternatives"))?;
-            }
-        }
-    }
-    Ok(())
 }

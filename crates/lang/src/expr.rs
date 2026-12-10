@@ -1,3 +1,4 @@
+//! Types and folds expressions, and resolves what each one reads.
 use crate::{
     ast,
     diag::{Diag, DiagPhase, Diags, SrcRange},
@@ -37,6 +38,7 @@ impl ExprType {
                 | Value::FieldRef(_)
                 | Value::BindingRef(_, _)
                 | Value::GraphRef { .. }
+                | Value::DefinitionRef { .. }
                 | Value::Context { .. }
                 | Value::Unary { .. }
                 | Value::Binary { .. }
@@ -141,6 +143,7 @@ pub(crate) struct ReferenceValue {
 }
 type Resolver<'a> = dyn FnMut(ast::Expr) -> Result<ReferenceValue, Diags> + 'a;
 struct ExpressionModeler<'a> {
+    query: bool,
     scopes: Vec<Scope>,
     vars: HashMap<BindingId, Folded>,
     types: HashMap<BindingId, FieldType>,
@@ -188,10 +191,10 @@ impl<'a> ExpressionModeler<'a> {
         }
         let ast::Expr { kind, range } = expr;
         match kind {
-            ast::ExprKind::Upstream => {
+            ast::ExprKind::Port(_) => {
                 self.reference_errors.push(Diag {
                     when: DiagPhase::Validation,
-                    what: "upstream markers belong on instance content fields".to_owned(),
+                    what: "ports belong on direct vertex body fields".to_owned(),
                     r#where: range,
                 });
                 None
@@ -220,6 +223,9 @@ impl<'a> ExpressionModeler<'a> {
                         range,
                     })
                 }
+            }
+            ast::ExprKind::Func { ref name, .. } if self.query && matches!(name.as_str(), "count" | "collect") => {
+                self.resolve_expr(ast::Expr { kind, range })
             }
             ast::ExprKind::Func { name, args } => {
                 let mut folded = Vec::with_capacity(args.len());
@@ -255,6 +261,14 @@ impl<'a> ExpressionModeler<'a> {
                 cond,
             } => self.fold_for(bindings, *collection, key, *body, cond, range),
             ast::ExprKind::Spread(_) => unreachable!("spreads only parse inside arrays and objects"),
+            ast::ExprKind::Place { place, .. } => {
+                self.reference_errors.push(Diag {
+                    when: DiagPhase::Validation,
+                    what: "only an edge that accepts a call changes what is held, so a key that goes on into a value is written there".to_owned(),
+                    r#where: place.range,
+                });
+                None
+            }
         }
     }
 
@@ -282,13 +296,13 @@ impl<'a> ExpressionModeler<'a> {
                         FoldedKind::Value(Value::BindingRef(name, reference_range)) => {
                             let var_type = self.value_type(&Value::BindingRef(name, reference_range));
                             match var_type {
-                                Some(StaticType::String | StaticType::Number | StaticType::Boolean) => {
+                                // a type that is not known yet is checked when the value is computed
+                                Some(StaticType::String | StaticType::Number | StaticType::Boolean) | None => {
                                     modeled.push(Part::BindingRef(name));
                                 }
                                 _ => {
                                     self.errors.push(Error::new(
                                         ErrorKind::NonScalarInterpolation {
-                                            rule: spec::ids::SCALAR_INTERPOLATION,
                                             found: self
                                                 .found_type(&Folded::value(Value::BindingRef(name, reference_range), range)),
                                         },
@@ -304,12 +318,12 @@ impl<'a> ExpressionModeler<'a> {
                                 self.static_type(&folded),
                                 Some(StaticType::String | StaticType::Number | StaticType::Boolean)
                             );
-                            if scalar || self.defers_to_evaluation(&folded) {
+                            // a type that is not known yet is checked when the value is computed
+                            if scalar || self.static_type(&folded).is_none() {
                                 modeled.push(Part::Dynamic(folded.into_value()));
                             } else {
                                 self.errors.push(Error::new(
                                     ErrorKind::NonScalarInterpolation {
-                                        rule: spec::ids::SCALAR_INTERPOLATION,
                                         found: self.found_type(&folded),
                                     },
                                     range,
@@ -320,7 +334,6 @@ impl<'a> ExpressionModeler<'a> {
                         kind @ (FoldedKind::Array(_) | FoldedKind::Object(_)) => {
                             self.errors.push(Error::new(
                                 ErrorKind::NonScalarInterpolation {
-                                    rule: spec::ids::SCALAR_INTERPOLATION,
                                     found: self.found_type(&Folded::new(kind, range)),
                                 },
                                 range,
@@ -426,12 +439,7 @@ impl<'a> ExpressionModeler<'a> {
                 match negated {
                     Some(number) => Some(Folded::value(Value::Num(number), range)),
                     None => {
-                        self.errors.push(Error::new(
-                            ErrorKind::NonFiniteResult {
-                                rule: spec::ids::FINITE_NUMBERS,
-                            },
-                            range,
-                        ));
+                        self.errors.push(Error::new(ErrorKind::NonFiniteResult, range));
                         None
                     }
                 }
@@ -453,6 +461,16 @@ impl<'a> ExpressionModeler<'a> {
         let rhs = self.fold_expr(rhs);
         let (lhs, rhs) = (lhs?, rhs?);
 
+        // two kinds are equal when they are the same definition
+        if let (
+            ast::BinOp::Eq | ast::BinOp::Ne,
+            FoldedKind::Value(Value::DefinitionRef { target: left, .. }),
+            FoldedKind::Value(Value::DefinitionRef { target: right, .. }),
+        ) = (op, &lhs.kind, &rhs.kind)
+        {
+            return Some(Folded::value(Value::Bool((left == right) == (op == ast::BinOp::Eq)), range));
+        }
+
         let valid = match op_class(op) {
             OpClass::Arith | OpClass::Cmp => {
                 let left = self.check_operand(&lhs, StaticType::Number, op.to_string());
@@ -468,18 +486,32 @@ impl<'a> ExpressionModeler<'a> {
             return None;
         }
 
+        if op == ast::BinOp::Interval {
+            for endpoint in [&lhs, &rhs] {
+                if matches!(endpoint.kind, FoldedKind::Value(Value::Num(Number::Float(_)))) {
+                    self.errors.push(Error::new(ErrorKind::IntervalEndpoint, endpoint.range));
+                    return None;
+                }
+            }
+            return Some(Folded::value(
+                Value::Func {
+                    func: Func::Sequence {
+                        start: Box::new(lhs.into_value()),
+                        end: Box::new(rhs.into_value()),
+                    },
+                    range,
+                },
+                range,
+            ));
+        }
+
         // a constant zero divisor is always an error, even with a dynamic lhs
         if matches!(op, ast::BinOp::Div | ast::BinOp::Rem)
             && let FoldedKind::Value(Value::Num(number)) = &rhs.kind
             && float_bound(number.clone()) == 0.0
         {
-            self.errors.push(Error::new(
-                ErrorKind::DivisionByZero {
-                    rule: spec::ids::NONZERO_DIVISORS,
-                    op: op.to_string(),
-                },
-                rhs.range,
-            ));
+            self.errors
+                .push(Error::new(ErrorKind::DivisionByZero { op: op.to_string() }, rhs.range));
             return None;
         }
 
@@ -507,7 +539,6 @@ impl<'a> ExpressionModeler<'a> {
         if self.static_type(&cond) != Some(StaticType::Boolean) && !self.defers_to_evaluation(&cond) {
             self.errors.push(Error::new(
                 ErrorKind::NonBooleanCondition {
-                    rule: spec::ids::BOOLEAN_CONDITIONS,
                     found: self.found_type(&cond),
                 },
                 cond.range,
@@ -584,7 +615,6 @@ impl<'a> ExpressionModeler<'a> {
             _ => {
                 self.errors.push(Error::new(
                     ErrorKind::NonIndexableTarget {
-                        rule: spec::ids::INDEXABLE_TARGETS,
                         found: self.found_type(&target),
                     },
                     target.range,
@@ -596,7 +626,6 @@ impl<'a> ExpressionModeler<'a> {
         if self.static_type(&index) != Some(expected) && !self.defers_to_evaluation(&index) {
             self.errors.push(Error::new(
                 ErrorKind::IndexTypeMismatch {
-                    rule: spec::ids::INDEXABLE_TARGETS,
                     expected: type_name(expected),
                     found: self.found_type(&index),
                 },
@@ -613,12 +642,7 @@ impl<'a> ExpressionModeler<'a> {
                     unreachable!("index was type checked as a number");
                 };
                 let Number::Int(position) = number else {
-                    self.errors.push(Error::new(
-                        ErrorKind::NonIntegerIndex {
-                            rule: spec::ids::INDEXABLE_TARGETS,
-                        },
-                        index.range,
-                    ));
+                    self.errors.push(Error::new(ErrorKind::NonIntegerIndex, index.range));
                     return None;
                 };
 
@@ -630,7 +654,6 @@ impl<'a> ExpressionModeler<'a> {
                     None => {
                         self.errors.push(Error::new(
                             ErrorKind::IndexOutOfBounds {
-                                rule: spec::ids::INDEX_BOUNDS,
                                 index: position,
                                 len: values.len(),
                             },
@@ -649,13 +672,7 @@ impl<'a> ExpressionModeler<'a> {
                 match selected {
                     Some(value) => Some(Folded::new(value.kind, range)),
                     None => {
-                        self.errors.push(Error::new(
-                            ErrorKind::UnknownObjectKey {
-                                rule: spec::ids::INDEX_BOUNDS,
-                                key,
-                            },
-                            index.range,
-                        ));
+                        self.errors.push(Error::new(ErrorKind::UnknownObjectKey { key }, index.range));
                         None
                     }
                 }
@@ -672,7 +689,12 @@ impl<'a> ExpressionModeler<'a> {
     }
 
     fn fold_array_spread(&mut self, operand: ast::Expr) -> Option<Vec<FoldedElem>> {
-        let operand = self.fold_expr(operand)?;
+        let operand = if matches!(operand.kind, ast::ExprKind::PatternRef(_)) {
+            let range = operand.range;
+            self.resolve_expr(ast::Expr::new(ast::ExprKind::Spread(Box::new(operand)), range))?
+        } else {
+            self.fold_expr(operand)?
+        };
 
         // a dynamic var splices as accessors into the one evaluated binding
         if let FoldedKind::Value(Value::BindingRef(name, _)) = &operand.kind {
@@ -712,7 +734,6 @@ impl<'a> ExpressionModeler<'a> {
                 let operand = Folded::new(kind, operand.range);
                 self.errors.push(Error::new(
                     ErrorKind::SpreadTypeMismatch {
-                        rule: spec::ids::SPREAD_OPERANDS,
                         expected: "array",
                         found: ExprType::of(&operand),
                     },
@@ -739,13 +760,8 @@ impl<'a> ExpressionModeler<'a> {
                         };
                         match merged.iter_mut().find(|(existing, _)| existing.key == field.key) {
                             Some((_, true)) => {
-                                self.errors.push(Error::new(
-                                    ErrorKind::DuplicateObjectKey {
-                                        rule: spec::ids::UNIQUE_OBJECT_KEYS,
-                                        key: field.key,
-                                    },
-                                    field.range,
-                                ));
+                                self.errors
+                                    .push(Error::new(ErrorKind::DuplicateObjectKey { key: field.key }, field.range));
                                 valid = false;
                             }
                             Some(slot) => *slot = (field, true),
@@ -793,7 +809,6 @@ impl<'a> ExpressionModeler<'a> {
             let Some(keys) = keys else {
                 self.errors.push(Error::new(
                     ErrorKind::SpreadTypeMismatch {
-                        rule: spec::ids::SPREAD_OPERANDS,
                         expected: "object",
                         found: ExprType::of(&operand),
                     },
@@ -825,7 +840,6 @@ impl<'a> ExpressionModeler<'a> {
                 let operand = Folded::new(kind, operand.range);
                 self.errors.push(Error::new(
                     ErrorKind::SpreadTypeMismatch {
-                        rule: spec::ids::SPREAD_OPERANDS,
                         expected: "object",
                         found: ExprType::of(&operand),
                     },
@@ -867,7 +881,6 @@ impl<'a> ExpressionModeler<'a> {
         if !sliceable {
             self.errors.push(Error::new(
                 ErrorKind::NonSliceableTarget {
-                    rule: spec::ids::SLICEABLE_TARGETS,
                     found: self.found_type(&target),
                 },
                 target.range,
@@ -880,7 +893,6 @@ impl<'a> ExpressionModeler<'a> {
             if self.static_type(bound) != Some(StaticType::Number) && !self.defers_to_evaluation(bound) {
                 self.errors.push(Error::new(
                     ErrorKind::SliceTypeMismatch {
-                        rule: spec::ids::SLICE_BOUNDS,
                         found: self.found_type(bound),
                     },
                     bound.range,
@@ -945,12 +957,7 @@ impl<'a> ExpressionModeler<'a> {
             unreachable!("bound was type checked as a number");
         };
         let Number::Int(value) = number else {
-            self.errors.push(Error::new(
-                ErrorKind::NonIntegerSliceBound {
-                    rule: spec::ids::SLICE_BOUNDS,
-                },
-                bound.range,
-            ));
+            self.errors.push(Error::new(ErrorKind::NonIntegerSliceBound, bound.range));
             return None;
         };
 
@@ -958,12 +965,7 @@ impl<'a> ExpressionModeler<'a> {
             // oversized positive bounds still clamp to the array length
             value if value >= 0 => Some(Some(usize::try_from(value).unwrap_or(usize::MAX))),
             _ => {
-                self.errors.push(Error::new(
-                    ErrorKind::NegativeSliceBound {
-                        rule: spec::ids::SLICE_BOUNDS,
-                    },
-                    bound.range,
-                ));
+                self.errors.push(Error::new(ErrorKind::NegativeSliceBound, bound.range));
                 None
             }
         }
@@ -999,13 +1001,7 @@ impl<'a> ExpressionModeler<'a> {
                 Iteration::Entry { key, range, value } => {
                     // duplicate keys diagnose like literal object entries
                     if fields.iter().any(|field| field.key == key) {
-                        self.errors.push(Error::new(
-                            ErrorKind::DuplicateObjectKey {
-                                rule: spec::ids::UNIQUE_OBJECT_KEYS,
-                                key,
-                            },
-                            range,
-                        ));
+                        self.errors.push(Error::new(ErrorKind::DuplicateObjectKey { key }, range));
                         valid = false;
                     } else {
                         fields.push(FoldedField { key, value, range });
@@ -1078,7 +1074,6 @@ impl<'a> ExpressionModeler<'a> {
                     let collection = Folded::value(Value::BindingRef(name, reference_range), collection.range);
                     self.errors.push(Error::new(
                         ErrorKind::ForCollectionMismatch {
-                            rule: spec::ids::FOR_COLLECTIONS,
                             found: ExprType::of(&collection),
                         },
                         collection.range,
@@ -1130,21 +1125,16 @@ impl<'a> ExpressionModeler<'a> {
                 }
             }
             // graph handles are identities, not collections to unroll
-            kind @ FoldedKind::Value(Value::GraphRef { .. }) => {
+            kind @ FoldedKind::Value(Value::GraphRef { .. } | Value::DefinitionRef { .. }) => {
                 let collection = Folded::new(kind, collection.range);
-                self.errors.push(Error::new(
-                    ErrorKind::ForGraphRefCollection {
-                        rule: spec::ids::STATIC_STRUCTURE,
-                    },
-                    collection.range,
-                ));
+                self.errors
+                    .push(Error::new(ErrorKind::ForGraphRefCollection, collection.range));
                 None
             }
             kind => {
                 let collection = Folded::new(kind, collection.range);
                 self.errors.push(Error::new(
                     ErrorKind::ForCollectionMismatch {
-                        rule: spec::ids::FOR_COLLECTIONS,
                         found: ExprType::of(&collection),
                     },
                     collection.range,
@@ -1166,7 +1156,6 @@ impl<'a> ExpressionModeler<'a> {
                 _ => {
                     self.errors.push(Error::new(
                         ErrorKind::NonConstantForFilter {
-                            rule: spec::ids::STATIC_FOR,
                             found: ExprType::of(&cond),
                         },
                         cond.range,
@@ -1194,7 +1183,6 @@ impl<'a> ExpressionModeler<'a> {
                     None => {
                         self.errors.push(Error::new(
                             ErrorKind::NonConstantForKey {
-                                rule: spec::ids::STATIC_FOR,
                                 found: ExprType::of(&key),
                             },
                             key.range,
@@ -1231,7 +1219,6 @@ impl<'a> ExpressionModeler<'a> {
 
         self.errors.push(Error::new(
             ErrorKind::OperandTypeMismatch {
-                rule: spec::ids::OPERAND_TYPES,
                 op,
                 expected: type_name(required),
                 found: self.found_type(operand),
@@ -1258,7 +1245,7 @@ impl<'a> ExpressionModeler<'a> {
     fn value_reaches_context(&self, value: &Value) -> bool {
         let any = |values: &[Value]| values.iter().any(|value| self.value_reaches_context(value));
         match value {
-            Value::GraphRef { .. } | Value::FieldRef(_) => false,
+            Value::GraphRef { .. } | Value::DefinitionRef { .. } | Value::FieldRef(_) => false,
             Value::Input { .. } => true,
             Value::Context { .. } => true,
             Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Null => false,
@@ -1311,7 +1298,11 @@ impl<'a> ExpressionModeler<'a> {
                 | Func::Sample { array, count: separator } => {
                     self.value_reaches_context(array) || self.value_reaches_context(separator)
                 }
-                Func::Contains { target, needle } => self.value_reaches_context(target) || self.value_reaches_context(needle),
+                Func::Sequence {
+                    start: target,
+                    end: needle,
+                }
+                | Func::Contains { target, needle } => self.value_reaches_context(target) || self.value_reaches_context(needle),
                 Func::StartsWith { text, prefix } => self.value_reaches_context(text) || self.value_reaches_context(prefix),
                 Func::EndsWith { text, suffix } => self.value_reaches_context(text) || self.value_reaches_context(suffix),
                 Func::Len { target } => self.value_reaches_context(target),
@@ -1344,7 +1335,6 @@ impl<'a> ExpressionModeler<'a> {
             if !scalar(side_type) && !null_probe && !self.defers_to_evaluation(side) {
                 self.errors.push(Error::new(
                     ErrorKind::OperandTypeMismatch {
-                        rule: spec::ids::OPERAND_TYPES,
                         op: op.to_string(),
                         expected: SCALARS,
                         found: self.found_type(side),
@@ -1359,7 +1349,6 @@ impl<'a> ExpressionModeler<'a> {
         if valid && !deferred && lhs_type != rhs_type {
             self.errors.push(Error::new(
                 ErrorKind::OperandTypeMismatch {
-                    rule: spec::ids::OPERAND_TYPES,
                     op: op.to_string(),
                     expected: type_name(lhs_type.expect("scalar operands have a static type")),
                     found: self.found_type(rhs),
@@ -1381,12 +1370,7 @@ impl<'a> ExpressionModeler<'a> {
                 match eval_arith(op, lhs, rhs) {
                     Some(number) => Value::Num(number),
                     None => {
-                        self.errors.push(Error::new(
-                            ErrorKind::NonFiniteResult {
-                                rule: spec::ids::FINITE_NUMBERS,
-                            },
-                            range,
-                        ));
+                        self.errors.push(Error::new(ErrorKind::NonFiniteResult, range));
                         return None;
                     }
                 }
@@ -1438,26 +1422,23 @@ impl<'a> ExpressionModeler<'a> {
             let known =
                 (spec::SPEC.functions.iter().map(|desc| desc.name)).chain(self.functions.iter().map(|desc| desc.doc.name));
             let nearest = crate::modeling::suggestion(&name, known);
-            self.errors.push(Error::new(
-                ErrorKind::UnknownFunction {
-                    rule: spec::ids::KNOWN_FUNCTIONS,
-                    name,
-                    nearest,
-                },
-                range,
-            ));
+            self.errors
+                .push(Error::new(ErrorKind::UnknownFunction { name, nearest }, range));
             return None;
         };
 
         match func {
+            "count" | "collect" => {
+                self.reference_errors.push(Diag {
+                    when: DiagPhase::Validation,
+                    what: format!("{func} requires a pattern aggregate scope"),
+                    r#where: range,
+                });
+                None
+            }
             "choice" => {
                 if args.is_empty() {
-                    self.errors.push(Error::new(
-                        ErrorKind::EmptyChoice {
-                            rule: spec::ids::CHOICE_ALTERNATIVES,
-                        },
-                        range,
-                    ));
+                    self.errors.push(Error::new(ErrorKind::EmptyChoice, range));
                     return None;
                 }
 
@@ -1465,12 +1446,7 @@ impl<'a> ExpressionModeler<'a> {
             }
             "range" => {
                 let Ok([min, max]) = <[Folded; 2]>::try_from(args) else {
-                    self.errors.push(Error::new(
-                        ErrorKind::InvalidRangeArgs {
-                            rule: spec::ids::RANGE_BOUNDS,
-                        },
-                        range,
-                    ));
+                    self.errors.push(Error::new(ErrorKind::InvalidRangeArgs, range));
                     return None;
                 };
                 let min = self.model_range_bound(min);
@@ -1490,12 +1466,7 @@ impl<'a> ExpressionModeler<'a> {
                 };
 
                 if !ordered {
-                    self.errors.push(Error::new(
-                        ErrorKind::InvalidRangeBounds {
-                            rule: spec::ids::RANGE_BOUNDS,
-                        },
-                        range,
-                    ));
+                    self.errors.push(Error::new(ErrorKind::InvalidRangeBounds, range));
                     return None;
                 }
 
@@ -1584,12 +1555,7 @@ impl<'a> ExpressionModeler<'a> {
             "split" => {
                 let [text, separator] = self.func_args(func, args, "exactly two arguments (text, separator)", range)?;
                 if const_string(&separator).is_some_and(|separator: String| separator.is_empty()) {
-                    self.errors.push(Error::new(
-                        ErrorKind::EmptySplitSeparator {
-                            rule: spec::ids::SPLIT_SEPARATOR,
-                        },
-                        separator.range,
-                    ));
+                    self.errors.push(Error::new(ErrorKind::EmptySplitSeparator, separator.range));
                     return None;
                 }
                 let text = self.model_typed_arg(text, func, StaticType::String);
@@ -1700,12 +1666,7 @@ impl<'a> ExpressionModeler<'a> {
                 if let (FoldedKind::Value(Value::Num(low)), FoldedKind::Value(Value::Num(high))) = (&min.kind, &max.kind)
                     && float_bound(low.clone()) > float_bound(high.clone())
                 {
-                    self.errors.push(Error::new(
-                        ErrorKind::ClampBoundsOutOfOrder {
-                            rule: spec::ids::CLAMP_BOUNDS,
-                        },
-                        range,
-                    ));
+                    self.errors.push(Error::new(ErrorKind::ClampBoundsOutOfOrder, range));
                     return None;
                 }
                 let value = self.model_typed_arg(value, func, StaticType::Number);
@@ -1731,7 +1692,6 @@ impl<'a> ExpressionModeler<'a> {
                 if args.len() < 2 {
                     self.errors.push(Error::new(
                         ErrorKind::FuncArity {
-                            rule: spec::ids::FUNC_ARITY,
                             func,
                             expected: "at least two arguments",
                         },
@@ -1754,7 +1714,6 @@ impl<'a> ExpressionModeler<'a> {
                 if !args.is_empty() {
                     self.errors.push(Error::new(
                         ErrorKind::FuncArity {
-                            rule: spec::ids::FUNC_ARITY,
                             func,
                             expected: "no arguments",
                         },
@@ -1875,7 +1834,6 @@ impl<'a> ExpressionModeler<'a> {
         if args.is_empty() {
             self.errors.push(Error::new(
                 ErrorKind::FuncArity {
-                    rule: spec::ids::FUNC_ARITY,
                     func: "weighted",
                     expected: "at least one `[value, weight]` pair",
                 },
@@ -1927,12 +1885,7 @@ impl<'a> ExpressionModeler<'a> {
             return None;
         }
         if options.iter().map(|option| option.weight).sum::<f64>() <= 0.0 {
-            self.errors.push(Error::new(
-                ErrorKind::WeightedTotal {
-                    rule: spec::ids::WEIGHTED_OPTIONS,
-                },
-                range,
-            ));
+            self.errors.push(Error::new(ErrorKind::WeightedTotal, range));
             return None;
         }
 
@@ -1944,7 +1897,6 @@ impl<'a> ExpressionModeler<'a> {
         let Some(template_value) = args.next() else {
             self.errors.push(Error::new(
                 ErrorKind::FuncArity {
-                    rule: spec::ids::FUNC_ARITY,
                     func: "format",
                     expected: "a constant string template followed by one value per `{}` placeholder",
                 },
@@ -1959,12 +1911,29 @@ impl<'a> ExpressionModeler<'a> {
         };
 
         let rest: Vec<_> = args.collect();
-        let pieces: Vec<String> = template.split("{}").map(str::to_owned).collect();
+        // `{}` is a placeholder, `{{` and `}}` are literal braces, and any other brace stands for itself
+        let mut pieces = vec![String::new()];
+        let mut rest_of = template.as_str();
+        while let Some(at) = rest_of.find(['{', '}']) {
+            let piece = pieces.last_mut().expect("a template has a piece");
+            piece.push_str(&rest_of[..at]);
+            let tail = &rest_of[at..];
+            if tail.starts_with("{{") || tail.starts_with("}}") {
+                piece.push_str(&tail[..1]);
+            } else if tail.starts_with("{}") {
+                pieces.push(String::new());
+            } else {
+                piece.push_str(&tail[..1]);
+                rest_of = &tail[1..];
+                continue;
+            }
+            rest_of = &tail[2..];
+        }
+        pieces.last_mut().expect("a template has a piece").push_str(rest_of);
         let placeholders = pieces.len() - 1;
         if placeholders != rest.len() {
             self.errors.push(Error::new(
                 ErrorKind::FormatPlaceholders {
-                    rule: spec::ids::FORMAT_TEMPLATE,
                     placeholders,
                     args: rest.len(),
                 },
@@ -2027,14 +1996,7 @@ impl<'a> ExpressionModeler<'a> {
         match <[Folded; N]>::try_from(args) {
             Ok(args) => Some(args),
             Err(_) => {
-                self.errors.push(Error::new(
-                    ErrorKind::FuncArity {
-                        rule: spec::ids::FUNC_ARITY,
-                        func,
-                        expected,
-                    },
-                    range,
-                ));
+                self.errors.push(Error::new(ErrorKind::FuncArity { func, expected }, range));
                 None
             }
         }
@@ -2063,7 +2025,6 @@ impl<'a> ExpressionModeler<'a> {
     fn push_func_arg_type(&mut self, arg: &Folded, func: &'static str, expected: &'static str) {
         self.errors.push(Error::new(
             ErrorKind::FuncArgType {
-                rule: spec::ids::FUNC_ARG_TYPES,
                 func,
                 expected,
                 found: self.found_type(arg),
@@ -2073,12 +2034,7 @@ impl<'a> ExpressionModeler<'a> {
     }
 
     fn push_weighted_option(&mut self, range: SrcRange) {
-        self.errors.push(Error::new(
-            ErrorKind::WeightedOptionShape {
-                rule: spec::ids::WEIGHTED_OPTIONS,
-            },
-            range,
-        ));
+        self.errors.push(Error::new(ErrorKind::WeightedOptionShape, range));
     }
 
     // constant distribution parameter, already folded to a value when constant
@@ -2094,29 +2050,16 @@ impl<'a> ExpressionModeler<'a> {
         let number = match arg.kind {
             FoldedKind::Value(Value::Num(number)) => number,
             _ => {
-                self.errors.push(Error::new(
-                    ErrorKind::NonConstantParam {
-                        rule: spec::ids::DIST_PARAMS,
-                        func,
-                        param,
-                    },
-                    range,
-                ));
+                self.errors
+                    .push(Error::new(ErrorKind::NonConstantParam { func, param }, range));
                 return None;
             }
         };
 
         let value = float_bound(number);
         if !valid(value) {
-            self.errors.push(Error::new(
-                ErrorKind::ParamOutOfRange {
-                    rule: spec::ids::DIST_PARAMS,
-                    func,
-                    param,
-                    expected,
-                },
-                range,
-            ));
+            self.errors
+                .push(Error::new(ErrorKind::ParamOutOfRange { func, param, expected }, range));
             return None;
         }
 
@@ -2128,14 +2071,8 @@ impl<'a> ExpressionModeler<'a> {
         let number = match arg.kind {
             FoldedKind::Value(Value::Num(number)) => number,
             _ => {
-                self.errors.push(Error::new(
-                    ErrorKind::NonConstantParam {
-                        rule: spec::ids::RANDOM_LENGTH,
-                        func,
-                        param: "length",
-                    },
-                    range,
-                ));
+                self.errors
+                    .push(Error::new(ErrorKind::NonConstantParam { func, param: "length" }, range));
                 return None;
             }
         };
@@ -2149,7 +2086,6 @@ impl<'a> ExpressionModeler<'a> {
             None => {
                 self.errors.push(Error::new(
                     ErrorKind::ParamOutOfRange {
-                        rule: spec::ids::RANDOM_LENGTH,
                         func,
                         param: "length",
                         expected: "a non-negative integer that fits this platform's length limit",
@@ -2165,12 +2101,7 @@ impl<'a> ExpressionModeler<'a> {
         match bound.kind {
             FoldedKind::Value(Value::Num(number)) => Some(number),
             _ => {
-                self.errors.push(Error::new(
-                    ErrorKind::InvalidRangeArgs {
-                        rule: spec::ids::RANGE_BOUNDS,
-                    },
-                    bound.range,
-                ));
+                self.errors.push(Error::new(ErrorKind::InvalidRangeArgs, bound.range));
                 None
             }
         }
@@ -2186,13 +2117,7 @@ impl<'a> ExpressionModeler<'a> {
         };
 
         if number.is_none() {
-            self.errors.push(Error::new(
-                ErrorKind::InvalidNumber {
-                    rule: spec::ids::FINITE_NUMBERS,
-                    raw,
-                },
-                range,
-            ));
+            self.errors.push(Error::new(ErrorKind::InvalidNumber { raw }, range));
         }
 
         number
@@ -2225,7 +2150,7 @@ impl<'a> ExpressionModeler<'a> {
                 .and_then(|ty| schema_static_type(*ty))
                 .or_else(|| self.vars.get(name).and_then(|value| self.static_type(value))),
             // a referenced field's shape is only known at evaluation
-            Value::GraphRef { .. } => Some(StaticType::Graph),
+            Value::GraphRef { .. } | Value::DefinitionRef { .. } => Some(StaticType::Graph),
             Value::Context { .. } => None,
             Value::FieldRef(_) => Some(StaticType::Graph),
             Value::Input { ty, .. } => match ty {
@@ -2356,7 +2281,7 @@ impl<'a> ExpressionModeler<'a> {
             | Func::Uuid
             | Func::Hex { .. }
             | Func::Alphanum { .. } => Some(StaticType::String),
-            Func::Split { .. } | Func::Sample { .. } => Some(StaticType::Array),
+            Func::Sequence { .. } | Func::Split { .. } | Func::Sample { .. } => Some(StaticType::Array),
             Func::Call { returns, .. } => schema_static_type(*returns),
         }
     }
@@ -2419,7 +2344,9 @@ enum OpClass {
 
 fn op_class(op: ast::BinOp) -> OpClass {
     match op {
-        ast::BinOp::Add | ast::BinOp::Sub | ast::BinOp::Mul | ast::BinOp::Div | ast::BinOp::Rem => OpClass::Arith,
+        ast::BinOp::Interval | ast::BinOp::Add | ast::BinOp::Sub | ast::BinOp::Mul | ast::BinOp::Div | ast::BinOp::Rem => {
+            OpClass::Arith
+        }
         ast::BinOp::Lt | ast::BinOp::Le | ast::BinOp::Gt | ast::BinOp::Ge => OpClass::Cmp,
         ast::BinOp::Eq | ast::BinOp::Ne => OpClass::Eq,
         ast::BinOp::And | ast::BinOp::Or => OpClass::Logic,
@@ -2436,6 +2363,7 @@ fn model_unary_op(op: ast::UnaryOp) -> UnaryOp {
 
 fn model_bin_op(op: ast::BinOp) -> BinOp {
     match op {
+        ast::BinOp::Interval => unreachable!("intervals lower to sequences"),
         ast::BinOp::Add => BinOp::Add,
         ast::BinOp::Sub => BinOp::Sub,
         ast::BinOp::Mul => BinOp::Mul,
@@ -2513,6 +2441,7 @@ fn value_is_constant(value: &Value) -> bool {
         | Value::Func { .. }
         | Value::BindingRef(_, _)
         | Value::GraphRef { .. }
+        | Value::DefinitionRef { .. }
         | Value::Input { .. }
         | Value::FieldRef(_)
         | Value::Context { .. } => false,
@@ -2601,23 +2530,18 @@ struct Error {
 type Errors = Vec<Error>;
 #[derive(Debug, Clone)]
 enum ErrorKind {
+    IntervalEndpoint,
     DuplicateObjectKey {
-        rule: spec::Id,
         key: String,
     },
     InvalidNumber {
-        rule: spec::Id,
         raw: String,
     },
     NonScalarInterpolation {
-        rule: spec::Id,
         found: ExprType,
     },
-    ForGraphRefCollection {
-        rule: spec::Id,
-    },
+    ForGraphRefCollection,
     UnknownFunction {
-        rule: spec::Id,
         name: String,
         nearest: String,
     },
@@ -2640,165 +2564,113 @@ enum ErrorKind {
         // the rule the provider documents for the function, when it has one of its own
         rule: Option<&'static str>,
     },
-    EmptyChoice {
-        rule: spec::Id,
-    },
-    InvalidRangeArgs {
-        rule: spec::Id,
-    },
-    InvalidRangeBounds {
-        rule: spec::Id,
-    },
+    EmptyChoice,
+    InvalidRangeArgs,
+    InvalidRangeBounds,
     FuncArity {
-        rule: spec::Id,
         func: &'static str,
         expected: &'static str,
     },
     FuncArgType {
-        rule: spec::Id,
         func: &'static str,
         expected: &'static str,
         found: ExprType,
     },
     NonConstantParam {
-        rule: spec::Id,
         func: &'static str,
         param: &'static str,
     },
     ParamOutOfRange {
-        rule: spec::Id,
         func: &'static str,
         param: &'static str,
         expected: &'static str,
     },
-    WeightedOptionShape {
-        rule: spec::Id,
-    },
-    WeightedTotal {
-        rule: spec::Id,
-    },
+    WeightedOptionShape,
+    WeightedTotal,
     FormatPlaceholders {
-        rule: spec::Id,
         placeholders: usize,
         args: usize,
     },
-    EmptySplitSeparator {
-        rule: spec::Id,
-    },
-    ClampBoundsOutOfOrder {
-        rule: spec::Id,
-    },
+    EmptySplitSeparator,
+    ClampBoundsOutOfOrder,
     OperandTypeMismatch {
-        rule: spec::Id,
         op: String,
         expected: &'static str,
         found: ExprType,
     },
     NonBooleanCondition {
-        rule: spec::Id,
         found: ExprType,
     },
     NonIndexableTarget {
-        rule: spec::Id,
         found: ExprType,
     },
     IndexTypeMismatch {
-        rule: spec::Id,
         expected: &'static str,
         found: ExprType,
     },
-    NonIntegerIndex {
-        rule: spec::Id,
-    },
+    NonIntegerIndex,
     IndexOutOfBounds {
-        rule: spec::Id,
         index: i64,
         len: usize,
     },
     UnknownObjectKey {
-        rule: spec::Id,
         key: String,
     },
     DivisionByZero {
-        rule: spec::Id,
         op: String,
     },
-    NonFiniteResult {
-        rule: spec::Id,
-    },
+    NonFiniteResult,
     NonSliceableTarget {
-        rule: spec::Id,
         found: ExprType,
     },
     SliceTypeMismatch {
-        rule: spec::Id,
         found: ExprType,
     },
-    NonIntegerSliceBound {
-        rule: spec::Id,
-    },
-    NegativeSliceBound {
-        rule: spec::Id,
-    },
+    NonIntegerSliceBound,
+    NegativeSliceBound,
     SpreadTypeMismatch {
-        rule: spec::Id,
         expected: &'static str,
         found: ExprType,
     },
     ForCollectionMismatch {
-        rule: spec::Id,
         found: ExprType,
     },
     NonConstantForFilter {
-        rule: spec::Id,
         found: ExprType,
     },
     NonConstantForKey {
-        rule: spec::Id,
         found: ExprType,
     },
 }
 impl fmt::Display for ErrorKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DuplicateObjectKey { rule, key } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "duplicate object key `{key}`; {}", rule.summary)
+            Self::DuplicateObjectKey { key, .. } => {
+                write!(formatter, "duplicate object key `{key}`")
             }
-            Self::InvalidNumber { rule, raw } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "invalid number `{raw}`; {}", rule.summary)
+            Self::IntervalEndpoint => formatter.write_str("an interval endpoint must be an integer"),
+            Self::InvalidNumber { raw, .. } => {
+                write!(formatter, "invalid number `{raw}`")
             }
-            Self::NonScalarInterpolation { rule, found } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "cannot interpolate {found} here; {}", rule.summary)
+            Self::NonScalarInterpolation { found, .. } => {
+                write!(formatter, "cannot interpolate {found} here")
             }
-            Self::ForGraphRefCollection { rule } => {
-                let rule = rule_desc(*rule);
-                write!(
-                    formatter,
-                    "a `for` collection cannot come from a graph reference; {}",
-                    rule.summary
-                )
+            Self::ForGraphRefCollection { .. } => {
+                write!(formatter, "a `for` collection cannot come from a graph reference")
             }
-            Self::UnknownFunction { rule, name, nearest } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "unknown function `{name}`{nearest}; {}", rule.summary)
+            Self::UnknownFunction { name, nearest, .. } => {
+                write!(formatter, "unknown function `{name}`{nearest}")
             }
             Self::AmbiguousFunction { name } => {
-                let rule = rule_desc(spec::ids::PROVIDER_FUNCTIONS);
-                write!(formatter, "function `{name}` is defined more than once; {}", rule.summary)
+                write!(formatter, "function `{name}` is defined more than once")
             }
             Self::CallArity { func, expected } => {
-                let rule = rule_desc(spec::ids::FUNC_ARITY);
-                write!(formatter, "function `{func}` expects {expected}; {}", rule.summary)
+                write!(formatter, "function `{func}` expects {expected}")
             }
             Self::CallArgType { func, expected, found } => {
-                let rule = rule_desc(spec::ids::FUNC_ARG_TYPES);
                 write!(
                     formatter,
-                    "function `{func}` expects a {expected} argument, but found {found}; {}",
-                    rule.summary
+                    "function `{func}` expects a {expected} argument, but found {found}"
                 )
             }
             Self::CallParam {
@@ -2813,179 +2685,113 @@ impl fmt::Display for ErrorKind {
                     None => Ok(()),
                 }
             }
-            Self::EmptyChoice { rule } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "function `choice` has no alternatives; {}", rule.summary)
+            Self::EmptyChoice { .. } => {
+                write!(formatter, "function `choice` has no alternatives")
             }
-            Self::InvalidRangeArgs { rule } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "function `range` expects two number arguments; {}", rule.summary)
+            Self::InvalidRangeArgs { .. } => {
+                write!(formatter, "function `range` expects two number arguments")
             }
-            Self::InvalidRangeBounds { rule } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "range bounds are out of order; {}", rule.summary)
+            Self::InvalidRangeBounds { .. } => {
+                write!(formatter, "range bounds are out of order")
             }
-            Self::FuncArity { rule, func, expected } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "function `{func}` expects {expected}; {}", rule.summary)
+            Self::FuncArity { func, expected, .. } => {
+                write!(formatter, "function `{func}` expects {expected}")
             }
             Self::FuncArgType {
-                rule,
-                func,
-                expected,
-                found,
+                func, expected, found, ..
             } => {
-                let rule = rule_desc(*rule);
                 write!(
                     formatter,
-                    "function `{func}` expects a {expected} argument, but found {found}; {}",
-                    rule.summary
+                    "function `{func}` expects a {expected} argument, but found {found}"
                 )
             }
-            Self::NonConstantParam { rule, func, param } => {
-                let rule = rule_desc(*rule);
-                write!(
-                    formatter,
-                    "function `{func}` {param} must be a constant number; {}",
-                    rule.summary
-                )
+            Self::NonConstantParam { func, param, .. } => {
+                write!(formatter, "function `{func}` {param} must be a constant number")
             }
             Self::ParamOutOfRange {
-                rule,
-                func,
-                param,
-                expected,
+                func, param, expected, ..
             } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "function `{func}` {param} must be {expected}; {}", rule.summary)
+                write!(formatter, "function `{func}` {param} must be {expected}")
             }
-            Self::WeightedOptionShape { rule } => {
-                let rule = rule_desc(*rule);
+            Self::WeightedOptionShape { .. } => {
                 write!(
                     formatter,
-                    "weighted option must be a `[value, weight]` pair with a constant non-negative weight; {}",
-                    rule.summary
+                    "weighted option must be a `[value, weight]` pair with a constant non-negative weight"
                 )
             }
-            Self::WeightedTotal { rule } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "weighted options have no positive weight; {}", rule.summary)
+            Self::WeightedTotal { .. } => {
+                write!(formatter, "weighted options have no positive weight")
             }
-            Self::FormatPlaceholders {
-                rule,
-                placeholders,
-                args,
-            } => {
-                let rule = rule_desc(*rule);
+            Self::FormatPlaceholders { placeholders, args, .. } => {
                 write!(
                     formatter,
-                    "format template has {placeholders} `{{}}` placeholders but {args} arguments; {}",
-                    rule.summary
+                    "format template has {placeholders} `{{}}` placeholders but {args} arguments"
                 )
             }
-            Self::EmptySplitSeparator { rule } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "split separator is empty; {}", rule.summary)
+            Self::EmptySplitSeparator { .. } => {
+                write!(formatter, "split separator is empty")
             }
-            Self::ClampBoundsOutOfOrder { rule } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "clamp bounds are out of order; {}", rule.summary)
+            Self::ClampBoundsOutOfOrder { .. } => {
+                write!(formatter, "clamp bounds are out of order")
             }
-            Self::OperandTypeMismatch {
-                rule,
-                op,
-                expected,
-                found,
-            } => {
-                let rule = rule_desc(*rule);
+            Self::OperandTypeMismatch { op, expected, found, .. } => {
+                write!(formatter, "operator `{op}` expects {expected} operands, but found {found}")
+            }
+            Self::NonBooleanCondition { found, .. } => {
+                write!(formatter, "conditional expects a boolean condition, but found {found}")
+            }
+            Self::NonIndexableTarget { found, .. } => {
+                write!(formatter, "cannot index into {found}")
+            }
+            Self::IndexTypeMismatch { expected, found, .. } => {
+                write!(formatter, "index expects {expected}, but found {found}")
+            }
+            Self::NonIntegerIndex { .. } => {
+                write!(formatter, "array index must be an integer")
+            }
+            Self::IndexOutOfBounds { index, len, .. } => {
+                write!(formatter, "index {index} is out of bounds for an array of {len} elements")
+            }
+            Self::UnknownObjectKey { key, .. } => {
+                write!(formatter, "object has no key `{key}`")
+            }
+            Self::DivisionByZero { op, .. } => {
+                write!(formatter, "operator `{op}` divides by a constant zero")
+            }
+            Self::NonFiniteResult { .. } => {
+                write!(formatter, "expression result is not a finite number")
+            }
+            Self::NonSliceableTarget { found, .. } => {
+                write!(formatter, "cannot slice {found}")
+            }
+            Self::SliceTypeMismatch { found, .. } => {
+                write!(formatter, "slice bound expects a number, but found {found}")
+            }
+            Self::NonIntegerSliceBound { .. } => {
+                write!(formatter, "slice bound must be an integer")
+            }
+            Self::NegativeSliceBound { .. } => {
+                write!(formatter, "slice bound must be non-negative")
+            }
+            Self::SpreadTypeMismatch { expected, found, .. } => {
+                write!(formatter, "cannot spread {found} into an {expected}")
+            }
+            Self::ForCollectionMismatch { found, .. } => {
                 write!(
                     formatter,
-                    "operator `{op}` expects {expected} operands, but found {found}; {}",
-                    rule.summary
+                    "for expression expects an array or object collection with a shape known before evaluation, but found {found}"
                 )
             }
-            Self::NonBooleanCondition { rule, found } => {
-                let rule = rule_desc(*rule);
+            Self::NonConstantForFilter { found, .. } => {
                 write!(
                     formatter,
-                    "conditional expects a boolean condition, but found {found}; {}",
-                    rule.summary
+                    "for filter expects a boolean known before evaluation, but found {found}"
                 )
             }
-            Self::NonIndexableTarget { rule, found } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "cannot index into {found}; {}", rule.summary)
-            }
-            Self::IndexTypeMismatch { rule, expected, found } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "index expects {expected}, but found {found}; {}", rule.summary)
-            }
-            Self::NonIntegerIndex { rule } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "array index must be an integer; {}", rule.summary)
-            }
-            Self::IndexOutOfBounds { rule, index, len } => {
-                let rule = rule_desc(*rule);
+            Self::NonConstantForKey { found, .. } => {
                 write!(
                     formatter,
-                    "index {index} is out of bounds for an array of {len} elements; {}",
-                    rule.summary
-                )
-            }
-            Self::UnknownObjectKey { rule, key } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "object has no key `{key}`; {}", rule.summary)
-            }
-            Self::DivisionByZero { rule, op } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "operator `{op}` divides by a constant zero; {}", rule.summary)
-            }
-            Self::NonFiniteResult { rule } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "expression result is not a finite number; {}", rule.summary)
-            }
-            Self::NonSliceableTarget { rule, found } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "cannot slice {found}; {}", rule.summary)
-            }
-            Self::SliceTypeMismatch { rule, found } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "slice bound expects a number, but found {found}; {}", rule.summary)
-            }
-            Self::NonIntegerSliceBound { rule } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "slice bound must be an integer; {}", rule.summary)
-            }
-            Self::NegativeSliceBound { rule } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "slice bound must be non-negative; {}", rule.summary)
-            }
-            Self::SpreadTypeMismatch { rule, expected, found } => {
-                let rule = rule_desc(*rule);
-                write!(formatter, "cannot spread {found} into an {expected}; {}", rule.summary)
-            }
-            Self::ForCollectionMismatch { rule, found } => {
-                let rule = rule_desc(*rule);
-                write!(
-                    formatter,
-                    "for expression expects an array or object collection with a shape known before evaluation, but found {found}; {}",
-                    rule.summary
-                )
-            }
-            Self::NonConstantForFilter { rule, found } => {
-                let rule = rule_desc(*rule);
-                write!(
-                    formatter,
-                    "for filter expects a boolean known before evaluation, but found {found}; {}",
-                    rule.summary
-                )
-            }
-            Self::NonConstantForKey { rule, found } => {
-                let rule = rule_desc(*rule);
-                write!(
-                    formatter,
-                    "for key expects a string known before evaluation, but found {found}; {}",
-                    rule.summary
+                    "for key expects a string known before evaluation, but found {found}"
                 )
             }
         }
@@ -3038,7 +2844,17 @@ fn folded_value(value: Value, range: SrcRange) -> Folded {
     }
 }
 pub(crate) fn lower(expr: ast::Expr, functions: &[FunctionDesc], resolve: &mut Resolver<'_>) -> Result<Value, Diags> {
+    lower_scoped(expr, functions, resolve, false)
+}
+
+pub(crate) fn lower_scoped(
+    expr: ast::Expr,
+    functions: &[FunctionDesc],
+    resolve: &mut Resolver<'_>,
+    query: bool,
+) -> Result<Value, Diags> {
     let mut modeler = ExpressionModeler {
+        query,
         scopes: Vec::new(),
         vars: HashMap::new(),
         types: HashMap::new(),
@@ -3061,7 +2877,8 @@ pub(crate) fn lower(expr: ast::Expr, functions: &[FunctionDesc], resolve: &mut R
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok(value.expect("folding failures produce diagnostics").into_value())
+    // A failed dependency may already have reported its diagnostic.
+    value.map(Folded::into_value).ok_or(errors)
 }
 pub(crate) fn constant(value: &Value) -> bool {
     value_is_constant(value)
@@ -3070,7 +2887,7 @@ pub(crate) fn constant(value: &Value) -> bool {
 // graph handles are fixed identities even when they are not literal constants
 pub(crate) fn static_value(value: &Value) -> bool {
     match value {
-        Value::GraphRef { .. } => true,
+        Value::GraphRef { .. } | Value::DefinitionRef { .. } => true,
         Value::Array(array) => array.elem.iter().all(|elem| match elem {
             ArrayElem::Item(value) => static_value(value),
             ArrayElem::Spread(_) => false,
@@ -3078,10 +2895,6 @@ pub(crate) fn static_value(value: &Value) -> bool {
         Value::Object(object) => object.elem.iter().all(|field| static_value(&field.value)),
         _ => value_is_constant(value),
     }
-}
-
-fn rule_desc(id: spec::Id) -> &'static spec::RuleDesc {
-    spec::SPEC.rule(id).expect("expression rule is registered")
 }
 
 fn with_value(
@@ -3097,6 +2910,7 @@ fn with_value(
         }])
     };
     let mut modeler = ExpressionModeler {
+        query: false,
         scopes: Vec::new(),
         vars: HashMap::new(),
         types: HashMap::new(),
@@ -3194,6 +3008,7 @@ fn collect_refs(value: &Value, found: &mut Vec<BindingId>) {
         | Value::Bool(_)
         | Value::Null
         | Value::GraphRef { .. }
+        | Value::DefinitionRef { .. }
         | Value::Input { .. }
         | Value::FieldRef(_)
         | Value::Context { .. } => {}
@@ -3281,7 +3096,11 @@ fn collect_func_refs(func: &Func, found: &mut Vec<BindingId>) {
             collect_refs(array, found);
             collect_refs(separator, found);
         }
-        Func::Contains { target, needle } => {
+        Func::Sequence {
+            start: target,
+            end: needle,
+        }
+        | Func::Contains { target, needle } => {
             collect_refs(target, found);
             collect_refs(needle, found);
         }

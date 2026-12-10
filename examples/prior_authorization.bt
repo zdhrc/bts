@@ -1,0 +1,177 @@
+# A health plan decides whether to authorize imaging a clinic has requested for a member.
+# The request and the member's chart are one entity of the world, the coverage criteria are a list
+# of rules written as English, and the decision reads both.
+# Evidence is gathered by a graph that holds another graph: the records pull sits inside it.
+# The outcome is one of three, and whichever happens is what the decision records.
+# The plan's own system stands outside the agent and is mocked whole. It holds each member's chart
+# and the authorizations it has issued, so a second request for a member who already holds one is
+# refused. Its chart archive runs slow for a stretch of the run.
+
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+(time:provider);
+
+# the request as the clinic sent it, with what the member's chart will show
+(order:entity)
+    -|:control|->(:given{value: {service: "an MRI of the lumbar spine", code: "72148"}})
+    =|:exclusive|=>[
+        -|:control{weight: 5}|->(:given{value: {member: "M-55102", weeks_of_therapy: 8}}),
+        -|:control{weight: 3}|->(:given{value: {member: "M-61840", weeks_of_therapy: 3}}),
+        -|:control{weight: 2}|->(:given{value: {member: "M-70233", weeks_of_therapy: 2}}),
+    ];
+
+# the plan's rules for this service, the second with the condition it depends on
+(criteria:list)
+    -|:control|->(:policy{subject: "imaging of the spine", verb: "need", complement: "an authorization before the scan"})
+    -|:control|->(therapy:sentence)
+        -|:control|->(:part{subject: "the scan", verb: "be", complement: "covered"})
+        -|:control|->(:condition{subject: "the member", verb: "complete", aspect: "perfect", complement: "six weeks of conservative therapy"})
+    -|:control|->(:policy{subject: "a nurse reviewer", modal: "must", verb: "decide", complement: "any request with a neurological red flag"});
+
+# why a request is turned down, stated from the chart
+(denial:compound{relation: "because"})
+    -|:control|->(:statement{subject: "the request", verb: "meet", polarity: "negative", complement: "the therapy criterion"})
+    -|:control|->(:statement{
+        subject: "the chart",
+        verb: "show",
+        complement: format("{} weeks of conservative therapy", order.attributes.weeks_of_therapy),
+    });
+
+# what a tool can ask of the plan's system, each with what it is asked with
++(fetch_clinical_records:edge {member: {type: "string"}, months: {type: "number"}})
+    -|:extends|->(action);
++(issue_authorization:edge {member: {type: "string"}, code: {type: "string"}})
+    -|:extends|->(action);
+
+# how the chart archive keeps up: quick, then slow for half an hour while it is backed up
++(backup:graph
+    -|:entry|->(quick:vertex {latency: lognormal(0.5, 0.4)})
+        -|:control|->(backing_up:timer{
+            after: {amount: 90, unit: "m"},
+            duration: {amount: 30, unit: "m"},
+        } {latency: lognormal(3.0, 0.3)})
+            -|:control|->(quick),
+);
+
+# what the plan's system does with a call: the first edge that can take it answers
++(utilization:graph
+    -|:entry|->(open:vertex)
+        -|:fetch_clinical_records {
+            pulls: pulls + 1,
+            reply: charts[fetch_clinical_records.member],
+        }|->(open),
+    # a member holds one authorization for a service at a time
+    (open)-|:issue_authorization{guard: authorizations[issue_authorization.member] == "none"} {
+        authorizations[issue_authorization.member]: format("PA-{}", issued + 20418),
+        issued: issued + 1,
+        reply: {status: "approved", reference: format("PA-{}", issued + 20418), valid_days: 60},
+        error: "this member already holds an authorization for this service",
+    }|->(open),
+)
+    -|:accepts|->(fetch_clinical_records)
+    -|:accepts|->(issue_authorization);
+
+# the plan's system: each member's chart, the authorization each holds, and what it has done this run
+(plan:system{name: "plan"} {
+    charts: {
+        "M-55102": {weeks_of_therapy: 8, red_flag: false, note: "physical therapy twice a week with no relief"},
+        "M-61840": {weeks_of_therapy: 3, red_flag: false, note: "home exercises started this month"},
+        "M-70233": {weeks_of_therapy: 2, red_flag: true, note: "new weakness in the left foot"},
+    },
+    authorizations: {"M-55102": "none", "M-61840": "none", "M-70233": "none"},
+    issued: 0,
+    pulls: 0,
+}
+    (clock:clock),
+    (health:backup),
+    (desk:utilization),
+);
+
+# the records pull, a step other reviews share
++(records:graph
+    -|:entry|->(pull:tool{
+        name: "fetch_clinical_records",
+        system: plan,
+        description: "Pull the last months of a member's chart.",
+    } {
+        input: {member: order.attributes.member, months: 6},
+        duration: plan.health.latency,
+    })
+        -|:exit|->,
+);
+
+# evidence is one unit of work: pull the records, then read them for what the criteria ask about
++(evidence:graph
+    -|:entry|->(gather:task{name: "gather_evidence"} {input: {member: order.attributes.member}, output: findings.output})
+        -|:calls|->(chart:records)
+            -|:control|->(findings:llm{name: "extract_findings"} {
+                input: [
+                    {role: "system", content: "Extract the weeks of conservative therapy and any neurological red flag."},
+                    {role: "user", content: json((chart).(pull).output)},
+                ],
+                output: {weeks_of_therapy: (chart).(pull).output.weeks_of_therapy, red_flag: (chart).(pull).output.red_flag},
+                metadata: {model: "claude-sonnet-4-5"},
+                duration: range(0.6, 1.5),
+            }),
+    (gather)-|:exit|->,
+);
+
+(authorizer:agent {
+    input: {member: order.attributes.member, service: order.attributes.service, code: order.attributes.code},
+    output: review.output,
+});
+(authorizer)-|:control|->(review:task{name: "prior_authorization"} {
+    input: authorizer.input,
+    output: decision.output,
+    metadata: {code: order.attributes.code, outcome: weigh.output.outcome},
+    tags: ["utilization-management"],
+})
+    -|:calls|->(rules:tool{name: "lookup_coverage_criteria"} {
+        input: {code: review.input.code},
+        output: {criteria: criteria.items},
+        duration: range(0.05, 0.2),
+    })
+        # the graph stands between two steps like any vertex
+        -|:control|->(clinical:evidence)
+            -|:control|->(weigh:llm{name: "apply_criteria"} {
+                input: [
+                    {role: "system", content: compose(["Apply the coverage criteria to the findings.", criteria.text])},
+                    {role: "user", content: json((clinical).(gather).output)},
+                ],
+                output: {
+                    outcome: (clinical).(gather).output.red_flag ? "refer" : (clinical).(gather).output.weeks_of_therapy >= 6 ? "approve" : "deny",
+                },
+                metadata: {model: "claude-sonnet-4-5"},
+                duration: range(0.5, 1.2),
+            })
+                =|:exclusive|=>[
+                    # the plan refuses a second authorization for a member who already holds one
+                    -|met:control{guard: weigh.output.outcome == "approve"}|->(approve:tool{
+                        name: "issue_authorization",
+                        system: plan,
+                        description: "Issue an authorization for a service. Fails when the member already holds one.",
+                    } {
+                        input: {member: review.input.member, code: review.input.code},
+                    }),
+                    -|unmet:control{guard: weigh.output.outcome == "deny"}|->(deny:llm{name: "draft_denial"} {
+                        input: [
+                            {role: "system", content: "Explain the denial in one sentence and name the criterion."},
+                            {role: "user", content: therapy.text},
+                        ],
+                        output: {status: "denied", reason: denial.text},
+                        metadata: {model: "claude-haiku-4-5"},
+                    }),
+                    -|flagged:control{guard: weigh.output.outcome == "refer"}|->(refer:task{name: "nurse_review"} {
+                        input: {member: review.input.member, note: (clinical).(chart).(pull).output.note},
+                        output: {status: "referred", queue: "nurse reviewer"},
+                    }),
+                ]
+                    [|met|, |unmet|, |flagged|]=|:discriminator{observe: "result"}|=>(decision:task{name: "record_decision"} {
+                        input: context.arrivals[0].value,
+                        output: {
+                            service: review.input.service,
+                            decision: self.input == null ? {status: "already authorized"} : self.input,
+                        },
+                    });

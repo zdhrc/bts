@@ -1,3 +1,4 @@
+//! The auxiliaries of English and their contracted negatives.
 // Auxiliary, expanded negation, straight contraction, and curly contraction.
 pub(super) const FORMS: &[(&str, &str, &str, &str)] = &[
     ("can", "cannot", "can't", "can’t"),

@@ -1,0 +1,2 @@
+(dispatch:agent {input: null, output: request.output});
+(dispatch)-|:control|->(request);

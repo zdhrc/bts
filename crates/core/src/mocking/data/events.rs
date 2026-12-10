@@ -1,3 +1,4 @@
+//! The events generation produces, before any format writes them.
 use super::{Attachment, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -89,7 +90,11 @@ impl EventBatch {
         }
 
         let shape_file = std::path::absolute(shape_file)?;
-        let shape_dir = shape_file.parent().expect("an absolute shape path has a parent");
+        let shape_dir = if shape_file.is_dir() {
+            shape_file.as_path()
+        } else {
+            shape_file.parent().expect("an absolute shape path has a parent")
+        };
         let mut uploads: HashMap<(PathBuf, String), String> = HashMap::new();
         let mut resolved = HashMap::new();
         let mut distinct = Vec::new();
@@ -233,7 +238,7 @@ pub struct Event {
 mod tests {
     use super::*;
     use crate::mocking::data::{Distribution, generate};
-    use crate::providers::braintrust::mocking::compile;
+    use crate::providers::agent::compile;
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
@@ -246,19 +251,18 @@ mod tests {
         }
 
         let model = compile(
-            r#"(example_root:task {name: "example"}) {input: example.input, output: self.input ["files"][0], metadata: {copied: self.output}};
-(example:agent) {input: {files: [attachment("report.txt", "text/plain")]}, output: example_root.output};
-(example)-|:next|->(example_root);"#,
+            r#"(example_root:task{name: "example"} {input: example.input, output: self.input ["files"][0], metadata: {copied: self.output}});
+(example:agent {input: {files: [attachment("report.txt", "text/plain")]}, output: example_root.output});
+(example)-|:control|->(example_root);"#,
         )
         .unwrap();
         let mut batch = generate(
             model,
             1,
             Duration::from_secs(60),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             0,
-            &(),
         )
         .unwrap();
         let shape = std::env::temp_dir().join("bts-attachment-values/shape.bt");

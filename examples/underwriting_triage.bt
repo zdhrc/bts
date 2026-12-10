@@ -1,0 +1,300 @@
+# A commercial insurer triages the submissions brokers send for small business property cover.
+# The submission is read and checked against the insurer's appetite, the broker is asked for
+# each thing that is missing, one request at a time, and the account is quoted, referred to an
+# underwriter or declined. Reading holds the appetite check inside it, and each request to the
+# broker is an instance of one exchange graph.
+# The underwriting workbench stands outside the agent and is mocked whole. It classifies trades,
+# rates accounts and keeps the referral queue, which holds two accounts and then refuses a third.
+# Its rating engine runs slow for a stretch of the run. One rule at the end matches each tool the
+# completed file leads to and records the submission on it, so no outcome states that for itself.
+
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+(time:provider);
+
+# the account a broker submits, and what the submission left out
+(submission:entity)
+    -|:control|->(:given{value: {broker: "Hallam & Pryce", reference: "SUB-33170"}})
+    =|:exclusive|=>[
+        -|:control{weight: 4}|->(:given{value: {
+            insured: "Crumb & Crust Bakery",
+            trade: "retail bakery",
+            class: "retail",
+            insured_value: 850000,
+            losses: 0,
+            missing: [],
+        }}),
+        -|:control{weight: 3}|->(:given{value: {
+            insured: "Fenwick Precision",
+            trade: "machine shop",
+            class: "light manufacturing",
+            insured_value: 2400000,
+            losses: 1,
+            missing: ["five years of loss runs", "sprinkler details"],
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            insured: "Ember Street Kitchen",
+            trade: "restaurant",
+            class: "hospitality",
+            insured_value: 1200000,
+            losses: 3,
+            missing: ["the hood cleaning contract"],
+        }}),
+        -|:control{weight: 1}|->(:given{value: {
+            insured: "Ridgeline Roofing",
+            trade: "roofing contractor",
+            class: "roofing",
+            insured_value: 400000,
+            losses: 0,
+            missing: [],
+        }}),
+    ];
+
+# what the insurer will and will not write
+(appetite:list)
+    -|:control|->(:policy{
+        subject: "we",
+        person: "first",
+        number: "plural",
+        verb: "write",
+        complement: "retail and light manufacturing and hospitality",
+    })
+    -|:control|->(:policy{subject: "roofing and demolition", number: "plural", verb: "be", complement: "declined"})
+    -|:control|->(:policy{
+        subject: "an account with more than two losses in five years",
+        verb: "go",
+        complement: "to an underwriter",
+    });
+
+# the broker's covering note
+(broker:persona{style: "professional"})
+    -|:control|->(cover:sentence {defaults: {subject: "I", person: "first"}})
+        -|:control|->(:part{complement: format("a property submission for {}", submission.attributes.insured)})
+        =|:exclusive|=>[
+            -|:control{weight: 2}|->(:part{verb: "attach", aspect: "perfect"}),
+            -|:control{weight: 1}|->(:part{verb: "send", aspect: "progressive"}),
+        ]
+    -|:control|->(deadline:statement{subject: "the client", verb: "need", complement: "terms by the end of the month"});
+
+# what a tool can ask of the underwriting workbench, each with what it is asked with
++(classify_trade:edge {trade: {type: "string"}})
+    -|:extends|->(action);
++(rate_account:edge {class: {type: "string"}, insured_value: {type: "number"}})
+    -|:extends|->(action);
++(refer_to_underwriter:edge {reference: {type: "string"}, losses: {type: "number"}})
+    -|:extends|->(action);
++(decline_submission:edge {reference: {type: "string"}, reason: {type: "string"}})
+    -|:extends|->(action);
+
+# how the rating engine keeps up: quick, then slow for forty minutes while it reprices its book
++(repricing:graph
+    -|:entry|->(quick:vertex {latency: range(0.2, 0.5)})
+        -|:control|->(slow:timer{
+            after: {amount: 90, unit: "m"},
+            duration: {amount: 40, unit: "m"},
+        } {latency: lognormal(1.4, 0.3)})
+            -|:control|->(quick),
+);
+
+# what the workbench does with a call: the first edge that can take it answers
++(desk:graph
+    -|:entry|->(open:vertex)
+        -|:classify_trade {reply: {class: classes[classify_trade.trade]}}|->(open),
+    (open)-|:rate_account {
+        quoted: quoted + 1,
+        reply: {
+            premium: round(rate_account.insured_value * rates[rate_account.class]),
+            quote: quoted + 1,
+        },
+    }|->(open),
+    # the queue holds two accounts, so the third referral is refused
+    (open)-|:refer_to_underwriter{guard: len(queue) < 2} {
+        queue: [...queue, refer_to_underwriter.reference],
+        reply: {position: len(queue) + 1},
+        error: "the referral queue is full",
+    }|->(open),
+    (open)-|:decline_submission {
+        declined: declined + 1,
+        reply: {reference: decline_submission.reference, reason: decline_submission.reason},
+    }|->(open),
+)
+    -|:accepts|->(classify_trade)
+    -|:accepts|->(rate_account)
+    -|:accepts|->(refer_to_underwriter)
+    -|:accepts|->(decline_submission);
+
+# the workbench: the class of each trade, the rate for each class, and what it has done this run
+(workbench:system{name: "workbench"} {
+    classes: {
+        "retail bakery": "retail",
+        "machine shop": "light manufacturing",
+        "restaurant": "hospitality",
+        "roofing contractor": "roofing",
+    },
+    rates: {retail: 0.0042, "light manufacturing": 0.0055, hospitality: 0.0061},
+    queue: [],
+    quoted: 0,
+    declined: 0,
+}
+    (clock:clock),
+    (health:repricing),
+    (counter:desk),
+);
+
+# checking appetite: the class of business, the guide for it, then a fit
++(appetite_check:graph
+    -|:entry|->(classify:tool{
+        name: "classify_trade",
+        system: workbench,
+        description: "Say which class of business a trade falls in.",
+    } {
+        input: {trade: submission.attributes.trade},
+    })
+        -|:control|->(guide:tool{name: "lookup_appetite"} {
+            input: {class: classify.output.class},
+            output: {rules: appetite.items},
+        })
+            -|:control|->(fit:llm{name: "judge_appetite"} {
+                input: [
+                    {role: "system", content: compose(["Say whether the account is in appetite.", appetite.text])},
+                    {role: "user", content: json(classify.output)},
+                ],
+                output: {role: "assistant", content: classify.output.class == "roofing" ? "out of appetite" : "in appetite"},
+                metadata: {model: "claude-haiku-4-5"},
+            })
+                -|:exit|->,
+);
+
+# reading a submission: the fields a model pulls from it, then the appetite check
++(reading:graph
+    -|:entry|->(extract:llm{name: "extract_submission"} {
+        input: [
+            {role: "system", content: "Extract the insured, the trade, the insured value and the loss count from the submission."},
+            {role: "user", content: request.input.note},
+        ],
+        output: {
+            role: "assistant",
+            content: json({
+                insured: submission.attributes.insured,
+                trade: submission.attributes.trade,
+                insured_value: submission.attributes.insured_value,
+                losses: submission.attributes.losses,
+            }),
+        },
+        metadata: {model: "claude-sonnet-4-5"},
+    })
+        -|:control|->(match:appetite_check)
+            -|:exit|->,
+);
+
+# one exchange with the broker: the request, then the broker's reply
++(exchange:graph
+    -|:entry|->(ask:llm{name: "draft_broker_request"} {
+        input: [
+            {role: "system", content: "Ask the broker for one missing item."},
+            {role: "user", content: context.item},
+        ],
+        output: {role: "assistant", content: format("To quote {} we need {}.", submission.attributes.insured, context.item)},
+        metadata: {model: "claude-haiku-4-5"},
+    })
+        # a broker takes a few minutes to answer
+        -|:control|->(pending:timer{duration: {amount: range(60, 600)}})
+        -|:control|->(answer:tool{name: "await_broker_reply"} {
+            input: {reference: submission.attributes.reference, item: context.item},
+            output: {item: context.item, received: true},
+        })
+            -|:exit|->,
+);
+
+(triage:agent {
+    input: {reference: submission.attributes.reference, broker: submission.attributes.broker, note: paragraph([cover.text, deadline.text])},
+    output: reply.output.content,
+});
+(triage)-|:control|->(request:task{name: "triage_submission"} {
+    input: triage.input,
+    output: reply.output.content,
+    metadata: {trade: submission.attributes.trade, requests: len(submission.attributes.missing)},
+    tags: ["underwriting", "property"],
+})
+    -|:calls|->(intake:reading)
+        -|:control|->(underwrite:task{name: "underwrite_account"} {
+            input: {fit: (intake).(match).(fit).output.content, missing: submission.attributes.missing},
+            output: reply.output.content,
+        })
+            =|:each{items: underwrite.input.missing}|=>[
+                -|asked:calls|->(chase:task{name: "request_information"} {
+                    input: context.item,
+                    output: (round).(answer).output,
+                }),
+            ]
+                ->(chase)-|:calls|->(round:exchange)
+                [|asked|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(file:task{name: "complete_file"} {
+                    input: context.accumulator,
+                    output: {received: len(context.accumulator), fit: underwrite.input.fit},
+                });
+(file)
+    =|:exclusive|=>[
+        -|unwanted:control{guard: file.output.fit == "out of appetite"}|->(decline:tool{
+            name: "decline_submission",
+            system: workbench,
+            description: "Decline a submission and record why.",
+        } {
+            input: {reference: submission.attributes.reference, reason: "class out of appetite"},
+        }),
+        -|heavy:control{guard: file.output.fit != "out of appetite" && submission.attributes.losses > 2}|->(refer:tool{
+            name: "refer_to_underwriter",
+            system: workbench,
+            description: "Put an account in the queue for an underwriter. Fails when the queue is full.",
+        } {
+            input: {reference: submission.attributes.reference, losses: submission.attributes.losses},
+        }),
+        -|wanted:control{guard: file.output.fit != "out of appetite" && submission.attributes.losses <= 2}|->(rate:tool{
+            name: "rate_account",
+            system: workbench,
+            description: "Price an account from its class and insured value.",
+        } {
+            input: {class: submission.attributes.class, insured_value: submission.attributes.insured_value},
+            duration: workbench.health.latency,
+        }),
+    ]
+        [|unwanted|, |heavy|, |wanted|]=|:discriminator{observe: "result"}|=>(reply:llm{name: "reply_to_broker"} {
+            input: [
+                {role: "system", content: "Write the broker a short reply with the outcome."},
+                {role: "user", content: request.input.note},
+                {role: "user", content: json(context.arrivals[0].value)},
+            ],
+            # the workbench answered one of the three calls, or refused the referral
+            output: {
+                role: "assistant",
+                content: file.output.fit == "out of appetite"
+                    ? format(
+                        "We do not write {} risks, so we are declining {}.",
+                        submission.attributes.class,
+                        submission.attributes.insured,
+                    )
+                    : submission.attributes.losses <= 2
+                        ? format(
+                            "We can offer terms for {} at an annual premium of {} dollars.",
+                            submission.attributes.insured,
+                            format_number(context.arrivals[0].value.premium),
+                        )
+                        : context.arrivals[0].value == null
+                            ? format(
+                                "Our underwriters have a full queue, so please resubmit {} next week.",
+                                submission.attributes.insured,
+                            )
+                            : format(
+                                "{} has {} losses in five years, so an underwriter will review it this week.",
+                                submission.attributes.insured,
+                                submission.attributes.losses,
+                            ),
+            },
+            metadata: {model: "claude-sonnet-4-5"},
+            duration: range(0.6, 1.5),
+        });
+
+# every tool is recorded under the submission. One rule states it for all six, and it reaches the
+# tools inside the graph definitions as it reaches the ones written here
+/:all (t:tool)/ => (t {metadata: {reference: submission.attributes.reference}});

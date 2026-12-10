@@ -6,12 +6,12 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::{Duration, UNIX_EPOCH};
 
-const SELECTED: With<braintrust::Bundle, world::Bundle> = With(braintrust::Bundle, world::Bundle);
+const SELECTED: With<braintrust::Provider, world::Bundle> = With(braintrust::PROVIDER, world::Bundle);
 
 // an agent of one step whose output reads the world
 fn shape(world: &str, read: &str) -> String {
     format!(
-        "{world}\n(a:agent) {{input: \"hi\", output: t.output}};\n(a)-|:next|->(t:task {{name: \"t\"}}) {{input: a.input, output: {read}}};\n"
+        "{world}\n(a:agent {{input: \"hi\", output: t.output}});\n(a)-|:control|->(t:task{{name: \"t\"}} {{input: a.input, output: {read}}});\n"
     )
 }
 
@@ -24,10 +24,9 @@ fn outputs(source: &str, seeds: std::ops::Range<u64>) -> Vec<Value> {
                 model.clone(),
                 1,
                 Duration::from_secs(3600),
-                data::Distribution::Linear,
+                data::Distribution::Even,
                 UNIX_EPOCH + Duration::from_secs(7200),
                 seed,
-                &(),
             )
             .unwrap();
             batch.events[0].output.as_ref().unwrap().project(&()).unwrap()
@@ -40,16 +39,29 @@ fn rejected(source: &str) -> String {
     errors.into_iter().map(|error| error.what).collect::<Vec<_>>().join("\n")
 }
 
+#[test]
+fn a_branch_with_parallel_edges_visits_its_target_once() {
+    let world = r#"(w:list)
+        =|:exclusive|=>[
+            -|one:control{weight: 1}, two:control{weight: 1}|->(g:given{value: "hello"}),
+        ];"#;
+    assert_eq!(outputs(&shape(world, "w.items"), 0..1), [json!(["hello"])]);
+    let guarded = world
+        .replacen("weight: 1", "guard: true", 1)
+        .replace("weight: 1", "guard: false");
+    assert_eq!(outputs(&shape(&guarded, "w.items"), 0..1), [json!([])]);
+}
+
 const ASK: &str = r#"(ask:sentence)
-    -|:next|->(:part {subject: "I", person: "first"})
-    =|:weighted|=>[
-        -|:next {weight: 2}|->(can:part {modal: "can", form: "question"}),
-        -|:next {weight: 1}|->(:part {modal: "could", form: "question"}),
-        -|:next {weight: 1}|->(:part {modal: "must"}),
+    -|:control|->(:part{subject: "I", person: "first"})
+    =|:exclusive|=>[
+        -|:control{weight: 2}|->(can:part{modal: "can", form: "question"}),
+        -|:control{weight: 1}|->(:part{modal: "could", form: "question"}),
+        -|:control{weight: 1}|->(:part{modal: "must"}),
     ]
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(:part {verb: "change", complement: "my flight"}),
-        -|:next {weight: 1}|->(:part {verb: "switch", complement: "to a later flight"}),
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{verb: "change", complement: "my flight"}),
+        -|:control{weight: 1}|->(:part{verb: "switch", complement: "to a later flight"}),
     ];"#;
 
 #[test]
@@ -66,13 +78,13 @@ fn the_world_provider_walks_its_own_elements_and_conforms() {
         false,
     )
     .unwrap();
-    // the walk, its six parts, its edges and its two forks belong to the world and to nothing else
+    // the walk, its six parts, its edges and its two splits belong to the world and to nothing else
     let walked = world::Bundle.elements(&model);
     let count = |pick: fn(&bts_lang::ElementId) -> bool| walked.iter().filter(|element| pick(element)).count();
-    assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Node(_))), 7);
+    assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Vertex(_))), 7);
     assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Edge(_))), 6);
-    assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Fork(_))), 2);
-    let agent = braintrust::Bundle.elements(&model);
+    assert_eq!(count(|element| matches!(element, bts_lang::ElementId::Split(_))), 2);
+    let agent = braintrust::PROVIDER.elements(&model);
     assert!(walked.iter().all(|element| !agent.contains(element)));
     assert_eq!(SELECTED.elements(&model).len(), walked.len() + agent.len());
     // it supplies the steps of the walk
@@ -119,8 +131,8 @@ fn a_sentence_is_built_from_the_parts_a_walk_visits() {
 #[test]
 fn a_list_has_one_item_for_each_step() {
     let world = r#"(policies:list)
-    -|:next|->(fee:policy {subject: "a same-day change", verb: "cost", complement: "75 USD"})
-    -|:next|->(window:policy {subject: "the change window", verb: "close", complement: "two hours before departure"});"#;
+    -|:control|->(fee:policy{subject: "a same-day change", verb: "cost", complement: "75 USD"})
+    -|:control|->(window:policy{subject: "the change window", verb: "close", complement: "two hours before departure"});"#;
     let read = "{items: policies.items, text: policies.text, fee: fee.text, clause: fee.clause}";
     let output = outputs(&shape(world, read), 1..2).remove(0);
     assert_eq!(
@@ -142,10 +154,10 @@ fn a_list_has_one_item_for_each_step() {
 #[test]
 fn a_walk_takes_the_branch_whose_guard_holds() {
     let world = r#"(said:sentence)
-    -|:next|->(mood:part {subject: "I", person: "first", tense: "past"})
+    -|:control|->(mood:part{subject: "I", person: "first", tense: "past"})
     =|:exclusive|=>[
-        -|:next {when: mood.props.tense == "past"}|->(:part {verb: "go"}),
-        -|:next {when: mood.props.tense != "past"}|->(:part {verb: "stay"}),
+        -|:control{guard: mood.props.tense == "past"}|->(:part{verb: "go"}),
+        -|:control{guard: mood.props.tense != "past"}|->(:part{verb: "stay"}),
     ];"#;
     assert_eq!(outputs(&shape(world, "said.text"), 1..2), [json!("I went.")]);
     let present = world.replace(r#"tense: "past"}"#, r#"tense: "present"}"#);
@@ -155,34 +167,34 @@ fn a_walk_takes_the_branch_whose_guard_holds() {
 #[test]
 fn steps_in_a_chain_are_walked_like_steps_in_a_fan() {
     // each step leads to the next, and the branches rejoin by hand
-    let world = r#"(said:sentence)-|:next|->(who:part {subject: "I", person: "first"});
+    let world = r#"(said:sentence)-|:control|->(who:part{subject: "I", person: "first"});
 (who)
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(can:part {modal: "can"}),
-        -|:next {weight: 1}|->(must:part {modal: "must"}),
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(can:part{modal: "can"}),
+        -|:control{weight: 1}|->(must:part{modal: "must"}),
     ];
-(can)-|:next|->(what);
-(must)-|:next|->(what);
-(what:part {verb: "go"});"#;
+(can)-|:control|->(what);
+(must)-|:control|->(what);
+(what:part{verb: "go"});"#;
     let said: BTreeSet<_> = (outputs(&shape(world, "said.text"), 0..32).into_iter())
         .map(|text| text.as_str().unwrap().to_owned())
         .collect();
     assert_eq!(said.into_iter().collect::<Vec<_>>(), ["I can go.", "I must go."]);
-    // a branch of several steps gives several values, and a fork that is skipped shifts no other draw
+    // a branch of several steps gives several values, and a split that is skipped shifts no other draw
     let world = r#"(said:sentence)
-    -|:next|->(:part {subject: "I", person: "first"})
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(polite:part {form: "question"}),
-        -|:next {weight: 1}|->(:part {modal: "must"}),
+    -|:control|->(:part{subject: "I", person: "first"})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(polite:part{form: "question"}),
+        -|:control{weight: 1}|->(:part{modal: "must"}),
     ]
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(:part {verb: "go"}),
-        -|:next {weight: 1}|->(:part {verb: "stay"}),
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{verb: "go"}),
+        -|:control{weight: 1}|->(:part{verb: "stay"}),
     ];
 (polite)
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(:part {modal: "can"}),
-        -|:next {weight: 1}|->(:part {modal: "could"}),
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{modal: "can"}),
+        -|:control{weight: 1}|->(:part{modal: "could"}),
     ];"#;
     let said: BTreeSet<_> = (outputs(&shape(world, "said.text"), 0..96).into_iter())
         .map(|text| text.as_str().unwrap().to_owned())
@@ -202,43 +214,93 @@ fn steps_in_a_chain_are_walked_like_steps_in_a_fan() {
 
 #[test]
 fn an_author_declares_a_walk_and_its_steps() {
-    let world = r#"+(itinerary:node) {legs: {type: "array", value: context.steps}}-|:extends|->(walk);
-+(leg:node {to: {type: "string", required: true}}) {gives: {type: "string", value: self.props.to}};
+    let world = r#"+(itinerary:vertex {legs: {type: "array", value: context.steps}})-|:extends|->(walk);
++(leg:vertex{to: {type: "string", required: true}} {gives: {type: "string", value: self.props.to}});
 (trip:itinerary)
-    -|:next|->(:leg {to: "Lisbon"})
-    -|:next|->(:leg {to: "Porto"});"#;
+    -|:control|->(:leg{to: "Lisbon"})
+    -|:control|->(:leg{to: "Porto"});"#;
     assert_eq!(outputs(&shape(world, "trip.legs"), 1..2), [json!(["Lisbon", "Porto"])]);
-    // merge adds up what steps give: later keys win and null changes nothing
+    // merge adds up what steps give: later keys win, a null replaces nothing and a null item changes nothing
     let merged = r#"merge({tense: "present", modal: null}, [{modal: "can"}, {tense: null}, null, {modal: "must"}])"#;
     assert_eq!(
         outputs(&shape("", merged), 1..2),
         [json!({"tense": "present", "modal": "must"})]
     );
+    // a key first stated as null is there and null, until a later step gives it a value
+    let merged = r#"merge({}, [{restored: null, signal: null}, {signal: -14}])"#;
+    assert_eq!(outputs(&shape("", merged), 1..2), [json!({"restored": null, "signal": -14})]);
+    let line = r#"(line:entity)
+    -|:control|->(:given{value: {id: "L-1", restored: null}});"#;
+    assert_eq!(
+        outputs(&shape(line, "line.attributes"), 1..2),
+        [json!({"id": "L-1", "restored": null})]
+    );
+    // while a part states only the properties it was given
+    let said = r#"(lines:list)
+    -|:control|->(:statement{subject: "the line", verb: "test", complement: "clean"});"#;
+    assert_eq!(outputs(&shape(said, "lines.text"), 1..2), [json!("The line tests clean.")]);
+}
+
+#[test]
+fn a_statement_is_said_the_speakers_way_and_plainly_where_nobody_speaks() {
+    let world = r#"(maya:persona{style: "conversational"})
+    -|:control|->(promise:statement{subject: "I", person: "first", tense: "future", verb: "check", complement: "the file"});
+(lines:list)
+    -|:control|->(alone:statement{subject: "I", person: "first", tense: "future", verb: "check", complement: "the file"});"#;
+    let read = "{styled: promise.text, plain: promise.plain, said: maya.said, alone: alone.text}";
+    assert_eq!(
+        outputs(&shape(world, read), 0..1),
+        [json!({
+            "styled": "I'll check the file.",
+            "plain": "I will check the file.",
+            "said": ["I'll check the file."],
+            "alone": "I will check the file.",
+        })]
+    );
+}
+
+#[test]
+fn an_utterance_says_what_an_author_wrote_the_speakers_way() {
+    let world = r#"(maya:persona{style: "conversational"})
+    -|:control|->(spoken:utterance{wording: "I will not leave. They cannot stay."});
+(lines:list)
+    -|:control|->(written:utterance{wording: "I will not leave. They cannot stay."})
+    -|:control|->(own:utterance{wording: "I will not leave. They cannot stay.", style: "conversational"});"#;
+    let read = "{spoken: spoken.text, plain: spoken.plain, written: written.text, own: own.text}";
+    for output in outputs(&shape(world, read), 0..6) {
+        // nobody speaks the second, so it is as written, and the others are said by someone who contracts
+        assert_eq!(output["plain"], "I will not leave. They cannot stay.");
+        assert_eq!(output["written"], "I will not leave. They cannot stay.");
+        for said in ["spoken", "own"] {
+            let text = output[said].as_str().unwrap();
+            assert!(text.contains("won't") || text.contains("can't"), "{said}: {text}");
+        }
+    }
 }
 
 #[test]
 fn an_author_changes_what_a_shipped_kind_computes_by_extending_it() {
     // the provider decides what its kinds compute, and an extension states a field again
-    let world = r#"+(shout:node) {text: {value: upper(realize(self.clause))}}
+    let world = r#"+(shout:vertex {text: {value: upper(realize(self.clause))}})
     -|:extends|->(sentence);
-+(numbered:node) {text: {value: format("{} rules. {}", len(self.items), compose(self.items))}}
++(numbered:vertex {text: {value: format("{} rules. {}", len(self.items), compose(self.items))}})
     -|:extends|->(list);
-+(past:node) {defaults: {value: {tense: "past"}}}
++(past:vertex {defaults: {value: {tense: "past"}}})
     -|:extends|->(sentence);
-+(asked:node {form: {default: "question"}})
++(asked:vertex{form: {default: "question"}})
     -|:extends|->(part);
-+(house_rule:node {subject: {default: "the house"}})
++(house_rule:vertex{subject: {default: "the house"}})
     -|:extends|->(policy);
 (ask:shout)
-    -|:next|->(:part {subject: "I", person: "first", modal: "must"})
-    -|:next|->(:part {verb: "change", complement: "my flight"});
+    -|:control|->(:part{subject: "I", person: "first", modal: "must"})
+    -|:control|->(:part{verb: "change", complement: "my flight"});
 (rules:numbered)
-    -|:next|->(:policy {subject: "a change", verb: "cost", complement: "75 USD"})
-    -|:next|->(:house_rule {verb: "close", complement: "at noon"});
+    -|:control|->(:policy{subject: "a change", verb: "cost", complement: "75 USD"})
+    -|:control|->(:house_rule{verb: "close", complement: "at noon"});
 (then:past)
-    -|:next|->(:part {subject: "the desk", verb: "close"});
+    -|:control|->(:part{subject: "the desk", verb: "close"});
 (may:sentence)
-    -|:next|->(:asked {subject: "I", person: "first", modal: "can", verb: "go"});"#;
+    -|:control|->(:asked{subject: "I", person: "first", modal: "can", verb: "go"});"#;
     let read = "{said: ask.text, clause: ask.clause, rules: rules.text, items: rules.items, then: then.text, may: may.text}";
     let output = outputs(&shape(world, read), 1..2).remove(0);
     assert_eq!(output["said"], "I MUST CHANGE MY FLIGHT.");
@@ -252,17 +314,17 @@ fn an_author_changes_what_a_shipped_kind_computes_by_extending_it() {
     assert_eq!(output["then"], "The desk closed.");
     assert_eq!(output["may"], "Can I go?");
     // an instance starts from defaults of its own too, and a part still wins over them
-    let world = r#"(was:sentence) {defaults: {tense: "past", subject: "the desk"}}
-    -|:next|->(:part {verb: "open"});
-(is:sentence) {defaults: {tense: "past", subject: "the desk"}}
-    -|:next|->(:part {verb: "open", tense: "present"});"#;
+    let world = r#"(was:sentence {defaults: {tense: "past", subject: "the desk"}})
+    -|:control|->(:part{verb: "open"});
+(is:sentence {defaults: {tense: "past", subject: "the desk"}})
+    -|:control|->(:part{verb: "open", tense: "present"});"#;
     assert_eq!(
         outputs(&shape(world, "[was.text, is.text]"), 1..2),
         [json!(["The desk opened.", "The desk opens."])]
     );
     // an instance states a field of its own in the same way
-    let world = r#"(ask:sentence) {text: "whatever is written here"}
-    -|:next|->(:part {subject: "I", person: "first", verb: "go"});"#;
+    let world = r#"(ask:sentence {text: "whatever is written here"})
+    -|:control|->(:part{subject: "I", person: "first", verb: "go"});"#;
     assert_eq!(
         outputs(&shape(world, "[ask.text, ask.grammar.verb]"), 1..2),
         [json!(["whatever is written here", "go"])]
@@ -272,17 +334,17 @@ fn an_author_changes_what_a_shipped_kind_computes_by_extending_it() {
 #[test]
 fn a_walk_says_what_it_is_drawn_for() {
     // three traces in a row are one conversation, the house is drawn once for the run, the weather for each trace
-    let fork = |verbs: [&str; 4]| {
+    let split = |verbs: [&str; 4]| {
         let branches: Vec<_> = (verbs.iter())
-            .map(|verb| format!("        -|:next {{weight: 1}}|->(:part {{verb: \"{verb}\"}}),"))
+            .map(|verb| format!("        -|:control{{weight: 1}}|->(:part{{verb: \"{verb}\"}}),"))
             .collect();
-        format!("    =|:weighted|=>[\n{}\n    ];", branches.join("\n"))
+        format!("    =|:exclusive|=>[\n{}\n    ];", branches.join("\n"))
     };
     let world = format!(
-        "(mood:sentence {{per: floor(context.trace_index / 3)}})\n    -|:next|->(:part {{subject: \"I\", person: \"first\"}})\n{}\n(house:sentence {{per: \"run\"}})\n    -|:next|->(:part {{subject: \"the desk\"}})\n{}\n(each:sentence)\n    -|:next|->(:part {{subject: \"it\"}})\n{}",
-        fork(["wait", "leave", "stay", "go"]),
-        fork(["open", "close", "change", "go"]),
-        fork(["open", "close", "change", "go"]),
+        "(mood:sentence{{per: floor(context.trace_index / 3)}})\n    -|:control|->(:part{{subject: \"I\", person: \"first\"}})\n{}\n(house:sentence{{per: \"run\"}})\n    -|:control|->(:part{{subject: \"the desk\"}})\n{}\n(each:sentence)\n    -|:control|->(:part{{subject: \"it\"}})\n{}",
+        split(["wait", "leave", "stay", "go"]),
+        split(["open", "close", "change", "go"]),
+        split(["open", "close", "change", "go"]),
     );
     let source = shape(&world, "[mood.text, house.text, each.text]");
     let model = SELECTED
@@ -292,10 +354,9 @@ fn a_walk_says_what_it_is_drawn_for() {
         model,
         30,
         Duration::from_secs(3600),
-        data::Distribution::Linear,
+        data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         5,
-        &(),
     )
     .unwrap();
     let said: Vec<_> = (batch.events.iter())
@@ -323,10 +384,9 @@ fn a_walk_says_what_it_is_drawn_for() {
         model,
         1,
         Duration::from_secs(3600),
-        data::Distribution::Linear,
+        data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         5,
-        &(),
     )
     .unwrap_err();
     assert!(
@@ -339,13 +399,13 @@ fn a_walk_says_what_it_is_drawn_for() {
 fn a_walk_is_a_step_of_another_walk() {
     // one policy of the list varies, and it is read by name and through the list alike
     let world = r#"(policies:list)
-    -|:next|->(fee:sentence)
-        -|:next|->(:part {subject: "a same-day change", verb: "cost"})
-        =|:weighted|=>[
-            -|:next {weight: 1}|->(:part {complement: "75 USD"}),
-            -|:next {weight: 1}|->(:part {complement: "50 USD"}),
+    -|:control|->(fee:sentence)
+        -|:control|->(:part{subject: "a same-day change", verb: "cost"})
+        =|:exclusive|=>[
+            -|:control{weight: 1}|->(:part{complement: "75 USD"}),
+            -|:control{weight: 1}|->(:part{complement: "50 USD"}),
         ]
-    -|:next|->(window:policy {subject: "the change window", verb: "close", complement: "at noon"});"#;
+    -|:control|->(window:policy{subject: "the change window", verb: "close", complement: "at noon"});"#;
     let said = outputs(
         &shape(
             world,
@@ -368,15 +428,15 @@ fn a_walk_is_a_step_of_another_walk() {
 
 #[test]
 fn a_walk_that_is_a_step_is_drawn_for_what_its_walk_is_drawn_for() {
-    // the sentence does not say, so its fork is drawn once for each conversation like the persona it is a step of
-    let world = r#"(chat:series {turns: 4});
-(customer:persona {per: chat.number})
-    -|:next|->(:sentence)
-        -|:next|->(:part {subject: "I", person: "first"})
-        =|:weighted|=>[
-            -|:next {weight: 1}|->(:part {verb: "need", complement: "a refund"}),
-            -|:next {weight: 1}|->(:part {verb: "want", complement: "my money back"}),
-            -|:next {weight: 1}|->(:part {verb: "have", complement: "a billing problem"}),
+    // the sentence does not say, so its split is drawn once for each conversation like the persona it is a step of
+    let world = r#"(chat:series{turns: 4});
+(customer:persona{per: chat.number})
+    -|:control|->(:sentence)
+        -|:control|->(:part{subject: "I", person: "first"})
+        =|:exclusive|=>[
+            -|:control{weight: 1}|->(:part{verb: "need", complement: "a refund"}),
+            -|:control{weight: 1}|->(:part{verb: "want", complement: "my money back"}),
+            -|:control{weight: 1}|->(:part{verb: "have", complement: "a billing problem"}),
         ];"#;
     let said = |world: &str| -> Vec<String> {
         let source = shape(world, "customer.said[0]");
@@ -387,10 +447,9 @@ fn a_walk_that_is_a_step_is_drawn_for_what_its_walk_is_drawn_for() {
             model,
             48,
             Duration::from_secs(3600),
-            data::Distribution::Linear,
+            data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             3,
-            &(),
         )
         .unwrap();
         (batch.events.iter())
@@ -415,7 +474,7 @@ fn a_walk_that_is_a_step_is_drawn_for_what_its_walk_is_drawn_for() {
     // conversations still differ from one another
     assert!(turns.iter().collect::<BTreeSet<_>>().len() > 1);
     // a step that says it is drawn for each trace is, whatever its walk is drawn for
-    let each_trace = said(&world.replace("(:sentence)", "(:sentence {per: context.trace_index})"));
+    let each_trace = said(&world.replace("(:sentence)", "(:sentence{per: context.trace_index})"));
     assert!(
         each_trace
             .chunks(4)
@@ -426,19 +485,19 @@ fn a_walk_that_is_a_step_is_drawn_for_what_its_walk_is_drawn_for() {
 #[test]
 fn a_fact_has_a_value_and_an_entity_has_attributes() {
     let world = r#"(fare:fact)
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(:given {value: 1240.5}),
-        -|:next {weight: 1}|->(:given {value: 980}),
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: 1240.5}),
+        -|:control{weight: 1}|->(:given{value: 980}),
     ];
 (flight:entity)
-    -|:next|->(:given {value: {date: "2026-11-20"}})
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(:given {value: {departs: "17:30"}}),
-        -|:next {weight: 1}|->(:given {value: {departs: "19:05"}}),
+    -|:control|->(:given{value: {date: "2026-11-20"}})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:given{value: {departs: "17:30"}}),
+        -|:control{weight: 1}|->(:given{value: {departs: "19:05"}}),
     ];
 (traveler:entity)
-    -|:next|->(:given {value: {name: a.input}});
-(holds:relation);
+    -|:control|->(:given{value: {name: a.input}});
+(holds:hyperedge);
 (holds)-|:incidence|-(traveler);
 (holds)-|:incidence|-(flight);"#;
     let read = "{fare: fare.value, flight: flight.attributes, departs: flight.attributes.departs, holds: traveler.related.holds, held_by: flight.related.holds, who: traveler.attributes}";
@@ -458,7 +517,7 @@ fn a_fact_has_a_value_and_an_entity_has_attributes() {
     // an entity that is part of no relation is related to nothing
     assert_eq!(
         outputs(
-            &shape("(alone:entity)-|:next|->(:given {value: {a: 1}});", "alone.related"),
+            &shape("(alone:entity)-|:control|->(:given{value: {a: 1}});", "alone.related"),
             1..2
         ),
         [json!({})]
@@ -466,8 +525,8 @@ fn a_fact_has_a_value_and_an_entity_has_attributes() {
     // the world a caller meets depends on the input
     let world = r#"(perk:fact)
     =|:exclusive|=>[
-        -|:next {when: a.input == "gold"}|->(:given {value: "lounge access"}),
-        -|:next {when: a.input != "gold"}|->(:given {value: "a seat"}),
+        -|:control{guard: a.input == "gold"}|->(:given{value: "lounge access"}),
+        -|:control{guard: a.input != "gold"}|->(:given{value: "a seat"}),
     ];"#;
     assert_eq!(outputs(&shape(world, "perk.value"), 1..2), [json!("a seat")]);
     assert_eq!(
@@ -477,19 +536,97 @@ fn a_fact_has_a_value_and_an_entity_has_attributes() {
 }
 
 #[test]
+fn a_member_holds_a_walk_of_its_own_and_a_composition_holds_one_its_members_share() {
+    let source = r#"+(tell:edge {content: {type: "string"}})-|:extends|->(action);
++(talker:graph
+    (side:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 1}|->(:given{value: "heads"}),
+            -|:control{weight: 1}|->(:given{value: "tails"}),
+        ],
+    -|:entry|->(silent:vertex)
+        -|:tell {content: format("{} on the {}", side.value, coin.value)}|->(told:vertex)
+            -|:exit|->,
+)
+    -|:emits|->(tell);
++(hearer:graph
+    (side:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 1}|->(:given{value: "heads"}),
+            -|:control{weight: 1}|->(:given{value: "tails"}),
+        ],
+    -|:entry|->(idle:vertex)
+        -|:tell|->(heard:vertex)
+            -|:exit|->,
+)
+    -|:accepts|->(tell);
+(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "t"} {
+    input: a.input,
+    output: {said: pair.said, mouth: pair.mouth, ear: pair.ear, coin: pair.coin},
+})
+    -|:calls|->(pair:composition {
+        said: context.actions[0].content,
+        mouth: (one).(side).value,
+        ear: (two).(side).value,
+        coin: coin.value,
+    }
+        (coin:fact)
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:given{value: "penny"}),
+                -|:control{weight: 1}|->(:given{value: "dime"}),
+            ],
+        (one:talker),
+        (two:hearer),
+    );
+"#;
+    let said = outputs(source, 0..24);
+    for trace in &said {
+        // the talker says its own side and the coin both members share
+        let both = format!(
+            "{} on the {}",
+            trace["mouth"].as_str().unwrap(),
+            trace["coin"].as_str().unwrap()
+        );
+        assert_eq!(trace["said"], json!(both), "{trace}");
+    }
+    // each member draws the side it holds for itself, though the two walks have one name
+    assert!(said.iter().any(|trace| trace["mouth"] != trace["ear"]), "{said:?}");
+    assert!(said.iter().any(|trace| trace["mouth"] == trace["ear"]), "{said:?}");
+    let distinct = |key: &str| said.iter().map(|trace| trace[key].to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(distinct("coin").len(), 2);
+    // what a member holds is its own: the other member cannot read it
+    let pried = source
+        .replace("(side:fact)\n        =|:exclusive|=>[\n            -|:control{weight: 1}|->(:given{value: \"heads\"}),\n            -|:control{weight: 1}|->(:given{value: \"tails\"}),\n        ],\n    -|:entry|->(idle:vertex)", "-|:entry|->(idle:vertex)")
+        .replace("(heard:vertex)", "(heard:vertex {theirs: side.value})")
+        .replace("ear: (two).(side).value,", "ear: \"none\",");
+    assert_eq!(rejected(&pried), "unresolved graph name `side`");
+    // a statement a member holds on its own takes no step, and the action that reads it says it
+    let bare = source
+        .replace(
+            "    -|:entry|->(silent:vertex)",
+            "    (line:statement{subject: \"it\", verb: \"be\", complement: \"done\"}),\n    -|:entry|->(silent:vertex)",
+        )
+        .replace("format(\"{} on the {}\", side.value, coin.value)", "line.text");
+    for trace in outputs(&bare, 0..4) {
+        assert_eq!(trace["said"], json!("It is done."), "{trace}");
+    }
+}
+
+#[test]
 fn relations_have_a_direction_and_a_setting_gathers_walks() {
-    let world = r#"(traveler:entity)-|:next|->(:given {value: {name: "Maya"}});
-(booking:entity)-|:next|->(:given {value: {code: "AB42"}});
-(spare:entity)-|:next|->(:given {value: {code: "ZZ99"}});
-(friend:entity)-|:next|->(:given {value: {name: "Sam"}});
-(holds:relation);
-(holds)-|:incidence {role: "input"}|-(traveler);
-(holds)-|:incidence {role: "output"}|-(booking);
-(holds)-|:incidence {role: "output"}|-(spare);
-(knows:relation);
+    let world = r#"(traveler:entity)-|:control|->(:given{value: {name: "Maya"}});
+(booking:entity)-|:control|->(:given{value: {code: "AB42"}});
+(spare:entity)-|:control|->(:given{value: {code: "ZZ99"}});
+(friend:entity)-|:control|->(:given{value: {name: "Sam"}});
+(holds:hyperedge);
+(holds)-|:incidence{role: "input"}|-(traveler);
+(holds)-|:incidence{role: "output"}|-(booking);
+(holds)-|:incidence{role: "output"}|-(spare);
+(knows:hyperedge);
 (knows)-|:incidence|-(traveler);
 (knows)-|:incidence|-(friend);
-(trip:setting {nodes: [(traveler), (booking)], edges: []});"#;
+(trip:setting (traveler), (booking));"#;
     let read = "{has: traveler.related, held: booking.related.holds, spare: spare.related.holds, friend: friend.related, trip: trip.members}";
     let output = outputs(&shape(world, read), 1..2).remove(0);
     // an input reads the outputs and an output reads the inputs, never its own side
@@ -509,13 +646,13 @@ fn relations_have_a_direction_and_a_setting_gathers_walks() {
 #[test]
 fn a_world_reads_what_the_agent_was_given_and_what_its_steps_return() {
     let source = r#"(receipt:entity)
-    -|:next|->(:given {value: {charged: charge.output.amount, to: desk.input.name}});
+    -|:control|->(:given{value: {charged: charge.output.amount, to: desk.input.name}});
 (note:sentence)
-    -|:next|->(:part {subject: "the charge", verb: "be", complement: charge.output.status});
-(desk:agent) {input: {name: "Maya"}, output: done.output};
-(desk)-|:next|->(t:task {name: "t"}) {input: desk.input, output: done.output};
-(t)-|:calls|->(charge:tool {name: "charge"}) {input: t.input, output: {amount: range(10, 20), status: choice("settled", "pending")}}
-    -|:next|->(done:task {name: "done"}) {input: charge.output, output: {receipt: receipt.attributes, note: note.text, amount: charge.output.amount, status: charge.output.status}};
+    -|:control|->(:part{subject: "the charge", verb: "be", complement: charge.output.status});
+(desk:agent {input: {name: "Maya"}, output: done.output});
+(desk)-|:control|->(t:task{name: "t"} {input: desk.input, output: done.output});
+(t)-|:calls|->(charge:tool{name: "charge"} {input: t.input, output: {amount: range(10, 20), status: choice("settled", "pending")}})
+    -|:control|->(done:task{name: "done"} {input: charge.output, output: {receipt: receipt.attributes, note: note.text, amount: charge.output.amount, status: charge.output.status}});
 "#;
     for output in outputs(source, 0..12) {
         // the world quotes the one charge the step made, whatever it drew
@@ -527,9 +664,9 @@ fn a_world_reads_what_the_agent_was_given_and_what_its_steps_return() {
     }
     // a step's own fields are read by name whether or not the walk visits the step
     let world = r#"(w:list)
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(p:policy {subject: "a", verb: "be"}),
-        -|:next {weight: 1}|->(q:policy {subject: "b", verb: "be"}),
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(p:policy{subject: "a", verb: "be"}),
+        -|:control{weight: 1}|->(q:policy{subject: "b", verb: "be"}),
     ];"#;
     for output in outputs(&shape(world, "{p: p.text, q: q.text, built: w.items}"), 0..8) {
         assert_eq!(output["p"], "A is.");
@@ -542,17 +679,17 @@ fn a_world_reads_what_the_agent_was_given_and_what_its_steps_return() {
 }
 
 #[test]
-fn a_repeat_fork_walks_its_branches_once_for_each_round() {
+fn an_each_split_walks_its_branches_once_per_item() {
     let world = r#"(reasons:list)
-    -|:next|->(:policy {subject: "the desk", verb: "open"})
-    =|:repeat {count: 3}|=>[
-        -|:next|->(reason:either),
+    -|:control|->(:policy{subject: "the desk", verb: "open"})
+    =|:each{items: 0..2}|=>[
+        -|:control|->(reason:either),
     ];
 (reason)
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(:policy {subject: "the flight", verb: "leave", complement: "late"}),
-        -|:next {weight: 1}|->(:policy {subject: "the flight", verb: "close", complement: "early"}),
-        -|:next {weight: 1}|->(:policy {subject: "the flight", verb: "change"}),
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:policy{subject: "the flight", verb: "leave", complement: "late"}),
+        -|:control{weight: 1}|->(:policy{subject: "the flight", verb: "close", complement: "early"}),
+        -|:control{weight: 1}|->(:policy{subject: "the flight", verb: "change"}),
     ];"#;
     let said = outputs(&shape(world, "reasons.items"), 0..24);
     let mut mixed = false;
@@ -562,21 +699,21 @@ fn a_repeat_fork_walks_its_branches_once_for_each_round() {
         assert_eq!(items[0], "The desk opens.");
         mixed |= items[1] != items[2] || items[2] != items[3];
     }
-    // each round draws for itself, so the three are not always the same
+    // each iteration draws for itself, so the three are not always the same
     assert!(mixed);
     assert_eq!(said, outputs(&shape(world, "reasons.items"), 0..24));
-    // no rounds give nothing
-    let none = world.replace("count: 3", "count: 0");
+    // no iterations give nothing
+    let none = world.replace("items: 0..2", "items: 0..-1");
     assert_eq!(outputs(&shape(&none, "reasons.items"), 1..2), [json!(["The desk opens."])]);
 }
 
 #[test]
 fn a_persona_says_its_sentences_its_own_way() {
-    let world = r#"(maya:persona {style: "text_message"})
-    -|:next|->(ask:sentence)
-        -|:next|->(:part {subject: "I", person: "first", modal: "can", form: "question", verb: "change", complement: "my flight"});
+    let world = r#"(maya:persona{style: "text_message"})
+    -|:control|->(ask:sentence)
+        -|:control|->(:part{subject: "I", person: "first", modal: "can", form: "question", verb: "change", complement: "my flight"});
 (plain:sentence)
-    -|:next|->(:part {subject: "I", person: "first", modal: "can", form: "question", verb: "change", complement: "my flight"});"#;
+    -|:control|->(:part{subject: "I", person: "first", modal: "can", form: "question", verb: "change", complement: "my flight"});"#;
     let output = outputs(&shape(world, "{ask: ask.text, said: maya.said, plain: plain.text}"), 1..2).remove(0);
     assert_eq!(output["plain"], "Can I change my flight?");
     assert_eq!(output["ask"], "can i change my flight?");
@@ -589,14 +726,14 @@ fn a_persona_says_its_sentences_its_own_way() {
 #[test]
 fn a_series_is_several_traces_that_belong_together() {
     // three traces in a row are one conversation, and the traveler keeps one mood through it
-    let world = r#"(chat:series {turns: 3});
-(mood:sentence {per: chat.number})
-    -|:next|->(:part {subject: "I", person: "first"})
-    =|:weighted|=>[
-        -|:next {weight: 1}|->(:part {verb: "wait"}),
-        -|:next {weight: 1}|->(:part {verb: "leave"}),
-        -|:next {weight: 1}|->(:part {verb: "stay"}),
-        -|:next {weight: 1}|->(:part {verb: "go"}),
+    let world = r#"(chat:series{turns: 3});
+(mood:sentence{per: chat.number})
+    -|:control|->(:part{subject: "I", person: "first"})
+    =|:exclusive|=>[
+        -|:control{weight: 1}|->(:part{verb: "wait"}),
+        -|:control{weight: 1}|->(:part{verb: "leave"}),
+        -|:control{weight: 1}|->(:part{verb: "stay"}),
+        -|:control{weight: 1}|->(:part{verb: "go"}),
     ];"#;
     let read = "{id: chat.id, number: chat.number, turn: chat.turn, length: chat.length, first: chat.first, last: chat.last, mood: mood.text}";
     let source = shape(world, read);
@@ -606,10 +743,9 @@ fn a_series_is_several_traces_that_belong_together() {
             model,
             count,
             Duration::from_secs(3600),
-            data::Distribution::Linear,
+            data::Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(7200),
             seed,
-            &(),
         )
         .unwrap();
         (batch.events.iter())
@@ -653,8 +789,8 @@ fn a_series_is_several_traces_that_belong_together() {
     );
     // an extension says where a conversation ends in its own way
     let paired = format!(
-        "+(pair:node) {{number: {{value: floor(context.trace_index / 2)}}, turn: {{value: context.trace_index % 2}}}}\n    -|:extends|->(series);\n{}",
-        source.replace("(chat:series {turns: 3})", "(chat:pair)")
+        "+(pair:vertex {{number: {{value: floor(context.trace_index / 2)}}, turn: {{value: context.trace_index % 2}}}})\n    -|:extends|->(series);\n{}",
+        source.replace("(chat:series{turns: 3})", "(chat:pair)")
     );
     let paired = turns(&paired, 5);
     assert_eq!(paired[0]["id"], paired[1]["id"]);
@@ -727,16 +863,15 @@ fn a_series_is_several_traces_that_belong_together() {
         model,
         1,
         Duration::from_secs(3600),
-        data::Distribution::Linear,
+        data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         5,
-        &(),
     )
     .unwrap_err();
     assert!(error.to_string().contains(weights), "{error}");
     // a series has no steps
     let found = rejected(&shape(
-        "(chat:series)-|:next|->(:policy {subject: \"a\", verb: \"be\"});",
+        "(chat:series)-|:control|->(:policy{subject: \"a\", verb: \"be\"});",
         "chat.id",
     ));
     assert!(found.contains("a series has no steps, so nothing leaves it"), "{found}");
@@ -761,14 +896,14 @@ fn dividing_two_integers_gives_an_integer() {
 #[test]
 fn a_list_keeps_its_sentences_apart() {
     // a text message drops the full stop of each sentence, and the list puts one back between them
-    let world = r#"(customer:persona {style: "text_message"})
-    -|:next|->(:list)
-        -|:next|->(:sentence)
-            -|:next|->(:part {subject: "someone", verb: "hit", tense: "past", complement: "my car"})
-        -|:next|->(:sentence) {defaults: {form: "question", modal: "can"}}
-            -|:next|->(:part {subject: "you", person: "second", verb: "help"})
-        -|:next|->(:sentence)
-            -|:next|->(:part {subject: "I", person: "first", verb: "need", complement: "a claim"});"#;
+    let world = r#"(customer:persona{style: "text_message"})
+    -|:control|->(:list)
+        -|:control|->(:sentence)
+            -|:control|->(:part{subject: "someone", verb: "hit", tense: "past", complement: "my car"})
+        -|:control|->(:sentence {defaults: {form: "question", modal: "can"}})
+            -|:control|->(:part{subject: "you", person: "second", verb: "help"})
+        -|:control|->(:sentence)
+            -|:control|->(:part{subject: "I", person: "first", verb: "need", complement: "a claim"});"#;
     let said = outputs(&shape(world, "customer.said[0]"), 0..1);
     assert_eq!(said[0], "someone hit my car. can you help? i need a claim");
     // sentences that end as written are joined as they are, and nothing is added after the last
@@ -783,24 +918,23 @@ fn a_list_keeps_its_sentences_apart() {
 fn a_tag_is_written_or_computed() {
     // a tag reads the world, a condition or a function like any other string
     let source = r#"(line:fact)
-    -|:next|->(:given {value: "home"});
-(a:agent) {input: "hi", output: t.output};
-(a)-|:next|->(t:task {name: "t"}) {
+    -|:control|->(:given{value: "home"});
+(a:agent {input: "hi", output: t.output});
+(a)-|:control|->(t:task{name: "t"} {
     input: a.input,
     output: "ok",
     local: {vip: true},
     tags: ["claims", line.value, self.local.vip ? "vip" : "standard", lower("WEB")],
-};
+});
 "#;
     let model = SELECTED.compile(source).unwrap_or_else(|errors| panic!("{errors}"));
     let batch = data::generate(
         model,
         1,
         Duration::from_secs(3600),
-        data::Distribution::Linear,
+        data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         1,
-        &(),
     )
     .unwrap();
     assert_eq!(&*batch.events[0].tags, ["claims", "home", "vip", "web"]);
@@ -824,10 +958,9 @@ fn the_world_example_in_the_skill_generates() {
         model,
         40,
         Duration::from_secs(3600),
-        data::Distribution::Linear,
+        data::Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(7200),
         3,
-        &(),
     )
     .unwrap();
     let roots: Vec<_> = batch.events.iter().filter(|event| event.span_parents.is_empty()).collect();
@@ -893,9 +1026,9 @@ fn a_verb_without_forms_is_rejected_where_it_is_written() {
     // a verb written as a word is looked up when the shape compiles, so no branch hides it
     let unknown = "unknown English verb \"reconcile\", write its forms as {base: \"reconcile\"";
     for world in [
-        "(w:list)\n    -|:next|->(:policy {subject: \"we\", person: \"first\", number: \"plural\", verb: \"reconcile\"});",
-        "(w:sentence)\n    =|:weighted|=>[\n        -|:next {weight: 99}|->(:part {subject: \"I\", person: \"first\", verb: \"wait\"}),\n        -|:next {weight: 1}|->(:part {subject: \"I\", person: \"first\", verb: \"reconcile\"}),\n    ];",
-        "(w:sentence) {defaults: {verb: \"reconcile\"}}\n    -|:next|->(:part {subject: \"I\", person: \"first\"});",
+        "(w:list)\n    -|:control|->(:policy{subject: \"we\", person: \"first\", number: \"plural\", verb: \"reconcile\"});",
+        "(w:sentence)\n    =|:exclusive|=>[\n        -|:control{weight: 99}|->(:part{subject: \"I\", person: \"first\", verb: \"wait\"}),\n        -|:control{weight: 1}|->(:part{subject: \"I\", person: \"first\", verb: \"reconcile\"}),\n    ];",
+        "(w:sentence {defaults: {verb: \"reconcile\"}})\n    -|:control|->(:part{subject: \"I\", person: \"first\"});",
     ] {
         let source = shape(world, "w.text");
         let errors = SELECTED.compile_module(&source, false).unwrap_err();
@@ -906,16 +1039,17 @@ fn a_verb_without_forms_is_rejected_where_it_is_written() {
     }
     // a verb written with its forms, and a verb the provider knows, compile
     for world in [
-        "(w:sentence)\n    -|:next|->(:part {subject: \"I\", person: \"first\", verb: {base: \"reconcile\", third_person_singular: \"reconciles\", past: \"reconciled\", past_participle: \"reconciled\", present_participle: \"reconciling\"}});",
-        "(w:sentence)\n    -|:next|->(:part {subject: \"I\", person: \"first\", verb: \"wait\"});",
+        "(w:sentence)\n    -|:control|->(:part{subject: \"I\", person: \"first\", verb: {base: \"reconcile\", third_person_singular: \"reconciles\", past: \"reconciled\", past_participle: \"reconciled\", present_participle: \"reconciling\"}});",
+        "(w:sentence)\n    -|:control|->(:part{subject: \"I\", person: \"first\", verb: \"wait\"});",
     ] {
         SELECTED.compile_module(&shape(world, "w.text"), false).unwrap();
     }
     // a statement and a policy take the forms the error asks for, as a part does
     let forms = "{base: \"reconcile\", third_person_singular: \"reconciles\", past: \"reconciled\", past_participle: \"reconciled\", present_participle: \"reconciling\"}";
     for kind in ["statement", "policy"] {
-        let world =
-            format!("(w:list)\n    -|:next|->(:{kind} {{subject: \"the team\", verb: {forms}, complement: \"the report\"}});");
+        let world = format!(
+            "(w:list)\n    -|:control|->(:{kind}{{subject: \"the team\", verb: {forms}, complement: \"the report\"}});"
+        );
         let said = outputs(&shape(&world, "w.text"), 0..1);
         assert_eq!(said[0], "The team reconciles the report.");
     }
@@ -923,78 +1057,78 @@ fn a_verb_without_forms_is_rejected_where_it_is_written() {
 
 #[test]
 fn a_world_graph_rejects_what_a_walk_cannot_take() {
-    let policy = r#"(p:policy {subject: "a", verb: "be"})"#;
+    let policy = r#"(p:policy{subject: "a", verb: "be"})"#;
     for (world, read, message) in [
         (
             format!(
-                "(w:list)\n    =|:weighted|=>[\n        -|x:next {{weight: 1}}|->{policy},\n        -|y:next {{weight: 1}}|->(q:policy {{subject: \"b\", verb: \"be\"}}),\n    ]\n        >|:first |x|, |y||>>(r:policy {{subject: \"c\", verb: \"be\"}});"
+                "(w:list)\n    =|:exclusive|=>[\n        -|x:control{{weight: 1}}|->{policy},\n        -|y:control{{weight: 1}}|->(q:policy{{subject: \"b\", verb: \"be\"}}),\n    ]\n        [|x|, |y|]=|:discriminator|=>(r:policy{{subject: \"c\", verb: \"be\"}});"
             ),
             "w.text",
-            "junction kind `first` is not supported by World",
+            "join kind `discriminator` is not supported by World",
         ),
         (
-            format!("(w:list)\n    =|:parallel|=>[\n        -|:next|->{policy},\n    ];"),
+            format!("(w:list)\n    =|:parallel|=>[\n        -|:control|->{policy},\n    ];"),
             "w.text",
-            "fork kind `parallel` is not supported by World",
+            "split kind `parallel` is not supported by World",
         ),
         (
             format!("(w:list)-|:calls|->{policy};"),
             "w.text",
-            "a walk follows `next` edges, not `calls`",
+            "a walk follows `control` edges, not `calls`",
         ),
         (
-            "(w:list)-|:next|->(s:list)-|:next|->(w);".to_owned(),
+            "(w:list)-|:control|->(s:list)-|:control|->(w);".to_owned(),
             "w.text",
             "this walk is a step of a walk that is a step of it, and a walk cannot build itself",
         ),
         (
             format!(
-                "(w:list)\n    =|:repeat {{count: other.value}}|=>[\n        -|:next|->{policy},\n    ];\n(other:fact)-|:next|->(:given {{value: 2}});"
+                "(w:list)\n    =|:each{{items: 0..other.value - 1}}|=>[\n        -|:control|->{policy},\n    ];\n(other:fact)-|:control|->(:given{{value: 2}});"
             ),
             "w.text",
-            "a repeat fork in a walk is written with a whole count from 0 to 64",
+            "an each split in a walk needs a fixed collection with at most 64 items",
         ),
         (
             format!(
-                "(w:entity)-|:next|->(:given {{value: {{a: 1}}}});\n(r:relation);\n(r)-|:incidence|-(w);\n(r)-|:incidence|-{policy};"
+                "(w:entity)-|:control|->(:given{{value: {{a: 1}}}});\n(r:hyperedge);\n(r)-|:incidence|-(w);\n(r)-|:incidence|-{policy};"
             ),
             "w.related",
             "a relation in a world joins walks, and this is not one",
         ),
         (
-            "(w:list)-|:next|->(p:vars) {x: 1};".to_owned(),
+            "(w:list)-|:control|->(p:vars {x: 1});".to_owned(),
             "w.text",
             "this step gives nothing to `w`, its kind needs a `gives` field",
         ),
         (
-            "+(stop:node {at: {type: \"string\"}});\n(w:list)-|:next|->(p:stop {at: \"noon\"});".to_owned(),
+            "+(stop:vertex{at: {type: \"string\"}});\n(w:list)-|:control|->(p:stop{at: \"noon\"});".to_owned(),
             "w.text",
             "this step gives nothing to `w`, its kind needs a `gives` field",
         ),
         (
-            format!("(w:list)-|:next {{when: true}}|->{policy};"),
+            format!("(w:list)-|:control{{guard: true}}|->{policy};"),
             "w.text",
-            "a step outside a fork is always taken, so its edge takes no properties",
+            "a step outside a split is always taken, so its edge takes no properties",
         ),
         (
-            format!("(w:list)\n    =|:weighted|=>[\n        -|:next {{weight: 1, when: true}}|->{policy},\n    ];"),
+            format!("(w:list)\n    =|:exclusive|=>[\n        -|:control{{weight: 1, guard: true}}|->{policy},\n    ];"),
             "w.text",
-            "a weighted fork in a walk chooses by weight alone",
+            "a weighted split in a walk chooses by weight alone",
         ),
         // one walk is built once, so it cannot be what a repeat repeats
         (
-            "(w:list)\n    =|:repeat {count: 2}|=>[\n        -|:next|->(s:sentence),\n    ];\n(s)-|:next|->(:part {subject: \"a\", verb: \"be\"});".to_owned(),
+            "(w:list)\n    =|:each{items: 0..1}|=>[\n        -|:control|->(s:sentence),\n    ];\n(s)-|:control|->(:part{subject: \"a\", verb: \"be\"});".to_owned(),
             "w.text",
-            "a walk inside a repeat is built once, so every round would give the same. Repeat an `either` with a fork under it",
+            "a walk inside an each split is built once for all iterations. Put an `either` with a split under it in the each branch",
         ),
         (
-            "(w:entity)-|:next|->(:given {value: {a: 1}});\n(all:setting {nodes: [(w), (p)], edges: []});\n(p:vars) {x: 1};".to_owned(),
+            "(w:entity)-|:control|->(:given{value: {a: 1}});\n(all:setting (w), (p));\n(p:vars {x: 1});".to_owned(),
             "all.members",
-            "a network in a world gathers named walks, and this is not one",
+            "a subgraph in a world gathers named walks, and this is not one",
         ),
         // the steps of a walk are not a key an agent's step can read
         (
-            format!("(w:list)-|:next|->{policy};"),
+            format!("(w:list)-|:control|->{policy};"),
             "context.steps",
             "context key `steps` is not available here",
         ),
@@ -1004,19 +1138,43 @@ fn a_world_graph_rejects_what_a_walk_cannot_take() {
     }
     // a walk stands beside the agent, never on its path
     let on_path = format!(
-        "(a:agent) {{input: \"hi\", output: t.output}};\n(a)-|:next|->(t:task {{name: \"t\"}}) {{input: a.input, output: w.text}};\n(t)-|:calls|->(w:list)-|:next|->{policy};"
+        "(a:agent {{input: \"hi\", output: t.output}});\n(a)-|:control|->(t:task{{name: \"t\"}} {{input: a.input, output: w.text}});\n(t)-|:calls|->(w:list)-|:control|->{policy};"
     );
     let found = rejected(&on_path);
     assert!(
-        found.contains("this belongs to Braintrust mocking and to World, and an element belongs to one of them"),
+        found.contains("this belongs to Agent and to World, and an element belongs to one of them"),
         "{found}"
     );
     // without the world provider nothing walks the graph, so the read is still refused
-    let alone = braintrust::Bundle
-        .compile_module(&shape("(w:vars) {text: hex(4)};", "w.text"), false)
+    let alone = braintrust::PROVIDER
+        .compile_module(&shape("(w:vars {text: hex(4)});", "w.text"), false)
         .unwrap_err();
     assert_eq!(
         alone[0].what,
         "`w` is read here and is on no agent's path, put it on the path before the step that reads it or under a walk beside the agent"
     );
+}
+
+#[test]
+fn world_gathers_its_settings_alongside_ordinary_constrained_graphs() {
+    let world = r#"(g:graph{degree:{min:1}} (a:vertex)-|:link|->(b:vertex),);
+        (w:list)-|:control|->(:given{value:"hello"});
+        (gather:setting (w)); (ordinary:subgraph{degree:{min:0}} (w),(g));"#;
+    assert_eq!(outputs(&shape(world, "gather.members"), 0..1), [json!({"w":"hello"})]);
+    for (stage, minimum) in [("materialized", 1), ("both", 0)] {
+        let setting = format!(r#"gather:setting{{degree:{{min:{minimum}}}, validate:"{stage}"}}"#);
+        let source = shape(&world.replace("gather:setting", &setting), "gather.members");
+        let files = [bts_lang::semantics::Source {
+            name: "world.bt",
+            text: &source,
+        }];
+        let model = SELECTED.validate_files(&files, false).unwrap();
+        let errors = SELECTED.prepare(&model).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].what, "world settings cannot enforce materialized graph constraints");
+        assert_eq!(
+            errors[0].r#where,
+            model.vertices[model.names["gather"].vertex().unwrap().0].range
+        );
+    }
 }

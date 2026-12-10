@@ -1,0 +1,249 @@
+# A patient books an appointment with a clinic's scheduling assistant.
+# The clinic's openings belong to the conversation, so the calendar the search reads and the time
+# the patient hears are the same. What the patient can manage is their own, and the assistant
+# learns of it only when the first opening does not suit.
+# Finding a slot is a graph that holds the calendar graph, and the assistant uses it once for the
+# first opening and again when the patient asks for a morning.
+# The clinic's booking system stands outside the agent and is mocked whole. It holds how many
+# places each opening has left, so an opening fills up as the run goes on and a patient who
+# accepts a full one is told it has just been taken.
+
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+(time:provider);
+
+# the messages the two sides exchange
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(constrain:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}, slot: {type: "string"}})
+    -|:extends|->(action);
++(propose:edge)-|:extends|->(agent_act);
++(confirm:edge)-|:extends|->(agent_act);
+
+# what a tool can ask of the booking system
++(book_appointment:edge {slot: {type: "string"}, visit_type: {type: "string"}})
+    -|:extends|->(action);
+
+# what the booking system does with a call: an opening is booked while it has a place left
++(bookings:graph
+    -|:entry|->(open:vertex)
+        -|:book_appointment{guard: slots[book_appointment.slot].places > 0} {
+            slots[book_appointment.slot].places: slots[book_appointment.slot].places - 1,
+            booked: booked + 1,
+            reply: {
+                status: "booked",
+                reference: format("APT-{}", alphanum(6)),
+                clinician: slots[book_appointment.slot].clinician,
+                places_left: slots[book_appointment.slot].places - 1,
+            },
+            error: "that opening has just been taken",
+        }|->(open),
+)
+    -|:accepts|->(book_appointment);
+
+# the booking system: the places each opening has left and how many it has booked this run
+(clinic_calendar:system{name: "clinic_calendar"} {
+    slots: {
+        slot_1540: {clinician: "Dr. Reyes", places: 2},
+        slot_0910: {clinician: "Dr. Imani", places: 2},
+        slot_0840: {clinician: "Dr. Imani", places: 2},
+    },
+    booked: 0,
+}
+    (desk:bookings),
+);
+
+# the opening message asks for the appointment and then says what it is for
+# once the request has named the appointment, the reason calls it by its pronoun
++(opener:graph
+    -|:entry|->(silent:vertex)
+        -|:request {text: want.text, about: [booking.attributes]}|->(asked:vertex)
+            -|:reason {text: format("I need {} for {}.", reference(context.actions, booking.attributes, "object"), visit.value.what)}|->(told:vertex)
+                -|:exit|->,
+)
+    -|:emits|->(say);
+
++(patient:graph
+    # when the patient can come in
+    (free:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 3}|->(:given{value: "any time"}),
+            -|:control{weight: 2}|->(:given{value: "mornings"}),
+        ],
+    # whether the first opening suits, which only the patient can say
+    (fit:fact)
+        -|:control|->(:given{value: free.value == "any time" || earliest.attributes.part == "morning" ? "suits" : "clashes"}),
+    (manner:persona)
+        -|:control|->(want:sentence {defaults: {subject: "I", person: "first"}})
+            -|:control|->(:part{complement: "to book an appointment"})
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:part{verb: "need"}),
+                -|:control{weight: 1}|->(:part{modal: "would", verb: "like"}),
+                -|:control{weight: 1}|->(:part{verb: "hope", aspect: "progressive"}),
+            ]
+        -|:control|->(limit:statement{subject: "I", person: "first", modal: "can", verb: "come", complement: "only in the mornings"})
+        -|:control|->(earlier:statement{subject: "you", person: "second", form: "question", verb: "have", complement: "anything before noon"})
+        -|:control|->(agreed:statement{subject: "that", verb: "work", complement: "for me"}),
+
+    -|:entry|->(opening:vertex)
+        -|:calls|->(words:composition {text: paragraph(context.actions)}
+            (teller:opener),
+            (form:message),
+        ),
+    (opening)-|:ask {content: words.text}|->(waiting:vertex)
+        -|:propose|->(weighing:vertex)
+            =|:exclusive|=>[
+                -|:accept{guard: fit.value == "suits"} {content: agreed.text}|->(booked:vertex),
+                -|:constrain{guard: fit.value != "suits"} {content: paragraph([limit.text, earlier.text])}|->(hoping:vertex),
+            ],
+    (hoping)-|:propose|->(relieved:vertex)
+        -|:accept {content: agreed.text}|->(booked),
+    (booked)-|:confirm|->(done:vertex)
+        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+# one reply of the assistant: a model call that sees the conversation so far
++(reply:vertex{
+    name: {default: "compose_reply"},
+    system: {type: "string", default: "You book appointments for a family clinic. Offer only times the calendar lists as open."},
+} {
+    input: {value: [{role: "system", content: self.props.system}, ...context.actions]},
+    metadata: {value: {model: "claude-sonnet-4-5"}},
+    duration: {value: range(0.6, 1.6)},
+})
+    -|:extends|->(llm);
+
+# the calendar: the open times for this kind of visit in one part of the day
+# wanted is not declared here, so each use reads the one that stands beside it
++(calendar:graph
+    -|:entry|->(open:tool{name: "list_open_slots"} {
+        input: {visit_type: visit.value.code, part_of_day: wanted.attributes.part},
+        output: {slots: [{date: wanted.attributes.date, time: wanted.attributes.time, clinician: wanted.attributes.clinician}]},
+        duration: lognormal(0.3, 0.3),
+    })
+        -|:exit|->,
+);
+
+# finding a slot: read the calendar, choose a time, and offer it
++(slot_search:graph
+    -|:entry|->(times:calendar)
+        -|:control|->(choose:llm{name: "choose_slot"} {
+            input: [
+                {role: "system", content: "Choose the earliest slot that fits what the patient has said."},
+                {role: "user", content: json({slots: (times).(open).output.slots, said: context.actions[len(context.actions) - 1].content})},
+            ],
+            output: (times).(open).output.slots[0],
+            metadata: {model: "claude-haiku-4-5"},
+            duration: range(0.2, 0.6),
+        })
+            -|:control|->(offer:reply {
+                output: {
+                    role: "assistant",
+                    content: format(
+                        "I have {} at {} with {}. Shall I book it?",
+                        format_date(choose.output.date, {style: "long"}),
+                        format_time(choose.output.time),
+                        choose.output.clinician,
+                    ),
+                },
+            })
+                -|:exit|->,
+);
+
++(scheduler:graph
+    -|:entry|->(idle:vertex)
+        -|:ask|->(searching:task{name: "find_appointment"} {input: visit.value.code, output: (first).(body).(offer).output.content})
+            -|:calls|->(first:graph
+                (wanted:entity)
+                    -|:control|->(:given{value: earliest.attributes}),
+                -|:entry|->(body:slot_search)
+                    -|:exit|->,
+            ),
+    (searching)-|:propose {content: searching.output, slot: earliest.attributes.id}|->(proposed:vertex)
+        -|:accept|->(booking:tool{
+            name: "book_appointment",
+            system: clinic_calendar,
+            description: "Book an opening for a patient. Fails when the opening has no place left.",
+        } {
+            input: {slot: context.actions[len(context.actions) - 2].slot, visit_type: visit.value.code},
+        })
+            # an opening that filled while the patient was deciding is not booked
+            -|:control|->(closing:reply {
+                output: {
+                    role: "assistant",
+                    content: booking.error == null
+                        ? "You're booked. A reminder goes out the day before."
+                        : "I'm sorry, that time has just been taken. We will call you today with the next opening.",
+                },
+            })
+                -|:confirm {content: closing.output.content, slot: booking.input.slot}|->(closed:vertex)
+                    -|:exit|->,
+    # the first opening does not suit, so the same search runs again over the mornings
+    (proposed)-|:constrain|->(narrowing:task{name: "find_appointment"} {input: visit.value.code, output: (second).(body).(offer).output.content})
+        -|:calls|->(second:graph
+            (wanted:entity)
+                -|:control|->(:given{value: morning.attributes}),
+            -|:entry|->(body:slot_search)
+                -|:exit|->,
+        ),
+    (narrowing)-|:propose {content: narrowing.output, slot: morning.attributes.id}|->(reproposed:vertex)
+        -|:accept|->(booking),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+# how long the patient takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "3/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
+(front_desk:agent {input: talk.opened, output: conversation.output});
+(front_desk)-|:control|->(conversation:task{name: "scheduling_conversation"} {
+    input: front_desk.input,
+    output: {message: talk.closed, turns: talk.turns},
+    metadata: {visit_type: (talk).(visit).value.code, patient_free: (talk).(caller).(free).value},
+})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        # what the appointment is for
+        (visit:fact)
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:given{value: {code: "bp_check", what: "a blood pressure check"}}),
+                -|:control{weight: 1}|->(:given{value: {code: "skin_check", what: "a mole I want looked at"}}),
+            ],
+        # the appointment being talked about, for the words that refer to it
+        (booking:entity)
+            -|:control|->(:given{value: {
+                id: "appointment",
+                label: "the appointment",
+                pronouns: {subject: "it", object: "it", possessive_determiner: "its", possessive: "its"},
+            }}),
+        # the clinic's first opening, which is sometimes in the afternoon, and its next morning one
+        (earliest:entity)
+            =|:exclusive|=>[
+                -|:control{weight: 1}|->(:given{value: {id: "slot_1540", date: "2026-12-08", time: "15:40", part: "afternoon", clinician: "Dr. Reyes"}}),
+                -|:control{weight: 1}|->(:given{value: {id: "slot_0910", date: "2026-12-08", time: "09:10", part: "morning", clinician: "Dr. Imani"}}),
+            ],
+        (morning:entity)
+            -|:control|->(:given{value: {id: "slot_0840", date: "2026-12-10", time: "08:40", part: "morning", clinician: "Dr. Imani"}}),
+        # the time the conversation keeps, which every timer measures against
+        (clock:clock),
+        (caller:patient),
+        # how long the patient takes to write
+        (keys:typing),
+        (desk:scheduler),
+    );

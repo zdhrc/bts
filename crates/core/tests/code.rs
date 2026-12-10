@@ -2,13 +2,14 @@ use bts_core::mocking::code::{
     self, Assembly, CodeGroup, CodebaseContext, CodebaseFile, CodebasePlan, Emitter, ExistingFiles, Item, Judge, Module,
     SourceFile, Target,
 };
-use bts_core::mocking::{Number, ScorerLang, Value};
+use bts_core::mocking::{Number, ScorerLang};
+use bts_lang::Value;
 use std::{collections::BTreeMap, error::Error as _, fmt, fs, path::Path};
 
 // one fixture calls the world provider's functions, so every source compiles with both providers
 fn compile(source: &str) -> Result<bts_core::mocking::Model, String> {
     use bts_core::providers::{Provider, With, braintrust, world};
-    With(braintrust::Bundle, world::Bundle).compile(source)
+    With(braintrust::PROVIDER, world::Bundle).compile(source)
 }
 
 #[derive(Debug, PartialEq)]
@@ -137,8 +138,8 @@ impl ExistingFiles for MemoryFiles {
 
 #[test]
 fn external_emitter_and_target_build_without_a_provider_dependency() {
-    let model = compile(r#"("Answer Quality":scorer) {score: 0.5};"#).unwrap();
-    let assembly = code::assemble(&model.scorers, None, &ConstantEmitter, &PlainTarget).unwrap();
+    let model = compile(r#"("Answer Quality":scorer {score: 0.5});"#).unwrap();
+    let assembly = code::assemble(&model, &model.scorers, None, &ConstantEmitter, &PlainTarget).unwrap();
     assert_eq!(assembly.files[0].slugs, ["answer_quality"]);
     let out = std::env::temp_dir().join(format!("bts-code-target-{}", uuid::Uuid::new_v4()));
     let existing = MemoryFiles(BTreeMap::from([("settings.json".to_owned(), "{\"keep\":true}".to_owned())]));
@@ -169,7 +170,7 @@ fn external_emitter_and_target_build_without_a_provider_dependency() {
 #[test]
 fn external_target_errors_keep_their_concrete_cause() {
     let model = compile(include_str!("fixtures/building.bt")).unwrap();
-    let error = code::assemble(&model.scorers, None, &code::languages::Languages, &PlainTarget)
+    let error = code::assemble(&model, &model.scorers, None, &code::languages::Languages, &PlainTarget)
         .err()
         .unwrap();
     assert!(matches!(error, code::AssemblyError::Target(TargetError::UnsupportedJudge)));
@@ -182,12 +183,12 @@ fn external_target_errors_keep_their_concrete_cause() {
 #[test]
 fn braintrust_target_accepts_an_external_emitters_source_and_exports() {
     let model = compile(
-        r#"("Quality":scorer {file: "packed"}) {score: 0.5};
-("Coverage":scorer {file: "packed"}) {score: 0.9};"#,
+        r#"("Quality":scorer{file: "packed"} {score: 0.5});
+("Coverage":scorer{file: "packed"} {score: 0.9});"#,
     )
     .unwrap();
     let target = bts_core::providers::braintrust::mocking::code::CodeTarget::new("test-project");
-    let assembly = code::assemble(&model.scorers, None, &ConstantEmitter, &target).unwrap();
+    let assembly = code::assemble(&model, &model.scorers, None, &ConstantEmitter, &target).unwrap();
     assert_eq!(assembly.files.len(), 2);
     assert_eq!(assembly.files[1].slugs, ["quality", "coverage"]);
     let source = &assembly.files[0].contents;
@@ -207,6 +208,7 @@ fn braintrust_target_accepts_an_external_emitters_source_and_exports() {
 #[test]
 fn built_in_emitters_validate_slugs_for_direct_callers() {
     let score = Value::Num(Number::Float(0.5));
+    let graph = bts_lang::Model::default();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         for slug in ["", "foo_bar", "foo bar", "Upper", "café"] {
             let items = [Item {
@@ -214,6 +216,8 @@ fn built_in_emitters_validate_slugs_for_direct_callers() {
                 slug,
                 score: &score,
                 steps: &[],
+                graph: &graph,
+                functions: &[],
             }];
             let error = code::languages::Languages.emit(lang, &items).err().unwrap();
             assert!(matches!(error, code::EmitError::InvalidSlug { slug: rejected } if rejected == slug));
@@ -225,6 +229,8 @@ fn built_in_emitters_validate_slugs_for_direct_callers() {
                 slug,
                 score: &score,
                 steps: &[],
+                graph: &graph,
+                functions: &[],
             })
             .collect();
         let error = code::languages::Languages.emit(lang, &items).err().unwrap();
@@ -235,6 +241,7 @@ fn built_in_emitters_validate_slugs_for_direct_callers() {
 #[test]
 fn built_in_emitters_preserve_existing_function_names() {
     let score = Value::Num(Number::Float(0.5));
+    let graph = bts_lang::Model::default();
     let items: Vec<_> = ["response-quality", "a-1", "a1", "2fast-2furious"]
         .into_iter()
         .map(|slug| Item {
@@ -242,6 +249,8 @@ fn built_in_emitters_preserve_existing_function_names() {
             slug,
             score: &score,
             steps: &[],
+            graph: &graph,
+            functions: &[],
         })
         .collect();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
@@ -263,14 +272,20 @@ fn built_in_emitters_preserve_existing_function_names() {
 #[test]
 fn built_in_emitters_reject_custom_slugs_that_would_collide() {
     let model = compile(
-        r#"("foo-bar":scorer {file: "packed"}) {score: 0.1};
-("foo_bar":scorer {file: "packed"}) {score: 0.9};"#,
+        r#"("foo-bar":scorer{file: "packed"} {score: 0.1});
+("foo_bar":scorer{file: "packed"} {score: 0.9});"#,
     )
     .unwrap();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
-        let error = code::assemble(&model.scorers, Some(lang), &code::languages::Languages, &UncalledTarget)
-            .err()
-            .unwrap();
+        let error = code::assemble(
+            &model,
+            &model.scorers,
+            Some(lang),
+            &code::languages::Languages,
+            &UncalledTarget,
+        )
+        .err()
+        .unwrap();
         assert!(matches!(
             error,
             code::AssemblyError::Emit(code::EmitError::InvalidSlug { slug }) if slug == "foo_bar"
@@ -281,12 +296,12 @@ fn built_in_emitters_reject_custom_slugs_that_would_collide() {
 #[test]
 fn assembly_rejects_invalid_exports_before_invoking_the_target() {
     let model = compile(
-        r#"("first":scorer {file: "packed"}) {score: 0.1};
-("second":scorer {file: "packed"}) {score: 0.9};"#,
+        r#"("first":scorer{file: "packed"} {score: 0.1});
+("second":scorer{file: "packed"} {score: 0.9});"#,
     )
     .unwrap();
     let assemble = |functions: &[&str]| {
-        let error = code::assemble(&model.scorers, None, &FixedExports(functions), &UncalledTarget)
+        let error = code::assemble(&model, &model.scorers, None, &FixedExports(functions), &UncalledTarget)
             .err()
             .unwrap();
         let code::AssemblyError::Plan(error) = error else {
@@ -329,15 +344,15 @@ fn codebase_paths_are_checked_before_any_file_is_written() {
 }
 
 impl code::AgentTarget for PlainTarget {
-    fn tracing(&self, lang: ScorerLang) -> &str {
-        match lang {
+    fn tracing(&self, lang: ScorerLang) -> Option<&str> {
+        Some(match lang {
             ScorerLang::Python => {
                 "def start_trace(events, name, kind):\n    events.append({'name': name, 'kind': kind})\n    return events\ndef log_trace(events, fields):\n    events.append(fields)\ndef end_trace(events):\n    pass\n"
             }
             ScorerLang::Typescript => {
                 "function startTrace(events: unknown[], name: string, kind: string): unknown[] { events.push({name, kind}); return events; }\nfunction logTrace(events: unknown[], fields: Record<string, unknown>): void { events.push(fields); }\nfunction endTrace(events: unknown[]): void {}\n"
             }
-        }
+        })
     }
 
     fn agent_codebase(
@@ -366,9 +381,9 @@ fn alternate_agent_target_assembles_and_plans_without_sdk_or_filesystem_access()
     use code::AgentTarget;
 
     let model = compile(
-        r#"(request_root:task {name: "request"}) {output: "hello", input: support.input};
-(support:agent) {input: null, output: request_root.output};
-(support)-|:next|->(request_root);"#,
+        r#"(request_root:task{name: "request"} {output: "hello", input: support.input});
+(support:agent {input: null, output: request_root.output});
+(support)-|:control|->(request_root);"#,
     )
     .unwrap();
     let out = std::env::temp_dir().join(format!("bts-agent-target-{}", uuid::Uuid::new_v4()));
@@ -394,7 +409,7 @@ fn alternate_agent_target_assembles_and_plans_without_sdk_or_filesystem_access()
         let runtime = plan
             .files
             .iter()
-            .find(|file| file.path == Path::new(&format!("generated/src/agents/support_agent_runtime.{extension}")))
+            .find(|file| file.path == Path::new(&format!("generated/src/agents/agent_runtime.{extension}")))
             .unwrap();
         assert!(runtime.contents.contains(tracing));
         assert!(plan.files.iter().all(|file| !file.contents.contains("braintrust")));
@@ -412,9 +427,9 @@ fn alternate_agent_target_assembles_and_plans_without_sdk_or_filesystem_access()
 #[test]
 fn language_functions_execute_in_generated_agents() {
     let model = compile(
-        r#"(language_root:task {name: "language"}) {input: language.input, output: {text: render(self.input.template, {name: "Zoë", n: 6.0, ok: true}), composed: compose(self.input.parts), selected: language_root.local.selected, reused: language_root.local.selected, all: sample(["same", "same"], 2), empty: sample([], 0), nested: compose(["Details:", compose(sample(["one", "two"], 2), ", ")])}, local: {selected: sample([0, 1, 2, 3, 4], self.input.count)}};
-(language:agent) {input: {template: "{{{name}}}: {n} {ok}", count: 2, parts: [null, "", "Hi!", "there"]}, output: language_root.output};
-(language)-|:next|->(language_root);"#,
+        r#"(language_root:task{name: "language"} {input: language.input, output: {text: render(self.input.template, {name: "Zoë", n: 6.0, ok: true}), composed: compose(self.input.parts), selected: language_root.local.selected, reused: language_root.local.selected, all: sample(["same", "same"], 2), empty: sample([], 0), nested: compose(["Details:", compose(sample(["one", "two"], 2), ", ")])}, local: {selected: sample([0, 1, 2, 3, 4], self.input.count)}});
+(language:agent {input: {template: "{{{name}}}: {n} {ok}", count: 2, parts: [null, "", "Hi!", "there"]}, output: language_root.output});
+(language)-|:control|->(language_root);"#,
     )
     .unwrap();
     let root = std::env::temp_dir().join(format!("bts-language-{}", uuid::Uuid::new_v4()));
@@ -499,35 +514,23 @@ for draw in [0.0, 0.5, 0.99]:
     assert result['action'] == 'confirm_check_in', result
     assert result['statement'] == 'The guest will arrive after midnight.', result
     assert result['combined'] == 'The guest will arrive after midnight, and the desk will be open.', result
-    assert result['first_reference'] == result['reset_reference'] == 'Maya', result
-    assert result['next_reference'] == 'she', result
-    assert result['details'] == [{'id':'desk','text':'The desk is open.'}], result
+    assert result['clause']['clause']['tense'] == 'future', result
+    assert result['reason'] == 'Because the desk is closed, the guest does not check in.', result
+    assert result['command'] == 'Check the invoice first.', result
+    assert result['refusal'] == 'Do not check the invoice first.', result
+    assert result['question'] == 'How do I collect my parcel?', result
+    assert result['polite'] == 'Could you please send the file?', result
+    assert result['conditional'] == 'If the guest arrives late, can they check in?', result
     assert result['amount'] == '12,34,567.90', result
     assert result['date'] == '10 November 2026', result
     assert result['time'] == '12:05:09 AM', result
-    assert result['structured']['selection']['message']['layout'] == 'current_desired', result
-    assert result['slot_answer']['text'] == 'Friday', result
-    assert result['family'] == result['procedural']['selection']['family'], result
-    assert result['history_family'] == result['family'], result
-    assert result['first_candidate_family'] == 'request', result
-    assert result['candidate_count'] == 18, result
-    assert result['procedural']['selection']['intent'] == 'change_flight', result
-    assert result['followup']['text'] in ['What about Friday?', 'what about Friday?'], result
-    assert result['plain_expression'] == 'What about Friday?', result
-    assert len(result['followup']['context']['recent']) == 2, result
+    assert result['plain'] == 'I will check the file.', result
     assert result['styled'] == "I'll check the file.", result
-    assert result['fragment'] == 'Checking the file.', result
-    assert result['softened'] == 'Could you send the file?', result
-    assert result['shorthand'] == 'Btw, the file is ready.', result
-    assert result['typo'] == 'plese', result
+    assert result['said'] == ["I'll check the file."], result
     assert result['wording'] == result['reused'], result
-    assert result['wording'] in ['The guest cannot check in.', "The guest can't check in."], result
-    assert result['conditional'] in ['If the guest arrives late, can they check in?', 'Can they check in if the guest arrives late?'], result
-    assert result['register'] in ["I won't leave. They cannot stay.", 'I will not leave. They cannot stay.', "I won't leave. They can't stay."], result
-    assert result['identifier'] in ['api_v2 does not update résumé_ID-42.', "api_v2 doesn't update résumé_ID-42."], result
+    assert result['wording'] in ['The guest cannot check in.', 'The guest must check in.', 'The guest checked in.'], result
     assert run({'intent':'unknown'}, random_source=lambda: draw)['action'] == 'ask_arrival_time'
-assert run(random_source=lambda: 0.99)['conditional'] == 'Can they check in if the guest arrives late?'
-assert run(random_source=lambda: 0.99)['register'] == "I won't leave. They can't stay."
+assert {run(random_source=lambda: draw)['wording'] for draw in [0.0, 0.5, 0.99]} == {'The guest cannot check in.', 'The guest must check in.', 'The guest checked in.'}
 assert run(random_source=lambda: 0.0) == run(random_source=lambda: 0.0)
 "#,
         ),
@@ -542,37 +545,24 @@ for (const draw of [0.0, 0.5, 0.99]) {
     assert.equal(result.action, 'confirm_check_in');
     assert.equal(result.statement, 'The guest will arrive after midnight.');
     assert.equal(result.combined, 'The guest will arrive after midnight, and the desk will be open.');
-    assert.equal(result.first_reference, 'Maya');
-    assert.equal(result.next_reference, 'she');
-    assert.equal(result.reset_reference, 'Maya');
-    assert.deepEqual(result.details, [{id:'desk',text:'The desk is open.'}]);
+    assert.equal(result.clause.clause.tense, 'future');
+    assert.equal(result.reason, 'Because the desk is closed, the guest does not check in.');
+    assert.equal(result.command, 'Check the invoice first.');
+    assert.equal(result.refusal, 'Do not check the invoice first.');
+    assert.equal(result.question, 'How do I collect my parcel?');
+    assert.equal(result.polite, 'Could you please send the file?');
+    assert.equal(result.conditional, 'If the guest arrives late, can they check in?');
     assert.equal(result.amount, '12,34,567.90');
     assert.equal(result.date, '10 November 2026');
     assert.equal(result.time, '12:05:09 AM');
-    assert.equal(result.structured.selection.message.layout,'current_desired');
-    assert.equal(result.slot_answer.text,'Friday');
-    assert.equal(result.family,result.procedural.selection.family);
-    assert.equal(result.history_family,result.family);
-    assert.equal(result.first_candidate_family,'request');
-    assert.equal(result.candidate_count,18);
-    assert.equal(result.procedural.selection.intent,'change_flight');
-    assert.ok(['What about Friday?', 'what about Friday?'].includes(result.followup.text));
-    assert.equal(result.plain_expression,'What about Friday?');
-    assert.equal(result.followup.context.recent.length,2);
+    assert.equal(result.plain, 'I will check the file.');
     assert.equal(result.styled, "I'll check the file.");
-    assert.equal(result.fragment, 'Checking the file.');
-    assert.equal(result.softened, 'Could you send the file?');
-    assert.equal(result.shorthand, 'Btw, the file is ready.');
-    assert.equal(result.typo, 'plese');
+    assert.deepEqual(result.said, ["I'll check the file."]);
     assert.equal(result.wording, result.reused);
-    assert.ok(['The guest cannot check in.', "The guest can't check in."].includes(result.wording));
-    assert.ok(['If the guest arrives late, can they check in?', 'Can they check in if the guest arrives late?'].includes(result.conditional));
-    assert.ok(["I won't leave. They cannot stay.", 'I will not leave. They cannot stay.', "I won't leave. They can't stay."].includes(result.register));
-    assert.ok(['api_v2 does not update résumé_ID-42.', "api_v2 doesn't update résumé_ID-42."].includes(result.identifier));
+    assert.ok(['The guest cannot check in.', 'The guest must check in.', 'The guest checked in.'].includes(result.wording));
     assert.equal(run({intent:'unknown'}, () => draw).action, 'ask_arrival_time');
 }
-assert.equal(run(undefined, () => 0.99).conditional, 'Can they check in if the guest arrives late?');
-assert.equal(run(undefined, () => 0.99).register, "I won't leave. They can't stay.");
+assert.deepEqual(new Set([0.0, 0.5, 0.99].map((draw) => run(undefined, () => draw).wording)), new Set(['The guest cannot check in.', 'The guest must check in.', 'The guest checked in.']));
 assert.deepEqual(run(undefined, () => 0.0), run(undefined, () => 0.0));
 "#,
         ),
@@ -641,14 +631,13 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
             compile(source).unwrap(),
             1,
             Duration::from_secs(1),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(1000),
             42,
-            &(),
         )
     };
     let source = format!(
-        "(numeric_root:task {{name: \"numeric\"}}) {{input: numeric.input, output: [{}]}};\n(numeric:agent) {{input: {{n: 2}}, output: numeric_root.output}};\n(numeric)-|:next|->(numeric_root);",
+        "(numeric_root:task{{name: \"numeric\"}} {{input: numeric.input, output: [{}]}});\n(numeric:agent {{input: {{n: 2}}, output: numeric_root.output}});\n(numeric)-|:control|->(numeric_root);",
         cases
             .iter()
             .map(|(expression, _)| render(expression))
@@ -673,7 +662,7 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
     for expression in invalid {
         assert!(
             generate(&format!(
-                "(t_root:task {{name: \"t\"}}) {{input: t.input, output: sample ([1 , 2] , {expression})}};\n(t:agent) {{input: {{n: 2}}, output: t_root.output}};\n(t)-|:next|->(t_root);"
+                "(t_root:task{{name: \"t\"}} {{input: t.input, output: sample ([1 , 2] , {expression})}});\n(t:agent {{input: {{n: 2}}, output: t_root.output}});\n(t)-|:control|->(t_root);"
             ))
             .is_err(),
             "{expression}"
@@ -684,7 +673,7 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
         .enumerate()
         .map(|(index, (expression, expected))| {
             format!(
-                "(\"render{index}\":scorer) {{score: {} == {} ? 1 : 0}};",
+                "(\"render{index}\":scorer {{score: {} == {} ? 1 : 0}});",
                 render(&expression.replace("self.input", "context.input")),
                 serde_json::to_string(expected).unwrap()
             )
@@ -692,11 +681,11 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
         .collect::<Vec<_>>();
     for (index, expression) in invalid.iter().enumerate() {
         scorers.push(format!(
-            "(\"sample{index}\":scorer) {{score: len (sample ([1 , 2] , {}))}};",
+            "(\"sample{index}\":scorer {{score: len (sample ([1 , 2] , {}))}});",
             expression.replace("self.input", "context.input")
         ));
     }
-    scorers.push("(\"integer\":scorer) {score: len (sample ([1 , 2] , context.input.n / 2))};".into());
+    scorers.push("(\"integer\":scorer {score: len (sample ([1 , 2] , context.input.n / 2))});".into());
     let scorer_model = compile(&scorers.join("\n")).unwrap();
     let items = scorer_model
         .scorers
@@ -710,6 +699,8 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
                 slug: &scorer.name,
                 score,
                 steps,
+                graph: &scorer_model.walked.graph,
+                functions: scorer_model.functions,
             }
         })
         .collect::<Vec<_>>();

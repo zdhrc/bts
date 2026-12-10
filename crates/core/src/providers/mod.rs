@@ -6,20 +6,24 @@
 //! also says which elements of a model it walks and lowers a model for its consumers.
 //! [`With`] puts a provider and a contributor together, so a shape can use the kinds
 //! and functions of both. A contributor may walk elements of its own, and what it
-//! makes of them reaches the provider as [`Supplied`] values. [`conformance::check`]
-//! verifies that an implementer is consistent.
+//! makes of them reaches the provider as [`Supplied`] values. [`On`] builds one
+//! provider on another: the one beneath lowers a model, and the one above adds what
+//! is its own to it and delivers. [`conformance::check`] verifies that an
+//! implementer is consistent.
 //!
 //! [`DataProvider`] and [`CodeProvider`] are the delivery side. Providers implement
 //! only the workflows they support. Applications supply configuration and choose
 //! their providers in one place, and reach them through these traits everywhere else.
 
+pub mod agent;
 pub mod braintrust;
 pub mod conformance;
+pub mod time;
 pub mod world;
 
 use crate::mocking::{Function, code, data};
 use bts_lang::semantics::Source;
-use bts_lang::{Diag, DiagPhase, Diags, ElementId, Model, NodeId, ProviderSchema, Value};
+use bts_lang::{Diag, DiagPhase, Diags, ElementId, Model, ProviderSchema, Value, VertexId};
 use std::any::TypeId;
 use std::sync::Mutex;
 
@@ -66,15 +70,15 @@ pub struct Part {
 pub struct Supplied {
     /// The elements the contributor walks. The provider reads their fields and leaves the rest alone.
     pub elements: Vec<ElementId>,
-    /// The value of a context key on a node the contributor walks.
+    /// The value of a context key on a vertex the contributor walks.
     pub context: Vec<Supply>,
 }
 
-/// The value a contributor gives one context key on one node.
+/// The value a contributor gives one context key on one vertex.
 #[derive(Clone, Debug)]
 pub struct Supply {
-    /// The node that reads the key.
-    pub node: NodeId,
+    /// The vertex that reads the key.
+    pub vertex: VertexId,
     /// The key, read as `context.key`.
     pub key: String,
     /// What the key holds.
@@ -82,15 +86,15 @@ pub struct Supply {
 }
 
 impl Supplied {
-    /// Whether a contributor walks a node.
-    pub fn walks(&self, node: NodeId) -> bool {
-        self.elements.contains(&ElementId::Node(node))
+    /// Whether a contributor walks a vertex.
+    pub fn walks(&self, vertex: VertexId) -> bool {
+        self.elements.contains(&ElementId::Vertex(vertex))
     }
 
-    /// The value supplied for a context key on a node.
-    pub fn value(&self, node: NodeId, key: &str) -> Option<&Value> {
+    /// The value supplied for a context key on a vertex.
+    pub fn value(&self, vertex: VertexId, key: &str) -> Option<&Value> {
         (self.context.iter())
-            .find(|supply| supply.node == node && supply.key == key)
+            .find(|supply| supply.vertex == vertex && supply.key == key)
             .map(|supply| &supply.value)
     }
 
@@ -142,6 +146,11 @@ pub trait Contributor: Bundle {
     /// A failure is located at the graph element it concerns.
     fn supply(&self, _model: &Model) -> Result<Supplied, Diag> {
         Ok(Supplied::default())
+    }
+
+    /// The name of the contributor that walks an element, which for a pairing is the half that does.
+    fn walker(&self, model: &Model, element: ElementId) -> Option<&'static str> {
+        (self.elements(model).contains(&element)).then(|| self.schema().name)
     }
 
     /// Reports every walked element the contributor gives no meaning to.
@@ -218,19 +227,73 @@ pub trait Provider: Contributor {
     ///
     /// Everything the provider does not support is reported together.
     fn compile_module(&self, source: &str, allow_empty: bool) -> Result<Self::Lowered, Diags> {
-        let model = bts_lang::semantics::compile_module_with_provider(
-            Source {
+        self.compile_files(
+            &[Source {
                 name: "input.bt",
                 text: source,
-            },
-            &self.schema(),
+            }],
             allow_empty,
-        )?;
-        let unsupported = self.unsupported(&model);
+        )
+    }
+
+    /// Resolves a module against all registered kind schemas and function descriptors.
+    fn validate_files(&self, files: &[Source<'_>], allow_empty: bool) -> Result<Model, Diags> {
+        bts_lang::semantics::compile_files(files, &self.schema(), allow_empty)
+    }
+
+    /// Resolves a module against the providers it declares, and no others.
+    ///
+    /// A host that offers several providers compiles an author's module this way. A
+    /// module declares a provider with a statement such as `(agent:provider);`.
+    fn validate_declared(&self, files: &[Source<'_>], allow_empty: bool) -> Result<Model, Diags> {
+        bts_lang::semantics::compile_declared(files, &self.schema(), allow_empty)
+    }
+
+    /// Compiles and lowers the files of one module with the providers it declares.
+    fn compile_declared(&self, files: &[Source<'_>], allow_empty: bool) -> Result<Self::Lowered, Diags> {
+        let model = self.validate_declared(files, allow_empty)?;
+        self.prepare(&model)
+    }
+
+    /// Checks the files of one module against the providers it declares: that they
+    /// are valid, and that what they declare lowers.
+    fn check_declared(&self, files: &[Source<'_>]) -> Result<(), Diags> {
+        let model = self.validate_declared(files, false)?;
+        if self.lowers(&model) {
+            self.prepare(&model)?;
+        }
+        Ok(())
+    }
+
+    /// Compiles and lowers the files of one module together.
+    fn compile_files(&self, files: &[Source<'_>], allow_empty: bool) -> Result<Self::Lowered, Diags> {
+        let model = self.validate_files(files, allow_empty)?;
+        self.prepare(&model)
+    }
+
+    /// Checks consumer capabilities and constructs the values a consumer needs.
+    fn prepare(&self, model: &Model) -> Result<Self::Lowered, Diags> {
+        let unsupported = self.unsupported(model);
         if !unsupported.is_empty() {
             return Err(unsupported);
         }
-        self.lower(&model, self.functions()).map_err(|diag| vec![diag])
+        self.lower(model, self.functions()).map_err(|diag| vec![diag])
+    }
+
+    /// Whether the model declares anything this provider lowers.
+    ///
+    /// A module of graphs alone is valid source with nothing for a consumer to run.
+    fn lowers(&self, _model: &Model) -> bool {
+        true
+    }
+
+    /// Checks the files of one module: that they are valid, and that what they declare lowers.
+    fn check_files(&self, files: &[Source<'_>]) -> Result<(), Diags> {
+        let model = self.validate_files(files, false)?;
+        if self.lowers(&model) {
+            self.prepare(&model)?;
+        }
+        Ok(())
     }
 }
 
@@ -252,34 +315,98 @@ struct Joined {
     internal: &'static [&'static str],
 }
 
+// Joins the schemas and functions of two contributors once for each pairing. Definitions compile in
+// the order given, and the pairing goes by the identity of `lead`.
+// Each provider says in its own schema which providers it is built on, and keeps that here.
+fn joined<T: 'static>(lead: ProviderSchema<'static>, first: &impl Contributor, second: &impl Contributor) -> &'static Joined {
+    static JOINED: Mutex<Vec<(TypeId, &'static Joined)>> = Mutex::new(Vec::new());
+    let id = TypeId::of::<T>();
+    let known = |joined: &[(TypeId, &'static Joined)]| joined.iter().find(|(known, _)| *known == id).map(|(_, known)| *known);
+    if let Some(known) = known(&JOINED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())) {
+        return known;
+    }
+    // a side may be a pairing itself, which joins its own halves here, so nothing is asked of one while the list is held
+    let (base, added) = (first.schema(), second.schema());
+    let (functions, internal) = (
+        both(first.functions(), second.functions()),
+        both(first.internal(), second.internal()),
+    );
+    fn both<T: Clone>(first: &[T], second: &[T]) -> &'static [T] {
+        Box::leak([first, second].concat().into_boxed_slice())
+    }
+    // each provider keeps its own name for its kinds, however many are joined
+    fn parts(schema: &ProviderSchema<'static>) -> Vec<bts_lang::JoinedProvider<'static>> {
+        if schema.joined.is_empty() {
+            vec![bts_lang::JoinedProvider {
+                id: schema.id,
+                definitions: schema.definitions.len(),
+                kinds: schema.kinds.len(),
+                functions: schema.functions.len(),
+                requires: schema.requires,
+            }]
+        } else {
+            schema.joined.to_vec()
+        }
+    }
+    let (beneath, above) = (parts(&base), parts(&added));
+    let built: &'static Joined = Box::leak(Box::new(Joined {
+        schema: ProviderSchema {
+            definitions: both(base.definitions, added.definitions),
+            vertices: both(base.vertices, added.vertices),
+            edges: both(base.edges, added.edges),
+            splits: both(base.splits, added.splits),
+            joins: both(base.joins, added.joins),
+            transitions: both(base.transitions, added.transitions),
+            context: both(base.context, added.context),
+            functions: both(base.functions, added.functions),
+            kinds: both(base.kinds, added.kinds),
+            joined: both(&beneath, &above),
+            ..lead
+        },
+        functions,
+        internal,
+    }));
+    let mut joined = JOINED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // another thread may have joined the same pairing meanwhile, and its result stands
+    if let Some(known) = known(&joined) {
+        return known;
+    }
+    joined.push((id, built));
+    built
+}
+
+// Each side answers for its own elements, and an element both walk is reported once.
+fn walked_together(first: &impl Contributor, second: &impl Contributor, model: &Model) -> Diags {
+    let mut diags = first.walked(model);
+    diags.extend(second.walked(model));
+    let added = second.elements(model);
+    for element in first.elements(model) {
+        if !added.contains(&element) {
+            continue;
+        }
+        let range = match element {
+            ElementId::Vertex(id) => model.vertices[id.0].range,
+            ElementId::Connection(id, _) | ElementId::Edge(id) => model.edges[id.0].range,
+            ElementId::Split(id) => model.splits[id.0].range,
+            ElementId::Join(id) => model.joins[id.0].range,
+        };
+        diags.push(Diag {
+            when: DiagPhase::Validation,
+            what: format!(
+                "this belongs to {} and to {}, and an element belongs to one of them",
+                first.walker(model, element).unwrap_or(first.schema().name),
+                second.walker(model, element).unwrap_or(second.schema().name)
+            ),
+            r#where: range,
+        });
+    }
+    diags.sort_by_key(|diag| (diag.r#where.source, diag.r#where.start));
+    diags
+}
+
 impl<P: Provider + 'static, C: Contributor + 'static> With<P, C> {
     fn joined(&self) -> &'static Joined {
-        static JOINED: Mutex<Vec<(TypeId, &'static Joined)>> = Mutex::new(Vec::new());
-        let id = TypeId::of::<Self>();
-        let mut joined = JOINED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, known)) = joined.iter().find(|(known, _)| *known == id) {
-            return known;
-        }
-        fn both<T: Clone>(first: &[T], second: &[T]) -> &'static [T] {
-            Box::leak([first, second].concat().into_boxed_slice())
-        }
-        let (base, added) = (self.0.schema(), self.1.schema());
-        let built: &'static Joined = Box::leak(Box::new(Joined {
-            schema: ProviderSchema {
-                definitions: both(base.definitions, added.definitions),
-                nodes: both(base.nodes, added.nodes),
-                edges: both(base.edges, added.edges),
-                forks: both(base.forks, added.forks),
-                junctions: both(base.junctions, added.junctions),
-                context: both(base.context, added.context),
-                functions: both(base.functions, added.functions),
-                ..base
-            },
-            functions: both(self.0.functions(), self.1.functions()),
-            internal: both(self.0.internal(), self.1.internal()),
-        }));
-        joined.push((id, built));
-        built
+        joined::<Self>(self.0.schema(), &self.0, &self.1)
     }
 }
 
@@ -323,33 +450,12 @@ impl<P: Provider + 'static, C: Contributor + 'static> Contributor for With<P, C>
         Ok(supplied)
     }
 
-    /// Each side answers for its own elements, and an element both walk is reported once.
+    fn walker(&self, model: &Model, element: ElementId) -> Option<&'static str> {
+        (self.0.walker(model, element)).or_else(|| self.1.walker(model, element))
+    }
+
     fn walked(&self, model: &Model) -> Diags {
-        let mut diags = self.0.walked(model);
-        diags.extend(self.1.walked(model));
-        let added = self.1.elements(model);
-        for element in self.0.elements(model) {
-            if !added.contains(&element) {
-                continue;
-            }
-            let range = match element {
-                ElementId::Node(id) => model.nodes[id.0].range,
-                ElementId::Edge(id) => model.edges[id.0].range,
-                ElementId::Fork(id) => model.forks[id.0].range,
-                ElementId::Junction(id) => model.junctions[id.0].range,
-            };
-            diags.push(Diag {
-                when: DiagPhase::Validation,
-                what: format!(
-                    "this belongs to {} and to {}, and an element belongs to one of them",
-                    self.0.schema().name,
-                    self.1.schema().name
-                ),
-                r#where: range,
-            });
-        }
-        diags.sort_by_key(|diag| (diag.r#where.source, diag.r#where.start));
-        diags
+        walked_together(&self.0, &self.1, model)
     }
 }
 
@@ -364,6 +470,10 @@ impl<P: Provider + 'static, C: Contributor + 'static> Provider for With<P, C> {
         let mut supplied = supplied.clone();
         supplied.extend(self.1.supply(model)?);
         self.0.lower_with(model, functions, &supplied)
+    }
+
+    fn lowers(&self, model: &Model) -> bool {
+        self.0.lowers(model)
     }
 }
 
@@ -397,6 +507,142 @@ impl<P: CodeProvider, C> CodeProvider for With<P, C> {
     type CodeConfig = P::CodeConfig;
     type Emitter = P::Emitter;
     type Target = P::Target;
+
+    fn emitter(&self) -> Self::Emitter {
+        self.0.emitter()
+    }
+
+    fn code(&self, config: &Self::CodeConfig) -> Self::Target {
+        self.0.code(config)
+    }
+}
+
+/// Adds what is its own to the model another provider lowers.
+///
+/// A provider of resources that refer to agents implements this for the model the
+/// agent provider lowers, and is put on it with [`On`].
+pub trait Extends<L>: Contributor {
+    /// Adds to the lowered model. A failure is located at the graph element it concerns.
+    fn extend(&self, model: &Model, functions: &'static [Function], lowered: &mut L) -> Result<(), Diag>;
+
+    /// Whether the model declares anything this adds.
+    fn adds(&self, _model: &Model) -> bool {
+        false
+    }
+}
+
+/// A provider built on another.
+///
+/// The one beneath lowers the model. The one above adds what is its own to the
+/// lowered model, and delivers what it produces. Definitions compile in order, those
+/// beneath first, so the kinds above may extend them. The identity is that of the one
+/// above.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct On<E, B>(pub E, pub B);
+
+impl<E: Extends<B::Lowered> + 'static, B: Provider + 'static> On<E, B> {
+    fn joined(&self) -> &'static Joined {
+        joined::<Self>(self.0.schema(), &self.1, &self.0)
+    }
+}
+
+impl<E: Bundle, B> Bundle for On<E, B> {
+    const ID: &'static str = E::ID;
+}
+
+impl<E: Extends<B::Lowered> + 'static, B: Provider + 'static> Contributor for On<E, B> {
+    /// The identity of the one above with the definitions and functions of both.
+    fn schema(&self) -> ProviderSchema<'static> {
+        self.joined().schema
+    }
+
+    fn functions(&self) -> &'static [Function] {
+        self.joined().functions
+    }
+
+    fn internal(&self) -> &'static [&'static str] {
+        self.joined().internal
+    }
+
+    fn guidance(&self) -> Guidance {
+        self.0.guidance()
+    }
+
+    fn parts(&self) -> Vec<Part> {
+        let mut parts = self.1.parts();
+        parts.extend(self.0.parts());
+        parts
+    }
+
+    fn elements(&self, model: &Model) -> Vec<ElementId> {
+        let mut elements = self.1.elements(model);
+        elements.extend(self.0.elements(model));
+        elements
+    }
+
+    fn supply(&self, model: &Model) -> Result<Supplied, Diag> {
+        let mut supplied = self.1.supply(model)?;
+        supplied.extend(self.0.supply(model)?);
+        Ok(supplied)
+    }
+
+    fn walker(&self, model: &Model, element: ElementId) -> Option<&'static str> {
+        (self.1.walker(model, element)).or_else(|| self.0.walker(model, element))
+    }
+
+    fn walked(&self, model: &Model) -> Diags {
+        walked_together(&self.1, &self.0, model)
+    }
+}
+
+impl<E: Extends<B::Lowered> + 'static, B: Provider + 'static> Provider for On<E, B> {
+    type Lowered = B::Lowered;
+
+    fn lower(&self, model: &Model, functions: &'static [Function]) -> Result<Self::Lowered, Diag> {
+        self.lower_with(model, functions, &Supplied::default())
+    }
+
+    fn lower_with(&self, model: &Model, functions: &'static [Function], supplied: &Supplied) -> Result<Self::Lowered, Diag> {
+        let mut lowered = self.1.lower_with(model, functions, supplied)?;
+        self.0.extend(model, functions, &mut lowered)?;
+        Ok(lowered)
+    }
+
+    fn lowers(&self, model: &Model) -> bool {
+        self.1.lowers(model) || self.0.adds(model)
+    }
+}
+
+impl<E: DataProvider, B> DataProvider for On<E, B> {
+    type Config = E::Config;
+    type Client = E::Client;
+    type ClientError = E::ClientError;
+    type Format = E::Format;
+    type Receipt = E::Receipt;
+    type SendError = E::SendError;
+    type Sink<'a>
+        = E::Sink<'a>
+    where
+        Self: 'a,
+        Self::Client: 'a;
+
+    fn format(&self) -> Self::Format {
+        self.0.format()
+    }
+
+    fn client(&self, config: &Self::Config) -> Result<Self::Client, Self::ClientError> {
+        self.0.client(config)
+    }
+
+    fn sink<'a>(&'a self, client: &'a Self::Client) -> Self::Sink<'a> {
+        self.0.sink(client)
+    }
+}
+
+impl<E: CodeProvider, B> CodeProvider for On<E, B> {
+    type CodeConfig = E::CodeConfig;
+    type Emitter = E::Emitter;
+    type Target = E::Target;
 
     fn emitter(&self) -> Self::Emitter {
         self.0.emitter()

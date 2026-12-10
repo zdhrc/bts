@@ -1,23 +1,37 @@
 //! Lower domain expressions and execution scopes into generated functions.
 
-use crate::dsl::{
-    Accessor, ArrayElem, BinOp, Child, CtxRef, Field, Func, Model, NodeId, Number, Part, ScorerLang, Selection, SpanFields,
-    Step, Trace, UnaryOp, Value,
-};
-use code::{Dependency, Expr, Statement, Variable};
+use crate::mocking::{BinOp, Model, ScorerLang, UnaryOp};
+use code::{Dependency, Expr, Op, Statement, Variable};
 use serde_json::{Value as Json, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub(crate) struct Agent {
     pub functions: Vec<code::Function>,
+    // values the functions read by name, written once above them
+    pub constants: Vec<(String, code::Expr)>,
     // the provider helpers the agent calls
     pub helpers: Vec<crate::mocking::Helper>,
     pub contracts: Vec<(String, Json)>,
+    // the systems outside the agent that its tools reach, each a module of its own
+    pub systems: Vec<Outside>,
+}
+
+/// A system outside an agent, as the module that stands in for it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Outside {
+    // the file the module is written to, without its extension
+    pub module: String,
+    // the name the agent reads the module by
+    pub name: String,
+    pub functions: Vec<code::Function>,
+    pub constants: Vec<(String, code::Expr)>,
+    // the constants a call changes, which hold whatever a call puts in them
+    pub open: Vec<String>,
 }
 
 /// Code structure shared by the target emitters.
 pub(crate) mod code {
-    use crate::dsl::{BinOp, UnaryOp};
+    use crate::mocking::{BinOp, UnaryOp};
     use std::collections::HashSet;
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -27,9 +41,133 @@ pub(crate) mod code {
         Child(String, String),
     }
 
-    #[derive(Clone, Debug)]
+    /// An operation of the language that generated code performs. Each language writes it in
+    /// its own form where it has one, and calls a helper of the runtime where it has none.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Op {
+        Abs,
+        AgentResult,
+        Arithmetic,
+        Array,
+        At,
+        Boolean,
+        Ceil,
+        Chance,
+        CheckType,
+        Child,
+        Clamp,
+        Compose,
+        Contains,
+        Count,
+        Details,
+        Duration,
+        Emissions,
+        EndsWith,
+        Equal,
+        Extreme,
+        Firings,
+        Float,
+        Floor,
+        Fold,
+        Index,
+        Join,
+        Lazy,
+        Len,
+        Lower,
+        Num,
+        Pick,
+        RandomText,
+        Range,
+        Read,
+        Render,
+        Replace,
+        RequireArrivals,
+        Round,
+        Sample,
+        SampleItems,
+        ScoreSpan,
+        Select,
+        Sequence,
+        Slice,
+        Split,
+        SplitPick,
+        StartsWith,
+        Text,
+        Trim,
+        Upper,
+        Uuid,
+        Value,
+        Weighted,
+    }
+
+    impl Op {
+        /// The name of the helper in the runtime text.
+        pub fn name(self) -> &'static str {
+            match self {
+                Self::Abs => "_abs",
+                Self::AgentResult => "_agent_result",
+                Self::Arithmetic => "_arithmetic",
+                Self::Array => "_array",
+                Self::At => "_at",
+                Self::Boolean => "_boolean",
+                Self::Ceil => "_ceil",
+                Self::Chance => "_chance",
+                Self::CheckType => "_check_type",
+                Self::Child => "_child",
+                Self::Clamp => "_clamp",
+                Self::Compose => "_compose",
+                Self::Contains => "_contains",
+                Self::Count => "_count",
+                Self::Details => "_details",
+                Self::Duration => "_duration",
+                Self::Emissions => "_emissions",
+                Self::EndsWith => "_ends_with",
+                Self::Equal => "_equal",
+                Self::Extreme => "_extreme",
+                Self::Firings => "_firings",
+                Self::Float => "_float",
+                Self::Floor => "_floor",
+                Self::Fold => "_fold",
+                Self::Index => "_index",
+                Self::Join => "_join",
+                Self::Lazy => "_lazy",
+                Self::Len => "_len",
+                Self::Lower => "_lower",
+                Self::Num => "_num",
+                Self::Pick => "_pick",
+                Self::RandomText => "_random_text",
+                Self::Range => "_range",
+                Self::Read => "_read",
+                Self::Render => "_render",
+                Self::Replace => "_replace",
+                Self::RequireArrivals => "_require_arrivals",
+                Self::Round => "_round",
+                Self::Sample => "_sample",
+                Self::SampleItems => "_sample_items",
+                Self::ScoreSpan => "_score_span",
+                Self::Select => "_select",
+                Self::Sequence => "_sequence",
+                Self::Slice => "_slice",
+                Self::Split => "_split",
+                Self::SplitPick => "_split_pick",
+                Self::StartsWith => "_starts_with",
+                Self::Text => "_text",
+                Self::Trim => "_trim",
+                Self::Upper => "_upper",
+                Self::Uuid => "_uuid",
+                Self::Value => "_value",
+                Self::Weighted => "_weighted",
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
     pub enum Expr {
         Name(String),
+        /// An operation, where it stands as what is called.
+        Op(Op),
+        /// Where a constant was taken out of a function, while functions are compared.
+        Hole,
         String(String),
         Number(String),
         Bool(bool),
@@ -110,6 +248,31 @@ pub(crate) mod code {
                 keywords: vec![],
             }
         }
+        pub fn op(op: Op, args: Vec<Expr>) -> Self {
+            Self::call(Self::Op(op), args)
+        }
+        /// The operation a value performs and what it is performed on.
+        pub fn operation(&self) -> Option<(Op, &[Expr])> {
+            match self {
+                Self::Call { function, args, .. } => Some((function.as_op()?, args)),
+                _ => None,
+            }
+        }
+        /// The operation this is, where it stands as what is called.
+        pub fn as_op(&self) -> Option<Op> {
+            match self {
+                Self::Op(op) => Some(*op),
+                _ => None,
+            }
+        }
+        /// The name what is called goes by: a function's own, or the runtime name of an operation.
+        pub fn called(&self) -> Option<&str> {
+            match self {
+                Self::Name(name) => Some(name),
+                Self::Op(op) => Some(op.name()),
+                _ => None,
+            }
+        }
         pub fn member(self, name: impl Into<String>) -> Self {
             Self::Member(Box::new(self), name.into())
         }
@@ -136,7 +299,7 @@ pub(crate) mod code {
             }
         }
         pub fn lazy(self) -> Self {
-            Self::call("_lazy", vec![self.lambda(vec![])])
+            Self::op(Op::Lazy, vec![self.lambda(vec![])])
         }
         pub fn read(self, dependency: Dependency) -> Self {
             Self::Read {
@@ -144,9 +307,15 @@ pub(crate) mod code {
                 value: Box::new(self),
             }
         }
+        /// How much is written in the expression, counted in its parts.
+        pub fn size(&self) -> usize {
+            let mut size = 0;
+            self.visit(&mut |_| size += 1);
+            size
+        }
         pub fn references(&self) -> HashSet<Dependency> {
             let mut references = HashSet::new();
-            self.visit(&mut |node| match node {
+            self.visit(&mut |vertex| match vertex {
                 Self::Name(name) => {
                     references.insert(Dependency::Variable(name.clone()));
                 }
@@ -221,19 +390,19 @@ pub(crate) mod code {
                             }
                         })
                         .collect();
-                    value.visit(&mut |node| {
-                        if !matches!(node, Self::Name(name) if locals.contains(&name.as_str()))
-                            && !matches!(node, Self::Read{dependency:Dependency::Field(name,_)|Dependency::Child(name,_)|Dependency::Variable(name),..} if locals.contains(&name.as_str())) {
-                            visitor(node);
+                    value.visit(&mut |vertex| {
+                        if !matches!(vertex, Self::Name(name) if locals.contains(&name.as_str()))
+                            && !matches!(vertex, Self::Read{dependency:Dependency::Field(name,_)|Dependency::Child(name,_)|Dependency::Variable(name),..} if locals.contains(&name.as_str())) {
+                            visitor(vertex);
                         }
                     });
                 }
                 Self::Map { item, iterable, value } => {
                     iterable.visit(visitor);
-                    value.visit(&mut |node| {
-                        if !matches!(node, Self::Name(name) if name == item)
-                            && !matches!(node, Self::Read{dependency:Dependency::Field(name,_)|Dependency::Child(name,_)|Dependency::Variable(name),..} if name == item) {
-                            visitor(node);
+                    value.visit(&mut |vertex| {
+                        if !matches!(vertex, Self::Name(name) if name == item)
+                            && !matches!(vertex, Self::Read{dependency:Dependency::Field(name,_)|Dependency::Child(name,_)|Dependency::Variable(name),..} if name == item) {
+                            visitor(vertex);
                         }
                     });
                 }
@@ -329,7 +498,7 @@ pub(crate) mod code {
                     self::rewrite(then_body, rewrite);
                     self::rewrite(else_body, rewrite);
                 }
-                Statement::ForRange { count, body, .. } => {
+                Statement::Repeat { condition: count, body } | Statement::ForRange { count, body, .. } => {
                     rewrite_expr(count, rewrite);
                     self::rewrite(body, rewrite);
                 }
@@ -337,9 +506,32 @@ pub(crate) mod code {
                     rewrite_expr(scope, rewrite);
                     self::rewrite(body, rewrite);
                 }
-                Statement::Break => {}
             }
         }
+    }
+
+    /// Every name a body gives a value, wherever in it.
+    pub fn declared(statements: &[Statement]) -> Vec<String> {
+        let mut names = Vec::new();
+        for statement in statements {
+            match statement {
+                Statement::Variable(Variable::Declare { name, .. }) => names.push(name.clone()),
+                Statement::Function(function) => names.push(function.name.clone()),
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    names.extend(declared(then_body));
+                    names.extend(declared(else_body));
+                }
+                Statement::ForRange { index, body, .. } => {
+                    names.push(index.clone());
+                    names.extend(declared(body));
+                }
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } => names.extend(declared(body)),
+                _ => {}
+            }
+        }
+        names
     }
 
     pub fn references(statements: &[Statement]) -> HashSet<Dependency> {
@@ -395,11 +587,10 @@ pub(crate) mod code {
                     captures.retain(|d| !bound(d, &HashSet::from([index.clone()])));
                     refs.extend(captures);
                 }
-                Statement::TraceScope { scope, body } => {
+                Statement::Repeat { condition: scope, body } | Statement::TraceScope { scope, body } => {
                     refs.extend(scope.references());
                     refs.extend(references(body));
                 }
-                Statement::Break => {}
             }
         }
         refs.retain(|d| !bound(d, &locals));
@@ -411,7 +602,7 @@ pub(crate) mod code {
         }
     }
 
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Debug, Default, PartialEq)]
     pub struct Parameter {
         pub name: String,
         pub members: Vec<String>,
@@ -447,7 +638,7 @@ pub(crate) mod code {
         }
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq)]
     pub enum Variable {
         Declare {
             name: String,
@@ -472,7 +663,7 @@ pub(crate) mod code {
         }
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq)]
     pub enum Statement {
         Variable(Variable),
         Return(Expr),
@@ -481,6 +672,10 @@ pub(crate) mod code {
             condition: Expr,
             then_body: Vec<Statement>,
             else_body: Vec<Statement>,
+        },
+        Repeat {
+            condition: Expr,
+            body: Vec<Statement>,
         },
         ForRange {
             index: String,
@@ -492,11 +687,10 @@ pub(crate) mod code {
             body: Vec<Statement>,
         },
         Raise(Expr),
-        Break,
         Function(Function),
     }
 
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Debug, Default, PartialEq)]
     pub struct Function {
         pub name: String,
         pub parameters: Vec<Parameter>,
@@ -504,6 +698,8 @@ pub(crate) mod code {
         pub asynchronous: bool,
         pub exported: bool,
         pub body: Vec<Statement>,
+        /// What the function is for, written above or inside it as the language has it.
+        pub doc: Option<String>,
     }
 
     impl Function {
@@ -544,28 +740,6 @@ pub(crate) mod code {
     }
 }
 
-#[derive(Clone)]
-struct Context<'a> {
-    model: &'a Model,
-    parents: Vec<(NodeId, NodeId)>,
-    site: NodeId,
-    iterations: Vec<(NodeId, String, String)>,
-    names: Vec<(NodeId, Names)>,
-    local_names: Vec<(String, String)>,
-    frames: Vec<(NodeId, String)>,
-    direct: bool,
-    // values declared inside a step instead of beside it: the value, the step that holds it, the scope it left
-    moved: Vec<(String, NodeId, NodeId)>,
-    // moved values nothing outside their step reads, which the step does not hand back
-    unkept: Vec<String>,
-    // values that are another value under a second name, and the value they stand for
-    aliases: Vec<(String, String)>,
-    // calls to provider functions an agent in this language cannot run
-    unsupported: &'a Unsupported,
-    // how the agent reads which trace of a run it is, when it can be told
-    trace_index: Option<Expr>,
-}
-
 /// Provider function calls a consumer met and cannot run, each at its location.
 pub(crate) type Unsupported = std::cell::RefCell<bts_lang::Diags>;
 
@@ -578,21 +752,6 @@ fn unsupported_call(
         when: bts_lang::DiagPhase::Validation,
         what: format!("function `{}` is not supported by {}", function.name, consumer.name()),
         r#where: range,
-    }
-}
-
-#[derive(Clone, Default)]
-struct Names {
-    index: String,
-    count: String,
-    item: String,
-    function: String,
-    state: String,
-}
-
-impl Context<'_> {
-    fn names(&self, node: NodeId) -> &Names {
-        &self.names.iter().find(|(id, _)| *id == node).expect("named child").1
     }
 }
 
@@ -629,34 +788,6 @@ fn allocate(base: &str, role: &str, lang: ScorerLang, used: &mut HashSet<String>
     candidate
 }
 
-fn child_node(child: &Child) -> NodeId {
-    match child {
-        Child::Span(child) => child.node,
-        Child::Repeat(child) => child.node,
-        Child::Choice(child) => child.node,
-        Child::Maybe(child) => child.node,
-        Child::Scorer(child) => child.node,
-    }
-}
-
-// the repeats of a plan that run as loops
-fn looping(children: &[Child], found: &mut Vec<NodeId>) {
-    for child in children {
-        match child {
-            Child::Span(span) => looping(&span.children, found),
-            Child::Choice(choice) => looping(&choice.children, found),
-            Child::Maybe(maybe) => looping(&maybe.children, found),
-            Child::Scorer(_) => {}
-            Child::Repeat(repeat) => {
-                if repeat.again.is_some() {
-                    found.push(repeat.node);
-                }
-                looping(&repeat.children, found);
-            }
-        }
-    }
-}
-
 fn random_name(lang: ScorerLang) -> &'static str {
     match lang {
         ScorerLang::Python => "random_source",
@@ -664,377 +795,47 @@ fn random_name(lang: ScorerLang) -> &'static str {
     }
 }
 
-fn collect_names(children: &[Child], lang: ScorerLang, used: &mut HashSet<String>) -> Vec<(NodeId, Names)> {
-    // how many steps print under each name
-    fn count(children: &[Child], shared: &mut HashMap<String, usize>) {
-        for child in children {
-            match child {
-                Child::Span(span) => {
-                    let stem = crate::mocking::code::planning::identifier_stem(&span.name).unwrap_or_default();
-                    *shared.entry(stem).or_default() += 1;
-                    count(&span.children, shared);
-                }
-                Child::Repeat(repeat) => count(&repeat.children, shared),
-                Child::Choice(choice) => count(&choice.children, shared),
-                Child::Maybe(maybe) => count(&maybe.children, shared),
-                Child::Scorer(_) => {}
-            }
-        }
-    }
-    // steps that share a name are told apart by the identifiers they were declared under
-    fn readable<'a>(span: &'a crate::dsl::Span, shared: &HashMap<String, usize>) -> &'a str {
-        let stem = crate::mocking::code::planning::identifier_stem(&span.name).unwrap_or_default();
-        match &span.label {
-            Some(label) if shared.get(&stem).copied().unwrap_or(0) > 1 => label,
-            _ => &span.name,
-        }
-    }
-    fn visit(
-        children: &[Child],
-        shared: &HashMap<String, usize>,
-        lang: ScorerLang,
-        used: &mut HashSet<String>,
-        names: &mut Vec<(NodeId, Names)>,
-    ) {
-        for child in children {
-            match child {
-                Child::Span(span) => {
-                    let name = readable(span, shared);
-                    names.push((
-                        span.node,
-                        Names {
-                            function: allocate(name, "", lang, used),
-                            state: allocate(name, "span", lang, used),
-
-                            ..Names::default()
-                        },
-                    ));
-                    visit(&span.children, shared, lang, used, names);
-                }
-                Child::Repeat(repeat) => {
-                    let name = repeat.name.as_deref().unwrap_or("batch");
-                    names.push((
-                        repeat.node,
-                        Names {
-                            function: allocate(&format!("process_{name}"), "", lang, used),
-                            state: allocate(name, "span", lang, used),
-
-                            index: allocate(name, "index", lang, used),
-                            count: allocate(name, "count", lang, used),
-                            item: allocate(name, "result", lang, used),
-                        },
-                    ));
-                    visit(&repeat.children, shared, lang, used, names);
-                }
-                Child::Choice(choice) => {
-                    branch_names(choice.node, choice.name.as_deref().unwrap_or("choice"), lang, used, names);
-                    visit(&choice.children, shared, lang, used, names);
-                }
-                Child::Maybe(maybe) => {
-                    // a path that may not run is named for the step it guards
-                    let guarded = match maybe.children.as_slice() {
-                        [Child::Span(span)] => Some(format!("maybe_{}", readable(span, shared))),
-                        _ => None,
-                    };
-                    let name = maybe.name.clone().or(guarded).unwrap_or_else(|| "optional".into());
-                    branch_names(maybe.node, &name, lang, used, names);
-                    visit(&maybe.children, shared, lang, used, names);
-                }
-                Child::Scorer(v) => {
-                    names.push((
-                        v.node,
-                        Names {
-                            function: allocate(&v.name, "", lang, used),
-                            state: allocate(&v.name, "span", lang, used),
-                            ..Names::default()
-                        },
-                    ));
-                }
-            }
-        }
-    }
-    fn branch_names(node: NodeId, name: &str, lang: ScorerLang, used: &mut HashSet<String>, names: &mut Vec<(NodeId, Names)>) {
-        names.push((
-            node,
-            Names {
-                function: allocate(name, "", lang, used),
-                state: allocate(name, "span", lang, used),
-
-                ..Names::default()
-            },
-        ));
-    }
-    let mut shared = HashMap::new();
-    count(children, &mut shared);
-    let mut names = Vec::new();
-    visit(children, &shared, lang, used, &mut names);
-    names
+// the names an agent's own values and functions may not take
+fn reserved() -> HashSet<String> {
+    "context ExecutionContext input random run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals join_firings joinFirings select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf standing copy_of copyOf"
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
+mod planned;
+
+/// The functions of an agent, printed from its plan.
 pub(crate) fn agent(
     model: &Model,
-    trace: &Trace,
-    output: &Value,
+    agent: &crate::mocking::WalkedAgent,
     lang: ScorerLang,
+    traced: bool,
     unsupported: &Unsupported,
 ) -> Result<Agent, String> {
-    execution::emit(model, trace, output, lang, unsupported)
+    let mut agent = assemble(model, lang, false, &|told| {
+        planned::body(model, agent, lang, told, unsupported)
+    })?;
+    if !traced {
+        untraced(&mut agent.functions);
+    }
+    Ok(agent)
 }
 
-fn expression(value: &Value, ctx: &Context<'_>, lang: ScorerLang) -> Result<Expr, String> {
-    let expr = |v: &Value| expression(v, ctx, lang);
-    Ok(match value {
-        Value::CtxRef(reference) => context_ref(*reference, ctx)?,
-        // the call is reported with its location and the rest of the agent is still checked
-        Value::Func {
-            func: Func::Provider { function, .. },
-            range,
-        } if function.helper(lang).is_none() => {
-            let diag = unsupported_call(function, crate::mocking::Consumer::Agent(lang), *range);
-            let mut unsupported = ctx.unsupported.borrow_mut();
-            if !unsupported.contains(&diag) {
-                unsupported.push(diag);
+/// Takes the logger out of an agent's functions, for a target that keeps no trace.
+fn untraced(functions: &mut Vec<code::Function>) {
+    functions.retain(|function| !matches!(function.name.as_str(), "run_traced" | "runTraced"));
+    let logger = |value: &Expr| matches!(value, Expr::Name(name) if name == "logger");
+    for function in functions {
+        function.parameters.retain(|parameter| parameter.name != "logger");
+        code::rewrite(&mut function.body, &mut |value| match value {
+            Expr::Call { args, keywords, .. } => {
+                args.retain(|arg| !logger(arg));
+                keywords.retain(|(_, value)| !logger(value));
             }
-            Expr::Null
-        }
-        Value::Func { func, .. } => expressions::emit(func, ctx, lang)?,
-        Value::Index { target, index, .. } => Expr::call("_index", vec![expr(target)?, expr(index)?]),
-        Value::Slice { target, start, end, .. } => {
-            slice_expression(expr(target)?, start.as_deref(), end.as_deref(), ctx, lang)?
-        }
-        Value::VarRef(name) => {
-            let mut name = name;
-            for _ in 0..ctx.aliases.len() {
-                match ctx.aliases.iter().find(|(alias, _)| alias == name) {
-                    Some((_, target)) => name = target,
-                    None => break,
-                }
-            }
-            // a value held by a step that is not running here is read from what that step kept
-            let held =
-                (ctx.moved.iter()).find(|(moved, holder, _)| moved == name && !ctx.frames.iter().any(|(id, _)| id == holder));
-            if let Some((_, holder, scope)) = held {
-                let step = Step::Child {
-                    candidates: vec![*holder],
-                    position: None,
-                };
-                return reference_expression(*scope, &[step], &Accessor::Binding(name.clone()), &[], None, ctx, lang);
-            }
-            Expr::call(
-                ctx.local_names
-                    .iter()
-                    .find(|(n, _)| n == name)
-                    .ok_or_else(|| format!("unknown agent variable {name:?}"))?
-                    .1
-                    .clone(),
-                vec![],
-            )
-        }
-        Value::Template(template) => {
-            let parts = template
-                .parts
-                .iter()
-                .map(|part| {
-                    Ok(match part {
-                        Part::Lit(text) => Expr::string(text),
-                        Part::Dynamic(value) => Expr::call("_text", vec![expr(value)?]),
-                        Part::VarRef(name) => Expr::call("_text", vec![expr(&Value::VarRef(name.clone()))?]),
-                        Part::Ref(reference) => Expr::call("_text", vec![context_ref(*reference, ctx)?]),
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Expr::Template(parts)
-        }
-        Value::Unary { op, operand, .. } => match op {
-            UnaryOp::Not => Expr::call("_boolean", vec![expr(operand)?]).not(),
-            UnaryOp::Neg => Expr::call("_arithmetic", vec![Expr::string("-"), Expr::number(0), expr(operand)?]),
-        },
-        Value::Str(value) => Expr::string(value),
-        Value::Num(Number::Int(value)) => {
-            if lang == ScorerLang::Typescript && !(-9_007_199_254_740_991..=9_007_199_254_740_991).contains(value) {
-                return Err("integer is outside TypeScript's safe integer range".into());
-            }
-            Expr::number(value)
-        }
-        Value::Num(Number::Float(value)) if value.is_finite() => {
-            let value = Expr::Number(format!("{value:?}"));
-            if lang == ScorerLang::Typescript {
-                Expr::call("_float", vec![value])
-            } else {
-                value
-            }
-        }
-        Value::Bool(value) => Expr::Bool(*value),
-        Value::Null => Expr::Null,
-        Value::Array(array) => Expr::Array(
-            array
-                .elem
-                .iter()
-                .map(|item| {
-                    Ok(match item {
-                        ArrayElem::Item(value) => {
-                            let e = expr(value)?;
-                            // statements in order evaluate every item where the array is built
-                            if ctx.direct { e } else { e.lazy() }
-                        }
-                        ArrayElem::Spread(value) => Expr::Spread(Box::new(Expr::call("_array", vec![expr(value)?]))),
-                    })
-                })
-                .collect::<Result<_, String>>()?,
-        ),
-        Value::Object(object) => Expr::Object(
-            object
-                .elem
-                .iter()
-                .map(|item| {
-                    let value = expr(&item.value)?;
-                    Ok((item.key.clone(), if ctx.direct { value } else { value.lazy() }))
-                })
-                .collect::<Result<_, String>>()?,
-        ),
-        Value::Cond { cond, then, otherwise } => Expr::Conditional {
-            condition: Box::new(Expr::call("_boolean", vec![expr(cond)?])),
-            yes: Box::new(expr(then)?),
-            no: Box::new(expr(otherwise)?),
-        },
-        Value::Binary { op, lhs, rhs, .. } => {
-            let left = expr(lhs)?;
-            let right = expr(rhs)?;
-            match op {
-                BinOp::Eq | BinOp::Ne => {
-                    let equal = Expr::call("_equal", vec![left, right]);
-                    if *op == BinOp::Ne { equal.not() } else { equal }
-                }
-                BinOp::And | BinOp::Or => Expr::call("_boolean", vec![left]).binary(*op, Expr::call("_boolean", vec![right])),
-                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    Expr::call("_num", vec![left]).binary(*op, Expr::call("_num", vec![right]))
-                }
-                _ => Expr::call(
-                    "_arithmetic",
-                    vec![
-                        Expr::string(match op {
-                            BinOp::Add => "+",
-                            BinOp::Sub => "-",
-                            BinOp::Mul => "*",
-                            BinOp::Div => "/",
-                            _ => "%",
-                        }),
-                        left,
-                        right,
-                    ],
-                ),
-            }
-        }
-        Value::BlockRef { ref_id, .. } => {
-            let reference = &ctx.model.refs[ref_id.0 as usize];
-            let mut loops = Vec::new();
-            for trace in &ctx.model.traces {
-                looping(&trace.children, &mut loops);
-            }
-            let through_loop = reference.steps.windows(2).any(|steps| {
-                matches!((&steps[0], &steps[1]), (Step::Child { candidates, .. }, Step::Iterations { .. }) if loops.contains(&candidates[0]))
-            });
-            if matches!(reference.accessor, Accessor::Record) && !through_loop {
-                let group = reference
-                    .steps
-                    .windows(2)
-                    .rev()
-                    .find_map(|steps| match (&steps[0], &steps[1]) {
-                        (Step::Child { candidates, .. }, Step::Iterations { .. }) => candidates.first().copied(),
-                        _ => None,
-                    })
-                    .ok_or("history requires a repetition group")?;
-                let target = reference
-                    .steps
-                    .iter()
-                    .rev()
-                    .find_map(|step| match step {
-                        Step::Child { candidates, .. } => candidates.first().copied(),
-                        _ => None,
-                    })
-                    .ok_or("history requires a target")?;
-                let frame = ctx
-                    .frames
-                    .iter()
-                    .rev()
-                    .find(|(node, _)| *node == ctx.site)
-                    .ok_or("history requires an active node")?;
-                return Ok(Expr::call(
-                    "_history",
-                    vec![
-                        Expr::Name(frame.1.clone()),
-                        Expr::string(&ctx.names(target).state),
-                        Expr::string(&ctx.names(group).state),
-                    ],
-                ));
-            }
-            let mut node = reference.module.unwrap_or(ctx.site);
-            for _ in 0..reference.up {
-                node = ctx
-                    .parents
-                    .iter()
-                    .find(|(child, _)| *child == node)
-                    .map(|(_, parent)| *parent)
-                    .ok_or("reference leaves the selected agent trace")?;
-            }
-            reference_expression(node, &reference.steps, &reference.accessor, &reference.path, None, ctx, lang)?
-        }
-        _ => return Err("this runtime value is not supported by agent generation".into()),
-    })
-}
-fn context_ref(reference: CtxRef, ctx: &Context<'_>) -> Result<Expr, String> {
-    if reference == CtxRef::TraceIndex {
-        // an agent that cannot be told is the first trace
-        return Ok(ctx.trace_index.clone().unwrap_or_else(|| Expr::number(0)));
-    }
-    if let CtxRef::RepeatIndexAt(node) = reference {
-        return ctx
-            .iterations
-            .iter()
-            .find(|(id, _, _)| *id == node)
-            .map(|(_, index, _)| Expr::Name(index.clone()))
-            .ok_or("repeat context is unavailable".into());
-    }
-    let mut node = ctx.site;
-    loop {
-        if let Some((_, index, count)) = ctx.iterations.iter().find(|(id, _, _)| *id == node) {
-            return Ok(Expr::Name(
-                if reference == CtxRef::RepeatIndex { index } else { count }.clone(),
-            ));
-        }
-        node = ctx
-            .parents
-            .iter()
-            .find(|(child, _)| *child == node)
-            .map(|(_, parent)| *parent)
-            .ok_or("repeat context is unavailable")?;
-    }
-}
-fn slice_expression(
-    target: Expr,
-    start: Option<&Value>,
-    end: Option<&Value>,
-    ctx: &Context<'_>,
-    lang: ScorerLang,
-) -> Result<Expr, String> {
-    let bound = |value: Option<&Value>| {
-        value
-            .map(|v| expression(v, ctx, lang))
-            .transpose()
-            .map(|v| v.unwrap_or(Expr::Null))
-    };
-    Ok(Expr::call("_slice", vec![target, bound(start)?, bound(end)?]))
-}
-
-fn field_key(field: &Field) -> &'static str {
-    match field {
-        Field::Input => "input",
-        Field::Output => "output",
-        Field::Expected => "expected",
-        Field::Error => "error",
-        Field::Metadata => "metadata",
-        Field::Metrics => "metrics",
-        Field::Tags => "tags",
+            Expr::New { args, .. } => args.retain(|arg| !logger(arg)),
+            _ => {}
+        });
     }
 }
 
@@ -1042,7 +843,7 @@ fn read_field(frame: Expr, key: &str, direct: bool) -> Expr {
     let value = if direct {
         frame.clone().member(key)
     } else {
-        Expr::call("_read", vec![frame.clone(), Expr::string(key)])
+        Expr::op(Op::Read, vec![frame.clone(), Expr::string(key)])
     };
     if let Expr::Name(name) = frame {
         value.read(Dependency::Field(name, key.into()))
@@ -1050,352 +851,869 @@ fn read_field(frame: Expr, key: &str, direct: bool) -> Expr {
         value
     }
 }
-fn reference_expression(
-    node: NodeId,
-    steps: &[Step],
-    accessor: &Accessor,
-    path: &[Selection],
-    record: Option<Expr>,
-    ctx: &Context<'_>,
-    lang: ScorerLang,
-) -> Result<Expr, String> {
-    if ctx.direct
-        && record.is_none()
-        && let Some((
-            Step::Child {
-                candidates,
-                position: None,
-            },
-            rest,
-        )) = steps.split_first()
-        && candidates.len() == 1
-        && ctx.frames.iter().any(|(id, _)| *id == candidates[0])
-    {
-        let own =
-            matches!(rest.first(), Some(Step::Iteration(Value::CtxRef(CtxRef::RepeatIndexAt(id)))) if *id == candidates[0]);
-        let other = matches!(rest.first(), Some(Step::Iteration(_) | Step::Iterations { .. } | Step::Last));
-        // the frame of a repeat is the iteration that is running, another one is read from the collection
-        if own || !other {
-            let rest = if own { &rest[1..] } else { rest };
-            return reference_expression(candidates[0], rest, accessor, path, None, ctx, lang);
-        }
-    }
-    let frame = record
-        .or_else(|| {
-            ctx.frames
-                .iter()
-                .rev()
-                .find(|(id, _)| *id == node)
-                .map(|(_, frame)| Expr::Name(frame.clone()))
-        })
-        .ok_or("reference leaves the selected agent trace")?;
-    if let Some((step, rest)) = steps.split_first() {
-        return match step {
-            Step::Child { candidates, position } => {
-                let results = candidates
-                    .iter()
-                    .map(|child| {
-                        let key = &ctx.names(*child).state;
-                        let mut selected = Expr::call("_child", vec![frame.clone(), Expr::string(key)]);
-                        if let Expr::Name(name) = &frame {
-                            selected = selected.read(Dependency::Child(name.clone(), key.clone()));
-                        }
-                        let item = format!("{key}_selected");
-                        let result = reference_expression(*child, rest, accessor, path, Some(item.clone().into()), ctx, lang)?;
-                        let parameter = code::Parameter::new(item);
-                        Ok(Expr::call(
-                            "_at",
-                            vec![
-                                selected,
-                                result.lambda(vec![if lang == ScorerLang::Typescript {
-                                    parameter.typed("Span")
-                                } else {
-                                    parameter
-                                }]),
-                            ],
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                if let Some(position) = position {
-                    Ok(Expr::call(
-                        "_select",
-                        vec![
-                            expression(position, ctx, lang)?,
-                            Expr::Array(results.into_iter().map(|r| r.lambda(vec![])).collect()),
-                        ],
-                    ))
-                } else {
-                    results.into_iter().next().ok_or("empty child selection".into())
-                }
-            }
-            Step::Iteration(index) => reference_expression(
-                node,
-                rest,
-                accessor,
-                path,
-                Some(Expr::call("_iteration", vec![frame, expression(index, ctx, lang)?])),
-                ctx,
-                lang,
-            ),
-            Step::Last => reference_expression(node, rest, accessor, path, Some(Expr::call("_last", vec![frame])), ctx, lang),
-            Step::Iterations { start, end } => {
-                let selected = slice_expression(frame.member("iterations"), start.as_ref(), end.as_ref(), ctx, lang)?;
-                let item = ctx.names(node).item.clone();
-                let value = reference_expression(node, rest, accessor, path, Some(item.clone().into()), ctx, lang)?;
-                Ok(Expr::Map {
-                    item,
-                    iterable: Box::new(selected),
-                    value: Box::new(value),
-                })
-            }
-        };
-    }
-    let mut result = match accessor {
-        Accessor::Record => Expr::call("_occurrence", vec![frame]),
-        Accessor::Field(field) => read_field(frame, field_key(field), ctx.direct),
-        Accessor::Chosen => read_field(frame, "chosen", ctx.direct),
-        Accessor::Included => read_field(frame, "included", ctx.direct),
-        Accessor::Binding(name) => {
-            let local = &ctx
-                .local_names
-                .iter()
-                .find(|(found, _)| found == name)
-                .ok_or("unknown kept value")?
-                .1;
-            read_field(frame, local, false)
-        }
-        Accessor::Index | Accessor::Count => {
-            let (_, index, count) = ctx
-                .iterations
-                .iter()
-                .rev()
-                .find(|(id, _, _)| *id == node)
-                .ok_or("repeat context is unavailable")?;
-            Expr::Name(if matches!(accessor, Accessor::Index) { index } else { count }.clone())
-        }
-        _ => return Err("whole block values are not agent expressions".into()),
-    };
-    for selection in path {
-        result = match selection {
-            Selection::Index(index) => Expr::call("_index", vec![result, expression(index, ctx, lang)?]),
-            Selection::Slice { start, end } => slice_expression(result, start.as_ref(), end.as_ref(), ctx, lang)?,
-        };
-    }
-    Ok(result)
+// What an emitter hands on: the name of the entry span, what the entry function does, and the
+// values that took a number only because another scope already used their name.
+struct Body {
+    name: String,
+    statements: Vec<Statement>,
+    numbered: Vec<(String, String)>,
+    // the functions of steps written once in a definition, one group for each such step
+    twins: Vec<Twins>,
+    // what an instance is handed that is written out in full, such as a sentence, under the name it is kept by
+    constants: Vec<(String, Expr)>,
+    // the systems the agent's tools call
+    mocked: Vec<Mocked>,
 }
 
-mod execution {
-    use super::*;
-    use crate::dsl::{Binding, SpanKind};
-    use crate::mocking::code::planning::Operation;
+// The functions of one step that a definition writes once, one for each instance of the definition.
+struct Twins {
+    functions: Vec<String>,
+    // What the instances read as constants from where each stands, such as the fields of a brief
+    // beside it: the name it is passed under, and the value for each function.
+    passed: Vec<(String, Vec<Expr>)>,
+    // a name for each function that tells its instance from the others, when the graphs around them have one
+    told: Vec<String>,
+}
 
-    pub(crate) fn emit(
-        model: &Model,
-        trace: &Trace,
-        output: &Value,
-        lang: ScorerLang,
-        unsupported: &Unsupported,
-    ) -> Result<Agent, String> {
-        emit_form(model, trace, output, lang, true, false, unsupported)
-    }
-    // `ordered` prints statements in the order they run, and is tried before the deferred form
-    fn emit_form(
-        model: &Model,
-        trace: &Trace,
-        output: &Value,
-        lang: ScorerLang,
-        ordered: bool,
-        // whether the agent reads which trace of a run it is
-        told: bool,
-        unsupported: &Unsupported,
-    ) -> Result<Agent, String> {
-        let try_ordered = ordered;
-        let mut parents = Vec::new();
-        let mut bindings = model.bindings.iter().chain(&trace.bindings).collect::<Vec<_>>();
-        // the step each of its own values belongs to
-        let mut owners = HashMap::<&str, NodeId>::new();
-        fn collect<'a>(
-            children: &'a [Child],
-            parent: NodeId,
-            parents: &mut Vec<(NodeId, NodeId)>,
-            bindings: &mut Vec<&'a Binding>,
-            owners: &mut HashMap<&'a str, NodeId>,
-        ) -> Result<(), String> {
-            for child in children {
-                let (node, locals, children) = match child {
-                    Child::Span(v) => (v.node, &v.bindings, &v.children),
-                    Child::Repeat(v) => (v.node, &v.bindings, &v.children),
-                    Child::Choice(v) => (v.node, &v.bindings, &v.children),
-                    Child::Maybe(v) => (v.node, &v.bindings, &v.children),
-                    Child::Scorer(v) => {
-                        parents.push((v.node, parent));
-                        bindings.extend(&v.bindings);
-                        continue;
-                    }
-                };
-                parents.push((node, parent));
-                bindings.extend(locals);
-                if let Child::Span(span) = child {
-                    owners.extend(locals.iter().map(|binding| (binding.name.as_str(), node)));
-                    // how long a step takes or waits is its own, wherever the value is declared
-                    for (value, _) in span.fields.duration.iter().chain(&span.fields.wait) {
-                        if let Value::VarRef(name) = value {
-                            owners.insert(name.as_str(), node);
-                        }
-                    }
+// A step written once in a definition runs once for each instance of the definition, and each run
+// is printed as a function. They are one function, as a person would write it, when they differ
+// only in the names of what they are passed and in constants each instance reads from where it
+// stands. Such a constant becomes a parameter under the name the definition reads it by.
+// Returns the names among `named` that the calls now pass.
+fn share(functions: &mut Vec<code::Function>, twins: &[Twins], named: &[(String, Expr)], lang: ScorerLang) -> Vec<String> {
+    let mut handed = Vec::new();
+    // a function as it reads with its parameters known by their place, and its constants taken out in order
+    // each name a body gives a value, in the order they are given one
+    fn given(body: &mut [Statement], each: &mut impl FnMut(&mut String)) {
+        for statement in body {
+            match statement {
+                Statement::Variable(Variable::Declare { name, .. }) => each(name),
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    given(then_body, each);
+                    given(else_body, each);
                 }
-                collect(children, node, parents, bindings, owners)?;
+                Statement::ForRange { index, body, .. } => {
+                    each(index);
+                    given(body, each);
+                }
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } => given(body, each),
+                _ => {}
             }
-            Ok(())
         }
-        collect(&trace.children, trace.node, &mut parents, &mut bindings, &mut owners)?;
-        let mut used: HashSet<String> = "context ExecutionContext input run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf".split_whitespace().map(str::to_owned).collect();
-        let reserved = used.clone();
-        let names = collect_names(&trace.children, lang, &mut used);
-        // values that took a number only because another scope already used their name
-        let mut numbered = Vec::new();
-        let plain = |binding: &Binding| {
-            allocate(
-                binding.label.as_deref().unwrap_or(&binding.name),
-                "",
-                lang,
-                &mut HashSet::new(),
-            )
+    }
+    // A function as it reads under the names another gives its parameters and its own values, since
+    // what a function calls them is not part of how it reads. Its constants are taken out in order
+    // when `blank`. There is none when the two take or give a different number of values.
+    let read_as = |function: &code::Function, like: &code::Function, blank: bool| -> Option<(code::Function, Vec<Expr>)> {
+        let mut function = function.clone();
+        let names = |function: &mut code::Function| {
+            let mut names: Vec<String> = function.parameters.iter().map(|parameter| parameter.name.clone()).collect();
+            let taken = names.len();
+            given(&mut function.body, &mut |name| {
+                if !names[taken..].contains(name) {
+                    names.push(name.clone());
+                }
+            });
+            (taken, names)
         };
-        // the step a value belongs to: the one that declares it, or the one its provider names
-        let owned = |binding: &Binding| -> Option<String> {
-            (owners.get(binding.name.as_str()))
-                .and_then(|owner| names.iter().find(|(node, _)| node == owner))
-                .map(|(_, names)| names.function.clone())
-                .or_else(|| {
-                    let owner = binding.owner?;
-                    if owner == trace.node {
-                        return Some(allocate(&trace.name, "", lang, &mut HashSet::new()));
-                    }
-                    (names.iter().find(|(node, _)| *node == owner)).map(|(_, names)| names.function.clone())
+        let (taken, own) = names(&mut function);
+        let (takes, theirs) = names(&mut like.clone());
+        if taken != takes || own.len() != theirs.len() {
+            return None;
+        }
+        let renamed = |name: &str| own.iter().position(|known| known == name).map(|index| theirs[index].clone());
+        // a name the other gives a value would read as that value where this one reads something else by it
+        let mut clash = false;
+        code::rewrite(&mut function.body, &mut |found| {
+            let name = match found {
+                Expr::Name(name) => name,
+                Expr::Read { dependency, .. } => {
+                    let (Dependency::Variable(name) | Dependency::Field(name, _) | Dependency::Child(name, _)) = dependency;
+                    name
+                }
+                _ => return,
+            };
+            match renamed(name) {
+                Some(new) => *name = new,
+                None => clash |= theirs.contains(name),
+            }
+        });
+        if clash {
+            return None;
+        }
+        given(&mut function.body, &mut |name| {
+            if let Some(new) = renamed(name) {
+                *name = new;
+            }
+        });
+        for (parameter, new) in function.parameters.iter_mut().zip(&theirs) {
+            parameter.name = new.clone();
+        }
+        function.name = like.name.clone();
+        let mut constants = Vec::new();
+        if blank {
+            code::rewrite(&mut function.body, &mut lift(&mut constants, named));
+        }
+        Some((function, constants))
+    };
+    // a function with each constant it writes replaced by what stands at its place
+    let fill = |function: &mut code::Function, places: &[Expr]| {
+        code::rewrite(&mut function.body, &mut lift(&mut Vec::new(), named));
+        let mut place = 0;
+        code::rewrite(&mut function.body, &mut |found| {
+            if matches!(found, Expr::Hole) {
+                *found = places[place].clone();
+                place += 1;
+            }
+        });
+    };
+    fn text(value: &Expr) -> Option<&str> {
+        match value {
+            Expr::String(text) | Expr::Number(text) => Some(text),
+            _ => None,
+        }
+    }
+    // The constants at one place, one for each function, written from what the instances are
+    // passed: the value itself, or a string with the value inside it.
+    fn written(
+        constants: &[&Expr],
+        passed: &[(String, Vec<&Expr>)],
+        named: &[(String, Expr)],
+        used: &mut Vec<usize>,
+    ) -> Option<Expr> {
+        // a constant kept under a name is the same wherever it is written out
+        fn whole<'v>(value: &'v Expr, named: &'v [(String, Expr)]) -> &'v Expr {
+            match value {
+                Expr::Name(name) => (named.iter().find(|(known, _)| known == name)).map_or(value, |(_, value)| value),
+                value => value,
+            }
+        }
+        let same = |left: &Expr, right: &Expr| whole(left, named) == whole(right, named);
+        if constants.iter().all(|constant| same(constant, constants[0])) {
+            return Some(constants[0].clone());
+        }
+        for (index, (name, values)) in passed.iter().enumerate() {
+            if constants.iter().zip(values).all(|(constant, value)| same(constant, value)) {
+                used.push(index);
+                return Some(Expr::Name(name.clone()));
+            }
+        }
+        // a list or an object that differs inside is written from what differs in it
+        let inside = |items: Vec<Vec<&Expr>>, used: &mut Vec<usize>| -> Option<Vec<Expr>> {
+            let mut tried = used.clone();
+            let items: Option<Vec<Expr>> = (0..items[0].len())
+                .map(|place| {
+                    let each: Vec<&Expr> = items.iter().map(|items| items[place]).collect();
+                    written(&each, passed, named, &mut tried)
                 })
+                .collect();
+            *used = tried;
+            items
         };
-        // how many steps keep a value under each name
-        let mut kept = HashMap::<String, usize>::new();
-        for binding in bindings.iter().filter(|binding| owned(binding).is_some()) {
-            *kept.entry(plain(binding)).or_default() += 1;
-        }
-        let local_names = bindings
-            .iter()
-            .map(|binding| {
-                let readable = binding.label.as_deref().unwrap_or(&binding.name);
-                let plain = plain(binding);
-                // a step's value whose name is taken is told apart by its step, which says more than a number
-                let step = owned(binding).filter(|_| used.contains(&plain) || kept[&plain] > 1);
-                let name = match step.as_deref() {
-                    Some(step) => {
-                        let own = match lang {
-                            ScorerLang::Python => format!("{step}_{plain}"),
-                            ScorerLang::Typescript => format!("{step}{}{}", plain[..1].to_uppercase(), &plain[1..]),
-                        };
-                        let mut name = own.clone();
-                        let mut suffix = 2;
-                        while !used.insert(name.clone()) {
-                            name = match lang {
-                                ScorerLang::Python => format!("{own}_{suffix}"),
-                                ScorerLang::Typescript => format!("{own}{suffix}"),
-                            };
-                            suffix += 1;
+        match constants[0] {
+            Expr::Array(first) => {
+                let lists: Vec<Vec<&Expr>> = (constants.iter())
+                    .map(|constant| match constant {
+                        Expr::Array(items) if items.len() == first.len() => Some(items.iter().collect()),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?;
+                return inside(lists, used).map(Expr::Array);
+            }
+            Expr::Object(first) => {
+                let objects: Vec<Vec<&Expr>> = (constants.iter())
+                    .map(|constant| match constant {
+                        Expr::Object(fields) if fields.iter().map(|(key, _)| key).eq(first.iter().map(|(key, _)| key)) => {
+                            Some(fields.iter().map(|(_, value)| value).collect())
                         }
-                        name
-                    }
-                    // the agent's own value that a step is also called takes the agent's name before it
-                    None if names.iter().any(|(_, names)| names.function == plain)
-                        && trace.bindings.iter().any(|own| own.name == binding.name) =>
-                    {
-                        allocate(&format!("{}_{readable}", trace.name), "", lang, &mut used)
-                    }
-                    None => allocate(readable, "", lang, &mut used),
-                };
-                if plain != name && !reserved.contains(&plain) {
-                    numbered.push((name.clone(), plain));
-                }
-                (binding.name.clone(), name)
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?;
+                let values = inside(objects, used)?;
+                return Some(Expr::Object(first.iter().map(|(key, _)| key.clone()).zip(values).collect()));
+            }
+            _ => {}
+        }
+        // a string that differs only where a value passed as a string stands inside it
+        let strings: Vec<&str> = (constants.iter())
+            .map(|constant| match constant {
+                Expr::String(text) => Some(text.as_str()),
+                _ => None,
             })
-            .collect::<Vec<(String, String)>>();
-        // A value that is only another value is printed as that value. One that another scope
-        // reads by name keeps its own declaration, since that read names it.
-        let aliases: Vec<(String, String)> = bindings
-            .iter()
-            .filter_map(|binding| match &binding.value {
-                Value::VarRef(target)
-                    if !model
-                        .refs
-                        .iter()
-                        .any(|reference| matches!(&reference.accessor, Accessor::Binding(name) if *name == binding.name)) =>
-                {
-                    Some((binding.name.clone(), target.clone()))
+            .collect::<Option<_>>()?;
+        for (index, (name, values)) in passed.iter().enumerate() {
+            if !values
+                .iter()
+                .all(|value| matches!(value, Expr::String(inner) if !inner.is_empty()))
+            {
+                continue;
+            }
+            let inner: Vec<&str> = values.iter().filter_map(|value| text(value)).collect();
+            for (start, _) in strings[0].match_indices(inner[0]) {
+                let before = &strings[0][..start];
+                let rest: Option<Vec<Expr>> = (strings.iter().zip(&inner))
+                    .map(|(string, inner)| {
+                        let after = string.strip_prefix(before)?.strip_prefix(inner)?;
+                        Some(Expr::String(after.to_owned()))
+                    })
+                    .collect();
+                let Some(rest) = rest else { continue };
+                let mut tried = used.clone();
+                tried.push(index);
+                let Some(after) = written(&rest.iter().collect::<Vec<_>>(), passed, named, &mut tried) else {
+                    continue;
+                };
+                *used = tried;
+                // the text around the value, with the value standing in it
+                let mut parts = Vec::new();
+                if !before.is_empty() {
+                    parts.push(Expr::String(before.to_owned()));
                 }
+                parts.push(Expr::Name(name.clone()));
+                match after {
+                    Expr::String(text) if text.is_empty() => {}
+                    Expr::Template(rest) => parts.extend(rest),
+                    after => parts.push(after),
+                }
+                return Some(match parts.as_slice() {
+                    [Expr::Name(_)] => parts.remove(0),
+                    _ => Expr::Template(parts),
+                });
+            }
+        }
+        None
+    }
+    // a name that was given a constant and is now passed under the same name needs no line of its own
+    fn passes(body: &mut Vec<Statement>) {
+        body.retain(|statement| {
+            !matches!(statement, Statement::Variable(Variable::Declare { name, value: Expr::Name(value), .. }) if name == value)
+        });
+        for statement in body {
+            match statement {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    passes(then_body);
+                    passes(else_body);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    passes(body)
+                }
+                _ => {}
+            }
+        }
+    }
+    // each result a body keeps of a call to a function by name: the name it is kept under, and the function
+    // a function handed a renamed result takes it under the same name
+    fn carry(functions: &mut [code::Function], mut renames: Vec<(usize, Vec<(String, String)>)>) {
+        while let Some((at, renamed)) = renames.pop() {
+            let function = &mut functions[at];
+            let renamed: Vec<(String, String)> = (renamed.into_iter())
+                .filter(|(_, new)| !function.local_names().contains(&new.as_str()) && !declares(&function.body, new))
+                .collect();
+            let new = |name: &str| renamed.iter().find(|(old, _)| old == name).map(|(_, new)| new.clone());
+            for parameter in &mut function.parameters {
+                if let Some(new) = new(&parameter.name) {
+                    parameter.name = new;
+                }
+            }
+            given(&mut function.body, &mut |name| {
+                if let Some(new) = new(name) {
+                    *name = new;
+                }
+            });
+            let mut handed_on: Vec<(String, usize, String)> = Vec::new();
+            code::rewrite(&mut function.body, &mut |found| match found {
+                Expr::Name(name) => {
+                    if let Some(new) = new(name) {
+                        *name = new;
+                    }
+                }
+                Expr::Read { dependency, .. } => {
+                    let (Dependency::Variable(name) | Dependency::Field(name, _) | Dependency::Child(name, _)) = dependency;
+                    if let Some(new) = new(name) {
+                        *name = new;
+                    }
+                }
+                Expr::Call { function, args, .. } => {
+                    if let Some(called) = function.called() {
+                        for (place, arg) in args.iter().enumerate() {
+                            if let Expr::Name(name) = arg
+                                && renamed.iter().any(|(_, new)| new == name)
+                            {
+                                handed_on.push((called.to_owned(), place, name.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            });
+            for (called, place, name) in handed_on {
+                let Some(next) = functions.iter().position(|function| function.name == called) else {
+                    continue;
+                };
+                let old = renamed.iter().find(|(_, new)| *new == name).map(|(old, _)| old.clone());
+                let takes = functions[next].parameters.get(place).map(|parameter| parameter.name.clone());
+                if let (Some(old), true) = (takes.filter(|takes| Some(takes) == old.as_ref()), next != at) {
+                    renames.push((next, vec![(old, name)]));
+                }
+            }
+        }
+    }
+    fn kept_calls(body: &[Statement], each: &mut impl FnMut(&str, &str)) {
+        for statement in body {
+            match statement {
+                Statement::Variable(Variable::Declare {
+                    name,
+                    value: Expr::Call { function, .. },
+                    ..
+                }) => {
+                    if let Some(called) = function.called() {
+                        each(name, called);
+                    }
+                }
+                Statement::Variable(Variable::Assign {
+                    name: Expr::Name(name),
+                    value: Expr::Call { function, .. },
+                    ..
+                }) => {
+                    if let Some(called) = function.called() {
+                        each(name, called);
+                    }
+                }
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    kept_calls(then_body, each);
+                    kept_calls(else_body, each);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    kept_calls(body, each)
+                }
+                _ => {}
+            }
+        }
+    }
+    // whether a name is given a value anywhere inside a body
+    fn declares(body: &[Statement], name: &str) -> bool {
+        body.iter().any(|statement| match statement {
+            Statement::Variable(Variable::Declare { name: declared, .. }) => declared == name,
+            Statement::If {
+                then_body, else_body, ..
+            } => declares(then_body, name) || declares(else_body, name),
+            Statement::ForRange { index, body, .. } => index == name || declares(body, name),
+            Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } => declares(body, name),
+            _ => false,
+        })
+    }
+    let annotation = |values: &[&Expr]| -> Option<&'static str> {
+        let python = lang == ScorerLang::Python;
+        Some(match values[0] {
+            Expr::String(_) => {
+                if python {
+                    "str"
+                } else {
+                    "string"
+                }
+            }
+            Expr::Bool(_) => {
+                if python {
+                    "bool"
+                } else {
+                    "boolean"
+                }
+            }
+            Expr::Number(_) if !python => "number",
+            Expr::Number(_)
+                if values
+                    .iter()
+                    .all(|value| text(value).is_some_and(|text| text.parse::<i128>().is_ok())) =>
+            {
+                "int"
+            }
+            Expr::Number(_) => "int | float",
+            Expr::Object(_) if python => "dict",
+            Expr::Object(_) => "Record<string, unknown>",
+            Expr::Array(_) if python => "list",
+            Expr::Array(_) => "unknown[]",
+            _ => return None,
+        })
+    };
+    // merging the functions of an inner step makes the functions of the step around it alike, so go iteration again
+    loop {
+        let mut changed = false;
+        for group in twins {
+            let present: Vec<usize> = (0..group.functions.len())
+                .filter(|index| functions.iter().any(|function| function.name == group.functions[*index]))
+                .collect();
+            let found = |index: usize| functions.iter().find(|function| function.name == group.functions[index]);
+            let Some(kept) = present.first().copied() else { continue };
+            let plain = |function: &code::Function| {
+                (function.parameters.iter()).all(|parameter| parameter.default.is_none() && !parameter.keyword_only)
+            };
+            if !found(kept).is_some_and(plain) {
+                continue;
+            }
+            // the functions that read as the first does once constants are set aside
+            let Some(first) = found(kept) else { continue };
+            let shapes: Vec<(usize, code::Function, Vec<Expr>)> = (present.iter())
+                .filter_map(|index| Some((*index, read_as(found(*index)?, first, true)?)))
+                .map(|(index, (shape, constants))| (index, shape, constants))
+                .collect();
+            let alike: Vec<&(usize, code::Function, Vec<Expr>)> =
+                shapes.iter().filter(|(_, shape, _)| *shape == shapes[0].1).collect();
+            let passed: Vec<(String, Vec<&Expr>)> = (group.passed.iter())
+                .map(|(name, values)| (name.clone(), alike.iter().map(|(index, ..)| &values[*index]).collect()))
+                .collect();
+            // what a kept constant holds says what kind of value its parameter takes
+            let holds = |value: &'_ Expr| -> Expr {
+                match value {
+                    Expr::Name(name) => (named.iter().find(|(known, _)| known == name))
+                        .map_or_else(|| value.clone(), |(_, value)| value.clone()),
+                    value => value.clone(),
+                }
+            };
+            let mut used = Vec::new();
+            let places: Option<Vec<Expr>> = (0..shapes[0].2.len())
+                .map(|place| {
+                    let constants: Vec<&Expr> = alike.iter().map(|(_, _, constants)| &constants[place]).collect();
+                    written(&constants, &passed, named, &mut used)
+                })
+                .collect();
+            used.sort_unstable();
+            used.dedup();
+            // a name the function already gives a value of its own cannot be passed to it
+            let taken = |name: &str| {
+                let Some((function, places)) = found(kept).zip(places.as_ref()) else {
+                    return true;
+                };
+                let mut function = function.clone();
+                fill(&mut function, places);
+                passes(&mut function.body);
+                function.local_names().contains(&name) || declares(&function.body, name)
+            };
+            let (merged, places, used): (Vec<usize>, Option<Vec<Expr>>, Vec<usize>) = match places.clone() {
+                Some(places) if alike.len() > 1 && !used.iter().any(|index| taken(&passed[*index].0)) => {
+                    (alike.iter().map(|(index, ..)| *index).collect(), Some(places), used)
+                }
+                // otherwise the ones that read the same to the letter
+                _ => {
+                    let same = (present.iter().copied())
+                        .filter(|index| {
+                            found(*index).is_some_and(|function| {
+                                read_as(function, first, false).is_some_and(|(shape, _)| shape == *first)
+                            })
+                        })
+                        .collect();
+                    (same, None, Vec::new())
+                }
+            };
+            if merged.len() < 2 {
+                continue;
+            }
+            changed = true;
+            let name = group.functions[kept].clone();
+            // each call passes what its own instance read
+            let calls: Vec<(String, Vec<Expr>)> = (merged.iter())
+                .map(|index| {
+                    let given = used.iter().map(|entry| group.passed[*entry].1[*index].clone()).collect();
+                    (group.functions[*index].clone(), given)
+                })
+                .collect();
+            for (_, given) in &calls {
+                for value in given {
+                    if let Expr::Name(name) = value
+                        && named.iter().any(|(known, _)| known == name)
+                        && !handed.contains(name)
+                    {
+                        handed.push(name.clone());
+                    }
+                }
+            }
+            functions.retain(|function| function.name == name || !calls.iter().any(|(dropped, _)| *dropped == function.name));
+            if let Some(function) = functions.iter_mut().find(|function| function.name == name) {
+                if let Some(places) = places {
+                    fill(function, &places);
+                    passes(&mut function.body);
+                }
+                for entry in &used {
+                    let (parameter, values) = &passed[*entry];
+                    let parameter = code::Parameter::new(parameter.clone());
+                    let values: Vec<Expr> = values.iter().map(|value| holds(value)).collect();
+                    function
+                        .parameters
+                        .push(match annotation(&values.iter().collect::<Vec<_>>()) {
+                            Some(annotation) => parameter.typed(annotation),
+                            None => parameter,
+                        });
+                }
+            }
+            // A function that calls the one function for several instances keeps each result under
+            // the name that tells its instance apart, where it had only a number to tell them by.
+            let mut renames: Vec<(usize, Vec<(String, String)>)> = Vec::new();
+            for (at, function) in functions.iter().enumerate().filter(|_| !group.told.is_empty()) {
+                let mut results: Vec<(String, usize)> = Vec::new();
+                kept_calls(&function.body, &mut |result, called| {
+                    if let Some(index) = group.functions.iter().position(|known| known == called)
+                        && calls.iter().any(|(known, _)| known == called)
+                    {
+                        results.push((result.to_owned(), index));
+                    }
+                });
+                let Some((base, _)) = results.iter().find(|(_, index)| *index == kept) else {
+                    continue;
+                };
+                let renamed: Vec<(String, String)> = (results.iter())
+                    .map(|(result, index)| {
+                        let told = &group.told[*index];
+                        let new = match lang {
+                            ScorerLang::Python => format!("{told}_{base}"),
+                            ScorerLang::Typescript => format!("{told}{}{}", base[..1].to_uppercase(), &base[1..]),
+                        };
+                        (result.clone(), new)
+                    })
+                    .collect();
+                let apart = (0..renamed.len()).all(|index| {
+                    (renamed[..index].iter()).all(|(old, new)| *old != renamed[index].0 && *new != renamed[index].1)
+                });
+                if results.len() > 1 && apart {
+                    renames.push((at, renamed));
+                }
+            }
+            carry(functions, renames);
+            for function in functions.iter_mut() {
+                code::rewrite(&mut function.body, &mut |found| {
+                    if let Expr::Call { function, args, .. } = found
+                        && let Expr::Name(called) = &mut **function
+                        && let Some((_, given)) = calls.iter().find(|(known, _)| known == called)
+                    {
+                        *called = name.clone();
+                        args.extend(given.iter().cloned());
+                    }
+                });
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Functions left apart are told apart by the graph each runs in, which says more than a number.
+    for group in twins.iter().filter(|group| !group.told.is_empty()) {
+        let present: Vec<usize> = (0..group.functions.len())
+            .filter(|index| functions.iter().any(|function| function.name == group.functions[*index]))
+            .collect();
+        let Some(base) = group.functions.first() else { continue };
+        if present.len() < 2 {
+            continue;
+        }
+        let renamed: Vec<(String, String)> = (present.iter())
+            .map(|index| {
+                let told = &group.told[*index];
+                let new = match lang {
+                    ScorerLang::Python => format!("{told}_{base}"),
+                    ScorerLang::Typescript => format!("{told}{}{}", base[..1].to_uppercase(), &base[1..]),
+                };
+                (group.functions[*index].clone(), new)
+            })
+            .collect();
+        let free = renamed.iter().enumerate().all(|(index, (_, new))| {
+            !reserved().contains(new)
+                && !functions.iter().any(|function| function.name == *new)
+                && renamed[..index].iter().all(|(_, other)| other != new)
+        });
+        if !free {
+            continue;
+        }
+        // a function that calls several of them keeps each result under the same telling name
+        let mut renames: Vec<(usize, Vec<(String, String)>)> = Vec::new();
+        for (at, function) in functions.iter().enumerate() {
+            let mut results: Vec<(String, usize)> = Vec::new();
+            kept_calls(&function.body, &mut |result, called| {
+                if let Some(index) = group.functions.iter().position(|known| known == called) {
+                    results.push((result.to_owned(), index));
+                }
+            });
+            let renamed: Vec<(String, String)> = (results.iter())
+                .map(|(result, index)| {
+                    let told = &group.told[*index];
+                    let new = match lang {
+                        ScorerLang::Python => format!("{told}_{base}_result"),
+                        ScorerLang::Typescript => format!("{told}{}{}Result", base[..1].to_uppercase(), &base[1..]),
+                    };
+                    (result.clone(), new)
+                })
+                .collect();
+            let apart = (0..renamed.len())
+                .all(|index| (renamed[..index].iter()).all(|(old, new)| *old != renamed[index].0 && *new != renamed[index].1));
+            if results.len() > 1 && apart {
+                renames.push((at, renamed));
+            }
+        }
+        carry(functions, renames);
+        for function in functions.iter_mut() {
+            if let Some((_, new)) = renamed.iter().find(|(old, _)| *old == function.name) {
+                function.name = new.clone();
+            }
+            code::rewrite(&mut function.body, &mut |found| {
+                if let Expr::Name(name) = found
+                    && let Some((_, new)) = renamed.iter().find(|(old, _)| old == name)
+                {
+                    *name = new.clone();
+                }
+            });
+        }
+    }
+    handed
+}
+
+// Lifts out each constant a body writes, in the order they stand: a value written out in full, down
+// to a whole list or object with nothing read inside it, or the name of a constant in `named`.
+fn lift<'a>(constants: &'a mut Vec<Expr>, named: &'a [(String, Expr)]) -> impl FnMut(&mut Expr) + 'a {
+    let lifted = |value: &Expr| matches!(value, Expr::Hole);
+    move |found| {
+        let whole = match found {
+            Expr::String(_) | Expr::Number(_) | Expr::Bool(_) => true,
+            Expr::Name(name) => named.iter().any(|(known, _)| known == name),
+            // what is inside was lifted first, so a list or an object of only constants takes them back
+            Expr::Array(items) => {
+                let inside = items.iter().filter(|item| lifted(item)).count();
+                let whole = items.iter().all(|item| lifted(item) || matches!(item, Expr::Null));
+                if whole {
+                    let mut taken = constants.split_off(constants.len() - inside).into_iter();
+                    for item in items.iter_mut().filter(|item| lifted(item)) {
+                        *item = taken.next().expect("one constant was lifted for each place");
+                    }
+                }
+                whole
+            }
+            Expr::Object(fields) => {
+                let inside = fields.iter().filter(|(_, value)| lifted(value)).count();
+                let whole = fields.iter().all(|(_, value)| lifted(value) || matches!(value, Expr::Null));
+                if whole {
+                    let mut taken = constants.split_off(constants.len() - inside).into_iter();
+                    for (_, value) in fields.iter_mut().filter(|(_, value)| lifted(value)) {
+                        *value = taken.next().expect("one constant was lifted for each place");
+                    }
+                }
+                whole
+            }
+            _ => false,
+        };
+        if whole {
+            constants.push(std::mem::replace(found, Expr::Hole));
+        }
+    }
+}
+
+// A name declared empty and given a value once, where everything that reads it follows, is
+// declared where it is given the value. Such a name holds nothing before, so it needs no empty
+// start. A function that reads the name reads it where the function is called.
+fn given_once(body: &mut Vec<Statement>) {
+    fn each<'b>(body: &'b [Statement], visit: &mut dyn FnMut(&'b Statement)) {
+        for statement in body {
+            visit(statement);
+            match statement {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    each(then_body, visit);
+                    each(else_body, visit);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    each(body, visit)
+                }
+                Statement::Function(function) => each(&function.body, visit),
+                _ => {}
+            }
+        }
+    }
+    // some statements without the functions they declare
+    fn outside(body: &[Statement]) -> Vec<Statement> {
+        (body.iter())
+            .filter(|statement| !matches!(statement, Statement::Function(_)))
+            .cloned()
+            .map(|mut statement| {
+                match &mut statement {
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        *then_body = outside(then_body);
+                        *else_body = outside(else_body);
+                    }
+                    Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                        *body = outside(body)
+                    }
+                    _ => {}
+                }
+                statement
+            })
+            .collect()
+    }
+    fn names(body: &[Statement], name: &str) -> usize {
+        let mut named = 0;
+        code::rewrite(&mut body.to_vec(), &mut |found| {
+            named += usize::from(matches!(found, Expr::Name(read) if read == name));
+        });
+        named
+    }
+    fn gives(statement: &Statement, name: &str) -> bool {
+        matches!(statement, Statement::Variable(Variable::Assign { name: Expr::Name(given), .. }) if given == name)
+    }
+    // How often some statements read a name: by the name, or by a function that reads it.
+    fn reads(body: &[Statement], name: &str, readers: &[String]) -> usize {
+        let body = outside(body);
+        let mut given = 0;
+        each(&body, &mut |statement| given += usize::from(gives(statement, name)));
+        let called: usize = readers.iter().map(|reader| names(&body, reader)).sum();
+        names(&body, name) - given + called
+    }
+    // gives the name its value where it is declared, when the one statement that gives it is in this body or below
+    fn settle(body: &mut [Statement], name: &str, all: usize, readers: &[String]) -> bool {
+        if let Some(at) = body.iter().position(|statement| gives(statement, name)) {
+            if reads(&body[at..=at], name, readers) != 0 || reads(&body[at + 1..], name, readers) != all {
+                return false;
+            }
+            if let Statement::Variable(Variable::Assign { value, .. }) = &body[at] {
+                // a call whose result nothing reads is made for what it does
+                body[at] = match (all, value) {
+                    (0, Expr::Call { .. }) => Statement::Evaluate(value.clone()),
+                    _ => Statement::Variable(Variable::constant(name, value.clone())),
+                };
+            }
+            return true;
+        }
+        body.iter_mut().any(|statement| match statement {
+            Statement::If {
+                then_body, else_body, ..
+            } => settle(then_body, name, all, readers) || settle(else_body, name, all, readers),
+            Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                settle(body, name, all, readers)
+            }
+            _ => false,
+        })
+    }
+    fn dropped(body: &mut Vec<Statement>, name: &str) {
+        body.retain(|statement| {
+            !matches!(statement, Statement::Variable(Variable::Declare { name: declared, value: Expr::Null, mutable: true, .. }) if declared == name)
+        });
+        for statement in body {
+            match statement {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    dropped(then_body, name);
+                    dropped(else_body, name);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    dropped(body, name)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut empty: Vec<String> = Vec::new();
+    let mut functions: Vec<&code::Function> = Vec::new();
+    each(body, &mut |statement| match statement {
+        Statement::Variable(Variable::Declare {
+            name,
+            value: Expr::Null,
+            mutable: true,
+            ..
+        }) => empty.push(name.clone()),
+        Statement::Function(function) => functions.push(function),
+        _ => {}
+    });
+    let functions: Vec<(String, Vec<Statement>)> = (functions.into_iter())
+        .map(|function| (function.name.clone(), function.body.clone()))
+        .collect();
+    for name in empty {
+        // the functions that read the name, themselves or through one they call
+        let mut readers: Vec<String> = Vec::new();
+        loop {
+            let more: Vec<String> = (functions.iter())
+                .filter(|(function, body)| {
+                    !readers.contains(function)
+                        && (names(body, &name) > 0 || readers.iter().any(|reader| names(body, reader) > 0))
+                })
+                .map(|(function, _)| function.clone())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            readers.extend(more);
+        }
+        let mut given = 0;
+        each(body, &mut |statement| given += usize::from(gives(statement, &name)));
+        let all = reads(body, &name, &readers);
+        if given == 1 && settle(body, &name, all, &readers) {
+            dropped(body, &name);
+        }
+    }
+}
+
+// What values written alike each write for themselves, when it is one list or object: a sentence
+// among sentences realized the same way. A list of one is the one.
+fn differing(values: &[Expr]) -> Option<Vec<Expr>> {
+    let lifted: Vec<(Expr, Vec<Expr>)> = (values.iter())
+        .map(|value| {
+            let mut value = value.clone();
+            let mut constants = Vec::new();
+            code::rewrite_expr(&mut value, &mut lift(&mut constants, &[]));
+            (value, constants)
+        })
+        .collect();
+    let (shape, first) = lifted.first()?;
+    if lifted.iter().any(|(other, _)| other != shape) {
+        return None;
+    }
+    let mut places = (0..first.len()).filter(|place| lifted.iter().any(|(_, constants)| constants[*place] != first[*place]));
+    let (Some(place), None) = (places.next(), places.next()) else {
+        return None;
+    };
+    let mut parts: Vec<Expr> = lifted.iter().map(|(_, constants)| constants[place].clone()).collect();
+    while parts
+        .iter()
+        .all(|part| matches!(part, Expr::Array(items) if items.len() == 1))
+    {
+        parts = (parts.into_iter())
+            .filter_map(|part| match part {
+                Expr::Array(mut items) => items.pop(),
                 _ => None,
             })
             .collect();
-        let ctx = Context {
-            model,
-            site: trace.node,
-            parents,
-            iterations: Vec::new(),
-            names,
-            local_names,
-            frames: vec![(trace.node, "root".into())],
-            direct: false,
-            moved: Vec::new(),
-            unkept: Vec::new(),
-            aliases,
-            unsupported,
-            trace_index: told.then(|| {
-                let name = if lang == ScorerLang::Python { "trace_of" } else { "traceOf" };
-                Expr::call(name, vec![Expr::Name(random_name(lang).into())])
-            }),
-        };
-        let all_bindings = model.bindings.iter().chain(&trace.bindings).cloned().collect::<Vec<_>>();
-        let mut direct_ctx = ctx.clone();
-        direct_ctx.direct = true;
-        let mut loops = Vec::new();
-        looping(&trace.children, &mut loops);
-        let mut body = {
-            let ordered = if try_ordered {
-                scope(
-                    Some(&trace.fields),
-                    &all_bindings,
-                    &trace.children,
-                    "root",
-                    &direct_ctx,
-                    lang,
-                    true,
-                )
-            } else {
-                Err("the plan has no ordered form".to_owned())
-            };
-            match ordered {
-                Ok(mut work) => {
-                    work.push(Statement::Return(Expr::call(
-                        "_agent_result",
-                        vec![
-                            Expr::call("_details", vec!["root".into()]),
-                            expression(output, &direct_ctx, lang)?,
-                        ],
-                    )));
-                    vec![Statement::TraceScope {
-                        scope: "root".into(),
-                        body: work,
-                    }]
-                }
-                // statements that cannot be put in one order are emitted lazily instead
-                Err(_) => {
-                    let mut work = scope(Some(&trace.fields), &all_bindings, &trace.children, "root", &ctx, lang, true)?;
-                    work.push(Statement::Return(Expr::call(
-                        "_agent_result",
-                        vec![Expr::call("_details", vec!["root".into()]), expression(output, &ctx, lang)?],
-                    )));
-                    work
-                }
-            }
-        };
+    }
+    (parts.iter())
+        .all(|part| matches!(part, Expr::Array(_) | Expr::Object(_)))
+        .then_some(parts)
+}
+
+// The name of the function that holds what an agent does. The other entries call it.
+fn details_name(lang: ScorerLang) -> &'static str {
+    match lang {
+        ScorerLang::Python => "run_details",
+        ScorerLang::Typescript => "runDetails",
+    }
+}
+
+// The functions of an agent around what its entry function does. `told` is whether the agent
+// reads which trace of a run it is.
+fn assemble(
+    model: &Model,
+    lang: ScorerLang,
+    told: bool,
+    build: &dyn Fn(bool) -> Result<Body, String>,
+) -> Result<Agent, String> {
+    {
+        let Body {
+            name: trace_name,
+            statements: mut body,
+            numbered,
+            twins,
+            constants,
+            mocked,
+        } = build(told)?;
         let references = code::references(&body);
         let mut helpers: Vec<crate::mocking::Helper> = Vec::new();
         for helper in model.functions.iter().filter_map(|function| function.helper(lang)) {
@@ -1410,7 +1728,7 @@ mod execution {
         let seeded = helpers.iter().any(|helper| helper.seeded);
         // such an agent can be any trace of the run, so it is printed again reading which one it is
         if seeded && !told {
-            return emit_form(model, trace, output, lang, ordered, true, unsupported);
+            return assemble(model, lang, true, build);
         }
         let seed: Vec<code::Parameter> = match (seeded, lang) {
             (false, _) => vec![],
@@ -1426,76 +1744,82 @@ mod execution {
                 code::Parameter::new("trace").typed("number").with_default(Expr::number(0)),
             ],
         };
+        let details_name = details_name(lang);
+        let logger = match lang {
+            ScorerLang::Python => code::Parameter::new("logger").with_default(Expr::Null).keyword(),
+            ScorerLang::Typescript => code::Parameter::new("logger").typed("any").with_default(Expr::Null),
+        };
         let mut parameters = match lang {
             ScorerLang::Python => vec![
                 code::Parameter::new("input").with_default("_MISSING"),
                 code::Parameter::new("random_source")
-                    .with_default(Expr::from("_random").member("random"))
+                    .with_default(Expr::from("random").member("random"))
                     .keyword(),
-                code::Parameter::new("logger").with_default(Expr::Null).keyword(),
             ],
             ScorerLang::Typescript => vec![
                 code::Parameter::new("input").typed("unknown").with_default("_MISSING"),
                 code::Parameter::new("randomSource")
                     .typed("() => number")
                     .with_default(Expr::from("Math").member("random")),
-                code::Parameter::new("logger").typed("any").with_default(Expr::Null),
             ],
         };
-        parameters.extend(seed.clone());
-        let mut function = code::Function::new("_execute", parameters);
-        function.declare("root", scope_expr(&trace.name, "task", Expr::Null))?;
-        function.body.append(&mut body);
-        let mut parameters = function.parameters[..2].to_vec();
         parameters.extend(seed);
-        let details_name = if lang == ScorerLang::Python {
-            "run_details"
-        } else {
-            "runDetails"
-        };
-        let invoke = |name: &str, traced: bool| {
+        // An agent that reads the time takes when its run begins, so a caller can run it at any moment.
+        let mut clocked = mocked.iter().any(|system| system.timed);
+        code::rewrite(&mut body, &mut |value| {
+            clocked |= matches!(value, Expr::Member(target, read) if read == "now" && matches!(&**target, Expr::Name(name) if name == "context"));
+        });
+        if clocked {
+            parameters.push(match lang {
+                ScorerLang::Python => code::Parameter::new("now").with_default(Expr::Null).keyword(),
+                ScorerLang::Typescript => code::Parameter::new("now")
+                    .typed("Date | string | number | null")
+                    .with_default(Expr::Null),
+            });
+        }
+        // the logger comes last, so a caller that gives none writes what it always wrote
+        let mut details = code::Function::new(details_name, parameters.iter().cloned().chain([logger]).collect());
+        details.exported = true;
+        details.declare("root", scope_expr(&trace_name, "task", Expr::Null))?;
+        details.body.append(&mut body);
+        let invoke = |traced: bool| {
             let random = Expr::Name(random_name(lang).into());
             if lang == ScorerLang::Python {
-                let mut keywords = if traced {
-                    vec![("random_source".into(), random), ("logger".into(), "logger".into())]
-                } else {
-                    vec![("random_source".into(), random)]
-                };
+                let mut keywords = vec![("random_source".into(), random)];
                 if seeded {
                     keywords.push(("seed".into(), "seed".into()));
                     keywords.push(("trace".into(), "trace".into()));
                 }
+                if clocked {
+                    keywords.push(("now".into(), "now".into()));
+                }
+                if traced {
+                    keywords.push(("logger".into(), "logger".into()));
+                }
                 Expr::Call {
-                    function: Box::new(name.into()),
+                    function: Box::new(details_name.into()),
                     args: vec!["input".into()],
                     keywords,
                 }
             } else {
-                let mut args = if traced {
-                    vec!["input".into(), random, "logger".into()]
-                } else {
-                    vec!["input".into(), random]
-                };
+                let mut args = vec!["input".into(), random];
                 if seeded {
-                    // the seed follows the logger where there is one
-                    if !traced && name == "_execute" {
-                        args.push(Expr::Null);
-                    }
                     args.push("seed".into());
                     args.push("trace".into());
                 }
-                Expr::call(name, args)
+                if clocked {
+                    args.push("now".into());
+                }
+                if traced {
+                    args.push("logger".into());
+                }
+                Expr::call(details_name, args)
             }
         };
-        let details_call = invoke("_execute", false);
-        let run_call = invoke(details_name, false).index(Expr::string("output"));
-        let traced_call = invoke("_execute", true).index(Expr::string("output"));
-        let mut details = code::Function::new(details_name, parameters.clone());
-        details.exported = true;
-        details.body.push(code::Statement::Return(details_call));
         let mut run = code::Function::new("run", parameters.clone());
         run.exported = true;
-        run.body.push(code::Statement::Return(run_call));
+        run.body
+            .push(code::Statement::Return(invoke(false).index(Expr::string("output"))));
         let logger = if lang == ScorerLang::Python {
             code::Parameter::new("logger")
         } else {
@@ -1510,25 +1834,28 @@ mod execution {
             std::iter::once(logger).chain(parameters).collect(),
         );
         traced.exported = true;
-        traced.body.push(code::Statement::Return(traced_call));
+        traced
+            .body
+            .push(code::Statement::Return(invoke(true).index(Expr::string("output"))));
         if lang == ScorerLang::Typescript {
             run.returns = Some("unknown".into());
             traced.returns = Some("unknown".into());
         }
-        let mut functions = vec![function, details, run, traced];
-        let contracts = if direct_ctx.direct && matches!(functions[0].body.get(1), Some(Statement::TraceScope { .. })) {
-            match native::functions(&mut functions, lang, &numbered, &helpers) {
-                Some(contracts) => contracts,
-                None => return emit_form(model, trace, output, lang, false, told, unsupported),
-            }
+        let mut functions = vec![details, run, traced];
+        let contracts = if matches!(functions[0].body.get(1), Some(Statement::TraceScope { .. })) {
+            typing::functions(&mut functions, lang, &numbered, &helpers)
         } else {
             vec![]
         };
+        let handed = share(&mut functions, &twins, &constants, lang);
+        let held = model.added::<crate::mocking::Systems>();
+        let systems = outside(&mut functions, mocked, held.map_or(&[][..], |systems| &systems.0), lang)?;
+        let constants: Vec<(String, Expr)> = (constants.into_iter()).filter(|(name, _)| handed.contains(name)).collect();
         if seeded {
             let seeded = |source: Expr| Expr::call("seeded", vec![source, "seed".into(), "trace".into()]);
             let mut given = false;
             let execute = (functions.iter_mut())
-                .find(|function| function.name == "_execute")
+                .find(|function| function.name == details_name)
                 .ok_or("the agent has no entry function")?;
             for statement in &mut execute.body {
                 if let Statement::Variable(Variable::Declare {
@@ -1554,533 +1881,579 @@ mod execution {
                 );
             }
         }
+        if clocked {
+            let execute = (functions.iter_mut())
+                .find(|function| function.name == details_name)
+                .ok_or("the agent has no entry function")?;
+            code::rewrite(&mut execute.body, &mut |value| {
+                if let Expr::New { class, args } = value
+                    && class == "ExecutionContext"
+                {
+                    args.push("now".into());
+                }
+            });
+        }
+        for function in &mut functions {
+            renamed_once(function);
+            one_word(function, lang);
+        }
+        drawn(&mut functions, lang);
         Ok(Agent {
             helpers,
             functions,
+            constants,
             contracts,
+            systems,
         })
     }
+}
 
-    fn scope_expr(name: &str, kind: &str, parent: Expr) -> Expr {
-        Expr::New {
-            class: "Span".into(),
-            args: vec![Expr::string(name), Expr::string(kind), parent, "logger".into()],
-        }
-    }
-    fn fields(fields: &SpanFields, ctx: &Context<'_>, lang: ScorerLang, root: bool) -> Result<Vec<(String, Expr)>, String> {
-        let mut values = vec![
-            ("input", fields.input.clone()),
-            ("output", fields.output.clone()),
-            ("expected", fields.expected.clone()),
-            ("error", fields.error.clone()),
-            ("metadata", fields.metadata.clone().map(Value::Object)),
-            ("metrics", fields.metrics.clone().map(Value::Object)),
-            (
-                "tags",
-                if fields.tags.is_empty() {
-                    None
-                } else {
-                    Some(Value::Array(crate::dsl::Array {
-                        elem: fields
-                            .tags
-                            .iter()
-                            .cloned()
-                            .map(|template| ArrayElem::Item(Value::Template(template)))
-                            .collect(),
-                    }))
-                },
-            ),
-            ("duration", fields.duration.as_ref().map(|(value, _)| value.clone())),
-        ];
-        if root && fields.input.is_none() {
-            values[0].1 = Some(Value::Null);
-        }
-        values
-            .into_iter()
-            .filter_map(|(key, value)| value.map(|value| (key, value)))
-            .map(|(key, value)| {
-                let mut value = expression(&value, ctx, lang)?;
-                if root && key == "input" {
-                    value = Expr::Conditional {
-                        condition: Box::new(Expr::Identity(Box::new("input".into()), Box::new("_MISSING".into()))),
-                        yes: Box::new(value),
-                        no: Box::new("input".into()),
-                    };
-                }
-                if key == "duration" {
-                    value = Expr::call("_duration", vec![value]);
-                }
-                Ok((key.into(), value))
-            })
-            .collect()
-    }
-    fn assign(target: Expr, value: Expr) -> Statement {
-        Statement::Variable(Variable::Assign { name: target, value })
-    }
-    fn scope(
-        fields_value: Option<&SpanFields>,
-        bindings: &[Binding],
-        children: &[Child],
-        frame: &str,
-        ctx: &Context<'_>,
-        lang: ScorerLang,
-        root: bool,
-    ) -> Result<Vec<Statement>, String> {
-        scope_holding(fields_value, bindings, &[], children, frame, ctx, lang, root)
-    }
-    // `held` are values this scope declares for the scope above and keeps for it to read
-    #[allow(clippy::too_many_arguments)]
-    fn scope_holding(
-        fields_value: Option<&SpanFields>,
-        own: &[Binding],
-        held: &[Binding],
-        children: &[Child],
-        frame: &str,
-        ctx: &Context<'_>,
-        lang: ScorerLang,
-        root: bool,
-    ) -> Result<Vec<Statement>, String> {
-        let bindings: Vec<Binding> = own.iter().chain(held).cloned().collect();
-        let bindings = bindings.as_slice();
-        let first = operations(fields_value, bindings, held, children, frame, ctx, lang, root, &[])?;
-        if !ctx.direct {
-            return Ok(first.into_iter().flat_map(|op| op.code).collect());
-        }
-        let reads: Vec<_> = first.iter().map(|op| (op.key.clone(), op.reads.clone())).collect();
-        let unordered = match crate::mocking::code::planning::order(first, frame) {
-            Ok(ordered) => return Ok(ordered),
-            Err(unordered) => unordered,
-        };
-        // A value that reads one step, and that the step reads back, has no place beside the step.
-        // It is declared inside the step and read from what the step returns.
-        let local = |binding: &Binding| {
-            ctx.local_names
-                .iter()
-                .find(|(name, _)| *name == binding.name)
-                .unwrap()
-                .1
-                .clone()
-        };
-        let read_by = |name: &str| {
-            reads
-                .iter()
-                .find(|(key, _)| *key == Dependency::Variable(name.to_owned()))
-                .map(|(_, reads)| reads)
-        };
-        let keys: Vec<_> = children
-            .iter()
-            .map(|child| ctx.names(child_node(child)).state.clone())
-            .collect();
-        let mut homes = vec![None::<usize>; bindings.len()];
-        loop {
-            let mut changed = false;
-            for (index, binding) in bindings.iter().enumerate() {
-                if homes[index].is_some() {
-                    continue;
-                }
-                let Some(reads) = read_by(&local(binding)) else { continue };
-                let mut found = HashSet::new();
-                for read in reads {
-                    match read {
-                        Dependency::Child(parent, key) if parent == frame => {
-                            found.extend(keys.iter().position(|found| found == key));
+// What a step hands back is its result. A value called an output keeps that name only where the
+// function also holds the result it is a part of, so that one word is not said two ways.
+fn one_word(function: &mut code::Function, lang: ScorerLang) {
+    let (output, result) = match lang {
+        ScorerLang::Python => ("_output", "_result"),
+        ScorerLang::Typescript => ("Output", "Result"),
+    };
+    fn named(function: &mut code::Function, from: &str, to: &str) {
+        fn body(statements: &mut [Statement], from: &str, to: &str) {
+            for statement in statements.iter_mut() {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, .. }) if name == from => *name = to.to_owned(),
+                    Statement::ForRange { index, body: inner, .. } => {
+                        if index == from {
+                            *index = to.to_owned();
                         }
-                        Dependency::Variable(name) => {
-                            let other = bindings.iter().position(|other| local(other) == *name);
-                            found.extend(other.and_then(|other| homes[other]));
-                        }
-                        _ => {}
+                        body(inner, from, to);
                     }
-                }
-                if found.len() == 1 {
-                    homes[index] = found.into_iter().next();
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        if homes.iter().all(Option::is_none) {
-            return Err(unordered);
-        }
-        let mut moved_ctx = ctx.clone();
-        let mut moved = Vec::new();
-        let mut kept = Vec::new();
-        for (binding, home) in bindings.iter().zip(&homes) {
-            match home {
-                Some(home) => {
-                    let holder = child_node(&children[*home]);
-                    moved_ctx.moved.push((binding.name.clone(), holder, ctx.site));
-                    moved.push((holder, binding.clone()));
-                }
-                None => kept.push(binding.clone()),
-            }
-        }
-        let mut second = operations(fields_value, &kept, held, children, frame, &moved_ctx, lang, root, &moved)?;
-        // a step hands back only what something outside it reads, the entry scope keeps everything for the result
-        if !root {
-            let first_child = second.len() - children.len();
-            for (holder, binding) in &moved {
-                if held.iter().any(|held| held.name == binding.name) {
-                    continue;
-                }
-                let name = local(binding);
-                let own = children
-                    .iter()
-                    .position(|child| child_node(child) == *holder)
-                    .map(|index| first_child + index);
-                let mut read = false;
-                for (index, operation) in second.iter().enumerate() {
-                    if Some(index) == own {
-                        continue;
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        body(then_body, from, to);
+                        body(else_body, from, to);
                     }
-                    code::rewrite(&mut operation.code.clone(), &mut |found| {
-                        read |= matches!(found, Expr::Read { dependency: Dependency::Field(_, key), .. } if *key == name);
-                    });
+                    Statement::Repeat { body: inner, .. } | Statement::TraceScope { body: inner, .. } => body(inner, from, to),
+                    Statement::Function(inner) => named(inner, from, to),
+                    _ => {}
                 }
-                if !read {
-                    moved_ctx.unkept.push(binding.name.clone());
-                }
-            }
-            if !moved_ctx.unkept.is_empty() {
-                second = operations(fields_value, &kept, held, children, frame, &moved_ctx, lang, root, &moved)?;
             }
         }
-        crate::mocking::code::planning::order(second, frame)
+        for parameter in &mut function.parameters {
+            if parameter.name == from {
+                parameter.name = to.to_owned();
+            }
+        }
+        body(&mut function.body, from, to);
     }
-    #[allow(clippy::too_many_arguments)]
-    fn operations(
-        fields_value: Option<&SpanFields>,
-        bindings: &[Binding],
-        held: &[Binding],
-        children: &[Child],
-        frame: &str,
-        ctx: &Context<'_>,
-        lang: ScorerLang,
-        root: bool,
-        moved: &[(NodeId, Binding)],
-    ) -> Result<Vec<Operation>, String> {
-        let mut operations = Vec::new();
-        for binding in held {
-            if ctx.unkept.contains(&binding.name) {
-                continue;
-            }
-            // kept for the scope above, wherever below this scope the value is declared
-            let name = &ctx.local_names.iter().find(|(name, _)| *name == binding.name).unwrap().1;
-            let value = expression(&Value::VarRef(binding.name.clone()), ctx, lang)?;
-            operations.push(Operation {
-                key: Dependency::Field(frame.into(), name.clone()),
-                reads: value.references(),
-                code: vec![assign(Expr::from(frame).member("fields").index(Expr::string(name)), value)],
-            });
-        }
-        for binding in bindings {
-            if ctx.aliases.iter().any(|(alias, _)| *alias == binding.name) {
-                continue;
-            }
-            let name = &ctx.local_names.iter().find(|(name, _)| *name == binding.name).unwrap().1;
-            let value = expression(&binding.value, ctx, lang)?;
-            operations.push(Operation {
-                key: Dependency::Variable(name.clone()),
-                reads: value.references(),
-                code: vec![Statement::Variable(Variable::constant(name, value.lazy()))],
-            });
-            // a value another scope reads is kept on the frame that declares it
-            let shared = !held.iter().any(|held| held.name == binding.name)
-                && (ctx.model.refs.iter())
-                    .any(|reference| matches!(&reference.accessor, Accessor::Binding(found) if *found == binding.name));
-            if shared {
-                operations.push(Operation {
-                    key: Dependency::Field(frame.into(), name.clone()),
-                    reads: HashSet::from([Dependency::Variable(name.clone())]),
-                    code: vec![assign(
-                        Expr::from(frame).member("fields").index(Expr::string(name)),
-                        if ctx.direct {
-                            Expr::call(name.as_str(), vec![])
-                        } else {
-                            Expr::Name(name.clone())
-                        },
-                    )],
-                });
-            }
-        }
-        if let Some(fields_value) = fields_value {
-            for (key, mut value) in fields(fields_value, ctx, lang, root)? {
-                // an entry that another entry of the same object reads is computed first, under its own name
-                let own = Dependency::Field(frame.into(), key.clone());
-                if ctx.direct
-                    && value.references().contains(&own)
-                    && let Expr::Object(entries) = &mut value
-                {
-                    let mut wanted = Vec::new();
-                    for (_, entry) in entries.iter_mut() {
-                        code::rewrite_expr(entry, &mut |found| {
-                            if let Expr::Call { function, args, .. } = found
-                                && matches!(&**function, Expr::Name(name) if name == "_index")
-                                && let [Expr::Read { dependency, .. }, Expr::String(part)] = args.as_slice()
-                                && *dependency == own
-                            {
-                                let name = if lang == ScorerLang::Python {
-                                    format!("{key}_{part}")
-                                } else {
-                                    let mut name = key.clone();
-                                    for word in part.split('_').filter(|word| !word.is_empty()) {
-                                        name.push_str(&word[..1].to_uppercase());
-                                        name.push_str(&word[1..]);
-                                    }
-                                    name
-                                };
-                                // a name already in use leaves the read as it was, and the scope unordered
-                                if !ctx.local_names.iter().any(|(_, local)| *local == name) {
-                                    wanted.push((part.clone(), name.clone()));
-                                    *found = Expr::Name(name);
-                                }
-                            }
-                        });
-                    }
-                    for (part, name) in wanted {
-                        let Some((_, entry)) = entries.iter_mut().find(|(entry, _)| *entry == part) else {
-                            continue;
-                        };
-                        if matches!(entry, Expr::Name(found) if *found == name) {
-                            continue;
-                        }
-                        let computed = std::mem::replace(entry, Expr::Name(name.clone()));
-                        operations.push(Operation {
-                            key: Dependency::Variable(name.clone()),
-                            reads: computed.references(),
-                            code: vec![Statement::Variable(Variable::constant(&name, computed))],
-                        });
-                    }
-                }
-                let reads = value.references();
-                let statement = if ctx.direct {
-                    let value = Expr::call("_value", vec![value]);
-                    Statement::Evaluate(Expr::Call {
-                        function: Box::new(Expr::from(frame).member("log")),
-                        args: vec![],
-                        keywords: vec![(key.clone(), value)],
-                    })
-                } else {
-                    assign(Expr::from(frame).member("fields").index(Expr::string(&key)), value.lazy())
-                };
-                operations.push(Operation {
-                    key: Dependency::Field(frame.into(), key),
-                    reads,
-                    code: vec![statement],
-                });
-            }
-        }
-        let mut previous = None;
-        for child in children {
-            let node = child_node(child);
-            let held: Vec<_> = (moved.iter())
-                .filter(|(holder, _)| *holder == node)
-                .map(|(_, binding)| binding.clone())
-                .collect();
-            let mut operation = child_operation(child, &held, frame, ctx, lang)?;
-            if ctx.model.ordered
-                && let Some(previous) = previous
-            {
-                operation.reads.insert(previous);
-            }
-            previous = Some(operation.key.clone());
-            operations.push(operation);
-        }
-        Ok(operations)
-    }
-    fn child_operation(
-        child: &Child,
-        held: &[Binding],
-        parent: &str,
-        ctx: &Context<'_>,
-        lang: ScorerLang,
-    ) -> Result<Operation, String> {
-        let node = child_node(child);
-        let names = ctx.names(node);
-        let frame = &names.state;
-        let mut child_ctx = ctx.clone();
-        child_ctx.site = node;
-        child_ctx.frames.push((node, frame.clone()));
-        let empty = Vec::new();
-        let (name, kind, bindings, children, fields) = match child {
-            Child::Span(v) => (
-                v.name.as_str(),
-                match v.kind {
-                    SpanKind::Task => "task",
-                    SpanKind::Tool => "tool",
-                    SpanKind::Llm => "llm",
-                    SpanKind::Function => "function",
-                },
-                &v.bindings,
-                &v.children,
-                Some(&v.fields),
-            ),
-            Child::Repeat(v) => (
-                v.name.as_deref().unwrap_or("repeat"),
-                "repeat",
-                &v.bindings,
-                &v.children,
-                None,
-            ),
-            Child::Choice(v) => (
-                v.name.as_deref().unwrap_or("choice"),
-                "choice",
-                &v.bindings,
-                &v.children,
-                None,
-            ),
-            Child::Maybe(v) => (v.name.as_deref().unwrap_or("maybe"), "maybe", &v.bindings, &v.children, None),
-            Child::Scorer(v) => (v.name.as_str(), "scorer", &v.bindings, &empty, None),
+    let mut names: Vec<String> = function.parameters.iter().map(|parameter| parameter.name.clone()).collect();
+    names.extend(code::declared(&function.body));
+    names.sort_unstable();
+    names.dedup();
+    for name in &names {
+        let Some(stem) = name.strip_suffix(output).filter(|stem| !stem.is_empty()) else {
+            continue;
         };
-        let mut parameters = vec![];
-        if matches!(child, Child::Repeat(_)) {
-            parameters = [&names.index, &names.count]
-                .into_iter()
-                .map(|name| {
-                    let p = code::Parameter::new(name);
-                    if lang == ScorerLang::Typescript {
-                        p.typed("number")
-                    } else {
-                        p
-                    }
-                })
-                .collect();
-            child_ctx.iterations.push((node, names.index.clone(), names.count.clone()));
+        let to = format!("{stem}{result}");
+        if names.contains(&to) {
+            continue;
         }
-        let branching = matches!(child, Child::Choice(_) | Child::Maybe(_));
-        if matches!(child, Child::Choice(_)) && !held.is_empty() {
-            return Err("a value cannot be held by a choice of paths".into());
-        }
-        // an optional path declares what it holds where the path runs
-        let outer_held = if branching { &[] } else { held };
-        let mut work = scope_holding(
-            fields,
-            bindings,
-            outer_held,
-            if branching { &[] } else { children },
-            frame,
-            &child_ctx,
-            lang,
-            false,
-        )?;
-        match child {
-            Child::Scorer(v) => {
-                work.push(Statement::Evaluate(Expr::call(
-                    "_score_span",
-                    vec![
-                        frame.clone().into(),
-                        parent.into(),
-                        Expr::string(&v.name),
-                        expression(&v.score, &child_ctx, lang)?,
-                        v.reason
-                            .as_ref()
-                            .map(|(value, _)| expression(value, &child_ctx, lang))
-                            .transpose()?
-                            .unwrap_or(Expr::Null),
-                    ],
-                )));
-            }
-            Child::Choice(_) => {
-                work.push(assign(
-                    Expr::from(frame.clone()).member("fields").index(Expr::string("chosen")),
-                    Expr::call("_pick", vec![Expr::number(children.len()), random_name(lang).into()]),
-                ));
-                for (index, child) in children.iter().enumerate() {
-                    work.push(Statement::If {
-                        condition: read_field(frame.clone().into(), "chosen", ctx.direct)
-                            .binary(BinOp::Eq, Expr::number(index)),
-                        then_body: scope(None, &[], std::slice::from_ref(child), frame, &child_ctx, lang, false)?,
-                        else_body: vec![],
-                    });
+        named(function, name, &to);
+        code::rewrite(&mut function.body, &mut |value| match value {
+            Expr::Name(found) if found == name => *found = to.clone(),
+            Expr::Read { dependency, .. } => {
+                let (Dependency::Variable(found) | Dependency::Field(found, _) | Dependency::Child(found, _)) = dependency;
+                if found == name {
+                    *found = to.clone();
                 }
-            }
-            Child::Repeat(v) => {
-                if let Some(again) = &v.again {
-                    let condition = expression(&again.condition, &child_ctx, lang)?;
-                    work.push(assign(
-                        Expr::from(frame.clone()).member("fields").index(Expr::string("again")),
-                        if ctx.direct {
-                            Expr::call("_boolean", vec![condition])
-                        } else {
-                            condition.lazy()
-                        },
-                    ));
-                }
-            }
-            Child::Maybe(v) => {
-                work.push(assign(
-                    Expr::from(frame.clone()).member("fields").index(Expr::string("included")),
-                    Expr::call("_include", vec![expression(&v.chance, ctx, lang)?, random_name(lang).into()]),
-                ));
-                work.push(Statement::If {
-                    condition: Expr::call("_boolean", vec![read_field(frame.clone().into(), "included", ctx.direct)]),
-                    then_body: scope_holding(None, &[], held, children, frame, &child_ctx, lang, false)?,
-                    else_body: vec![],
-                });
             }
             _ => {}
-        }
-        work.push(Statement::Return(frame.clone().into()));
-        let mut function = code::Function::new(&names.function, parameters);
-        if lang == ScorerLang::Typescript {
-            function.returns = Some("Span".into());
-        }
-        function.declare(frame, scope_expr(name, kind, parent.into()))?;
-        if ctx.direct {
-            function.body.push(Statement::TraceScope {
-                scope: frame.clone().into(),
-                body: work,
-            });
-        } else {
-            function.body.extend(work);
-        }
-        let call = if let Child::Repeat(v) = child {
-            match &v.again {
-                // a loop is known to its parent before its rounds run, so a round can read the one before it
-                Some(again) => Expr::call(
-                    "_loop",
-                    vec![
-                        parent.into(),
-                        Expr::string(frame),
-                        names.function.clone().into(),
-                        Expr::string(name),
-                        match &again.limit {
-                            Some(limit) => expression(limit, ctx, lang)?,
-                            None => Expr::Null,
-                        },
-                    ],
-                ),
-                None => Expr::call(
-                    "_repeat",
-                    vec![
-                        expression(&v.count, ctx, lang)?,
-                        names.function.clone().into(),
-                        Expr::string(name),
-                    ],
-                ),
-            }
-        } else {
-            Expr::call(names.function.clone(), vec![])
-        };
-        let mut code = vec![Statement::Function(function)];
-        let target = Expr::from(parent).member("children").index(Expr::string(frame));
-        if ctx.direct {
-            code.push(Statement::Variable(Variable::constant(frame, call)));
-            code.push(assign(target, frame.clone().into()));
-        } else {
-            code.push(assign(target, call.lazy()));
-        }
-        // a loop reads its own earlier rounds, which is not a dependency on itself
-        let key = Dependency::Child(parent.into(), frame.clone());
-        let mut reads = code::references(&code);
-        reads.remove(&key);
-        Ok(Operation { key, reads, code })
+        });
     }
 }
-// Prefer native values after dependency ordering has established execution order.
-mod native {
+
+// A value that is only ever handed straight on under another name is given that name where it is made.
+fn renamed_once(function: &mut code::Function) {
+    fn target(statement: &Statement) -> Option<&str> {
+        match statement {
+            Statement::Variable(Variable::Declare { name, .. }) => Some(name),
+            Statement::Variable(Variable::Assign {
+                name: Expr::Name(name), ..
+            }) => Some(name),
+            _ => None,
+        }
+    }
+    fn value(statement: &Statement) -> Option<&Expr> {
+        match statement {
+            Statement::Variable(Variable::Declare { value, .. } | Variable::Assign { value, .. }) => Some(value),
+            _ => None,
+        }
+    }
+    // how often a name is written and how often each write is followed by handing it on
+    fn count(body: &[Statement], name: &str, written: &mut usize, handed: &mut usize) {
+        for (index, statement) in body.iter().enumerate() {
+            if target(statement) == Some(name) {
+                *written += 1;
+                let next = body.get(index + 1);
+                let call = matches!(value(statement), Some(Expr::Call { .. }));
+                if call
+                    && next.and_then(target).is_some_and(|other| other != name)
+                    && matches!(next.and_then(value), Some(Expr::Name(read)) if read == name)
+                {
+                    *handed += 1;
+                }
+            }
+            match statement {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    count(then_body, name, written, handed);
+                    count(else_body, name, written, handed);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    count(body, name, written, handed)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut names: Vec<String> = code::declared(&function.body);
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        let (mut written, mut handed) = (0, 0);
+        count(&function.body, &name, &mut written, &mut handed);
+        let read = {
+            let mut read = 0;
+            let mut body = function.body.clone();
+            code::rewrite(&mut body, &mut |value| {
+                if matches!(value, Expr::Name(found) if *found == name) {
+                    read += 1;
+                }
+            });
+            read
+        };
+        // a write through a name target is counted as a read by the walk, once for each
+        let assigned = {
+            fn assigns(body: &[Statement], name: &str) -> usize {
+                body.iter()
+                    .map(|statement| match statement {
+                        Statement::Variable(Variable::Assign {
+                            name: Expr::Name(found), ..
+                        }) => usize::from(found == name),
+                        Statement::If {
+                            then_body, else_body, ..
+                        } => assigns(then_body, name) + assigns(else_body, name),
+                        Statement::Repeat { body, .. }
+                        | Statement::ForRange { body, .. }
+                        | Statement::TraceScope { body, .. } => assigns(body, name),
+                        _ => 0,
+                    })
+                    .sum()
+            }
+            assigns(&function.body, &name)
+        };
+        if written == 0 || written != handed || read - assigned != handed {
+            continue;
+        }
+        fn hand(body: &mut Vec<Statement>, name: &str) {
+            let mut index = 0;
+            while index < body.len() {
+                if target(&body[index]) == Some(name) {
+                    let made = match body.remove(index) {
+                        Statement::Variable(Variable::Declare { value, annotation, .. }) => (value, annotation),
+                        Statement::Variable(Variable::Assign { value, .. }) => (value, None),
+                        _ => unreachable!("the statement gives the name a value"),
+                    };
+                    match &mut body[index] {
+                        Statement::Variable(Variable::Declare { value, annotation, .. }) => {
+                            *value = made.0;
+                            if annotation.is_none() {
+                                *annotation = made.1;
+                            }
+                        }
+                        Statement::Variable(Variable::Assign { value, .. }) => *value = made.0,
+                        _ => unreachable!("the next statement hands the value on"),
+                    }
+                }
+                match &mut body[index] {
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        hand(then_body, name);
+                        hand(else_body, name);
+                    }
+                    Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                        hand(body, name)
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+        }
+        hand(&mut function.body, &name);
+    }
+}
+
+// A value the entry function works out at length from little is a function of its own, named for the
+// value, so the entry function reads as the steps it takes. It is given the context when it draws and
+// the values it reads, each of which is declared with its type.
+fn drawn(functions: &mut Vec<code::Function>, lang: ScorerLang) {
+    const LONG: usize = 16;
+    let Some(position) = functions.iter().position(|function| function.name == details_name(lang)) else {
+        return;
+    };
+    let mut entry = functions[position].clone();
+    let mut locals: HashSet<String> = entry.parameters.iter().map(|parameter| parameter.name.clone()).collect();
+    locals.extend(code::declared(&entry.body));
+    let mut taken: HashSet<String> = functions.iter().map(|function| function.name.clone()).collect();
+    taken.extend(locals.iter().cloned());
+    // the values whose type is written where they are declared, and only once
+    use std::collections::HashMap;
+    fn typed(body: &[Statement], text: &str, found: &mut HashMap<String, Option<String>>) {
+        // text put together from a written part is text, whatever it is joined with
+        fn written(value: &Expr) -> bool {
+            match value {
+                Expr::String(_) | Expr::Template(_) => true,
+                Expr::Binary {
+                    left,
+                    op: BinOp::Add,
+                    right,
+                } => written(left) || written(right),
+                _ => false,
+            }
+        }
+        for statement in body {
+            match statement {
+                Statement::Variable(Variable::Declare {
+                    name, annotation, value, ..
+                }) => {
+                    let annotation = annotation.clone().or_else(|| written(value).then(|| text.to_owned()));
+                    let known = found.entry(name.clone()).or_insert_with(|| annotation.clone());
+                    if *known != annotation {
+                        *known = None;
+                    }
+                }
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    typed(then_body, text, found);
+                    typed(else_body, text, found);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    typed(body, text, found)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut types = HashMap::new();
+    typed(
+        &entry.body,
+        if lang == ScorerLang::Python { "str" } else { "string" },
+        &mut types,
+    );
+    types.insert("context".into(), Some("ExecutionContext".into()));
+    struct Made<'a> {
+        lang: ScorerLang,
+        locals: &'a HashSet<String>,
+        types: &'a HashMap<String, Option<String>>,
+        taken: &'a mut HashSet<String>,
+        functions: Vec<code::Function>,
+    }
+    fn walk(body: &mut [Statement], made: &mut Made) {
+        for statement in body {
+            match statement {
+                Statement::Variable(Variable::Declare {
+                    name, value, annotation, ..
+                }) if value.size() >= LONG => {
+                    let mut read: Vec<String> = (value.references().into_iter())
+                        .map(|read| match read {
+                            Dependency::Variable(name) | Dependency::Field(name, _) | Dependency::Child(name, _) => name,
+                        })
+                        .filter(|read| made.locals.contains(read))
+                        .collect();
+                    read.sort_unstable_by_key(|read| (read != "context", read.clone()));
+                    read.dedup();
+                    let known = read.iter().all(|read| made.types.get(read).is_some_and(Option::is_some));
+                    if read.is_empty() || !known || read.contains(name) {
+                        continue;
+                    }
+                    let verb = if read[0] == "context" { "draw" } else { "build" };
+                    let base = match made.lang {
+                        ScorerLang::Python => format!("{verb}_{name}"),
+                        ScorerLang::Typescript => format!("{verb}{}{}", name[..1].to_ascii_uppercase(), &name[1..]),
+                    };
+                    let parameters: Vec<code::Parameter> = (read.iter())
+                        .map(|read| code::Parameter::new(read.clone()).typed(made.types[read].clone().unwrap_or_default()))
+                        .collect();
+                    let body = vec![Statement::Return(value.clone())];
+                    // the same value worked out the same way in two places is one function
+                    let same = (made.functions.iter())
+                        .find(|known| known.name.starts_with(&base) && known.parameters == parameters && known.body == body)
+                        .map(|known| known.name.clone());
+                    let called = same.unwrap_or_else(|| {
+                        let mut called = base.clone();
+                        let mut number = 2;
+                        while made.taken.contains(&called) {
+                            called = format!("{base}{}{number}", if made.lang == ScorerLang::Python { "_" } else { "" });
+                            number += 1;
+                        }
+                        made.taken.insert(called.clone());
+                        let mut function = code::Function::new(called.clone(), parameters);
+                        function.returns = annotation.clone();
+                        function.body = body;
+                        made.functions.push(function);
+                        called
+                    });
+                    *value = Expr::call(called.as_str(), read.iter().map(|read| Expr::from(read.as_str())).collect());
+                    *annotation = None;
+                }
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    walk(then_body, made);
+                    walk(else_body, made);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    walk(body, made)
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut made = Made {
+        lang,
+        locals: &locals,
+        types: &types,
+        taken: &mut taken,
+        functions: Vec::new(),
+    };
+    walk(&mut entry.body, &mut made);
+    let made = made.functions;
+    functions[position] = entry;
+    functions.splice(position..position, made);
+}
+
+/// What stands in a step for the call of the system that answers it, until the system's module is named.
+pub(super) const SERVED_CALL: &str = "served by system";
+
+/// A system an agent's tools call, as the planner writes it: a function for each tool and each graph
+/// of timers, and the tables those read besides what the system holds.
+#[derive(Clone, Debug)]
+pub(super) struct Mocked {
+    pub vertex: bts_lang::VertexId,
+    // the name the system states
+    pub system: String,
+    // each tool by the name of its span
+    pub tools: Vec<(String, code::Function)>,
+    pub members: Vec<code::Function>,
+    pub tables: Vec<(String, Expr)>,
+    // whether a graph of timers reads the system's clock
+    pub timed: bool,
+    // the fields a call gives a whole new value, and the fields a call changes inside
+    pub replaced: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+/// The file a system's module is written to and the name an agent reads it by.
+pub(super) fn system_names(system: &str, lang: ScorerLang) -> Result<(String, String), String> {
+    let module = super::planning::module_stem(system)?;
+    let name = match lang {
+        ScorerLang::Python => module.clone(),
+        ScorerLang::Typescript => cased(&module, lang),
+    };
+    Ok((module, name))
+}
+
+// a name as a function of the language is written
+fn cased(name: &str, lang: ScorerLang) -> String {
+    match lang {
+        ScorerLang::Python => name.to_owned(),
+        ScorerLang::Typescript => {
+            let mut parts = name.split('_').filter(|part| !part.is_empty());
+            let first = parts.next().unwrap_or_default().to_string();
+            parts.fold(first, |name, part| name + &part[..1].to_ascii_uppercase() + &part[1..])
+        }
+    }
+}
+
+// A system the agent's tools call is a module of its own. It holds what the system knows, which a
+// call may change, and one function for each tool. The step that is the tool hands the system its
+// request and the run, and reads what comes back.
+fn outside(
+    functions: &mut [code::Function],
+    mocked: Vec<Mocked>,
+    systems: &[crate::mocking::System],
+    lang: ScorerLang,
+) -> Result<Vec<Outside>, String> {
+    fn written(value: &Json) -> Expr {
+        match value {
+            Json::Null => Expr::Null,
+            Json::Bool(flag) => Expr::Bool(*flag),
+            Json::Number(number) => Expr::Number(number.to_string()),
+            Json::String(text) => Expr::string(text),
+            Json::Array(items) => Expr::Array(items.iter().map(written).collect()),
+            Json::Object(fields) => Expr::Object(fields.iter().map(|(key, value)| (key.clone(), written(value))).collect()),
+        }
+    }
+    let mut modules = Vec::new();
+    for system in mocked {
+        let (module, name) = system_names(&system.system, lang)?;
+        let mut known = Outside {
+            module,
+            name: name.clone(),
+            ..Outside::default()
+        };
+        // what the system holds when a run starts, then what its graphs stand on
+        let held = systems.iter().find(|known| known.name == system.system);
+        let mut replaced = Vec::new();
+        for (field, value) in held.into_iter().flat_map(|held| &held.held) {
+            if system.replaced.contains(field) {
+                replaced.push((field.clone(), written(value)));
+                continue;
+            }
+            let name = field.to_ascii_uppercase();
+            if system.changed.contains(field) {
+                known.open.push(name.clone());
+            }
+            known.constants.push((name, written(value)));
+        }
+        // what a call replaces whole is kept in one table, so a call can put a new value in its place
+        if !replaced.is_empty() {
+            known.open.push("HELD".into());
+            known.constants.push(("HELD".into(), Expr::Object(replaced)));
+        }
+        known.constants.extend(system.tables);
+        if system.timed {
+            known.constants.push((
+                "CLOCK".into(),
+                Expr::New {
+                    class: "Clock".into(),
+                    args: Vec::new(),
+                },
+            ));
+        }
+        let tables: Vec<String> = known.constants.iter().map(|(name, _)| name.clone()).collect();
+        // a table read by a key it does not hold fails, as the call would have
+        let native = |body: &mut Vec<Statement>| {
+            // a system draws from the run that calls it
+            code::rewrite(body, &mut |value| {
+                if matches!(value, Expr::Name(name) if name == random_name(lang)) {
+                    *value = Expr::from("context").member("random");
+                }
+            });
+            if lang == ScorerLang::Python {
+                code::rewrite(body, &mut |value| {
+                    if let Expr::Call { function, args, .. } = value
+                        && matches!(&**function, Expr::Op(Op::Index))
+                        && let [Expr::Name(table), key] = &args[..]
+                        && tables.contains(table)
+                        && !matches!(key, Expr::String(_))
+                    {
+                        *value = Expr::from(table.as_str()).index(key.clone());
+                    }
+                });
+            }
+        };
+        for mut member in system.members {
+            member.name = cased(&member.name, lang);
+            native(&mut member.body);
+            known.functions.push(member);
+        }
+        for (span, mut asked) in system.tools {
+            // the step that is this tool, which says what the function is called and what it is handed
+            // two steps can share a span name, so the one taken is the first still waiting on its system
+            let step = functions.iter_mut().position(|function| {
+                let [
+                    Statement::Variable(Variable::Declare {
+                        value: Expr::Call { function: traced, args, .. },
+                        ..
+                    }),
+                    Statement::TraceScope { body, .. },
+                ] = &mut function.body[..]
+                else {
+                    return false;
+                };
+                let mut waiting = false;
+                code::rewrite(body, &mut |value| {
+                    waiting |= matches!(value, Expr::Call { function, .. } if matches!(&**function, Expr::Name(name) if name == SERVED_CALL));
+                });
+                waiting
+                    && matches!(&**traced, Expr::Member(_, method) if method == "trace")
+                    && matches!(&args[..], [Expr::String(found), Expr::String(kind), ..] if *found == span && kind == "tool")
+            });
+            let Some(step) = step else { continue };
+            let step = &mut functions[step];
+            asked.name = step.name.clone();
+            let [_, Statement::TraceScope { body, .. }] = &mut step.body[..] else {
+                unreachable!("the step was matched above")
+            };
+            let request = body.iter().find_map(|statement| match statement {
+                Statement::Variable(Variable::Declare {
+                    name, value, annotation, ..
+                }) if name == "request" => {
+                    let passed = |parameter: &&code::Parameter| matches!(value, Expr::Name(name) if *name == parameter.name);
+                    let named = (step.parameters.iter())
+                        .find(passed)
+                        .and_then(|parameter| parameter.annotation.clone());
+                    Some(named.or_else(|| annotation.clone()))
+                }
+                _ => None,
+            });
+            let Some(annotation) = request else {
+                return Err(format!(
+                    "the tool `{span}` of a system keeps what it is asked with as its request"
+                ));
+            };
+            // a call asked with nothing still hands the system a request
+            asked.parameters[0].annotation = match lang {
+                ScorerLang::Typescript => annotation.or_else(|| Some("Record<string, unknown>".into())),
+                ScorerLang::Python => annotation,
+            };
+            // the system's function takes the tool's own name where that reads as one, and two steps
+            // that ask the same thing of the system share the function
+            native(&mut asked.body);
+            let stated = cased(&span, lang);
+            let plain = span.starts_with(|first: char| first.is_ascii_lowercase())
+                && span
+                    .chars()
+                    .all(|part| part.is_ascii_lowercase() || part.is_ascii_digit() || part == '_')
+                && !reserved().contains(&stated);
+            let same = |function: &code::Function| function.body == asked.body && function.parameters == asked.parameters;
+            let shared = (known.functions.iter()).any(|function| function.name == stated && same(function));
+            if plain && (shared || !known.functions.iter().any(|function| function.name == stated)) {
+                asked.name = stated;
+            }
+            let calls = Expr::call(
+                Expr::from(name.as_str()).member(asked.name.as_str()),
+                vec!["request".into(), "context".into()],
+            );
+            code::rewrite(body, &mut |value| {
+                if matches!(value, Expr::Call { function, .. } if matches!(&**function, Expr::Name(name) if name == SERVED_CALL))
+                {
+                    *value = calls.clone();
+                }
+            });
+            // a tool written once in a graph that is used several times is one function of the system
+            if known.functions.iter().any(|function| function.name == asked.name) {
+                continue;
+            }
+            known.functions.push(asked);
+        }
+        modules.push(known);
+    }
+    Ok(modules)
+}
+
+fn scope_expr(name: &str, kind: &str, parent: Expr) -> Expr {
+    Expr::New {
+        class: "Span".into(),
+        args: vec![Expr::string(name), Expr::string(kind), parent, "logger".into()],
+    }
+}
+
+// The types of the values an agent holds, settled once dependency ordering has established execution order.
+mod typing {
     use super::*;
     use std::collections::HashMap;
     #[derive(Clone, Debug)]
@@ -2088,7 +2461,6 @@ mod native {
         Unknown,
         Span(HashMap<String, Type>, HashMap<String, Type>),
         List(Box<Type>),
-        Record(Box<Branch>),
         Product(Box<Step>),
         Value,
         Optional(Box<Type>),
@@ -2115,20 +2487,13 @@ mod native {
         pending: HashMap<String, Expr>,
         captured: HashSet<String>,
         returns: HashMap<String, Type>,
-        branches: HashMap<String, Branch>,
-        records: HashMap<String, Record>,
         exports: HashMap<String, Vec<String>>,
         // the steps inside a step that are read from outside it
         nested: HashMap<String, Vec<String>>,
         // what each step that ran here hands back
         steps: HashMap<String, Type>,
-        // what decides whether a scope runs, by its frame
-        gates: HashMap<String, Expr>,
-        // the records a scope is sure to find filled when it runs, by its frame
-        guarded: HashMap<String, Vec<String>>,
-        // the records whose steps are sure to have run
-        present: HashSet<String>,
-        collections: HashMap<String, (Expr, Branch)>,
+        // the steps declared here or around here that take their span, which the blocks inside call too
+        lifted: HashMap<String, Lifted>,
         input: Option<Type>,
         types: std::rc::Rc<std::cell::RefCell<HashMap<String, Type>>>,
         // what the provider helpers return
@@ -2215,7 +2580,7 @@ mod native {
     fn told(kind: &Type) -> crate::mocking::Known {
         use crate::mocking::Known;
         match kind {
-            Type::Unknown | Type::Deferred(_) | Type::Span(..) | Type::Record(_) | Type::Product(_) => Known::Unknown,
+            Type::Unknown | Type::Deferred(_) | Type::Span(..) | Type::Product(_) => Known::Unknown,
             Type::Value => Known::Plain,
             Type::Null => Known::Null,
             Type::Bool => Known::Bool,
@@ -2261,14 +2626,6 @@ mod native {
             },
         }
     }
-    #[derive(Clone, Debug)]
-    struct Branch {
-        span: Type,
-        fields: HashMap<String, Type>,
-        children: HashMap<String, (String, Type)>,
-        // what decided whether the scope ran
-        gate: Option<Expr>,
-    }
     // what a step hands back, which is its output alone unless something else of it is read
     #[derive(Clone, Debug)]
     struct Step {
@@ -2277,13 +2634,6 @@ mod native {
         children: HashMap<String, (String, Type)>,
     }
     impl Step {
-        fn plain(output: Type) -> Self {
-            Step {
-                output,
-                fields: HashMap::new(),
-                children: HashMap::new(),
-            }
-        }
         fn bundled(&self) -> bool {
             self.fields.keys().any(|key| key != "output") || !self.children.is_empty()
         }
@@ -2299,20 +2649,7 @@ mod native {
             )
         }
     }
-    impl Branch {
-        // a step that hands nothing back has no place in what its scope returns
-        fn silent(&self, kind: &Type) -> bool {
-            !self.fields.is_empty() && matches!(kind, Type::Null)
-        }
-        fn results(&self) -> impl Iterator<Item = &(String, Type)> {
-            self.children.values().filter(|(_, kind)| !self.silent(kind))
-        }
-    }
     #[derive(Clone)]
-    struct Record {
-        value: Expr,
-        shape: Branch,
-    }
     struct Lifted {
         frame: String,
         constructor: Expr,
@@ -2320,8 +2657,6 @@ mod native {
         span: Type,
         step: Step,
     }
-    // recorded among the types when a plan has no ordered form after all
-    const UNPRINTABLE: &str = "!unprintable";
     fn schema(value: &Expr, nullable: &HashSet<String>) -> Option<Json> {
         Some(match value {
             Expr::String(_) => json!({"type":"string"}),
@@ -2360,6 +2695,7 @@ mod native {
         match schema["type"].as_str() {
             Some("string") => Type::String,
             Some("number") => Type::Number,
+            Some("integer") => Type::Integer(i128::from(i64::MIN), i128::from(i64::MAX)),
             Some("boolean") => Type::Bool,
             Some("null") => Type::Null,
             Some("array") => Type::List(Box::new(schema_type(&schema["items"]))),
@@ -2389,7 +2725,7 @@ mod native {
         lang: ScorerLang,
         numbered: &[(String, String)],
         helpers: &[crate::mocking::Helper],
-    ) -> Option<Vec<(String, Json)>> {
+    ) -> Vec<(String, Json)> {
         let counts: Counts = std::rc::Rc::new(Results {
             counts: (helpers.iter())
                 .filter(|helper| helper.counts)
@@ -2410,18 +2746,18 @@ mod native {
         for f in functions.iter_mut() {
             code::rewrite(&mut f.body, &mut |value| {
                 if let Expr::Call { function, args, .. } = value
-                    && matches!(&**function, Expr::Name(n) if n == "_index")
+                    && matches!(&**function, Expr::Op(Op::Index))
                     && let Some(Expr::String(key)) = args.get(1)
                 {
                     accessed.insert(key.clone());
                 }
                 if let Expr::Call { function, args, .. } = value
-                    && matches!(&**function, Expr::Name(n) if n == "_equal")
+                    && matches!(&**function, Expr::Op(Op::Equal))
                     && args.iter().any(|arg| matches!(arg, Expr::Null))
                 {
                     for arg in args {
                         if let Expr::Call { function, args, .. } = arg
-                            && matches!(&**function, Expr::Name(n) if n == "_index")
+                            && matches!(&**function, Expr::Op(Op::Index))
                             && let Some(Expr::String(key)) = args.get(1)
                         {
                             nullable.insert(key.clone());
@@ -2470,7 +2806,9 @@ mod native {
                         }
                         collect(&f.body, used, frames);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => collect(body, used, frames),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        collect(body, used, frames)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -2489,7 +2827,9 @@ mod native {
             for statement in body {
                 match statement {
                     Statement::Function(f) => localize(&mut f.body),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => localize(body),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        localize(body)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -2511,7 +2851,7 @@ mod native {
                         name,
                         value: Expr::Call { function, .. },
                         ..
-                    }) if matches!(&**function, Expr::Name(n) if n == "_lazy") => Some(name.clone()),
+                    }) if matches!(&**function, Expr::Op(Op::Lazy)) => Some(name.clone()),
                     _ => None,
                 })
                 .collect();
@@ -2568,12 +2908,14 @@ mod native {
         fn unread(body: &mut Vec<Statement>, read: &HashSet<String>) {
             body.retain(|statement| {
                 !matches!(statement, Statement::Variable(Variable::Declare { name, value: Expr::Call { function, .. }, .. })
-                    if matches!(&**function, Expr::Name(callee) if callee == "_lazy") && !read.contains(name))
+                    if matches!(&**function, Expr::Op(Op::Lazy)) && !read.contains(name))
             });
             for statement in body {
                 match statement {
                     Statement::Function(function) => unread(&mut function.body, read),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => unread(body, read),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        unread(body, read)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -2599,8 +2941,7 @@ mod native {
                 for function in functions {
                     let mut body = function.body.clone();
                     code::rewrite(&mut body, &mut |value| {
-                        if matches!(value, Expr::Call { function, .. } if matches!(&**function, Expr::Name(name) if name == "_lazy"))
-                        {
+                        if matches!(value, Expr::Call { function, .. } if matches!(&**function, Expr::Op(Op::Lazy))) {
                             total += 1;
                         }
                     });
@@ -2639,7 +2980,7 @@ mod native {
                         }
                         exported_fields(&function.body, &ancestors, exports, nested);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
                         exported_fields(body, ancestors, exports, nested)
                     }
                     Statement::If {
@@ -2718,9 +3059,6 @@ mod native {
             env.names.insert("input".into(), Type::Value);
             function.body = block(std::mem::take(&mut function.body), &mut env, lang, None);
         }
-        if types.borrow().contains_key(UNPRINTABLE) {
-            return None;
-        }
         own_traces(functions);
         for function in functions.iter_mut() {
             code::rewrite(&mut function.body, &mut |value| {
@@ -2742,7 +3080,8 @@ mod native {
         if let Some(schema) = &input_schema {
             contracts.push(("AgentInput".into(), schema.clone()));
         }
-        annotate(functions, &types.borrow(), &counts, &mut contracts, lang);
+        let handed = declared_types(functions, &mut types.borrow_mut(), &counts, lang);
+        annotate(functions, &types.borrow(), &handed, &counts, &mut contracts, lang);
         expand_results(functions, lang, &types.borrow(), &counts);
         local_names(functions, lang, numbered);
         native_locals(functions, &types.borrow(), &contracts, &counts, lang);
@@ -2752,8 +3091,12 @@ mod native {
         idioms(functions, lang);
         request_parameters(functions, lang);
         aliases(functions);
+        handed_on(functions);
         arithmetic_steps(functions, lang);
         silent_steps(functions, lang);
+        whole_objects(functions, &counts.helpers);
+        read_from_results(functions, lang);
+        apart_from_steps(functions, lang);
         // A step reached along more than one path is one function, however many places call it.
         loop {
             let same = |a: &code::Function, b: &code::Function| {
@@ -2777,80 +3120,6 @@ mod native {
                         *value = Expr::Name(kept.clone());
                     }
                 });
-            }
-        }
-        // A step that only holds values does nothing when it runs, since its values are computed
-        // where they are read. Its function and the calls nobody reads the result of are dropped.
-        fn holds_values(function: &code::Function) -> bool {
-            matches!(
-                function.body.as_slice(),
-                [
-                    Statement::Variable(Variable::Declare { name, value: Expr::Call { function: callee, args, keywords }, .. }),
-                    Statement::If { condition: Expr::Name(tested), then_body, else_body },
-                    Statement::Return(Expr::Object(fields)),
-                ] if matches!(&**callee, Expr::Member(_, member) if member == "chance")
-                    && matches!(args.as_slice(), [Expr::Number(always)] if always == "1")
-                    && keywords.is_empty()
-                    && tested == name
-                    && then_body.is_empty()
-                    && else_body.is_empty()
-                    && matches!(fields.as_slice(), [(_, Expr::Name(returned))] if returned == name)
-            )
-        }
-        fn drop_calls(body: &mut Vec<Statement>, holder: &str, read: &HashSet<String>) {
-            body.retain(|statement| {
-                !matches!(
-                    statement,
-                    Statement::Variable(Variable::Declare { name, value: Expr::Call { function, .. }, .. })
-                        if matches!(&**function, Expr::Name(called) if called == holder) && !read.contains(name)
-                )
-            });
-            for statement in body.iter_mut() {
-                match statement {
-                    Statement::If {
-                        then_body, else_body, ..
-                    } => {
-                        drop_calls(then_body, holder, read);
-                        drop_calls(else_body, holder, read);
-                    }
-                    Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => drop_calls(body, holder, read),
-                    _ => {}
-                }
-            }
-        }
-        let holders: Vec<String> = (functions.iter())
-            .filter(|function| !function.exported && !function.name.starts_with('_') && holds_values(function))
-            .map(|function| function.name.clone())
-            .collect();
-        for holder in holders {
-            for function in functions.iter_mut() {
-                // a result is read when its name appears anywhere but where it is declared
-                let mut read = HashSet::new();
-                code::rewrite(&mut function.body.clone(), &mut |value| {
-                    if let Expr::Name(name) = value {
-                        read.insert(name.clone());
-                    }
-                });
-                drop_calls(&mut function.body, &holder, &read);
-            }
-            let called = functions.iter().any(|function| {
-                function.name != holder && code::references(&function.body).contains(&Dependency::Variable(holder.clone()))
-            });
-            if !called {
-                // the result type goes with the function, unless something else still names it
-                let result = (functions.iter())
-                    .find(|function| function.name == holder)
-                    .and_then(|function| function.returns.clone());
-                functions.retain(|function| function.name != holder);
-                if let Some(result) = result {
-                    let named = functions.iter().any(|function| {
-                        function.returns.as_deref() == Some(result.as_str())
-                            || format!("{:?}", (&function.parameters, &function.body)).contains(&format!("\"{result}\""))
-                    });
-                    if !named {
-                        contracts.retain(|(name, _)| *name != result);
-                    }
-                }
             }
         }
         // A parameter its function never reads is not passed.
@@ -2945,6 +3214,10 @@ mod native {
                 break;
             }
         }
+        for function in functions.iter_mut() {
+            given_once(&mut function.body);
+            handed_over(&mut function.body);
+        }
         if let Some(schema) = input_schema {
             let name = if lang == ScorerLang::Python {
                 "parse_input"
@@ -2962,7 +3235,7 @@ mod native {
                 "validate_input",
                 vec!["value".into(), schema_expr(&schema)],
             )));
-            if let Some(execute) = functions.iter_mut().find(|f| f.name == "_execute") {
+            if let Some(execute) = functions.iter_mut().find(|f| f.name == details_name(lang)) {
                 let mut input = None;
                 for statement in &mut execute.body {
                     if let Statement::TraceScope { body, .. } = statement
@@ -2977,7 +3250,7 @@ mod native {
                         && let Some(Expr::Call {
                             function, args: values, ..
                         }) = args.first()
-                        && matches!(&**function,Expr::Name(n) if n=="_value")
+                        && matches!(&**function, Expr::Op(Op::Value))
                         && values.len() == 1
                     {
                         args[0] = values[0].clone();
@@ -2986,29 +3259,205 @@ mod native {
                 }
             }
             functions.insert(0, parse);
-            return Some(contracts);
+            return contracts;
         }
-        Some(contracts)
+        contracts
+    }
+    // A name an earlier pass knew only as plain data is what the finished code declares it with,
+    // where every declaration of it says what that is.
+    //
+    // A step takes what its callers hand it. Where they hand it something other than what its
+    // parameter's name holds elsewhere, the parameter is what they hand it, which is returned
+    // by step and parameter.
+    fn declared_types(
+        functions: &[code::Function],
+        types: &mut HashMap<String, Type>,
+        counts: &Counts,
+        lang: ScorerLang,
+    ) -> HashMap<(String, String), Type> {
+        fn vague(kind: &Type) -> bool {
+            match kind {
+                Type::Unknown | Type::Value => true,
+                Type::List(kind) | Type::Rest(kind) | Type::Optional(kind) => vague(kind),
+                Type::Array(items) => items.iter().any(vague),
+                Type::Object(fields) => fields.values().any(vague),
+                _ => false,
+            }
+        }
+        // a name given another value later is not only what it was declared with
+        fn declarations<'b>(body: &'b [Statement], found: &mut Vec<(&'b str, &'b Expr)>, given: &mut HashSet<&'b str>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, value, .. }) => found.push((name, value)),
+                    Statement::Variable(Variable::Assign {
+                        name: Expr::Name(name), ..
+                    }) => {
+                        given.insert(name);
+                    }
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        declarations(body, found, given)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        declarations(then_body, found, given);
+                        declarations(else_body, found, given);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (mut found, mut given) = (Vec::new(), HashSet::new());
+        for function in functions {
+            declarations(&function.body, &mut found, &mut given);
+        }
+        found.retain(|(name, value)| !given.contains(name) && !matches!(value, Expr::Null));
+        // one name read through another settles once the other has
+        let known = |types: &HashMap<String, Type>| Environment {
+            names: types.clone(),
+            returns: (types.iter())
+                .filter_map(|(name, kind)| Some((name.strip_prefix('@')?.to_string(), kind.clone())))
+                .collect(),
+            counts: counts.clone(),
+            ..Environment::default()
+        };
+        for _ in 0..4 {
+            let env = known(types);
+            let mut said: HashMap<&str, Option<Type>> = HashMap::new();
+            for (name, value) in &found {
+                if !types.get(*name).is_some_and(vague) {
+                    continue;
+                }
+                let kind = expression((*value).clone(), &env, lang).1;
+                let kind = (!vague(&kind) && materialized(&kind) && !matches!(kind, Type::Null)).then_some(kind);
+                match said.remove(name) {
+                    None => said.insert(name, kind),
+                    Some(known) => said.insert(name, known.zip(kind).map(|(known, kind)| join(known, kind))),
+                };
+            }
+            let settled: Vec<(String, Type)> = (said.into_iter())
+                .filter_map(|(name, kind)| Some((name.to_string(), kind?)))
+                .filter(|(_, kind)| !vague(kind))
+                .collect();
+            if settled.is_empty() {
+                break;
+            }
+            types.extend(settled);
+        }
+        // A list that starts empty holds what is added to it. Once the names have settled, what each
+        // addition is can be told, and the list holds that when every addition is an object told in full.
+        fn additions<'b>(body: &'b [Statement], found: &mut Vec<(&'b str, &'b Expr)>) {
+            for statement in body {
+                match statement {
+                    Statement::Evaluate(Expr::Call { function, args, .. }) => {
+                        if let (Expr::Member(target, method), [added]) = (&**function, args.as_slice())
+                            && (method == "append" || method == "push")
+                            && let Expr::Name(list) = &**target
+                        {
+                            found.push((list, added));
+                        }
+                    }
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        additions(body, found)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        additions(then_body, found);
+                        additions(else_body, found);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut added = Vec::new();
+        for function in functions {
+            additions(&function.body, &mut added);
+        }
+        let mut lists: Vec<(String, Type)> = Vec::new();
+        for (name, _) in found
+            .iter()
+            .filter(|(_, value)| matches!(value, Expr::Array(items) if items.is_empty()))
+        {
+            let env = known(types);
+            let kinds: Vec<Type> = (added.iter())
+                .filter(|(list, _)| list == name)
+                .map(|(_, added)| expression((*added).clone(), &env, lang).1)
+                .collect();
+            let told = |kind: &Type| matches!(kind, Type::Object(_)) && !vague(kind) && materialized(kind);
+            // additions that do not carry the same fields are not one kind of thing
+            let fields = |kind: &Type| -> Vec<String> {
+                match kind {
+                    Type::Object(fields) => {
+                        let mut keys: Vec<String> = fields.keys().cloned().collect();
+                        keys.sort_unstable();
+                        keys
+                    }
+                    _ => Vec::new(),
+                }
+            };
+            if kinds.is_empty() || !kinds.iter().all(told) || kinds.iter().any(|kind| fields(kind) != fields(&kinds[0])) {
+                continue;
+            }
+            let item = kinds.into_iter().reduce(join).unwrap_or(Type::Unknown);
+            if told(&item) && !lists.iter().any(|(known, _)| known == name) {
+                lists.push((name.to_string(), Type::List(Box::new(item))));
+            }
+        }
+        types.extend(lists.iter().cloned());
+        let mut handed: HashMap<(String, String), Option<Type>> = HashMap::new();
+        for caller in functions {
+            let mut env = known(types);
+            let (mut found, mut given) = (Vec::new(), HashSet::new());
+            declarations(&caller.body, &mut found, &mut given);
+            for (name, value) in found {
+                let kind = expression(value.clone(), &env, lang).1;
+                if !given.contains(name) && !vague(&kind) && materialized(&kind) && !matches!(kind, Type::Null) {
+                    env.names.insert(name.to_string(), kind);
+                }
+            }
+            env.names.extend(lists.iter().cloned());
+            code::rewrite(&mut caller.body.clone(), &mut |value| {
+                if let Expr::Call { function, args, .. } = value
+                    && let Some(callee) = function.called()
+                    && let Some(callee) = functions.iter().find(|function| function.name == *callee)
+                {
+                    for (parameter, arg) in callee.parameters.iter().zip(args.iter()) {
+                        let Expr::Name(passed) = arg else { continue };
+                        if parameter.name == "context" {
+                            continue;
+                        }
+                        let kind = env
+                            .names
+                            .get(passed)
+                            .filter(|kind| !vague(kind) && materialized(kind))
+                            .cloned();
+                        let key = (callee.name.clone(), parameter.name.clone());
+                        match handed.remove(&key) {
+                            None => handed.insert(key, kind),
+                            Some(known) => handed.insert(key, known.zip(kind).map(|(known, kind)| join(known, kind))),
+                        };
+                    }
+                }
+            });
+        }
+        (handed.into_iter())
+            .filter_map(|(key, kind)| Some((key, kind?)))
+            .filter(|((_, parameter), kind)| !vague(kind) && types.get(parameter).map(type_schema) != Some(type_schema(kind)))
+            .collect()
     }
     fn type_schema(kind: &Type) -> Json {
         match kind {
             Type::Null => json!({"type":"null"}),
             Type::Bool => json!({"type":"boolean"}),
             Type::String => json!({"type":"string"}),
-            Type::Integer(..) | Type::Real(..) | Type::Number => json!({"type":"number"}),
+            Type::Integer(..) => json!({"type":"integer"}),
+            Type::Real(..) | Type::Number => json!({"type":"number"}),
             Type::Optional(inner) => json!({"anyOf":[type_schema(inner),{"type":"null"}]}),
             Type::Object(fields) => {
                 json!({"type":"object", "properties": fields.iter().map(|(k,v)|(k.clone(),type_schema(v))).collect::<serde_json::Map<_,_>>()})
             }
             Type::Product(step) => type_schema(&step.shape()),
-            Type::Record(branch) => {
-                if branch.fields.is_empty() && branch.children.len() == 1 {
-                    return type_schema(&branch.children.values().next().unwrap().1);
-                }
-                let mut fields = branch.fields.clone();
-                fields.extend(branch.results().cloned());
-                type_schema(&Type::Object(fields))
-            }
             Type::List(item) => json!({"type":"array","items":type_schema(item)}),
             Type::Rest(item) => type_schema(item),
             Type::Array(items) => {
@@ -3020,6 +3469,7 @@ mod native {
     fn annotate(
         functions: &mut [code::Function],
         types: &HashMap<String, Type>,
+        handed: &HashMap<(String, String), Type>,
         counts: &Counts,
         contracts: &mut Vec<(String, Json)>,
         lang: ScorerLang,
@@ -3077,13 +3527,24 @@ mod native {
             if let Some((name, _)) = contracts.iter().find(|(_, existing)| existing == &schema) {
                 return name.clone();
             }
+            // a message is the same thing whichever step writes it, so it is named for what it is
+            let message = (schema["properties"].as_object()).is_some_and(|fields| {
+                fields.len() == 2
+                    && ["role", "content"]
+                        .iter()
+                        .all(|key| fields.get(*key) == Some(&json!({"type":"string"})))
+            });
             if let Some((name, _)) = contracts
                 .iter()
                 .find(|(_, existing)| existing["type"] == "array" && existing["items"] == schema)
             {
-                return format!("{name}Item");
+                return if message {
+                    "ChatMessage".into()
+                } else {
+                    format!("{name}Item")
+                };
             }
-            let base = name(label);
+            let base = if message { "ChatMessage".into() } else { name(label) };
             let mut label = base.clone();
             let mut n = 2;
             while contracts.iter().any(|(name, _)| name == &label) {
@@ -3110,7 +3571,7 @@ mod native {
                         annotation: found @ None,
                         ..
                     }) => {
-                        if let Expr::Name(callee) = &**function
+                        if let Some(callee) = function.called()
                             && (counts.helpers.iter())
                                 .any(|helper| helper.name == callee && helper.plain && helper.returns.is_some())
                             && let Some(kind @ Type::Object(_)) = types.get(name)
@@ -3118,7 +3579,7 @@ mod native {
                             *found = Some(annotation(kind, name, contracts, lang));
                         }
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
                         shaped(body, types, counts, contracts, lang)
                     }
                     Statement::If {
@@ -3134,14 +3595,52 @@ mod native {
         for function in functions.iter_mut() {
             shaped(&mut function.body, types, counts, contracts, lang);
         }
+        // TypeScript asks what a list that starts empty holds, so a list of objects is named
+        fn started_empty(body: &[Statement], found: &mut Vec<String>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare {
+                        name,
+                        value: Expr::Array(items),
+                        ..
+                    }) if items.is_empty() => found.push(name.clone()),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        started_empty(body, found)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        started_empty(then_body, found);
+                        started_empty(else_body, found);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if lang == ScorerLang::Typescript {
+            let mut empty = Vec::new();
+            for function in functions.iter() {
+                started_empty(&function.body, &mut empty);
+            }
+            for name in empty {
+                if let Some(kind @ Type::List(item)) = types.get(&name)
+                    && matches!(**item, Type::Object(_))
+                    && materialized(item)
+                {
+                    annotation(kind, &name, contracts, lang);
+                }
+            }
+        }
         for function in functions {
-            if function.exported || function.name == "_execute" {
+            if function.exported {
                 continue;
             }
             for parameter in &mut function.parameters {
                 parameter.annotation = Some(if parameter.name == "context" {
                     "ExecutionContext".into()
-                } else if let Some(kind) = types.get(&parameter.name) {
+                } else if let Some(kind) =
+                    (handed.get(&(function.name.clone(), parameter.name.clone()))).or_else(|| types.get(&parameter.name))
+                {
                     annotation(kind, &parameter.name, contracts, lang)
                 } else {
                     parameter
@@ -3161,7 +3660,7 @@ mod native {
     fn written_durations(functions: &mut [code::Function]) {
         fn seconds(value: &Expr, name: &str) -> bool {
             matches!(value, Expr::Call { function, args, keywords }
-                if matches!(&**function, Expr::Name(n) if n == "_duration")
+                if matches!(&**function, Expr::Op(Op::Duration))
                     && keywords.is_empty()
                     && matches!(args.as_slice(), [Expr::Name(n)] if n == name))
         }
@@ -3176,10 +3675,10 @@ mod native {
                     args,
                     keywords,
                 } if keywords.is_empty() => {
-                    if let Expr::Name(callee) = &**function {
+                    if let Some(callee) = function.called() {
                         durations += (args.iter().enumerate())
                             .filter(|(index, arg)| {
-                                matches!(arg, Expr::Name(n) if n == name) && timed.contains(&(callee.clone(), *index))
+                                matches!(arg, Expr::Name(n) if n == name) && timed.contains(&(callee.to_owned(), *index))
                             })
                             .count();
                     }
@@ -3202,7 +3701,9 @@ mod native {
                         written(then_body, names);
                         written(else_body, names);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => written(body, names),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        written(body, names)
+                    }
                     _ => {}
                 }
             }
@@ -3215,9 +3716,7 @@ mod native {
                         value: Expr::Call { function, args, .. },
                         mutable: false,
                         ..
-                    }) if matches!(&**function, Expr::Name(n) if n == "_float")
-                        && matches!(args.as_slice(), [Expr::Number(_)]) =>
-                    {
+                    }) if matches!(&**function, Expr::Op(Op::Float)) && matches!(args.as_slice(), [Expr::Number(_)]) => {
                         found.push(name.clone());
                     }
                     Statement::If {
@@ -3226,7 +3725,9 @@ mod native {
                         floats(then_body, found);
                         floats(else_body, found);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => floats(body, found),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        floats(body, found)
+                    }
                     _ => {}
                 }
             }
@@ -3260,6 +3761,198 @@ mod native {
         }
     }
 
+    // An object a step builds from calls of one helper and their sum is one call, where the helper
+    // names a function that gives the object whole.
+    // What one step reads of a step inside another is what that other step hands back, where it does:
+    // the caller holds the result, so it reads the part by its key and asks the trace for nothing.
+    fn read_from_results(functions: &mut [code::Function], lang: ScorerLang) {
+        let (span, result) = match lang {
+            ScorerLang::Python => ("_span", "_result"),
+            ScorerLang::Typescript => ("Span", "Result"),
+        };
+        fn returned(body: &[Statement], keys: &mut Vec<String>) {
+            for statement in body {
+                match statement {
+                    Statement::Return(Expr::Object(fields)) => keys.extend(fields.iter().map(|(key, _)| key.clone())),
+                    Statement::TraceScope { body, .. } => returned(body, keys),
+                    _ => {}
+                }
+            }
+        }
+        fn held(body: &[Statement], names: &mut HashSet<String>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, .. }) => {
+                        names.insert(name.clone());
+                    }
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        held(body, names)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        held(then_body, names);
+                        held(else_body, names);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn plain(value: &Expr) -> &Expr {
+            match value {
+                Expr::Read { value, .. } | Expr::Required(value) => plain(value),
+                value => value,
+            }
+        }
+        // the key a read of a step under a span names, and the span it is under
+        fn child(value: &Expr) -> Option<(&Expr, &str)> {
+            match plain(value) {
+                Expr::Call { function, args, .. } if matches!(&**function, Expr::Op(Op::Child)) => match args.as_slice() {
+                    [scope, Expr::String(key)] => Some((scope, key)),
+                    _ => None,
+                },
+                Expr::Index(children, key) => match (plain(children), plain(key)) {
+                    (Expr::Member(scope, member), Expr::String(key)) if member == "children" => Some((scope, key)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        let hands: HashMap<String, Vec<String>> = (functions.iter())
+            .map(|function| {
+                let mut keys = Vec::new();
+                returned(&function.body, &mut keys);
+                (function.name.clone(), keys)
+            })
+            .collect();
+        for function in functions {
+            let mut names = HashSet::new();
+            held(&function.body, &mut names);
+            code::rewrite(&mut function.body, &mut |value| {
+                let Expr::Member(target, field) = &*value else { return };
+                if field != "output" {
+                    return;
+                }
+                let Some((outer, inner)) = child(target) else { return };
+                let Some((root, outer)) = child(outer) else { return };
+                if !matches!(plain(root), Expr::Name(_)) {
+                    return;
+                }
+                let (Some(step), Some(part)) = (outer.strip_suffix(span), inner.strip_suffix(span)) else {
+                    return;
+                };
+                let holds = format!("{step}{result}");
+                if names.contains(&holds) && hands.get(step).is_some_and(|keys| keys.iter().any(|key| key == part)) {
+                    *value = Expr::Name(holds).index(Expr::string(part));
+                }
+            });
+        }
+    }
+
+    fn whole_objects(functions: &mut [code::Function], helpers: &[crate::mocking::Helper]) {
+        fn gather(body: &mut Vec<Statement>, helper: &str, whole: &crate::mocking::Whole, mentioned: &dyn Fn(&str) -> usize) {
+            for statement in body.iter_mut() {
+                match statement {
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        gather(body, helper, whole, mentioned)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        gather(then_body, helper, whole, mentioned);
+                        gather(else_body, helper, whole, mentioned);
+                    }
+                    _ => {}
+                }
+            }
+            let count = whole.fields.len();
+            let mut at = 0;
+            while at + count < body.len() {
+                // the counts stand one after another, each under a name of its own
+                let counted: Option<Vec<(String, Expr)>> = (body[at..at + count].iter())
+                    .map(|statement| match statement {
+                        Statement::Variable(Variable::Declare {
+                            name,
+                            value:
+                                Expr::Call {
+                                    function,
+                                    args,
+                                    keywords,
+                                },
+                            ..
+                        }) if matches!(&**function, Expr::Name(called) if called == helper)
+                            && args.len() == 1
+                            && keywords.is_empty() =>
+                        {
+                            Some((name.clone(), args[0].clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let Some(counted) = counted else {
+                    at += 1;
+                    continue;
+                };
+                // each name is read by its field and by the sum, and by nothing else
+                if counted.iter().any(|(name, _)| mentioned(name) != 2) {
+                    at += 1;
+                    continue;
+                }
+                let mut gathered = false;
+                code::rewrite(&mut body[at + count..at + count + 1], &mut |value| {
+                    let Expr::Object(fields) = value else { return };
+                    let held = fields.len() == count + 1
+                        && (whole.fields.iter().zip(&counted)).all(|(key, (name, _))| {
+                            (fields.iter())
+                                .any(|(field, value)| field == key && matches!(value, Expr::Name(read) if read == name))
+                        });
+                    let summed = fields.iter().any(|(field, value)| {
+                        field == whole.total
+                            && match value {
+                                Expr::Call { function, args, .. } => {
+                                    matches!(&**function, Expr::Op(Op::Arithmetic))
+                                        && matches!(args.first(), Some(Expr::String(sign)) if sign == "+")
+                                        && args.len() == count + 1
+                                        && (args[1..].iter().zip(&counted))
+                                            .all(|(arg, (name, _))| matches!(arg, Expr::Name(read) if read == name))
+                                }
+                                Expr::Binary {
+                                    left,
+                                    op: BinOp::Add,
+                                    right,
+                                } if count == 2 => {
+                                    matches!(&**left, Expr::Name(read) if *read == counted[0].0)
+                                        && matches!(&**right, Expr::Name(read) if *read == counted[1].0)
+                                }
+                                _ => false,
+                            }
+                    });
+                    if held && summed {
+                        *value = Expr::call(whole.name, counted.iter().map(|(_, arg)| arg.clone()).collect());
+                        gathered = true;
+                    }
+                });
+                if gathered {
+                    body.drain(at..at + count);
+                }
+                at += 1;
+            }
+        }
+        for helper in helpers {
+            let Some(whole) = helper.whole else { continue };
+            for function in functions.iter_mut() {
+                let mut names: HashMap<String, usize> = HashMap::new();
+                code::rewrite(&mut function.body.clone(), &mut |value| {
+                    if let Expr::Name(name) = value {
+                        *names.entry(name.clone()).or_default() += 1;
+                    }
+                });
+                gather(&mut function.body, helper.name, &whole, &|name| {
+                    names.get(name).copied().unwrap_or(0)
+                });
+            }
+        }
+    }
     // A step that hands nothing back returns nothing, and is called for what it does.
     fn silent_steps(functions: &mut [code::Function], lang: ScorerLang) {
         fn mentions(body: &[Statement], name: &str) -> usize {
@@ -3283,7 +3976,9 @@ mod native {
                     Statement::If {
                         then_body, else_body, ..
                     } => statements(then_body, name, read) + statements(else_body, name, read),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => statements(body, name, read),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        statements(body, name, read)
+                    }
                     _ => 0,
                 })
                 .sum()
@@ -3300,7 +3995,9 @@ mod native {
                         run(then_body, name, read);
                         run(else_body, name, read);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => run(body, name, read),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        run(body, name, read)
+                    }
                     _ => {}
                 }
             }
@@ -3316,7 +4013,9 @@ mod native {
                 Statement::If {
                     then_body, else_body, ..
                 } => returns_nothing(then_body, found) && returns_nothing(else_body, found),
-                Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => returns_nothing(body, found),
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    returns_nothing(body, found)
+                }
                 _ => true,
             })
         }
@@ -3330,7 +4029,9 @@ mod native {
                         drop_returns(then_body);
                         drop_returns(else_body);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => drop_returns(body),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        drop_returns(body)
+                    }
                     _ => {}
                 }
             }
@@ -3400,7 +4101,9 @@ mod native {
                             **left = Expr::Name(name);
                         }
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => expand(body, used, lang),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        expand(body, used, lang)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3470,7 +4173,7 @@ mod native {
                     }
                 }
                 match &mut statement {
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
                         simplify(body, &aliases, immutable, uses)
                     }
                     Statement::If {
@@ -3506,9 +4209,9 @@ mod native {
                         }) => {
                             mutable.insert(name.clone());
                         }
-                        Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
-                            collect(body, immutable, mutable)
-                        }
+                        Statement::Repeat { body, .. }
+                        | Statement::TraceScope { body, .. }
+                        | Statement::ForRange { body, .. } => collect(body, immutable, mutable),
                         Statement::If {
                             then_body, else_body, ..
                         } => {
@@ -3529,6 +4232,138 @@ mod native {
                 }
             });
             simplify(&mut function.body, &HashMap::new(), &immutable, &uses);
+        }
+    }
+
+    // A result declared only to be declared again under another name is declared under that name.
+    fn handed_over(body: &mut Vec<Statement>) {
+        let mut at = 0;
+        while at + 1 < body.len() {
+            let pair = match (&body[at], &body[at + 1]) {
+                (
+                    Statement::Variable(Variable::Declare {
+                        name: result,
+                        value: Expr::Call { .. },
+                        mutable: false,
+                        ..
+                    }),
+                    Statement::Variable(Variable::Declare {
+                        name: kept,
+                        value: Expr::Name(read),
+                        mutable: false,
+                        ..
+                    }),
+                ) if read == result => Some((result.clone(), kept.clone())),
+                _ => None,
+            };
+            if let Some((result, kept)) = pair {
+                let mut read = 0;
+                code::rewrite(&mut body[at + 2..].to_vec(), &mut |found| {
+                    read += usize::from(matches!(found, Expr::Name(name) if *name == result));
+                });
+                if read == 0 {
+                    if let Statement::Variable(Variable::Declare { name, .. }) = &mut body[at] {
+                        *name = kept;
+                    }
+                    body.remove(at + 1);
+                    continue;
+                }
+            }
+            at += 1;
+        }
+        for statement in body {
+            match statement {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    handed_over(then_body);
+                    handed_over(else_body);
+                }
+                Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                    handed_over(body)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // A result that is only handed on to another name is given to that name where the step runs.
+    fn handed_on(functions: &mut [code::Function]) {
+        // the result and the name it is handed to, when two statements are that
+        fn pair<'s>(first: &'s Statement, second: &'s Statement) -> Option<(&'s str, &'s Expr)> {
+            let Statement::Variable(Variable::Assign {
+                name: Expr::Name(result),
+                value: Expr::Call { .. },
+            }) = first
+            else {
+                return None;
+            };
+            match second {
+                Statement::Variable(Variable::Assign {
+                    name: kept @ Expr::Name(_),
+                    value: Expr::Name(read),
+                }) if read == result => Some((result, kept)),
+                _ => None,
+            }
+        }
+        fn each(body: &mut Vec<Statement>, visit: &mut impl FnMut(&mut Vec<Statement>)) {
+            visit(body);
+            for statement in body {
+                match statement {
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        each(then_body, visit);
+                        each(else_body, visit);
+                    }
+                    Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                        each(body, visit)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for function in functions {
+            let mut uses = HashMap::<String, usize>::new();
+            code::rewrite(&mut function.body, &mut |value| {
+                if let Expr::Name(name) = value {
+                    *uses.entry(name.clone()).or_default() += 1;
+                }
+            });
+            let mut handed = HashMap::<String, usize>::new();
+            each(&mut function.body, &mut |body| {
+                for both in body.windows(2) {
+                    if let Some((result, _)) = pair(&both[0], &both[1]) {
+                        *handed.entry(result.to_owned()).or_default() += 1;
+                    }
+                }
+            });
+            // a result read anywhere else keeps its name
+            handed.retain(|result, pairs| uses.get(result) == Some(&(*pairs * 2)));
+            if handed.is_empty() {
+                continue;
+            }
+            each(&mut function.body, &mut |body| {
+                let mut output = Vec::new();
+                let mut pending = std::mem::take(body).into_iter().peekable();
+                while let Some(statement) = pending.next() {
+                    if matches!(&statement, Statement::Variable(Variable::Declare { name, .. }) if handed.contains_key(name)) {
+                        continue;
+                    }
+                    let kept = (pending.peek())
+                        .and_then(|next| pair(&statement, next))
+                        .filter(|(result, _)| handed.contains_key(*result))
+                        .map(|(_, kept)| kept.clone());
+                    match (kept, statement) {
+                        (Some(kept), Statement::Variable(Variable::Assign { value, .. })) => {
+                            pending.next();
+                            output.push(Statement::Variable(Variable::Assign { name: kept, value }));
+                        }
+                        (_, statement) => output.push(statement),
+                    }
+                }
+                *body = output;
+            });
         }
     }
 
@@ -3566,7 +4401,9 @@ mod native {
             for statement in body {
                 match statement {
                     Statement::Function(f) => visit(&mut f.body, env, lang),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => visit(body, env, lang),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        visit(body, env, lang)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3587,7 +4424,7 @@ mod native {
                         value: Expr::Call { function, args, .. },
                         ..
                     }) = s
-                        && matches!(&**function,Expr::Name(n) if n=="_lazy")
+                        && matches!(&**function, Expr::Op(Op::Lazy))
                         && let [Expr::Lambda { parameters, value }] = args.as_slice()
                         && parameters.is_empty()
                     {
@@ -3665,7 +4502,7 @@ mod native {
                     continue;
                 }
                 body.insert(first, Statement::Variable(Variable::constant(&name, value)));
-                body.retain(|s| !matches!(s,Statement::Variable(Variable::Declare {name:n,value:Expr::Call {function,..},..}) if n == &name && matches!(&**function,Expr::Name(f) if f=="_lazy")));
+                body.retain(|s| !matches!(s,Statement::Variable(Variable::Declare {name:n,value:Expr::Call {function,..},..}) if n == &name && matches!(&**function,Expr::Op(Op::Lazy))));
                 code::rewrite(body, &mut |e| {
                     if matches!(e,Expr::Call {function,args,keywords} if args.is_empty() && keywords.is_empty() && matches!(&**function,Expr::Name(n) if n==&name))
                     {
@@ -3693,7 +4530,7 @@ mod native {
             value: Expr::Call { function, args, .. },
             ..
         }) = statement
-            && matches!(&**function, Expr::Name(callee) if callee == "_lazy")
+            && matches!(&**function, Expr::Op(Op::Lazy))
             && let [Expr::Lambda { parameters, value }] = args.as_slice()
             && parameters.is_empty()
         {
@@ -3724,7 +4561,9 @@ mod native {
                         found.insert(function.name.clone(), function.clone());
                         steps(&function.body, found);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => steps(body, found),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        steps(body, found)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -3761,6 +4600,32 @@ mod native {
                     |read| matches!(read, Dependency::Variable(called) if step_may(called, name, table, &mut HashSet::new())),
                 )
         }
+        // whether a nested body reads the value by itself: in a statement of its own, or through a step defined below it
+        fn reads_below(body: &[Statement], name: &str) -> bool {
+            let mut below = Steps::new();
+            steps(body, &mut below);
+            body.iter().any(|statement| may(statement, name, &below))
+        }
+        // The steps a nested body calls that read the value and are defined outside the body. The value
+        // is computed in those steps, since the nested body has no place of its own for it.
+        fn defined_above(body: &[Statement], name: &str, table: &Steps) -> Vec<String> {
+            let mut below = Steps::new();
+            steps(body, &mut below);
+            let mut found = Vec::new();
+            for statement in body.iter().filter(|statement| !matches!(statement, Statement::Function(_))) {
+                let mut called: Vec<String> = (code::references(std::slice::from_ref(statement)).into_iter())
+                    .filter_map(|read| match read {
+                        Dependency::Variable(called) => Some(called),
+                        _ => None,
+                    })
+                    .filter(|called| !below.contains_key(called) && !found.contains(called))
+                    .filter(|called| step_may(called, name, table, &mut HashSet::new()))
+                    .collect();
+                called.sort();
+                found.extend(called);
+            }
+            found
+        }
         // whether evaluating an expression is sure to read the value
         fn sure_in(value: &Expr, name: &str, table: &Steps, seen: &mut HashSet<String>) -> bool {
             let mut sure = |value: &Expr| sure_in(value, name, table, seen);
@@ -3770,21 +4635,21 @@ mod native {
                     args,
                     keywords,
                 } => {
-                    if let Expr::Name(called) = &**function {
+                    if let Some(called) = function.called() {
                         if called == name && args.is_empty() {
                             return true;
                         }
                         // a value that waits is not read where it is declared
-                        if called == "_lazy" {
+                        if function.as_op() == Some(Op::Lazy) {
                             return false;
                         }
                     }
                     if args.iter().chain(keywords.iter().map(|(_, value)| value)).any(&mut sure) {
                         return true;
                     }
-                    match &**function {
-                        Expr::Name(called) => step_sure(called, name, table, seen),
-                        other => sure(other),
+                    match function.called() {
+                        Some(called) => step_sure(called, name, table, seen),
+                        None => sure(function),
                     }
                 }
                 Expr::New { args, .. } | Expr::Array(args) | Expr::Template(args) => args.iter().any(sure),
@@ -3823,11 +4688,13 @@ mod native {
         // whether a statement leaves its body early on some path
         fn leaves(statement: &Statement) -> bool {
             match statement {
-                Statement::Return(_) | Statement::Raise(_) | Statement::Break => true,
+                Statement::Return(_) | Statement::Raise(_) => true,
                 Statement::If {
                     then_body, else_body, ..
                 } => then_body.iter().chain(else_body).any(leaves),
-                Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => body.iter().any(leaves),
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    body.iter().any(leaves)
+                }
                 _ => false,
             }
         }
@@ -3851,8 +4718,9 @@ mod native {
                 Statement::TraceScope { scope, body } => {
                     sure_in(scope, name, table, seen) || body_sure(body, name, table, seen)
                 }
+                Statement::Repeat { body, .. } => body_sure(body, name, table, seen),
                 Statement::ForRange { count, .. } => sure_in(count, name, table, seen),
-                Statement::Function(_) | Statement::Break => false,
+                Statement::Function(_) => false,
             }
         }
         // whether running a body is sure to read the value before it can leave
@@ -3878,6 +4746,8 @@ mod native {
             code::rewrite_expr(&mut value.clone(), &mut |found| {
                 let Expr::Call { function, args, .. } = found else { return };
                 let draws = match &**function {
+                    // an operation draws when it is handed the random source
+                    Expr::Op(_) => args.iter().any(&source),
                     Expr::Name(name) => match counts.called(name, args) {
                         Some((helper, given)) => match helper.draws {
                             Some(draws) => {
@@ -3954,7 +4824,9 @@ mod native {
                     true
                 }
                 Statement::Function(function) => in_step(&mut function.body, step, run),
-                Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => in_step(body, step, run),
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    in_step(body, step, run)
+                }
                 Statement::If {
                     then_body, else_body, ..
                 } => in_step(then_body, step, run) || in_step(else_body, step, run),
@@ -3997,7 +4869,9 @@ mod native {
                 for statement in body.iter_mut() {
                     match statement {
                         Statement::Function(function) => self.body(&mut function.body),
-                        Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => self.body(body),
+                        Statement::Repeat { body, .. }
+                        | Statement::TraceScope { body, .. }
+                        | Statement::ForRange { body, .. } => self.body(body),
                         Statement::If {
                             then_body, else_body, ..
                         } => {
@@ -4144,7 +5018,7 @@ mod native {
                         Statement::If { condition, .. } => readers(condition, name, &table, &mut called),
                         Statement::TraceScope { scope, .. } => readers(scope, name, &table, &mut called),
                         // a loop may run its body many times
-                        Statement::ForRange { count, .. } => {
+                        Statement::Repeat { condition: count, .. } | Statement::ForRange { count, .. } => {
                             if !same {
                                 return false;
                             }
@@ -4197,7 +5071,12 @@ mod native {
                         } => {
                             code::rewrite_expr(condition, &mut read);
                             for branch in [then_body, else_body] {
-                                if branch.iter().any(|statement| may(statement, name, &table)) {
+                                for step in defined_above(branch, name, &table) {
+                                    if !into.contains(&step) {
+                                        into.push(step);
+                                    }
+                                }
+                                if reads_below(branch, name) {
                                     branch.insert(0, declaration.clone());
                                     self.body(branch);
                                 }
@@ -4205,14 +5084,24 @@ mod native {
                         }
                         Statement::TraceScope { scope, body } => {
                             code::rewrite_expr(scope, &mut read);
-                            if body.iter().any(|statement| may(statement, name, &table)) {
+                            for step in defined_above(body, name, &table) {
+                                if !into.contains(&step) {
+                                    into.push(step);
+                                }
+                            }
+                            if reads_below(body, name) {
                                 body.insert(0, declaration.clone());
                                 self.body(body);
                             }
                         }
-                        Statement::ForRange { count, body, .. } => {
+                        Statement::Repeat { condition: count, body } | Statement::ForRange { count, body, .. } => {
                             code::rewrite_expr(count, &mut read);
-                            if body.iter().any(|statement| may(statement, name, &table)) {
+                            for step in defined_above(body, name, &table) {
+                                if !into.contains(&step) {
+                                    into.push(step);
+                                }
+                            }
+                            if reads_below(body, name) {
                                 body.insert(0, declaration.clone());
                                 self.body(body);
                             }
@@ -4254,7 +5143,9 @@ mod native {
                         }
                     },
                     Statement::Function(function) => collect(&function.body, waiting, declared),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => collect(body, waiting, declared),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        collect(body, waiting, declared)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -4306,7 +5197,7 @@ mod native {
                 else {
                     continue;
                 };
-                if !matches!(&**index, Expr::Name(n) if n == "_index") || args.len() != 2 {
+                if !matches!(&**index, Expr::Op(Op::Index)) || args.len() != 2 {
                     continue;
                 }
                 let Expr::Call {
@@ -4317,8 +5208,7 @@ mod native {
                 else {
                     continue;
                 };
-                if !matches!(&**slice, Expr::Name(n) if n == "_slice") || bounds.len() != 3 || !matches!(bounds[1], Expr::Null)
-                {
+                if !matches!(&**slice, Expr::Op(Op::Slice)) || bounds.len() != 3 || !matches!(bounds[1], Expr::Null) {
                     continue;
                 }
                 let (Expr::Name(index_name), Expr::Name(count_name)) = (&args[1], &bounds[2]) else {
@@ -4330,7 +5220,7 @@ mod native {
                     continue;
                 }
                 let name = name.clone();
-                let projection = Expr::call("_index", vec![bounds[0].clone(), args[1].clone()]);
+                let projection = Expr::op(Op::Index, vec![bounds[0].clone(), args[1].clone()]);
                 let reads = code::references(&body[1..]);
                 let consumed = code::references(&body[..1]);
                 let removed: Vec<_> = function
@@ -4378,7 +5268,7 @@ mod native {
         for function in functions {
             code::rewrite(&mut function.body, &mut |e| {
                 if let Expr::Call { function, args, .. } = e
-                    && let Expr::Name(name) = &**function
+                    && let Some(name) = function.called()
                     && let Some((old, removed, projection)) = projections.get(name)
                 {
                     let bindings: HashMap<_, _> = old
@@ -4415,17 +5305,36 @@ mod native {
                         name,
                         value: Expr::Call { function, args, .. },
                         ..
-                    }) if matches!(&**function, Expr::Name(n) if n == "_lazy") => {
+                    }) if matches!(&**function, Expr::Op(Op::Lazy)) => {
                         if let [Expr::Lambda { parameters, value }] = args.as_slice()
                             && parameters.is_empty()
                         {
                             let mut pure = true;
                             code::rewrite_expr(&mut (**value).clone(), &mut |e| match e {
-                                Expr::Call { function, .. } if !matches!(&**function, Expr::Name(n) if known.contains(n) || ["_num", "_integer", "_index", "_equal", "_boolean", "_len", "_text", "_trim", "_float", "_value", "checked_number", "remainder", "divide"].contains(&n.as_str())) => {
+                                Expr::Call { function, .. }
+                                    if !match &**function {
+                                        Expr::Op(op) => matches!(
+                                            op,
+                                            Op::Num
+                                                | Op::Index
+                                                | Op::Equal
+                                                | Op::Boolean
+                                                | Op::Len
+                                                | Op::Text
+                                                | Op::Trim
+                                                | Op::Float
+                                                | Op::Value
+                                        ),
+                                        Expr::Name(n) => {
+                                            known.contains(n) || ["checked_number", "remainder", "divide"].contains(&n.as_str())
+                                        }
+                                        _ => false,
+                                    } =>
+                                {
                                     pure = false
                                 }
                                 Expr::Member(_, field)
-                                    if ["fields", "children", "iterations", "output", "input"].contains(&field.as_str()) =>
+                                    if ["fields", "children", "output", "input"].contains(&field.as_str()) =>
                                 {
                                     pure = false
                                 }
@@ -4441,7 +5350,9 @@ mod native {
                         }
                     }
                     Statement::Function(f) => convert(&mut f.body, &mut known.clone()),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => convert(body, known),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        convert(body, known)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -4489,12 +5400,12 @@ mod native {
                 }
             })
             .collect();
-        let mut traverses = functions
-            .iter()
-            .any(|function| code::references(&function.body).contains(&Dependency::Variable("_history".into())));
+        let mut traverses = false;
         for function in functions.iter_mut() {
             code::rewrite(&mut function.body, &mut |e| {
-                if matches!(e, Expr::Member(_, member) if member == "children" || member == "iterations") {
+                if matches!(e, Expr::Member(_, member) if member == "children")
+                    || matches!(e, Expr::Call { function, .. } if matches!(&**function, Expr::Op(Op::Child)))
+                {
                     traverses = true;
                 }
             });
@@ -4502,7 +5413,8 @@ mod native {
         for function in functions.iter_mut() {
             code::rewrite(&mut function.body, &mut |value| {
                 if let Expr::Call { function, args, .. } = value
-                    && let Expr::Name(name) = &**function
+                    && let Some(name) = function.called()
+                    && let op = function.as_op()
                 {
                     if let Some((parameters, body)) = wrappers.get(name) {
                         let bindings: HashMap<_, _> = parameters
@@ -4524,21 +5436,21 @@ mod native {
                             return;
                         }
                     }
-                    if name == "_float"
+                    if op == Some(Op::Float)
                         && let [Expr::Number(number)] = args.as_slice()
                         && (lang == ScorerLang::Python || number.parse::<f64>().is_ok_and(|v| v.fract() != 0.0))
                     {
                         *value = Expr::number(number);
                         return;
                     }
-                    if name == "_duration"
+                    if op == Some(Op::Duration)
                         && let [Expr::Number(number)] = args.as_slice()
                         && number.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0)
                     {
                         *value = args[0].clone();
                         return;
                     }
-                    if name == "_select"
+                    if op == Some(Op::Select)
                         && let [
                             Expr::Call {
                                 function: pick,
@@ -4554,7 +5466,7 @@ mod native {
                             .iter()
                             .map(|o| {
                                 if let Expr::Call { function, args, .. } = o
-                                    && matches!(&**function, Expr::Name(n) if n == "_lazy")
+                                    && matches!(&**function, Expr::Op(Op::Lazy))
                                     && let [Expr::Lambda { value, .. }] = args.as_slice()
                                     && literal(value)
                                 {
@@ -4569,7 +5481,7 @@ mod native {
                             return;
                         }
                     }
-                    if name == "_weighted"
+                    if op == Some(Op::Weighted)
                         && let [weights, Expr::Array(options), random] = args.as_slice()
                         && matches!(random, Expr::Member(target, field) if field == "random" && matches!(&**target, Expr::Name(n) if n == "context"))
                     {
@@ -4577,7 +5489,7 @@ mod native {
                             .iter()
                             .map(|o| {
                                 if let Expr::Call { function, args, .. } = o
-                                    && matches!(&**function, Expr::Name(n) if n == "_lazy")
+                                    && matches!(&**function, Expr::Op(Op::Lazy))
                                     && let [Expr::Lambda { value, .. }] = args.as_slice()
                                     && literal(value)
                                 {
@@ -4600,7 +5512,7 @@ mod native {
                         }
                     }
                     // a path that is either certain or impossible needs no draw
-                    if name == "_include"
+                    if op == Some(Op::Chance)
                         && let Some(Expr::Conditional { condition, yes, no }) = args.first()
                         && matches!(&**yes, Expr::Number(n) if n == "1")
                         && matches!(&**no, Expr::Number(n) if n == "0")
@@ -4608,15 +5520,15 @@ mod native {
                         *value = (**condition).clone();
                         return;
                     }
-                    let method = match name.as_str() {
-                        "_pick" => Some("pick"),
-                        "_include" => Some("chance"),
-                        "_random_text" => Some(if lang == ScorerLang::Python {
+                    let method = match op {
+                        Some(Op::Pick) => Some("pick"),
+                        Some(Op::Chance) => Some("chance"),
+                        Some(Op::RandomText) => Some(if lang == ScorerLang::Python {
                             "random_text"
                         } else {
                             "randomText"
                         }),
-                        "_sample" => Some("sample"),
+                        Some(Op::Sample) => Some("sample"),
                         _ => None,
                     };
                     if let Some(method) = method
@@ -4637,7 +5549,7 @@ mod native {
                 {
                     let unwrap = |value: &mut Expr| {
                         if let Expr::Call { function, args, .. } = value
-                            && matches!(&**function, Expr::Name(n) if n == "_value")
+                            && matches!(&**function, Expr::Op(Op::Value))
                             && args.len() == 1
                         {
                             *value = args[0].clone();
@@ -4703,7 +5615,9 @@ mod native {
                             },
                         );
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => infer(body, env, lang),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        infer(body, env, lang)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -4714,7 +5628,13 @@ mod native {
                 }
             }
         }
-        fn apply(body: &mut [Statement], env: &Environment, contracts: &[(String, Json)], lang: ScorerLang) {
+        fn apply(
+            body: &mut [Statement],
+            env: &Environment,
+            contracts: &[(String, Json)],
+            handed: &HashMap<String, String>,
+            lang: ScorerLang,
+        ) {
             for statement in body {
                 match statement {
                     Statement::Variable(Variable::Declare {
@@ -4749,8 +5669,12 @@ mod native {
                             && annotation.is_none()
                             && matches!(kind, Type::Unknown | Type::Value)
                         {
-                            // nothing is known of it, so nothing is read from it
-                            *annotation = Some("unknown".into());
+                            // it is what the functions it is handed to take, and with none of those nothing is read from it
+                            *annotation = Some(match handed.get(name) {
+                                Some(taken) if taken.ends_with("| null") => taken.clone(),
+                                Some(taken) => format!("{taken} | null"),
+                                None => "unknown".into(),
+                            });
                         }
                     }
                     Statement::Variable(Variable::Declare {
@@ -4769,18 +5693,55 @@ mod native {
                                 });
                             }
                         }
+                        // TypeScript asks what an empty list holds: the list named for what is known of its
+                        // items, and failing that the list the functions it is handed to are written with
+                        if lang == ScorerLang::Typescript
+                            && annotation.is_none()
+                            && let Some(Type::List(item)) = env.names.get(name)
+                        {
+                            let shape = type_schema(item);
+                            let listed =
+                                (contracts.iter()).find(|(_, schema)| schema["type"] == "array" && schema["items"] == shape);
+                            if let Some((name, _)) = listed {
+                                *annotation = Some(name.clone());
+                            }
+                        }
+                        if lang == ScorerLang::Typescript && annotation.is_none() {
+                            let role = name.trim_end_matches(|digit: char| digit.is_ascii_digit());
+                            let role: String = role
+                                .chars()
+                                .take(1)
+                                .flat_map(char::to_uppercase)
+                                .chain(role.chars().skip(1))
+                                .collect();
+                            let named = (contracts.iter()).find(|(name, schema)| *name == role && schema["type"] == "array");
+                            *annotation = Some(match (handed.get(name), named) {
+                                (Some(taken), _) => taken.clone(),
+                                (None, Some((name, _))) => name.clone(),
+                                (None, None) => "Array<Record<string, any>>".into(),
+                            });
+                        }
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => apply(body, env, contracts, lang),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        apply(body, env, contracts, handed, lang)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
-                        apply(then_body, env, contracts, lang);
-                        apply(else_body, env, contracts, lang);
+                        apply(then_body, env, contracts, handed, lang);
+                        apply(else_body, env, contracts, handed, lang);
                     }
                     _ => {}
                 }
             }
         }
+        // what each function takes under a name, which a value declared under that name before it is known is
+        let handed: HashMap<String, String> = (functions.iter())
+            .flat_map(|function| &function.parameters)
+            .filter(|parameter| parameter.name != "context")
+            .filter_map(|parameter| Some((parameter.name.clone(), parameter.annotation.clone()?)))
+            .filter(|(_, taken)| !["unknown", "any"].contains(&taken.as_str()))
+            .collect();
         for function in functions {
             let mut env = Environment {
                 names: types.clone(),
@@ -4803,18 +5764,150 @@ mod native {
                     }
                 }
             }
+            chosen(&mut function.body);
             infer(&function.body, &mut env, lang);
+            // what is read from a list whose items are told in full is read as it is
+            fn held(value: &Expr) -> Option<&str> {
+                match value {
+                    Expr::Name(name) => Some(name),
+                    Expr::Index(target, _) => held(target),
+                    _ => match value.operation() {
+                        Some((Op::Index | Op::Value, [first, ..])) => held(first),
+                        _ => None,
+                    },
+                }
+            }
+            code::rewrite(&mut function.body, &mut |value| {
+                let Some((Op::Array | Op::Index | Op::Len | Op::Value, [first, ..])) = value.operation() else {
+                    return;
+                };
+                let listed = held(first).is_some_and(
+                    |name| matches!(env.names.get(name), Some(Type::List(item)) if matches!(**item, Type::Object(_))),
+                );
+                if listed {
+                    *value = expression(value.clone(), &env, lang).0;
+                }
+            });
+            code::rewrite(&mut function.body, &mut |value| {
+                // Python counts an item from the end of a list by itself
+                if lang == ScorerLang::Python
+                    && let Some((Op::Index, [Expr::Name(list), at])) = value.operation()
+                    && matches!(env.names.get(list), Some(Type::List(_)))
+                {
+                    let length = |value: &Expr| {
+                        matches!(value, Expr::Call { function, args, .. }
+                            if matches!(&**function, Expr::Name(name) if name == "len") && matches!(&args[..], [Expr::Name(of)] if of == list))
+                    };
+                    let place = match at {
+                        Expr::Number(number) if number.parse::<u32>().is_ok() => Some(number.clone()),
+                        Expr::Binary {
+                            left,
+                            op: BinOp::Sub,
+                            right,
+                        } if length(left) => match &**right {
+                            Expr::Number(number) if number.parse::<u32>().is_ok_and(|back| back > 0) => {
+                                Some(format!("-{number}"))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(place) = place {
+                        *value = Expr::Name(list.clone()).index(Expr::Number(place));
+                    }
+                }
+            });
             if lang == ScorerLang::Typescript {
+                // a result declared before the branch that computes it is null until then
+                fn pending(body: &[Statement], found: &mut HashSet<String>) {
+                    for statement in body {
+                        match statement {
+                            Statement::Variable(Variable::Declare {
+                                name, value: Expr::Null, ..
+                            }) => {
+                                found.insert(name.clone());
+                            }
+                            Statement::Repeat { body, .. }
+                            | Statement::TraceScope { body, .. }
+                            | Statement::ForRange { body, .. } => pending(body, found),
+                            Statement::If {
+                                then_body, else_body, ..
+                            } => {
+                                pending(then_body, found);
+                                pending(else_body, found);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut declared = HashSet::new();
+                pending(&function.body, &mut declared);
                 code::rewrite(&mut function.body, &mut |value| {
                     if let Expr::Index(target, _) | Expr::Member(target, _) = value
-                        && matches!(expression((**target).clone(), &env, lang).1, Type::Optional(_))
+                        && (matches!(expression((**target).clone(), &env, lang).1, Type::Optional(_))
+                            || matches!(&**target, Expr::Name(name) if declared.contains(name)))
                     {
                         **target = Expr::Required(target.clone());
                     }
                 });
             }
             known(&mut function.body);
-            apply(&mut function.body, &env, contracts, lang);
+            apply(&mut function.body, &env, contracts, &handed, lang);
+        }
+    }
+    // A value that is one thing or another by a condition is written as the choice between them,
+    // in place of a declaration that an `if` then fills in on both sides.
+    fn chosen(body: &mut Vec<Statement>) {
+        let mut at = 0;
+        while at < body.len() {
+            match &mut body[at] {
+                Statement::If {
+                    then_body, else_body, ..
+                } => {
+                    chosen(then_body);
+                    chosen(else_body);
+                }
+                Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                    chosen(body)
+                }
+                Statement::Function(function) => chosen(&mut function.body),
+                _ => {}
+            }
+            let assigned = |side: &[Statement], declared: &str| match side {
+                [
+                    Statement::Variable(Variable::Assign {
+                        name: Expr::Name(name),
+                        value,
+                    }),
+                ] if name == declared => Some(value.clone()),
+                _ => None,
+            };
+            if let [
+                Statement::Variable(Variable::Declare {
+                    name, value: Expr::Null, ..
+                }),
+                Statement::If {
+                    condition,
+                    then_body,
+                    else_body,
+                },
+                ..,
+            ] = &body[at..]
+                && let (Some(yes), Some(no)) = (assigned(then_body, name), assigned(else_body, name))
+            {
+                body[at] = Statement::Variable(Variable::Declare {
+                    name: name.clone(),
+                    value: Expr::Conditional {
+                        condition: Box::new(condition.clone()),
+                        yes: Box::new(yes),
+                        no: Box::new(no),
+                    },
+                    mutable: false,
+                    annotation: None,
+                });
+                body.remove(at + 1);
+            }
+            at += 1;
         }
     }
     // a value just compared with null is known where it is read, so it is read as it is
@@ -4846,7 +5939,9 @@ mod native {
                         within(then_body);
                         within(else_body);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => within(body),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        within(body)
+                    }
                     _ => {}
                 }
             }
@@ -4862,111 +5957,9 @@ mod native {
         });
     }
 
-    // Trace records observe the execution; application results never come from
-    // the collector. Structural control-flow scopes are not SDK spans.
     fn observe(functions: &mut [code::Function], lang: ScorerLang) {
-        let history = functions
-            .iter()
-            .any(|function| code::references(&function.body).contains(&Dependency::Variable("_history".into())));
-        fn scopes(body: &mut Vec<Statement>, history: bool, lang: ScorerLang) {
-            let mut structural = HashSet::new();
-            for statement in body.iter() {
-                if let Statement::Variable(Variable::Declare {
-                    name,
-                    value: Expr::Call { function, args, .. },
-                    ..
-                }) = statement
-                    && matches!(&**function, Expr::Member(_, method) if method == "trace")
-                    && matches!(args.get(1), Some(Expr::String(kind)) if ["maybe", "choice", "repeat"].contains(&kind.as_str()))
-                {
-                    structural.insert(name.clone());
-                }
-            }
-            // Keep a compatibility scope only if a remaining traversal needs it.
-            let mut needed = HashSet::new();
-            code::rewrite(body, &mut |value| {
-                if let Expr::Member(target, field) = value
-                    && ["children", "iterations"].contains(&field.as_str())
-                    && let Expr::Name(name) = &**target
-                {
-                    needed.insert(name.clone());
-                }
-            });
-            // a scope that stays still hands its values back as locals
-            let kept: HashSet<String> = (structural.iter())
-                .filter(|name| history || needed.contains(*name))
-                .cloned()
-                .collect();
-            structural.retain(|name| !history && !needed.contains(name));
-            let mut output = Vec::new();
-            for mut statement in std::mem::take(body) {
-                match &mut statement {
-                    Statement::Variable(Variable::Declare { name, .. }) if structural.contains(name) => continue,
-                    Statement::TraceScope {
-                        scope: Expr::Name(name),
-                        body,
-                    } if structural.contains(name) || kept.contains(name) => {
-                        let frame = name.clone();
-                        fn fields(body: &mut [Statement], frame: &str, lang: ScorerLang) {
-                            for statement in body {
-                                match statement {
-                                    Statement::Variable(Variable::Assign {
-                                        name: Expr::Index(target, field),
-                                        value,
-                                    }) if matches!(&**target, Expr::Member(target, member) if member == "fields" && matches!(&**target, Expr::Name(n) if n == frame)) => {
-                                        if let Expr::String(field) = &**field {
-                                            *statement = Statement::Variable(Variable::constant(
-                                                field_local(frame, field, lang),
-                                                value.clone(),
-                                            ));
-                                        }
-                                    }
-                                    Statement::If {
-                                        then_body, else_body, ..
-                                    } => {
-                                        fields(then_body, frame, lang);
-                                        fields(else_body, frame, lang);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        fields(body, &frame, lang);
-                        code::rewrite(body, &mut |value| {
-                            if let Expr::Member(target, field) = value
-                                && matches!(&**target, Expr::Name(n) if n == &frame)
-                                && !["children", "iterations", "fields", "log"].contains(&field.as_str())
-                            {
-                                *value = Expr::Name(field_local(&frame, field, lang));
-                            }
-                        });
-                        scopes(body, history, lang);
-                        if kept.contains(&frame) {
-                            output.push(Statement::TraceScope {
-                                scope: Expr::Name(frame),
-                                body: std::mem::take(body),
-                            });
-                        } else {
-                            output.append(body);
-                        }
-                        continue;
-                    }
-                    Statement::Function(f) => scopes(&mut f.body, history, lang),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => scopes(body, history, lang),
-                    Statement::If {
-                        then_body, else_body, ..
-                    } => {
-                        scopes(then_body, history, lang);
-                        scopes(else_body, history, lang);
-                    }
-                    _ => {}
-                }
-                output.push(statement);
-            }
-            *body = output;
-        }
         for function in functions {
-            if function.name != "_execute" {
+            if function.name != details_name(lang) {
                 continue;
             }
             let mut result = Expr::Null;
@@ -4986,7 +5979,7 @@ mod native {
                     }
                     *value = Expr::call(Expr::from("context").member("trace"), arguments);
                 }
-                Expr::Call { function, .. } if matches!(&**function, Expr::Name(n) if n == "_details") => {
+                Expr::Call { function, .. } if matches!(&**function, Expr::Op(Op::Details)) => {
                     *value = Expr::call(Expr::from("context").member("finish"), vec![result.clone()]);
                 }
                 Expr::Name(name) if name == random_name(lang) => {
@@ -4994,7 +5987,6 @@ mod native {
                 }
                 _ => {}
             });
-            scopes(&mut function.body, history, lang);
             function.body.insert(
                 0,
                 Statement::Variable(Variable::constant(
@@ -5015,7 +6007,9 @@ mod native {
                     Statement::Variable(Variable::Declare { name, .. }) => {
                         used.insert(name.clone());
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => collect(body, used),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        collect(body, used)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -5043,7 +6037,7 @@ mod native {
                     Statement::Variable(Variable::Declare { value, .. }) => {
                         let object = match value {
                             Expr::Object(fields) => Some(fields),
-                            Expr::Call { function, args, .. } if matches!(&**function, Expr::Name(n) if n == "_value") => {
+                            Expr::Call { function, args, .. } if matches!(&**function, Expr::Op(Op::Value)) => {
                                 match args.first_mut() {
                                     Some(Expr::Object(fields)) => Some(fields),
                                     _ => None,
@@ -5074,7 +6068,9 @@ mod native {
                             }
                         }
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => expand(body, used, lang, env),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        expand(body, used, lang, env)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -5108,6 +6104,83 @@ mod native {
         }
     }
 
+    // A value a function keeps under the name of a step it calls would hide the step, so the value
+    // says what it is instead.
+    fn apart_from_steps(functions: &mut [code::Function], lang: ScorerLang) {
+        let defined: HashSet<String> = functions.iter().map(|function| function.name.clone()).collect();
+        fn declared(body: &mut [Statement], each: &mut dyn FnMut(&mut String)) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, .. }) => each(name),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        declared(body, each)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        declared(then_body, each);
+                        declared(else_body, each);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for function in functions {
+            let mut hidden = Vec::new();
+            declared(&mut function.body, &mut |name| {
+                if defined.contains(name) && !hidden.contains(name) {
+                    hidden.push(name.clone());
+                }
+            });
+            if hidden.is_empty() {
+                continue;
+            }
+            let mut used = defined.clone();
+            code::rewrite(&mut function.body, &mut |value| {
+                if let Expr::Name(name) = value {
+                    used.insert(name.clone());
+                }
+            });
+            used.extend(function.parameters.iter().map(|parameter| parameter.name.clone()));
+            for old in hidden {
+                let stem = match lang {
+                    ScorerLang::Python => format!("{old}_value"),
+                    ScorerLang::Typescript => format!("{old}Value"),
+                };
+                let mut new = stem.clone();
+                let mut suffix = 2;
+                while !used.insert(new.clone()) {
+                    new = format!("{stem}{suffix}");
+                    suffix += 1;
+                }
+                // a call keeps the name of the step, and every other read is of the value
+                let called = format!("{old} called");
+                code::rewrite(&mut function.body, &mut |value| {
+                    if let Expr::Call { function, .. } = value
+                        && let Expr::Name(name) = &mut **function
+                        && *name == old
+                    {
+                        *name = called.clone();
+                    }
+                });
+                code::rewrite(&mut function.body, &mut |value| {
+                    if let Expr::Name(name) = value {
+                        if *name == old {
+                            *name = new.clone();
+                        } else if *name == called {
+                            *name = old.clone();
+                        }
+                    }
+                });
+                declared(&mut function.body, &mut |name| {
+                    if *name == old {
+                        *name = new.clone();
+                    }
+                });
+            }
+        }
+    }
+
     fn local_names(functions: &mut [code::Function], lang: ScorerLang, numbered: &[(String, String)]) {
         let defined: HashSet<String> = functions.iter().map(|function| function.name.clone()).collect();
         fn declarations(body: &mut [Statement], names: &HashMap<String, String>) {
@@ -5118,12 +6191,34 @@ mod native {
                             *name = new.clone();
                         }
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => declarations(body, names),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        declarations(body, names)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
                         declarations(then_body, names);
                         declarations(else_body, names);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // a name nothing reads is still a name the function has
+        fn declared(body: &[Statement], found: &mut HashSet<String>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, .. }) => {
+                        found.insert(name.clone());
+                    }
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        declared(body, found)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        declared(then_body, found);
+                        declared(else_body, found);
                     }
                     _ => {}
                 }
@@ -5139,6 +6234,7 @@ mod native {
                     used.insert(n.clone());
                 }
             });
+            declared(&function.body, &mut used);
             used.extend(function.parameters.iter().map(|p| p.name.clone()));
             let mut names = HashMap::new();
             if !used.contains("parent")
@@ -5184,12 +6280,6 @@ mod native {
                     names.insert(old, suffix.to_string());
                 }
             }
-            for (field, local) in [("included", "included"), ("chosen", "selection")] {
-                let old = field_local(&function.name, field, lang);
-                if used.contains(&old) && !used.contains(local) {
-                    names.insert(old, local.into());
-                }
-            }
             // Prefer the request's role over the generated name of its owning span.
             for parameter in &function.parameters {
                 if names.contains_key(&parameter.name) {
@@ -5198,6 +6288,29 @@ mod native {
                 if (parameter.name.ends_with("_request") || parameter.name.ends_with("Request")) && !used.contains("input") {
                     names.insert(parameter.name.clone(), "input".into());
                     used.insert("input".into());
+                }
+            }
+            // a span numbered apart from one in another function needs no number here
+            let mut spans: Vec<_> = used.iter().cloned().collect();
+            spans.sort();
+            for old in spans {
+                let mark = if lang == ScorerLang::Python { "_span_" } else { "Span" };
+                let Some(at) = old.find(mark) else { continue };
+                let rest = &old[at + mark.len()..];
+                let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                if digits == 0 || names.contains_key(&old) {
+                    continue;
+                }
+                // what a step gives is named after the step alone, as it is where the step has no number
+                let kept = match (rest.len() == digits, lang) {
+                    (false, _) => "",
+                    (true, ScorerLang::Python) => "_span",
+                    (true, ScorerLang::Typescript) => "Span",
+                };
+                let new = format!("{}{kept}{}", &old[..at], &rest[digits..]);
+                if !used.contains(&new) && !names.values().any(|name| name == &new) {
+                    used.insert(new.clone());
+                    names.insert(old, new);
                 }
             }
             let mut candidates: Vec<_> = used.iter().cloned().collect();
@@ -5276,28 +6389,43 @@ mod native {
     // A business function owns its span. The parent retains the span only for
     // detailed trace inspection; the caller receives the ordinary return value.
     fn own_traces(functions: &mut [code::Function]) {
-        fn convert(body: &mut Vec<Statement>) {
-            let mut spans = HashMap::<String, Expr>::new();
-            let mut constructors = HashMap::<String, Expr>::new();
-            for statement in body.iter() {
-                if let Statement::Variable(Variable::Declare {
-                    name,
-                    value: Expr::New { class, args },
-                    ..
-                }) = statement
-                    && class == "Span"
-                    && args.len() == 4
-                {
-                    constructors.insert(
-                        name.clone(),
-                        Expr::New {
-                            class: class.clone(),
-                            args: args.clone(),
-                        },
-                    );
+        // the spans a body makes, in the blocks it holds too: a step a composition arrives at in
+        // several places is one function, declared beside the loop that calls it
+        fn made(body: &[Statement], constructors: &mut HashMap<String, Expr>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare {
+                        name,
+                        value: Expr::New { class, args },
+                        ..
+                    }) if class == "Span" && args.len() == 4 => {
+                        constructors.insert(
+                            name.clone(),
+                            Expr::New {
+                                class: class.clone(),
+                                args: args.clone(),
+                            },
+                        );
+                    }
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        made(body, constructors)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        made(then_body, constructors);
+                        made(else_body, constructors);
+                    }
+                    _ => {}
                 }
             }
-            let mut owned = HashMap::<String, String>::new();
+        }
+        // `spans` and `owned` are those of the bodies around this one
+        fn convert(body: &mut Vec<Statement>, spans: &HashMap<String, Expr>, owned: &HashMap<String, String>) {
+            let mut spans = spans.clone();
+            let mut constructors = HashMap::<String, Expr>::new();
+            made(body, &mut constructors);
+            let mut owned = owned.clone();
             for statement in body.iter_mut() {
                 if let Statement::Function(function) = statement
                     && let Some(parameter) = function.parameters.first()
@@ -5307,7 +6435,7 @@ mod native {
                     if let Expr::New { args, .. } = &mut constructor {
                         spans.insert(
                             frame.clone(),
-                            Expr::call("_child", vec![args[2].clone(), Expr::string(&frame)]),
+                            Expr::op(Op::Child, vec![args[2].clone(), Expr::string(&frame)]),
                         );
                         args.push(Expr::string(&frame));
                     }
@@ -5341,19 +6469,21 @@ mod native {
                         ..
                     },
                 ) = statement
-                    && let Expr::Name(name) = &**function
+                    && let Some(name) = function.called()
                     && owned.contains_key(name)
                 {
                     args.remove(0);
                 }
                 match statement {
-                    Statement::Function(function) => convert(&mut function.body),
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => convert(body),
+                    Statement::Function(function) => convert(&mut function.body, &HashMap::new(), &HashMap::new()),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        convert(body, &spans, &owned)
+                    }
                     Statement::If {
                         then_body, else_body, ..
                     } => {
-                        convert(then_body);
-                        convert(else_body);
+                        convert(then_body, &spans, &owned);
+                        convert(else_body, &spans, &owned);
                     }
                     _ => {}
                 }
@@ -5385,7 +6515,7 @@ mod native {
             }
         }
         for function in functions {
-            convert(&mut function.body);
+            convert(&mut function.body, &HashMap::new(), &HashMap::new());
         }
     }
 
@@ -5407,7 +6537,9 @@ mod native {
                         extract(then_body, extracted);
                         extract(else_body, extracted);
                     }
-                    Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => extract(body, extracted),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        extract(body, extracted)
+                    }
                     _ => {}
                 }
                 kept.push(statement);
@@ -5424,7 +6556,7 @@ mod native {
                         names.insert(index.clone());
                         locals(body, names);
                     }
-                    Statement::TraceScope { body, .. } => locals(body, names),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } => locals(body, names),
                     Statement::If {
                         then_body, else_body, ..
                     } => {
@@ -5466,7 +6598,8 @@ mod native {
                 }
                 needed.retain(|n| !owned.contains(n));
                 let mut needed: Vec<_> = needed.into_iter().collect();
-                needed.sort();
+                // the context comes first in every step, so that it stands in one place whatever else a step takes
+                needed.sort_by_key(|name| (name != "context", name.clone()));
                 captures.insert(f.name.clone(), needed);
             }
             if captures == previous {
@@ -5476,7 +6609,7 @@ mod native {
         for f in functions.iter_mut().chain(extracted.iter_mut()) {
             code::rewrite(&mut f.body, &mut |expr| {
                 if let Expr::Call { function, args, .. } = expr
-                    && let Expr::Name(name) = &**function
+                    && let Some(name) = function.called()
                     && let Some(names) = captures.get(name)
                 {
                     args.splice(0..0, names.iter().cloned().map(Expr::Name));
@@ -5536,11 +6669,7 @@ mod native {
             if field == "request" || field == "result" {
                 continue;
             }
-            let (value, kind) = if let Some(record) = env.records.get(key) {
-                (record.value.clone(), Type::Record(Box::new(record.shape.clone())))
-            } else if let Some((value, shape)) = env.collections.get(key) {
-                (value.clone(), Type::List(Box::new(Type::Record(Box::new(shape.clone())))))
-            } else if let Some(kind) = env.steps.get(key) {
+            let (value, kind) = if let Some(kind) = env.steps.get(key) {
                 let result = label(env, key, "output", lang);
                 // a step that hands nothing back, or ran where its result cannot be seen from here, is not carried
                 if matches!(kind, Type::Product(step) if !step.bundled() && matches!(step.output, Type::Null))
@@ -5581,23 +6710,6 @@ mod native {
         return_frame: Option<&str>,
     ) -> Vec<Statement> {
         let mut output = Vec::new();
-        let mut lifted = HashMap::<String, Lifted>::new();
-        // the function that runs one round of a loop, by the frame its rounds are kept under
-        let rounds: HashMap<String, String> = statements
-            .iter()
-            .filter_map(|statement| match statement {
-                Statement::Variable(Variable::Declare {
-                    name,
-                    value: Expr::Call { function, args, .. },
-                    ..
-                }) if matches!(&**function, Expr::Name(n) if n == "_loop") => match args.get(2) {
-                    Some(Expr::Name(callee)) => Some((callee.clone(), name.clone())),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        let mut seeded = HashMap::<String, Branch>::new();
         let mut pending = statements.into_iter().collect::<std::collections::VecDeque<_>>();
         while let Some(statement) = pending.pop_front() {
             match statement {
@@ -5608,18 +6720,6 @@ mod native {
                         }
                     }
                     let mut child_env = env.clone();
-                    // a round reads the rounds before it, so its shape is found first and then used
-                    let original =
-                        (rounds.contains_key(&function.name) && !seeded.contains_key(&function.name)).then(|| function.clone());
-                    if let Some(frame) = rounds.get(&function.name)
-                        && let Some(shape) = seeded.get(&function.name)
-                    {
-                        let results = label(env, frame, "output", lang);
-                        child_env
-                            .names
-                            .insert(results.clone(), Type::List(Box::new(Type::Record(Box::new(shape.clone())))));
-                        child_env.collections.insert(frame.clone(), (results.into(), shape.clone()));
-                    }
                     let lift = match function.body.first() {
                         Some(Statement::Variable(Variable::Declare {
                             name,
@@ -5660,7 +6760,7 @@ mod native {
                             .map(|(_, t)| t.clone())
                             .unwrap_or(Type::Null);
                         let (fields, children) = handed_back(&child_env, &frame, lang);
-                        lifted.insert(
+                        env.lifted.insert(
                             function.name.clone(),
                             Lifted {
                                 result: label(env, &frame, "output", lang),
@@ -5693,9 +6793,6 @@ mod native {
                     } else {
                         function.body = block(function.body, &mut child_env, lang, None);
                     }
-                    if let Some(branch) = branch_result(&mut function, &child_env, lang) {
-                        env.branches.insert(function.name.clone(), branch);
-                    }
                     fn returned(body: &[Statement]) -> Option<&Expr> {
                         match body.last()? {
                             Statement::Return(value) => Some(value),
@@ -5706,29 +6803,6 @@ mod native {
                     if let Some(value) = returned(&function.body) {
                         env.returns
                             .insert(function.name.clone(), expression(value.clone(), &child_env, lang).1);
-                    }
-                    if let Some(branch) = env.branches.get(&function.name) {
-                        let kind = if branch.fields.is_empty() && branch.children.len() == 1 {
-                            branch.children.values().next().unwrap().1.clone()
-                        } else {
-                            Type::Object(
-                                branch
-                                    .fields
-                                    .iter()
-                                    .map(|(k, v)| (k.clone(), v.clone()))
-                                    .chain(branch.results().map(|(k, v)| (k.clone(), v.clone())))
-                                    .collect(),
-                            )
-                        };
-                        env.returns.insert(function.name.clone(), kind);
-                    }
-                    if let Some(original) = original
-                        && let Some(shape) = env.branches.get(&function.name)
-                        && shape.fields.contains_key("again")
-                    {
-                        seeded.insert(function.name.clone(), shape.clone());
-                        pending.push_front(Statement::Function(original));
-                        continue;
                     }
                     if let Some(kind) = env.returns.get(&function.name) {
                         env.types.borrow_mut().insert(format!("@{}", function.name), kind.clone());
@@ -5746,8 +6820,8 @@ mod native {
                         args,
                         keywords,
                     } = &value
-                        && let Expr::Name(callee) = &**function
-                        && let Some(lift) = lifted.get(callee)
+                        && let Some(callee) = function.called()
+                        && let Some(lift) = env.lifted.get(callee).cloned()
                     {
                         let constructor = expression(lift.constructor.clone(), env, lang).0;
                         output.push(Statement::Variable(Variable::constant(&lift.frame, constructor)));
@@ -5782,191 +6856,19 @@ mod native {
                         }
                         continue;
                     }
-                    if let Expr::Call { function, .. } = &value
-                        && let Expr::Name(callee) = &**function
-                        && let Some(branch) = env.branches.get(callee).cloned()
-                    {
-                        let result = label(env, &name, "output", lang);
-                        output.push(Statement::Variable(Variable::constant(
-                            &result,
-                            expression(value, env, lang).0,
-                        )));
-                        env.names.insert(name.clone(), branch.span.clone());
-                        env.names.insert(result.clone(), Type::Record(Box::new(branch.clone())));
-                        env.records.insert(
-                            name,
-                            Record {
-                                value: result.into(),
-                                shape: branch,
-                            },
-                        );
-                        continue;
-                    }
-                    // Repetition is visible as a native loop, retaining the trace collection.
-                    if let Expr::Call { function, args, .. } = &value
-                        && matches!(&**function,Expr::Name(n) if n=="_repeat")
-                        && args.len() == 3
-                    {
-                        let stem = name
-                            .strip_suffix("_span")
-                            .or_else(|| name.strip_suffix("Span"))
-                            .unwrap_or(&name);
-                        let count = if lang == ScorerLang::Python {
-                            format!("{stem}_count")
-                        } else {
-                            format!("{stem}Count")
-                        };
-                        let index = if lang == ScorerLang::Python {
-                            format!("{stem}_index")
-                        } else {
-                            format!("{stem}Index")
-                        };
-                        let size = Expr::call("_count", vec![args[0].clone()]);
-                        let size = expression(size, env, lang).0;
-                        output.push(Statement::Variable(Variable::constant(&count, size)));
-                        if let Expr::Name(callee) = &args[1]
-                            && let Some(branch) = env.branches.get(callee).cloned()
-                        {
-                            let results = label(env, &name, "output", lang);
-                            output.push(Statement::Variable(Variable::constant(&results, Expr::Array(vec![]))));
-                            output.push(Statement::ForRange {
-                                index: index.clone(),
-                                count: count.clone().into(),
-                                body: vec![Statement::Evaluate(Expr::call(
-                                    Expr::from(results.clone()).member(if lang == ScorerLang::Python {
-                                        "append"
-                                    } else {
-                                        "push"
-                                    }),
-                                    vec![Expr::call(callee.as_str(), vec![index.into(), count.into()])],
-                                ))],
-                            });
-                            env.names
-                                .insert(results.clone(), Type::List(Box::new(Type::Record(Box::new(branch.clone())))));
-                            env.collections.insert(name, (results.into(), branch));
-                            continue;
-                        }
-                        output.push(Statement::Variable(Variable::constant(
-                            &name,
-                            Expr::New {
-                                class: "Span".into(),
-                                args: vec![args[2].clone(), Expr::string("repeat")],
-                            },
-                        )));
-                        let append = Expr::from(name.clone())
-                            .member("iterations")
-                            .member(if lang == ScorerLang::Python { "append" } else { "push" });
-                        output.push(Statement::ForRange {
-                            index: index.clone(),
-                            count: count.clone().into(),
-                            body: vec![Statement::Evaluate(Expr::call(
-                                append,
-                                vec![Expr::call(args[1].clone(), vec![index.into(), count.into()])],
-                            ))],
-                        });
-                        continue;
-                    }
-                    // A loop-back is a native loop that stops when a round does not ask for another.
-                    if let Expr::Call { function, args, .. } = &value
-                        && matches!(&**function,Expr::Name(n) if n=="_loop")
-                        && args.len() == 5
-                    {
-                        let python = lang == ScorerLang::Python;
-                        let stem = name
-                            .strip_suffix("_span")
-                            .or_else(|| name.strip_suffix("Span"))
-                            .unwrap_or(&name);
-                        let index = if python {
-                            format!("{stem}_index")
-                        } else {
-                            format!("{stem}Index")
-                        };
-                        let latest = if python {
-                            format!("{stem}_latest")
-                        } else {
-                            format!("{stem}Latest")
-                        };
-                        let failure = |message: &str| {
-                            Statement::Raise(Expr::New {
-                                class: if python { "ValueError" } else { "Error" }.into(),
-                                args: vec![Expr::string(message)],
-                            })
-                        };
-                        let position = Expr::from(index.clone());
-                        let (bound, stop) = match &args[4] {
-                            Expr::Null => (
-                                Expr::number(10000),
-                                Statement::If {
-                                    condition: position.clone().binary(BinOp::Ge, Expr::number(9999)),
-                                    then_body: vec![failure("graph execution budget exceeded (10000 traversals)")],
-                                    else_body: vec![],
-                                },
-                            ),
-                            limit => {
-                                let limit = expression(Expr::call("_count", vec![limit.clone()]), env, lang).0;
-                                let bound = match &limit {
-                                    Expr::Number(n) => n.parse::<i128>().map(|n| Expr::number(n + 1)).ok(),
-                                    _ => None,
-                                }
-                                .unwrap_or_else(|| limit.clone().binary(BinOp::Add, Expr::number(1)));
-                                (
-                                    bound,
-                                    Statement::If {
-                                        condition: position.clone().binary(BinOp::Ge, limit),
-                                        then_body: vec![failure("cycle max_traversals exceeded")],
-                                        else_body: vec![],
-                                    },
-                                )
-                            }
-                        };
-                        let round = Expr::call(
-                            args[2].clone(),
-                            vec![position.clone(), position.clone().binary(BinOp::Add, Expr::number(1))],
-                        );
-                        let append = if python { "append" } else { "push" };
-                        if let Expr::Name(callee) = &args[2]
-                            && let Some(branch) = env.branches.get(callee).cloned()
-                            && branch.fields.contains_key("again")
-                        {
-                            let results = label(env, &name, "output", lang);
-                            output.push(Statement::Variable(Variable::constant(&results, Expr::Array(vec![]))));
-                            output.push(Statement::ForRange {
-                                index,
-                                count: bound,
-                                body: vec![
-                                    Statement::Variable(Variable::constant(&latest, round)),
-                                    Statement::Evaluate(Expr::call(
-                                        Expr::from(results.clone()).member(append),
-                                        vec![latest.clone().into()],
-                                    )),
-                                    Statement::If {
-                                        condition: Expr::from(latest).index(Expr::string("again")).not(),
-                                        then_body: vec![Statement::Break],
-                                        else_body: vec![],
-                                    },
-                                    stop,
-                                ],
-                            });
-                            env.names
-                                .insert(results.clone(), Type::List(Box::new(Type::Record(Box::new(branch.clone())))));
-                            env.collections.insert(name, (results.into(), branch));
-                            continue;
-                        }
-                        // A round that cannot hand back what later steps read has no ordered form.
-                        // The whole agent is printed in the deferred form instead.
-                        env.types.borrow_mut().insert(UNPRINTABLE.into(), Type::Null);
-                        continue;
-                    }
-                    let was_lazy =
-                        matches!(&value,Expr::Call{function,..} if matches!(&**function,Expr::Name(n) if n=="_lazy"));
+                    let was_lazy = matches!(&value,Expr::Call{function,..} if matches!(&**function,Expr::Op(Op::Lazy)));
+                    // a list written empty and added to later is not known to be empty
+                    let grows = matches!(&value, Expr::Array(items) if items.is_empty())
+                        && pending.iter().any(|later| appends(later, &name));
                     let (mut value, mut kind) = expression(value, env, lang);
-                    if was_lazy
-                        && !matches!(&value,Expr::Call{function,..} if matches!(&**function,Expr::Name(n) if n=="_lazy"))
-                    {
+                    if grows {
+                        kind = Type::List(Box::new(Type::Value));
+                    }
+                    if was_lazy && !matches!(&value,Expr::Call{function,..} if matches!(&**function,Expr::Op(Op::Lazy))) {
                         env.eager.insert(name.clone());
                     }
                     if let Expr::Call { function, args, .. } = &value
-                        && matches!(&**function,Expr::Name(n) if n=="_lazy")
+                        && matches!(&**function, Expr::Op(Op::Lazy))
                         && let Some(Expr::Lambda {
                             parameters,
                             value: inner,
@@ -5980,7 +6882,7 @@ mod native {
                         env.eager.insert(name.clone());
                     }
                     if let Expr::Call { function, args, .. } = &value
-                        && matches!(&**function,Expr::Name(n) if n=="_lazy")
+                        && matches!(&**function, Expr::Op(Op::Lazy))
                         && let Some(Expr::Lambda { parameters, value }) = args.first()
                         && parameters.is_empty()
                     {
@@ -6056,6 +6958,16 @@ mod native {
                             }
                             env.fields.insert((frame.clone(), key.clone()), (name.clone().into(), kind));
                             fields.push((key, name.into()));
+                        } else if let Some(frame) = &frame
+                            && env.exports.get(frame).is_some_and(|keys| keys.contains(&key))
+                            && !matches!(value, Expr::Null)
+                        {
+                            // a field read from outside its step is held under a name, so the step can hand it back
+                            let name = field_local(frame, &key, lang);
+                            output.push(Statement::Variable(Variable::constant(&name, value)));
+                            env.names.insert(name.clone(), kind.clone());
+                            env.fields.insert((frame.clone(), key.clone()), (name.clone().into(), kind));
+                            fields.push((key, name.into()));
                         } else if key == "error"
                             && let Some(logged) = where_present(&value, &|value| {
                                 Statement::Evaluate(Expr::Call {
@@ -6081,6 +6993,12 @@ mod native {
                 }
                 Statement::Variable(Variable::Assign { name, value }) => {
                     let (value, kind) = expression(value, env, lang);
+                    // a name assigned again holds either of what it was given
+                    if let Expr::Name(target) = &name
+                        && let Some(known) = env.names.get(target).cloned()
+                    {
+                        env.names.insert(target.clone(), join(known, kind.clone()));
+                    }
                     if let Expr::Index(target, key) = &name
                         && let Expr::Member(frame, member) = &**target
                         && let Expr::Name(frame) = &**frame
@@ -6092,26 +7010,6 @@ mod native {
                         } else if member == "fields" {
                             fields.insert(key.clone(), kind.clone());
                         }
-                        if member == "fields"
-                            && key == "included"
-                            && let Some(conditions) = conjuncts(&value)
-                        {
-                            let sure = (env.records.values())
-                                .filter(|record| {
-                                    (record.shape.gate.as_ref().and_then(conjuncts))
-                                        .is_some_and(|needed| needed.iter().all(|one| conditions.contains(one)))
-                                })
-                                .filter_map(|record| match &record.value {
-                                    Expr::Name(name) => Some(name.clone()),
-                                    _ => None,
-                                })
-                                .collect();
-                            env.guarded.insert(frame.clone(), sure);
-                            env.gates.insert(frame.clone(), value.clone());
-                        }
-                    }
-                    if matches!(&value, Expr::Name(n) if env.records.contains_key(n) || env.collections.contains_key(n)) {
-                        continue;
                     }
                     // what a step keeps for its caller is part of what it returns, not a field of its span
                     if let Expr::Index(target, key) = &name
@@ -6162,7 +7060,6 @@ mod native {
                 }
                 Statement::Evaluate(value) => output.push(Statement::Evaluate(expression(value, env, lang).0)),
                 Statement::Raise(value) => output.push(Statement::Raise(expression(value, env, lang).0)),
-                Statement::Break => output.push(Statement::Break),
                 Statement::If {
                     condition,
                     then_body,
@@ -6170,39 +7067,72 @@ mod native {
                 } => {
                     let mut yes = env.clone();
                     let mut no = env.clone();
-                    // what a scope runs after has run whenever the scope does
-                    if let Expr::Call { function, args, .. } = &condition
-                        && matches!(&**function, Expr::Name(n) if n == "_boolean")
-                        && let Some(Expr::Read {
-                            dependency: Dependency::Field(frame, field),
-                            ..
-                        }) = args.first()
-                        && field == "included"
-                        && let Some(records) = env.guarded.get(frame)
-                    {
-                        yes.present.extend(records.iter().cloned());
+                    // a condition is computed where it is tested, so what it reads is taken here
+                    materialize(&condition, env, &mut output, lang);
+                    for side in [&mut yes, &mut no] {
+                        side.names = env.names.clone();
+                        side.eager = env.eager.clone();
+                        side.pending = env.pending.clone();
                     }
                     let condition = expression(condition, env, lang).0;
-                    let then_body = block(then_body, &mut yes, lang, return_frame);
-                    let else_body = block(else_body, &mut no, lang, return_frame);
+                    let mut then_body = block(then_body, &mut yes, lang, return_frame);
+                    let mut else_body = block(else_body, &mut no, lang, return_frame);
                     for (name, kind) in &mut env.names {
                         if let (Some(a), Some(b)) = (yes.names.get(name), no.names.get(name)) {
                             *kind = join(a.clone(), b.clone());
                         }
                     }
-                    env.steps.extend(yes.steps);
-                    env.steps.extend(no.steps);
+                    // a step that ran on one side is there to read afterwards, and is null where it did not run
+                    let before: HashSet<String> = env.steps.keys().cloned().collect();
+                    env.steps.extend(yes.steps.clone());
+                    env.steps.extend(no.steps.clone());
+                    for (side, body) in [(&yes, &mut then_body), (&no, &mut else_body)] {
+                        keep_results(env, side, body, &mut output, &before, false, lang);
+                    }
                     output.push(Statement::If {
                         condition,
                         then_body,
                         else_body,
                     });
                 }
-                Statement::ForRange { index, count, body } => output.push(Statement::ForRange {
-                    index,
-                    count: expression(count, env, lang).0,
-                    body: block(body, &mut env.clone(), lang, return_frame),
-                }),
+                loop_statement @ (Statement::ForRange { .. } | Statement::Repeat { .. }) => {
+                    let (index, count, body) = match loop_statement {
+                        Statement::ForRange { index, count, body } => (Some(index), count, body),
+                        Statement::Repeat { condition, body } => (None, condition, body),
+                        _ => unreachable!(),
+                    };
+                    let count = expression(count, env, lang).0;
+                    let mut inside = env.clone();
+                    let mut body = block(body, &mut inside, lang, return_frame);
+                    // a loop that can stop is read afterwards for what ran in its last iteration
+                    if index.is_none() {
+                        // only what something after the loop reads is kept past it
+                        let later: Vec<Statement> = pending.iter().cloned().collect();
+                        let mut before: HashSet<String> = env.steps.keys().cloned().collect();
+                        for frame in inside.steps.keys() {
+                            let read = code::references(&later).iter().any(|dependency| match dependency {
+                                Dependency::Child(_, key) => key == frame,
+                                Dependency::Field(owner, _) => owner.strip_suffix("_selected").unwrap_or(owner) == frame,
+                                Dependency::Variable(_) => false,
+                            });
+                            if !read {
+                                before.insert(frame.clone());
+                            }
+                        }
+                        env.steps.extend(inside.steps.clone());
+                        keep_results(env, &inside, &mut body, &mut output, &before, true, lang);
+                        // a name assigned in the loop holds what any iteration gave it
+                        for (name, kind) in &mut env.names {
+                            if let Some(given) = inside.names.get(name) {
+                                *kind = join(kind.clone(), given.clone());
+                            }
+                        }
+                    }
+                    output.push(match index {
+                        Some(index) => Statement::ForRange { index, count, body },
+                        None => Statement::Repeat { condition: count, body },
+                    });
+                }
                 Statement::TraceScope { scope, body } => output.push(Statement::TraceScope {
                     scope,
                     body: block(body, env, lang, return_frame),
@@ -6218,10 +7148,10 @@ mod native {
             } = value
                 && args.is_empty()
                 && keywords.is_empty()
-                && let Expr::Name(name) = &**function
+                && let Some(name) = function.called()
                 && env.eager.contains(name)
             {
-                *value = Expr::Name(name.clone());
+                *value = Expr::Name(name.to_owned());
             }
         });
         inline_local_reads(&mut output);
@@ -6229,12 +7159,114 @@ mod native {
         output
     }
 
+    // A step that ran inside a branch, or inside a loop that can stop, is there to read afterwards,
+    // and is null where it did not run. Its result is declared null before the branch or the loop
+    // and assigned where the step runs. In a loop a step that may not run is null again at the start
+    // of each iteration, so a iteration it did not run in does not read as the iteration before.
+    fn keep_results(
+        env: &mut Environment,
+        inside: &Environment,
+        body: &mut Vec<Statement>,
+        output: &mut Vec<Statement>,
+        before: &HashSet<String>,
+        rounds: bool,
+        lang: ScorerLang,
+    ) {
+        let mut ran: Vec<&String> = (inside.steps.keys()).filter(|frame| !before.contains(*frame)).collect();
+        ran.sort();
+        for frame in ran {
+            let result = label(env, frame, "output", lang);
+            let declared = |statement: &Statement| matches!(statement, Statement::Variable(Variable::Declare { name, .. }) if *name == result);
+            let Some(place) = body.iter().position(declared) else {
+                continue;
+            };
+            // a step that hands nothing back is run for what it does, and nothing is kept of it
+            if matches!(inside.names.get(&result), Some(Type::Null) | None) {
+                continue;
+            }
+            match &body[place] {
+                // a step that ran inside a branch of its own is already null before it
+                Statement::Variable(Variable::Declare {
+                    value: Expr::Null,
+                    mutable: true,
+                    ..
+                }) if !rounds => {
+                    body.remove(place);
+                }
+                Statement::Variable(Variable::Declare { value, .. }) => {
+                    body[place] = Statement::Variable(Variable::Assign {
+                        name: result.clone().into(),
+                        value: value.clone(),
+                    });
+                }
+                _ => {}
+            }
+            // a step that runs in more than one branch is declared once before them
+            if !output.iter().any(declared) {
+                output.push(Statement::Variable(Variable::Declare {
+                    name: result.clone(),
+                    value: Expr::Null,
+                    mutable: true,
+                    annotation: None,
+                }));
+            }
+            // what is read through the result is null where the result is
+            let nullable = |value: &Expr| match value {
+                Expr::Name(name) if *name == result => value.clone(),
+                Expr::Null => Expr::Null,
+                Expr::Conditional { condition, .. } if matches!(&**condition, Expr::Identity(tested, null) if matches!(&**tested, Expr::Name(name) if *name == result) && matches!(&**null, Expr::Null)) => {
+                    value.clone()
+                }
+                value => Expr::Conditional {
+                    condition: Box::new(Expr::Identity(Box::new(result.clone().into()), Box::new(Expr::Null))),
+                    yes: Box::new(Expr::Null),
+                    no: Box::new(value.clone()),
+                },
+            };
+            if let Some(kind) = inside.names.get(&result) {
+                env.names.insert(result.clone(), join(Type::Null, kind.clone()));
+            }
+            if let Some((value, kind)) = inside.outputs.get(frame) {
+                env.outputs
+                    .insert(frame.clone(), (nullable(value), join(Type::Null, kind.clone())));
+            }
+            for ((owner, field), (value, kind)) in &inside.fields {
+                if owner == frame {
+                    env.fields.insert(
+                        (owner.clone(), field.clone()),
+                        (nullable(value), join(Type::Null, kind.clone())),
+                    );
+                }
+            }
+            env.steps.insert(frame.clone(), join(Type::Null, inside.steps[frame].clone()));
+        }
+    }
+
+    // whether a statement adds to a list held under a name, itself or in what it holds
+    fn appends(statement: &Statement, list: &str) -> bool {
+        let within = |body: &[Statement]| body.iter().any(|inner| appends(inner, list));
+        match statement {
+            Statement::Evaluate(Expr::Call { function, .. }) => {
+                matches!(&**function, Expr::Member(target, method)
+                    if (method == "append" || method == "push") && matches!(&**target, Expr::Name(name) if name == list))
+            }
+            Statement::Function(function) => within(&function.body),
+            Statement::If {
+                then_body, else_body, ..
+            } => within(then_body) || within(else_body),
+            Statement::Repeat { body, .. } | Statement::ForRange { body, .. } | Statement::TraceScope { body, .. } => {
+                within(body)
+            }
+            _ => false,
+        }
+    }
+
     // A value is taken where a statement is sure to read it. A statement before that may read it
     // on one side of a choice, itself or through a deferred value, so it is declared before that one.
     fn declare_before_reads(output: &mut Vec<Statement>, eager: &HashSet<String>) {
         let deferred = |statement: &Statement| {
             matches!(statement, Statement::Variable(Variable::Declare { value: Expr::Call { function, .. }, .. })
-                if matches!(&**function, Expr::Name(name) if name == "_lazy"))
+                if matches!(&**function, Expr::Op(Op::Lazy)))
         };
         loop {
             let through: HashMap<String, HashSet<Dependency>> = output
@@ -6304,7 +7336,7 @@ mod native {
                     value: Expr::Call { function, args, .. },
                     ..
                 }) = s
-                    && matches!(&**function, Expr::Name(n) if n == "_lazy")
+                    && matches!(&**function, Expr::Op(Op::Lazy))
                     && let [Expr::Lambda { parameters, value }] = args.as_slice()
                     && parameters.is_empty()
                 {
@@ -6322,35 +7354,35 @@ mod native {
                     args,
                     keywords,
                 } => {
-                    let Expr::Name(name) = &**function else {
+                    let Some(name) = function.called() else {
                         return false;
                     };
                     if let Some(value) = candidates.get(name) {
-                        if !args.is_empty() || !keywords.is_empty() || !seen.insert(name.clone()) {
+                        if !args.is_empty() || !keywords.is_empty() || !seen.insert(name.to_owned()) {
                             return false;
                         }
                         let result = pure(value, candidates, seen);
                         seen.remove(name);
                         return result;
                     }
-                    [
-                        "_num",
-                        "_integer",
-                        "_index",
-                        "_equal",
-                        "_boolean",
-                        "_arithmetic",
-                        "_len",
-                        "_text",
-                        "_trim",
-                        "_float",
-                        "_value",
-                    ]
-                    .contains(&name.as_str())
-                        && args
-                            .iter()
-                            .chain(keywords.iter().map(|(_, v)| v))
-                            .all(|v| pure(v, candidates, seen))
+                    matches!(
+                        function.as_op(),
+                        Some(
+                            Op::Num
+                                | Op::Index
+                                | Op::Equal
+                                | Op::Boolean
+                                | Op::Arithmetic
+                                | Op::Len
+                                | Op::Text
+                                | Op::Trim
+                                | Op::Float
+                                | Op::Value
+                        )
+                    ) && args
+                        .iter()
+                        .chain(keywords.iter().map(|(_, v)| v))
+                        .all(|v| pure(v, candidates, seen))
                 }
                 Expr::Member(value, _) | Expr::Unary { value, .. } | Expr::Read { value, .. } => pure(value, candidates, seen),
                 Expr::Binary { left, right, .. } | Expr::Index(left, right) | Expr::Identity(left, right) => {
@@ -6401,164 +7433,6 @@ mod native {
         body.retain(|s| !matches!(s, Statement::Variable(Variable::Declare { name, .. }) if removable.contains(name)));
     }
 
-    fn branch_result(function: &mut code::Function, env: &Environment, lang: ScorerLang) -> Option<Branch> {
-        let Statement::Variable(Variable::Declare {
-            name: frame,
-            value: Expr::New { class, args },
-            ..
-        }) = function.body.first()?
-        else {
-            return None;
-        };
-        if class != "Span"
-            || !matches!(args.get(1), Some(Expr::String(kind)) if kind == "maybe" || kind == "choice" || kind == "repeat")
-        {
-            return None;
-        }
-        let frame = frame.clone();
-        let span = env.names.get(&frame)?.clone();
-        let Type::Span(fields, children) = &span else {
-            return None;
-        };
-        let mut results = Vec::new();
-        // the steps here that hand nothing back, which are run and not kept
-        let mut silent = Vec::new();
-        let mut child_fields = HashMap::new();
-        let mut keys: Vec<_> = children.keys().collect();
-        keys.sort();
-        for key in keys {
-            // Only direct business children have ordinary result bindings. Nested
-            // structural selections keep their established representation.
-            let result = label(env, key, "output", lang);
-            let kind = match &children[key] {
-                _ if env.records.contains_key(key) => Type::Record(Box::new(env.records[key].shape.clone())),
-                _ if env.collections.contains_key(key) => {
-                    Type::List(Box::new(Type::Record(Box::new(env.collections[key].1.clone()))))
-                }
-                // a step that hands back more than its output keeps that shape
-                Type::Span(fields, _) => match env.steps.get(key) {
-                    Some(step) if carries(step) => step.clone(),
-                    _ => fields.get("output").cloned().unwrap_or(Type::Null),
-                },
-                Type::Optional(child) => match &**child {
-                    Type::Span(fields, _) => join(
-                        Type::Null,
-                        match env.steps.get(key) {
-                            Some(step) if carries(step) => step.clone(),
-                            _ => fields.get("output").cloned().unwrap_or(Type::Null),
-                        },
-                    ),
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            let field = key
-                .strip_suffix("_span")
-                .or_else(|| key.strip_suffix("Span"))
-                .unwrap_or(key)
-                .to_string();
-            if fields.contains_key(&field) {
-                return None;
-            }
-            if !fields.is_empty() && matches!(kind, Type::Null) {
-                silent.push(result);
-            } else {
-                results.push((result, field.clone()));
-            }
-            child_fields.insert(key.clone(), (field, kind));
-        }
-        fn present(body: &[Statement], name: &str) -> bool {
-            body.iter().any(|s| match s {
-                Statement::Variable(Variable::Declare { name: n, .. }) => n == name,
-                Statement::If {
-                    then_body, else_body, ..
-                } => present(then_body, name) || present(else_body, name),
-                Statement::TraceScope { body, .. } => present(body, name),
-                _ => false,
-            })
-        }
-        if results
-            .iter()
-            .map(|(name, _)| name)
-            .chain(&silent)
-            .any(|name| !present(&function.body, name))
-        {
-            return None;
-        }
-        // nothing reads the name such a step is called under, so the call is left a statement later
-        code::rewrite(&mut function.body, &mut |value| {
-            if matches!(value, Expr::Name(name) if silent.contains(name)) {
-                *value = Expr::Null;
-            }
-        });
-        fn promote(body: &mut [Statement], names: &HashSet<String>) {
-            for statement in body {
-                match statement {
-                    Statement::Variable(Variable::Declare { name, value, .. }) if names.contains(name) => {
-                        *statement = Statement::Variable(Variable::Assign {
-                            name: name.clone().into(),
-                            value: value.clone(),
-                        });
-                    }
-                    Statement::If {
-                        then_body, else_body, ..
-                    } => {
-                        promote(then_body, names);
-                        promote(else_body, names);
-                    }
-                    Statement::TraceScope { body, .. } => promote(body, names),
-                    _ => {}
-                }
-            }
-        }
-        let names = results.iter().map(|(name, _)| name.clone()).collect();
-        promote(&mut function.body, &names);
-        let mut returned: Vec<_> = fields
-            .keys()
-            .map(|key| (key.clone(), Expr::from(frame.clone()).member(key)))
-            .collect();
-        returned.sort_by(|a, b| a.0.cmp(&b.0));
-        returned.extend(results.iter().map(|(name, field)| (field.clone(), Expr::from(name.clone()))));
-        if let Some(Statement::TraceScope { body, .. }) = function.body.get_mut(1) {
-            if !matches!(body.last(), Some(Statement::Return(Expr::Name(n))) if n == &frame) {
-                return None;
-            }
-            *body.last_mut().unwrap() = Statement::Return(if fields.is_empty() && returned.len() == 1 {
-                returned.remove(0).1
-            } else {
-                Expr::Object(returned)
-            });
-            for (name, _) in results.into_iter().rev() {
-                body.insert(
-                    0,
-                    Statement::Variable(Variable::Declare {
-                        name,
-                        value: Expr::Null,
-                        mutable: true,
-                        annotation: None,
-                    }),
-                );
-            }
-        } else {
-            return None;
-        }
-        if let Statement::Variable(Variable::Declare {
-            value: Expr::New { args, .. },
-            ..
-        }) = &mut function.body[0]
-        {
-            args.push(Expr::string(&frame));
-        }
-        if lang == ScorerLang::Typescript {
-            function.returns = Some("any".into());
-        }
-        Some(Branch {
-            span: span.clone(),
-            fields: fields.clone(),
-            children: child_fields,
-            gate: env.gates.get(&frame).cloned(),
-        })
-    }
     fn carries(kind: &Type) -> bool {
         match kind {
             Type::Product(step) => step.bundled(),
@@ -6566,67 +7440,6 @@ mod native {
             _ => false,
         }
     }
-    // The conditions that must all hold for a scope to run, when nothing is left to chance. Each is
-    // one name or comparison, so the same condition reads the same wherever it is written.
-    fn conjuncts(gate: &Expr) -> Option<Vec<String>> {
-        fn settled(value: &Expr) -> bool {
-            match value {
-                Expr::Name(_) | Expr::String(_) | Expr::Number(_) | Expr::Bool(_) | Expr::Null => true,
-                Expr::Index(target, index) => settled(target) && settled(index),
-                Expr::Member(target, _) => settled(target),
-                Expr::Binary { left, right, .. } => settled(left) && settled(right),
-                Expr::Unary { value, .. } => settled(value),
-                Expr::Call {
-                    function,
-                    args,
-                    keywords,
-                } => {
-                    keywords.is_empty()
-                        && matches!(&**function, Expr::Name(name) if args.is_empty() || name == "_boolean" || name == "_equal")
-                        && args.iter().all(settled)
-                }
-                _ => false,
-            }
-        }
-        fn split(value: &Expr, found: &mut Vec<String>) -> bool {
-            match value {
-                Expr::Bool(true) => true,
-                Expr::Binary {
-                    left,
-                    op: BinOp::And,
-                    right,
-                } => split(left, found) && split(right, found),
-                Expr::Call { function, args, .. }
-                    if args.len() == 1 && matches!(&**function, Expr::Name(name) if name == "_boolean") =>
-                {
-                    split(&args[0], found)
-                }
-                // a value is the same whether it is read by name or taken where it is first needed
-                Expr::Call { function, args, .. } if args.is_empty() && matches!(&**function, Expr::Name(_)) => {
-                    split(function, found)
-                }
-                other => {
-                    found.push(format!("{other:?}"));
-                    settled(other)
-                }
-            }
-        }
-        let Expr::Call { function, args, .. } = gate else {
-            return None;
-        };
-        let Some(Expr::Conditional { condition, yes, no }) = args.first() else {
-            return None;
-        };
-        if !matches!(&**function, Expr::Name(name) if name == "_include")
-            || !matches!(&**yes, Expr::Number(n) if n == "1")
-            || !matches!(&**no, Expr::Number(n) if n == "0")
-        {
-            return None;
-        }
-        let mut found = Vec::new();
-        split(condition, &mut found).then_some(found)
-    }
-
     fn assign_value(name: &str, value: Expr) -> Vec<Statement> {
         match value {
             Expr::Conditional { condition, yes, no } => vec![Statement::If {
@@ -6703,11 +7516,11 @@ mod native {
         fn first(value: &Expr, env: &Environment, lang: ScorerLang) -> Result<Option<String>, ()> {
             if let Expr::Call { function, args, .. } = value
                 && args.is_empty()
-                && let Expr::Name(name) = &**function
+                && let Some(name) = function.called()
                 && env.pending.contains_key(name)
                 && !env.captured.contains(name)
             {
-                return Ok(Some(name.clone()));
+                return Ok(Some(name.to_owned()));
             }
             let children: Vec<&Expr> = match value {
                 Expr::Call { args, keywords, .. } => args.iter().chain(keywords.iter().map(|(_, v)| v)).collect(),
@@ -6754,7 +7567,7 @@ mod native {
         match value {
             Expr::Call {
                 ref function, ref args, ..
-            } if matches!(&**function,Expr::Name(n) if n=="_lazy") => {
+            } if matches!(&**function, Expr::Op(Op::Lazy)) => {
                 if let Some(Expr::Lambda { value: inner, .. }) = args.first()
                     && infallible(inner, env, lang)
                 {
@@ -6769,7 +7582,7 @@ mod native {
     }
     fn materialized(kind: &Type) -> bool {
         match kind {
-            Type::Unknown | Type::Deferred(_) | Type::Span(..) | Type::Record(_) | Type::Product(_) => false,
+            Type::Unknown | Type::Deferred(_) | Type::Span(..) | Type::Product(_) => false,
             Type::List(kind) | Type::Rest(kind) => materialized(kind),
             Type::Optional(kind) => materialized(kind),
             Type::Array(items) => items.iter().all(materialized),
@@ -6833,27 +7646,29 @@ mod native {
                 function,
                 args,
                 keywords,
-            } if keywords.is_empty() && matches!(&**function, Expr::Name(_)) => {
-                let Expr::Name(name) = &**function else { unreachable!() };
+            } if keywords.is_empty() && function.called().is_some() => {
+                let Some(name) = function.called() else { unreachable!() };
                 let kinds: Vec<Type> = args.iter().map(&kind).collect();
-                match (name.as_str(), args.as_slice()) {
+                match (function.as_op(), name, args.as_slice()) {
                     // a draw held within written bounds is as sure as the draw, and so is any number
-                    ("_clamp", [held, low, high]) => {
+                    (Some(Op::Clamp), _, [held, low, high]) => {
                         matches!((written(low), written(high)), (Some(low), Some(high)) if low <= high)
                             && (sampled(held) || sure(held) && span(&kinds[0]).is_some())
                     }
                     // what these write out is a string, a boolean or a number both languages hold
-                    ("_text", [written]) => sure(written) && (matches!(kinds[0], Type::String | Type::Bool) || safe(&kinds[0])),
-                    ("str" | "String" | "len", [written]) => sure(written),
-                    ("_floor" | "_ceil" | "_round", [number]) => sure(number) && safe(&kinds[0]),
+                    (Some(Op::Text), _, [written]) => {
+                        sure(written) && (matches!(kinds[0], Type::String | Type::Bool) || safe(&kinds[0]))
+                    }
+                    (None, "str" | "String" | "len", [written]) => sure(written),
+                    (Some(Op::Floor) | Some(Op::Ceil) | Some(Op::Round), _, [number]) => sure(number) && safe(&kinds[0]),
                     // arithmetic that is known to stay within bounds
-                    ("_arithmetic", [_, left, right]) => sure(left) && sure(right) && span(&kind(value)).is_some(),
-                    ("checked_number", [Expr::Binary { left, right, .. }]) => {
+                    (Some(Op::Arithmetic), _, [_, left, right]) => sure(left) && sure(right) && span(&kind(value)).is_some(),
+                    (None, "checked_number", [Expr::Binary { left, right, .. }]) => {
                         sure(left) && sure(right) && span(&kind(value)).is_some()
                     }
-                    ("trace_of" | "traceOf", _) => true,
+                    (None, "trace_of" | "traceOf", _) => true,
                     // a value still waiting to be read is as sure as what it computes
-                    (name, []) if env.pending.contains_key(name) => sure(&env.pending[name]),
+                    (_, name, []) if env.pending.contains_key(name) => sure(&env.pending[name]),
                     // a provider helper says which of its calls cannot raise
                     _ => match facts(env, name, args, &kinds) {
                         Some((helper, facts)) => {
@@ -6871,12 +7686,10 @@ mod native {
     fn written(value: &Expr) -> Option<f64> {
         match value {
             Expr::Number(number) => number.parse().ok().filter(|number: &f64| number.is_finite()),
-            Expr::Call { function, args, .. } if matches!(&**function, Expr::Name(name) if name == "_float") => {
-                match args.as_slice() {
-                    [value] => written(value),
-                    _ => None,
-                }
-            }
+            Expr::Call { function, args, .. } if matches!(&**function, Expr::Op(Op::Float)) => match args.as_slice() {
+                [value] => written(value),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -6892,8 +7705,8 @@ mod native {
                 // a draw of text is text already
                 keywords.is_empty()
                     && match &**function {
-                        Expr::Name(name) if name == "_text" => matches!(args.as_slice(), [value] if sampled(value)),
-                        Expr::Name(name) => ["_random_text", "_uuid"].contains(&name.as_str()) && sampled(value),
+                        Expr::Op(Op::Text) => matches!(args.as_slice(), [value] if sampled(value)),
+                        Expr::Op(Op::RandomText | Op::Uuid) => sampled(value),
                         _ => false,
                     }
             }
@@ -6910,9 +7723,7 @@ mod native {
             Expr::String(_) | Expr::Number(_) | Expr::Bool(_) | Expr::Null => true,
             Expr::Array(items) => items.iter().all(constant),
             Expr::Object(fields) => fields.iter().all(|(_, value)| constant(value)),
-            Expr::Call { function, args, .. } => {
-                matches!(&**function, Expr::Name(name) if name == "_float") && args.iter().all(constant)
-            }
+            Expr::Call { function, args, .. } => matches!(&**function, Expr::Op(Op::Float)) && args.iter().all(constant),
             _ => false,
         }
     }
@@ -6921,7 +7732,6 @@ mod native {
         let Expr::Call { function, args, .. } = value else {
             return false;
         };
-        let Expr::Name(name) = &**function else { return false };
         // the random source is read by name, and through the context once the agent has one
         let random = |value: &Expr| {
             matches!(value, Expr::Name(name) if name == "random_source" || name == "randomSource")
@@ -6930,16 +7740,17 @@ mod native {
         let options = |value: &Expr| {
             matches!(value, Expr::Array(items) if items.iter().all(|item| {
                 matches!(item, Expr::Call { function, args, .. }
-                    if matches!(&**function, Expr::Name(name) if name == "_lazy")
+                    if matches!(&**function, Expr::Op(Op::Lazy))
                         && matches!(args.as_slice(), [Expr::Lambda { parameters, value }] if parameters.is_empty() && constant(value)))
             }))
         };
-        match (name.as_str(), args.as_slice()) {
-            ("_include" | "_range" | "_uuid" | "_sample" | "_random_text" | "_pick", args) => {
-                args.iter().all(|arg| constant(arg) || random(arg))
-            }
-            ("_weighted", [weights, choices, source]) => constant(weights) && options(choices) && random(source),
-            ("_select", [pick, choices]) => sampled(pick) && options(choices),
+        match (function.as_op(), args.as_slice()) {
+            (
+                Some(Op::Chance) | Some(Op::Range) | Some(Op::Uuid) | Some(Op::Sample) | Some(Op::RandomText) | Some(Op::Pick),
+                args,
+            ) => args.iter().all(|arg| constant(arg) || random(arg)),
+            (Some(Op::Weighted), [weights, choices, source]) => constant(weights) && options(choices) && random(source),
+            (Some(Op::Select), [pick, choices]) => sampled(pick) && options(choices),
             _ => false,
         }
     }
@@ -6950,6 +7761,8 @@ mod native {
                 let t = env.names.get(&name).cloned().unwrap_or(unknown);
                 (Expr::Name(name), t)
             }
+            Expr::Op(op) => (Expr::Op(op), unknown),
+            Expr::Hole => (Expr::Hole, unknown),
             Expr::String(v) => (Expr::String(v), Type::String),
             Expr::Bool(v) => (Expr::Bool(v), Type::Bool),
             Expr::Null => (Expr::Null, Type::Null),
@@ -6960,22 +7773,7 @@ mod native {
                 (Expr::Number(v), t)
             }
             Expr::Read { dependency, value } => {
-                if let Dependency::Child(_, child) = &dependency
-                    && let Some((value, shape)) = env.collections.get(child)
-                {
-                    return (value.clone(), Type::List(Box::new(Type::Record(Box::new(shape.clone())))));
-                }
-                if let Dependency::Child(_, child) = &dependency
-                    && let Some(record) = env.records.get(child)
-                {
-                    return (record.value.clone(), Type::Record(Box::new(record.shape.clone())));
-                }
                 if let Dependency::Field(frame, key) = &dependency {
-                    if let Some(record) = env.records.get(frame)
-                        && let Some(kind) = record.shape.fields.get(key)
-                    {
-                        return (record.value.clone().index(Expr::string(key)), kind.clone());
-                    }
                     if let Some(v) = env.fields.get(&(frame.clone(), key.clone())) {
                         return v.clone();
                     }
@@ -6992,11 +7790,8 @@ mod native {
                 args,
                 keywords,
             } => {
-                let callee = if let Expr::Name(name) = &*function {
-                    Some(name.clone())
-                } else {
-                    None
-                };
+                let callee = function.called().map(str::to_owned);
+                let op = function.as_op();
                 fn unwrapped(value: &Expr) -> &Expr {
                     if let Expr::Read { value, .. } = value {
                         unwrapped(value)
@@ -7004,52 +7799,8 @@ mod native {
                         value
                     }
                 }
-                if callee.as_deref() == Some("_at")
-                    && args.len() == 2
-                    && let Expr::Call {
-                        function,
-                        args: children,
-                        ..
-                    } = unwrapped(&args[0])
-                    && matches!(&**function, Expr::Name(n) if n == "_child")
-                    && let Some(Expr::String(key)) = children.get(1)
-                    && let Some(record) = env.records.get(key)
-                    && let Expr::Lambda { parameters, value } = &args[1]
-                    && let Some(parameter) = parameters.first()
-                {
-                    if let Expr::Member(target, field) = unwrapped(value)
-                        && matches!(&**target, Expr::Name(n) if n == &parameter.name)
-                        && let Some(kind) = record.shape.fields.get(field)
-                    {
-                        return (record.value.clone().index(Expr::string(field)), kind.clone());
-                    }
-                    if let Expr::Call {
-                        function,
-                        args: selection,
-                        ..
-                    } = unwrapped(value)
-                        && matches!(&**function, Expr::Name(n) if n == "_at")
-                        && selection.len() == 2
-                        && let Expr::Call {
-                            function, args: child, ..
-                        } = unwrapped(&selection[0])
-                        && matches!(&**function, Expr::Name(n) if n == "_child")
-                        && matches!(child.first(), Some(Expr::Name(n)) if n == &parameter.name)
-                        && let Some(Expr::String(key)) = child.get(1)
-                        && let Some((field, kind)) = record.shape.children.get(key)
-                        && !carries(kind)
-                        && let Expr::Lambda { parameters, value } = &selection[1]
-                        && let Some(parameter) = parameters.first()
-                        && matches!(unwrapped(value), Expr::Member(target, field) if field == "output" && matches!(&**target, Expr::Name(n) if n == &parameter.name))
-                    {
-                        if record.shape.silent(kind) {
-                            return (Expr::Null, Type::Null);
-                        }
-                        return (record.value.clone().index(Expr::string(field)), kind.clone());
-                    }
-                }
                 // a step that already ran is read through the values it produced
-                if callee.as_deref() == Some("_at")
+                if function.as_op() == Some(Op::At)
                     && args.len() == 2
                     && let Expr::Call {
                         function,
@@ -7057,7 +7808,7 @@ mod native {
                         ..
                     } = unwrapped(&args[0])
                     && let Expr::Lambda { parameters, value } = &args[1]
-                    && matches!(&**function, Expr::Name(n) if n == "_child")
+                    && matches!(&**function, Expr::Op(Op::Child))
                     && let Some(Expr::String(key)) = children.get(1)
                     && let Some(parameter) = parameters.first()
                     && !matches!(unwrapped(value), Expr::Member(..))
@@ -7086,7 +7837,7 @@ mod native {
                         }
                     }
                 }
-                if callee.as_deref() == Some("_at")
+                if function.as_op() == Some(Op::At)
                     && args.len() == 2
                     && let Expr::Call {
                         function,
@@ -7094,7 +7845,7 @@ mod native {
                         ..
                     } = unwrapped(&args[0])
                     && let Expr::Lambda { parameters, value } = &args[1]
-                    && matches!(&**function, Expr::Name(n) if n == "_child")
+                    && matches!(&**function, Expr::Op(Op::Child))
                     && let Some(Expr::String(key)) = children.get(1)
                     && let Some(parameter) = parameters.first()
                     && let Expr::Member(target, field) = unwrapped(value)
@@ -7128,12 +7879,12 @@ mod native {
                     {
                         return (call, (**kind).clone());
                     }
-                    match (name.as_str(), args.as_slice(), kinds.as_slice()) {
-                        ("_lazy", [Expr::Lambda { value, .. }], _) => {
+                    match (op, args.as_slice(), kinds.as_slice()) {
+                        (Some(Op::Lazy), [Expr::Lambda { value, .. }], _) => {
                             return (call, Type::Deferred(Box::new(expression((**value).clone(), env, lang).1)));
                         }
-                        ("_value", [value], [kind]) if materialized(kind) => return (value.clone(), kind.clone()),
-                        ("_value", [value], _) => {
+                        (Some(Op::Value), [value], [kind]) if materialized(kind) => return (value.clone(), kind.clone()),
+                        (Some(Op::Value), [value], _) => {
                             // every item of a resolved literal is evaluated, so none needs deferring
                             fn plain(value: Expr) -> Expr {
                                 match value {
@@ -7142,7 +7893,7 @@ mod native {
                                             .into_iter()
                                             .map(|item| match item {
                                                 Expr::Call { function, mut args, .. }
-                                                    if matches!(&*function, Expr::Name(name) if name == "_lazy")
+                                                    if matches!(&*function, Expr::Op(Op::Lazy))
                                                         && matches!(args.as_slice(), [Expr::Lambda { parameters, .. }] if parameters.is_empty()) =>
                                                 {
                                                     match args.remove(0) {
@@ -7165,28 +7916,25 @@ mod native {
                             if materialized(&kind) {
                                 return (value, kind);
                             }
-                            return (Expr::call("_value", vec![value]), normalized(&kind));
+                            return (Expr::op(Op::Value, vec![value]), normalized(&kind));
                         }
-                        ("_boolean", [value], [Type::Bool]) => return (value.clone(), Type::Bool),
-                        ("_boolean", _, _) | ("_equal", _, _) | ("_include", _, _) => {
-                            if name == "_equal" && args.len() == 2 && compatible(&kinds[0], &kinds[1]) {
+                        (Some(Op::Boolean), [value], [Type::Bool]) => return (value.clone(), Type::Bool),
+                        (Some(Op::Boolean), _, _) | (Some(Op::Equal), _, _) | (Some(Op::Chance), _, _) => {
+                            if op == Some(Op::Equal) && args.len() == 2 && compatible(&kinds[0], &kinds[1]) {
                                 return (args[0].clone().binary(BinOp::Eq, args[1].clone()), Type::Bool);
                             }
                             return (call, Type::Bool);
                         }
-                        ("_num", [value], [kind @ (Type::Integer(..) | Type::Real(..) | Type::Number)]) => {
+                        (Some(Op::Num), [value], [kind @ (Type::Integer(..) | Type::Real(..) | Type::Number)]) => {
                             return (value.clone(), kind.clone());
                         }
-                        ("_integer", [value], [kind @ Type::Integer(min, max)])
-                            if *min >= -9_007_199_254_740_991 && *max <= 9_007_199_254_740_991 =>
+                        (Some(Op::Count), [value], [kind @ Type::Integer(min, max)])
+                            if *min >= 0 && *max <= 9_007_199_254_740_991 =>
                         {
                             return (value.clone(), kind.clone());
                         }
-                        ("_count", [value], [kind @ Type::Integer(min, max)]) if *min >= 0 && *max <= 9_007_199_254_740_991 => {
-                            return (value.clone(), kind.clone());
-                        }
-                        ("_text", [value], [Type::String]) => return (value.clone(), Type::String),
-                        ("_text", [value], [Type::Integer(min, max)])
+                        (Some(Op::Text), [value], [Type::String]) => return (value.clone(), Type::String),
+                        (Some(Op::Text), [value], [Type::Integer(min, max)])
                             if *min >= -9_007_199_254_740_991 && *max <= 9_007_199_254_740_991 =>
                         {
                             return (
@@ -7195,20 +7943,20 @@ mod native {
                             );
                         }
                         // a list is already a list
-                        ("_array", [value], [kind @ (Type::Array(_) | Type::List(_))]) if materialized(kind) => {
+                        (Some(Op::Array), [value], [kind @ (Type::Array(_) | Type::List(_))]) if materialized(kind) => {
                             return (value.clone(), kind.clone());
                         }
                         // an item of a list written as one spread is an item of what was spread
-                        ("_index", [Expr::Array(items), index], [Type::Array(_) | Type::List(_), _])
+                        (Some(Op::Index), [Expr::Array(items), index], [Type::Array(_) | Type::List(_), _])
                             if matches!(items.as_slice(), [Expr::Spread(_)]) =>
                         {
                             let Some(Expr::Spread(spread)) = items.first() else {
                                 unreachable!()
                             };
-                            return expression(Expr::call("_index", vec![(**spread).clone(), index.clone()]), env, lang);
+                            return expression(Expr::op(Op::Index, vec![(**spread).clone(), index.clone()]), env, lang);
                         }
                         // a key of an object written out is what was written under it
-                        ("_index", [Expr::Object(fields), Expr::String(key)], [Type::Object(kinds), _])
+                        (Some(Op::Index), [Expr::Object(fields), Expr::String(key)], [Type::Object(kinds), _])
                             if fields.iter().filter(|(found, _)| found == key).count() == 1
                                 && fields.iter().all(|(_, value)| steady(value))
                                 && kinds.get(key).is_some_and(materialized) =>
@@ -7216,19 +7964,19 @@ mod native {
                             let (_, value) = fields.iter().find(|(found, _)| found == key).unwrap();
                             return (value.clone(), kinds[key].clone());
                         }
-                        ("_index", [value, Expr::String(key)], [Type::Optional(kind), _]) => {
+                        (Some(Op::Index), [value, Expr::String(key)], [Type::Optional(kind), _]) => {
                             if let Type::Object(fields) = &**kind
                                 && fields.get(key).is_some_and(materialized)
                             {
                                 return (value.clone().index(Expr::string(key)), fields[key].clone());
                             }
                         }
-                        ("_index", [value, Expr::String(key)], [Type::Object(fields), _])
+                        (Some(Op::Index), [value, Expr::String(key)], [Type::Object(fields), _])
                             if fields.get(key).is_some_and(materialized) =>
                         {
                             return (value.clone().index(Expr::string(key)), fields[key].clone());
                         }
-                        ("_index", [value, Expr::Number(index)], [Type::Array(items), _]) => {
+                        (Some(Op::Index), [value, Expr::Number(index)], [Type::Array(items), _]) => {
                             if let Ok(i) = index.parse::<usize>()
                                 && let Some(kind) = placed(items, i)
                                 && materialized(kind)
@@ -7236,7 +7984,7 @@ mod native {
                                 return (value.clone().index(Expr::number(i)), kind.clone());
                             }
                         }
-                        ("_len", [value], [Type::String]) => {
+                        (Some(Op::Len), [value], [Type::String]) => {
                             return (
                                 if lang == ScorerLang::Python {
                                     Expr::call("len", vec![value.clone()])
@@ -7246,7 +7994,7 @@ mod native {
                                 Type::Integer(0, 9_007_199_254_740_991),
                             );
                         }
-                        ("_len", [value], [Type::List(_)]) => {
+                        (Some(Op::Len), [value], [Type::List(_)]) => {
                             return (
                                 if lang == ScorerLang::Python {
                                     Expr::call("len", vec![value.clone()])
@@ -7256,7 +8004,7 @@ mod native {
                                 Type::Integer(0, 9_007_199_254_740_991),
                             );
                         }
-                        ("_len", [value], [Type::Array(items)])
+                        (Some(Op::Len), [value], [Type::Array(items)])
                             if items.iter().all(materialized) && !items.iter().any(|item| matches!(item, Type::Rest(_))) =>
                         {
                             return (
@@ -7268,12 +8016,12 @@ mod native {
                                 Type::Integer(items.len() as i128, items.len() as i128),
                             );
                         }
-                        ("_upper" | "_lower", [value], [Type::String]) => {
+                        (Some(Op::Upper) | Some(Op::Lower), [value], [Type::String]) => {
                             return (
                                 Expr::call(
-                                    value.clone().member(match (name.as_str(), lang) {
-                                        ("_upper", ScorerLang::Python) => "upper",
-                                        ("_upper", _) => "toUpperCase",
+                                    value.clone().member(match (op, lang) {
+                                        (Some(Op::Upper), ScorerLang::Python) => "upper",
+                                        (Some(Op::Upper), _) => "toUpperCase",
                                         (_, ScorerLang::Python) => "lower",
                                         _ => "toLowerCase",
                                     }),
@@ -7283,7 +8031,7 @@ mod native {
                             );
                         }
                         // typescript keeps float markers when arithmetic produces a whole number
-                        ("_arithmetic", [Expr::String(op), left, right], [_, a, b])
+                        (Some(Op::Arithmetic), [Expr::String(op), left, right], [_, a, b])
                             if lang == ScorerLang::Python
                                 && matches!(a, Type::Number | Type::Real(..) | Type::Integer(..))
                                 && matches!(b, Type::Number | Type::Real(..) | Type::Integer(..))
@@ -7307,7 +8055,11 @@ mod native {
                             };
                             return (value, reach(op, a, b).unwrap_or(Type::Number));
                         }
-                        ("_arithmetic", [Expr::String(op), left, right], [_, Type::Integer(a, b), Type::Integer(c, d)]) => {
+                        (
+                            Some(Op::Arithmetic),
+                            [Expr::String(op), left, right],
+                            [_, Type::Integer(a, b), Type::Integer(c, d)],
+                        ) => {
                             let operator = match op.as_str() {
                                 "+" => BinOp::Add,
                                 "-" => BinOp::Sub,
@@ -7338,72 +8090,55 @@ mod native {
                                 );
                             }
                         }
-                        ("_iteration", [value, index], [Type::List(kind), _]) => {
-                            return (Expr::call("_index", vec![value.clone(), index.clone()]), (**kind).clone());
+                        (Some(Op::Index), _, [Type::List(kind), _]) => return (call, (**kind).clone()),
+                        // a table of entries written alike gives one of them, whichever key it is read by
+                        (Some(Op::Index), _, [Type::Object(entries), _])
+                            if !entries.is_empty()
+                                && entries.values().all(|entry| {
+                                    let (Type::Object(entry), Some(Type::Object(first))) = (entry, entries.values().next())
+                                    else {
+                                        return false;
+                                    };
+                                    materialized(&Type::Object(entry.clone()))
+                                        && entry.len() == first.len()
+                                        && entry.keys().all(|key| first.contains_key(key))
+                                }) =>
+                        {
+                            let entry = entries.values().cloned().reduce(join).unwrap_or(Type::Value);
+                            return (call, entry);
                         }
-                        ("_index", _, [Type::List(kind), _]) => return (call, (**kind).clone()),
-                        ("_read", [value, Expr::String(key)], [Type::Record(branch), _]) => {
-                            if let Some(kind) = branch.fields.get(key) {
-                                return (value.clone().index(Expr::string(key)), kind.clone());
-                            }
+                        (Some(Op::Len), [Expr::Map { iterable, .. }], _) => {
+                            return expression(Expr::op(Op::Len, vec![(**iterable).clone()]), env, lang);
                         }
-                        ("_len", [Expr::Map { iterable, .. }], _) => {
-                            return expression(Expr::call("_len", vec![(**iterable).clone()]), env, lang);
-                        }
-                        ("_last", [value], [Type::List(kind)]) => {
-                            let position = if lang == ScorerLang::Python {
-                                Expr::number(-1)
-                            } else {
-                                value.clone().member("length").binary(BinOp::Sub, Expr::number(1))
-                            };
-                            return (value.clone().index(position), (**kind).clone());
-                        }
-                        ("_slice", [value, start, end], [kind @ Type::List(_), _, _])
+                        (Some(Op::Slice), [value, start, end], [kind @ Type::List(_), _, _])
                             if matches!(start, Expr::Null) && matches!(end, Expr::Null) =>
                         {
                             return (value.clone(), kind.clone());
                         }
-                        ("_slice", _, [kind @ Type::List(_), ..]) => return (call, kind.clone()),
-                        ("_child", [scope, Expr::String(key)], [Type::Record(branch), _]) => {
-                            if let Some((field, kind)) = branch.children.get(key) {
-                                return (
-                                    if branch.silent(kind) {
-                                        Expr::Null
-                                    } else if branch.fields.is_empty() && branch.children.len() == 1 {
-                                        scope.clone()
-                                    } else {
-                                        scope.clone().index(Expr::string(field))
-                                    },
-                                    // a nested scope keeps its own shape, a step is its result
-                                    match kind {
-                                        Type::Record(_) | Type::List(_) | Type::Product(_) => kind.clone(),
-                                        // a step that ran whenever this is read is there to read
-                                        Type::Optional(step)
-                                            if carries(step)
-                                                && matches!(scope, Expr::Name(name) if env.present.contains(name)) =>
-                                        {
-                                            (**step).clone()
-                                        }
-                                        _ if carries(kind) => kind.clone(),
-                                        _ => Type::Product(Box::new(Step::plain(kind.clone()))),
-                                    },
-                                );
-                            }
-                        }
+                        (Some(Op::Slice), _, [kind @ Type::List(_), ..]) => return (call, kind.clone()),
                         // a step that ran here and carries the steps inside it is read by its result
-                        ("_child", [Expr::Name(_), Expr::String(key)], [Type::Span(..), _])
+                        (Some(Op::Child), [Expr::Name(_), Expr::String(key)], [Type::Span(..), _])
                             if env.steps.get(key).is_some_and(carries)
                                 && env.names.contains_key(&label(env, key, "output", lang)) =>
                         {
                             return (Expr::Name(label(env, key, "output", lang)), env.steps[key].clone());
                         }
-                        ("_child", [scope, Expr::String(key)], [Type::Product(step), _]) => {
+                        (Some(Op::Child), [scope, Expr::String(key)], [Type::Product(step), _]) => {
                             if let Some((field, kind)) = step.children.get(key) {
                                 return (scope.clone().index(Expr::string(field)), kind.clone());
                             }
                         }
-                        ("_child", [scope, Expr::String(key)], [Type::Span(_, children), _]) => {
+                        (Some(Op::Child), [scope, Expr::String(key)], [Type::Span(_, children), _]) => {
                             if let Some(kind) = children.get(key) {
+                                // TypeScript holds a child that has not run yet as a function, so the helper reads it
+                                if lang == ScorerLang::Typescript {
+                                    let value = if matches!(kind, Type::Optional(_)) {
+                                        call
+                                    } else {
+                                        Expr::Required(Box::new(call))
+                                    };
+                                    return (value, kind.clone());
+                                }
                                 let children = scope.clone().member("children");
                                 let value = if matches!(kind, Type::Optional(_)) {
                                     if lang == ScorerLang::Python {
@@ -7426,9 +8161,9 @@ mod native {
                                 return (value, kind.clone());
                             }
                         }
-                        ("_at", [scope, Expr::Lambda { parameters, value }], [kind, _]) => {
+                        (Some(Op::At), [scope, Expr::Lambda { parameters, value }], [kind, _]) => {
                             if let Expr::Call { function, args, .. } = scope
-                                && matches!(&**function, Expr::Name(n) if n == "_child")
+                                && matches!(&**function, Expr::Op(Op::Child))
                                 && let Some(Expr::String(key)) = args.get(1)
                                 && let Some(result) = env.outputs.get(key)
                                 && let Some(parameter) = parameters.first()
@@ -7437,7 +8172,7 @@ mod native {
                                 return result.clone();
                             }
                             let (span, optional) = match kind {
-                                Type::Span(..) | Type::List(_) | Type::Record(_) | Type::Product(_) => (kind.clone(), false),
+                                Type::Span(..) | Type::List(_) | Type::Product(_) => (kind.clone(), false),
                                 Type::Optional(inner) if matches!(&**inner, Type::Span(..) | Type::Product(_)) => {
                                     ((**inner).clone(), true)
                                 }
@@ -7448,9 +8183,6 @@ mod native {
                             {
                                 let mut local = env.clone();
                                 local.names.insert(parameter.name.clone(), span);
-                                if matches!(scope, Expr::Name(name) if env.present.contains(name)) {
-                                    local.present.insert(parameter.name.clone());
-                                }
                                 let (mut result, kind) = expression((**value).clone(), &local, lang);
                                 code::rewrite_expr(&mut result, &mut |value| {
                                     if matches!(value, Expr::Name(name) if name == &parameter.name) {
@@ -7481,21 +8213,29 @@ mod native {
                             return (call, kind);
                         }
                     }
-                    let kind = match name.as_str() {
-                        "_text" | "_trim" | "_upper" | "_lower" | "_replace" | "_join" | "_render" | "_compose"
-                        | "_random_text" => Type::String,
-                        "_len" | "_count" | "_pick" => Type::Integer(0, 9_007_199_254_740_991),
-                        "_integer" => Type::Integer(-9_007_199_254_740_991, 9_007_199_254_740_991),
-                        "_value" => kinds.first().map(normalized).unwrap_or(Type::Value),
-                        "_index" if kinds.first().is_some_and(materialized) => Type::Value,
-                        "_at" => Type::Value,
-                        "_duration" => Type::Value,
+                    let kind = match (op, name.as_str()) {
+                        (Some(Op::Text), _)
+                        | (Some(Op::Trim), _)
+                        | (Some(Op::Upper), _)
+                        | (Some(Op::Lower), _)
+                        | (Some(Op::Replace), _)
+                        | (Some(Op::Join), _)
+                        | (Some(Op::Render), _)
+                        | (Some(Op::Compose), _)
+                        | (Some(Op::RandomText), _) => Type::String,
+                        (Some(Op::Len), _) | (Some(Op::Count), _) | (Some(Op::Pick), _) => {
+                            Type::Integer(0, 9_007_199_254_740_991)
+                        }
+                        (Some(Op::Value), _) => kinds.first().map(normalized).unwrap_or(Type::Value),
+                        (Some(Op::Index), _) if kinds.first().is_some_and(materialized) => Type::Value,
+                        (Some(Op::At), _) => Type::Value,
+                        (Some(Op::Duration), _) => Type::Value,
                         // arithmetic on bounded numbers stays within bounds
-                        "_arithmetic" => match (args.first(), kinds.as_slice()) {
+                        (Some(Op::Arithmetic), _) => match (args.first(), kinds.as_slice()) {
                             (Some(Expr::String(op)), [_, a, b]) => reach(op, a, b).unwrap_or(Type::Number),
                             _ => Type::Number,
                         },
-                        "checked_number" => match args.as_slice() {
+                        (None, "checked_number") => match args.as_slice() {
                             [Expr::Binary { left, op, right }] => {
                                 let sign = match op {
                                     BinOp::Add => "+",
@@ -7509,39 +8249,43 @@ mod native {
                             }
                             _ => Type::Number,
                         },
-                        "_floor" | "_ceil" | "_round" => match kinds.first() {
+                        (Some(Op::Floor), _) | (Some(Op::Ceil), _) | (Some(Op::Round), _) => match kinds.first() {
                             Some(kind) if safe(kind) => {
                                 let (low, high) = span(kind).unwrap();
-                                match name.as_str() {
-                                    "_floor" => Type::Integer(low.floor() as i128, high.floor() as i128),
-                                    "_ceil" => Type::Integer(low.ceil() as i128, high.ceil() as i128),
+                                match op {
+                                    Some(Op::Floor) => Type::Integer(low.floor() as i128, high.floor() as i128),
+                                    Some(Op::Ceil) => Type::Integer(low.ceil() as i128, high.ceil() as i128),
                                     _ => Type::Integer(low.floor() as i128, high.ceil() as i128),
                                 }
                             }
                             _ => env.returns.get(&name).cloned().unwrap_or(Type::Unknown),
                         },
-                        "_clamp" => match args.as_slice() {
+                        (Some(Op::Clamp), _) => match args.as_slice() {
                             [_, low, high] => match (written(low), written(high)) {
                                 (Some(low), Some(high)) if low <= high => Type::Real(low, high),
                                 _ => Type::Number,
                             },
                             _ => Type::Number,
                         },
-                        "remainder" | "divide" | "_sample" | "_abs" | "_extreme" => Type::Number,
-                        "_uuid" | "str" | "String" => Type::String,
-                        "_float" => match args.as_slice() {
+                        (None, "remainder")
+                        | (None, "divide")
+                        | (Some(Op::Sample), _)
+                        | (Some(Op::Abs), _)
+                        | (Some(Op::Extreme), _) => Type::Number,
+                        (Some(Op::Uuid), _) | (None, "str") | (None, "String") => Type::String,
+                        (Some(Op::Float), _) => match args.as_slice() {
                             [value] => written(value).map(|value| Type::Real(value, value)).unwrap_or(Type::Number),
                             _ => Type::Number,
                         },
                         // which trace of a run the agent is
-                        "trace_of" | "traceOf" => Type::Integer(0, SAFE),
-                        "len" => Type::Integer(0, 9_007_199_254_740_991),
+                        (None, "trace_of") | (None, "traceOf") => Type::Integer(0, SAFE),
+                        (None, "len") => Type::Integer(0, 9_007_199_254_740_991),
                         // these return what they were given, or resolve it first
-                        "_slice" | "_array" if kinds.first().is_some_and(materialized) => Type::Value,
-                        "_history" | "_emissions" => Type::Value,
+                        (Some(Op::Slice), _) | (Some(Op::Array), _) if kinds.first().is_some_and(materialized) => Type::Value,
+                        (Some(Op::Emissions), _) | (Some(Op::Firings), _) => Type::Value,
                         // a fold resolves what it returns
-                        "_fold" => Type::Value,
-                        "_range" => match args.as_slice() {
+                        (Some(Op::Fold), _) => Type::Value,
+                        (Some(Op::Range), _) => match args.as_slice() {
                             [Expr::Number(low), Expr::Number(high), Expr::Number(whole), ..] if whole == "1" => {
                                 match (low.parse::<i128>(), high.parse::<i128>()) {
                                     (Ok(low), Ok(high)) => Type::Integer(low, high),
@@ -7555,7 +8299,7 @@ mod native {
                             _ => Type::Number,
                         },
                         // a choice is whichever option it takes
-                        "_select" | "_weighted" => {
+                        (Some(Op::Select), _) | (Some(Op::Weighted), _) => {
                             let choices = args.get(1);
                             let mut kinds = Vec::new();
                             if let Some(Expr::Array(items)) = choices {
@@ -7573,9 +8317,10 @@ mod native {
                                 _ => Type::Unknown,
                             }
                         }
-                        name if env.counts.counts.contains(name) => Type::Integer(0, 9_007_199_254_740_991),
-                        name if env.counts.plain.contains(name) => Type::Value,
-                        name if matches!(args.first(), Some(Expr::String(operation))
+                        (None, name) if env.counts.counts.contains(name) => Type::Integer(0, 9_007_199_254_740_991),
+                        (None, name) if env.counts.plain.contains(name) => Type::Value,
+                        (None, name)
+                            if matches!(args.first(), Some(Expr::String(operation))
                             if env.counts.texts.iter().any(|(helper, known)| *helper == name && *known == operation.as_str())) =>
                         {
                             Type::String
@@ -7584,11 +8329,21 @@ mod native {
                     };
                     (call, kind)
                 } else {
-                    let kind = if matches!(&call, Expr::Call {function,..} if matches!(&**function, Expr::Member(_,method) if ["upper","lower","toUpperCase","toLowerCase"].contains(&method.as_str())))
-                    {
-                        Type::String
-                    } else {
-                        unknown
+                    let method = match &call {
+                        Expr::Call { function, .. } => match &**function {
+                            Expr::Member(target, method) => {
+                                Some((matches!(&**target, Expr::Name(name) if name == "context"), method.as_str()))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let kind = match method {
+                        Some((_, "upper" | "lower" | "toUpperCase" | "toLowerCase")) => Type::String,
+                        // the runtime tells the time of day as text, and how long the run has taken in seconds
+                        Some((true, "now")) => Type::String,
+                        Some((true, "elapsed")) => Type::Number,
+                        _ => unknown,
                     };
                     (call, kind)
                 }
@@ -7648,6 +8403,17 @@ mod native {
             }
             Expr::Unary { op, value } => {
                 let (value, t) = expression(*value, env, lang);
+                // a test that is turned around reads as the other test
+                let compares = matches!(
+                    value,
+                    Expr::Binary {
+                        op: BinOp::Eq | BinOp::Ne,
+                        ..
+                    }
+                );
+                if op == UnaryOp::Not && compares {
+                    return (negated(value), Type::Bool);
+                }
                 (
                     Expr::Unary {
                         op,
@@ -7694,9 +8460,6 @@ mod native {
             }
             Expr::Member(value, key) => {
                 let (value, t) = expression(*value, env, lang);
-                if key == "iterations" && matches!(t, Type::List(_)) {
-                    return (value, t);
-                }
                 if let Type::Product(step) = &t {
                     if !step.bundled() && key == "output" {
                         return (value, step.output.clone());
@@ -7712,6 +8475,8 @@ mod native {
                     Type::Object(fields) | Type::Span(fields, _) => fields.get(&key).cloned().unwrap_or(unknown),
                     // the length of a list or a string
                     _ if key == "length" => Type::Integer(0, 9_007_199_254_740_991),
+                    // the seconds the run has taken
+                    _ if key == "clock" && matches!(&value, Expr::Name(name) if name == "context") => Type::Number,
                     _ => unknown,
                 };
                 (value.member(key), t)
@@ -7857,8 +8622,13 @@ mod native {
         let mut steady = true;
         code::rewrite_expr(&mut value.clone(), &mut |found| {
             if let Expr::Call { function, args, .. } = found {
-                steady &= matches!(&**function, Expr::Name(name)
-                    if args.is_empty() || ["_equal", "_boolean", "_num", "_index", "_text", "_len"].contains(&name.as_str()));
+                steady &= match &**function {
+                    Expr::Op(op) => {
+                        args.is_empty() || matches!(op, Op::Equal | Op::Boolean | Op::Num | Op::Index | Op::Text | Op::Len)
+                    }
+                    Expr::Name(_) => args.is_empty(),
+                    _ => false,
+                };
             }
             steady &= !matches!(found, Expr::New { .. } | Expr::Lambda { .. });
         });
@@ -8002,194 +8772,12 @@ mod native {
     }
 }
 
-mod expressions {
-    use super::*;
-    use crate::dsl::Range;
-    pub(crate) fn emit(func: &Func, ctx: &Context<'_>, lang: ScorerLang) -> Result<Expr, String> {
-        let expr = |v: &Value| expression(v, ctx, lang);
-        let call = |name: &str, values: &[&Value]| -> Result<Expr, String> {
-            Ok(Expr::call(name, values.iter().map(|v| expr(v)).collect::<Result<_, _>>()?))
-        };
-        let random = || Expr::from(random_name(lang));
-        let number = |v: f64| Expr::Number(format!("{v:?}"));
-        let sample = |name: &str, values: Vec<f64>| {
-            Expr::call(
-                "_sample",
-                vec![
-                    Expr::string(name),
-                    Expr::Array(values.into_iter().map(number).collect()),
-                    random(),
-                ],
-            )
-        };
-        Ok(match func {
-            Func::ForkPick(branches) => Expr::call(
-                "_fork_pick",
-                vec![
-                    Expr::Array(
-                        branches
-                            .iter()
-                            .map(|branch| Ok(Expr::Array(branch.iter().map(expr).collect::<Result<_, String>>()?)))
-                            .collect::<Result<_, String>>()?,
-                    ),
-                    random(),
-                ],
-            ),
-            Func::Arrivals { ready } => call("_require_arrivals", &[ready])?,
-            Func::Fold { items, initial, combine } => Expr::call(
-                "_fold",
-                vec![
-                    expr(items)?,
-                    expr(initial)?,
-                    Expr::Lambda {
-                        parameters: vec![code::Parameter::new("accumulator"), code::Parameter::new("arrival")],
-                        value: Box::new(expr(combine)?),
-                    },
-                ],
-            ),
-            Func::FoldAccumulator => "accumulator".into(),
-            Func::FoldArrival => "arrival".into(),
-            Func::Emissions(join) => {
-                let optional =
-                    |value: &Option<Value>| Ok::<_, String>(value.as_ref().map(expr).transpose()?.unwrap_or(Expr::Null));
-                let inputs = (join.inputs.iter())
-                    .map(|input| {
-                        Ok(Expr::Object(vec![
-                            ("edge".into(), expr(&input.edge)?),
-                            ("arrived".into(), optional(&input.arrived)?),
-                            ("value".into(), optional(&input.value)?),
-                            ("shared".into(), Expr::Bool(input.shared)),
-                        ]))
-                    })
-                    .collect::<Result<_, String>>()?;
-                Expr::call(
-                    "_emissions",
-                    vec![
-                        Expr::string(format!("{:?}", join.kind).to_lowercase()),
-                        Expr::Array(inputs),
-                        Expr::Array(join.order.iter().map(Expr::number).collect()),
-                        optional(&join.rounds)?,
-                        optional(&join.keys)?,
-                        optional(&join.count)?,
-                    ],
-                )
-            }
-            Func::Check { value, ty } => Expr::call(
-                "_check_type",
-                vec![expr(value)?, Expr::string(format!("{ty:?}").to_lowercase())],
-            ),
-            Func::Len { target } => call("_len", &[target])?,
-            Func::Upper { text } => call("_upper", &[text])?,
-            Func::Lower { text } => call("_lower", &[text])?,
-            Func::Trim { text } => call("_trim", &[text])?,
-            Func::Replace { text, from, to } => call("_replace", &[text, from, to])?,
-            Func::Split { text, separator } => call("_split", &[text, separator])?,
-            Func::Join { array, separator } => call("_join", &[array, separator])?,
-            Func::Render { template, values } => call("_render", &[template, values])?,
-            Func::Compose { array, separator } => call("_compose", &[array, separator])?,
-            Func::Sample { array, count } => Expr::call("_sample_items", vec![expr(array)?, expr(count)?, random()]),
-            Func::Contains { target, needle } => call("_contains", &[target, needle])?,
-            Func::StartsWith { text, prefix } => call("_starts_with", &[text, prefix])?,
-            Func::EndsWith { text, suffix } => call("_ends_with", &[text, suffix])?,
-            Func::Format { pieces, args } => {
-                // an empty piece adds nothing to the text
-                let mut parts = vec![];
-                for (i, piece) in pieces.iter().enumerate() {
-                    if !piece.is_empty() {
-                        parts.push(Expr::string(piece));
-                    }
-                    if let Some(value) = args.get(i) {
-                        parts.push(Expr::call("_text", vec![expr(value)?]));
-                    }
-                }
-                parts
-                    .into_iter()
-                    .reduce(|a, b| a.binary(BinOp::Add, b))
-                    .unwrap_or_else(|| Expr::string(""))
-            }
-            Func::Clamp { value, min, max } => call("_clamp", &[value, min, max])?,
-            Func::Round { value } => call("_round", &[value])?,
-            Func::Floor { value } => call("_floor", &[value])?,
-            Func::Ceil { value } => call("_ceil", &[value])?,
-            Func::Abs { value } => call("_abs", &[value])?,
-            Func::Min(values) | Func::Max(values) => Expr::call(
-                "_extreme",
-                vec![
-                    Expr::Array(values.iter().map(expr).collect::<Result<_, _>>()?),
-                    Expr::number(if matches!(func, Func::Min(_)) { 0 } else { 1 }),
-                ],
-            ),
-            Func::Choice(options) => Expr::call(
-                "_select",
-                vec![
-                    Expr::call("_pick", vec![Expr::number(options.len()), random()]),
-                    Expr::Array(options.iter().map(|v| expr(v).map(Expr::lazy)).collect::<Result<_, _>>()?),
-                ],
-            ),
-            Func::Weighted(options) => Expr::call(
-                "_weighted",
-                vec![
-                    Expr::Array(options.iter().map(|v| number(v.weight)).collect()),
-                    Expr::Array(
-                        options
-                            .iter()
-                            .map(|v| expr(&v.value).map(Expr::lazy))
-                            .collect::<Result<_, _>>()?,
-                    ),
-                    random(),
-                ],
-            ),
-            Func::Range(range) => {
-                let (min, max, integer) = match range {
-                    Range::Int { min, max } => (Expr::number(min), Expr::number(max), 1),
-                    Range::Float { min, max } => (number(*min), number(*max), 0),
-                };
-                Expr::call("_range", vec![min, max, Expr::number(integer), random()])
-            }
-            Func::Chance { probability } => Expr::call("_include", vec![number(*probability), random()]),
-            Func::Normal { mean, stddev } => sample("normal", vec![*mean, *stddev]),
-            Func::Lognormal { median, sigma } => sample("lognormal", vec![*median, *sigma]),
-            Func::Exponential { mean } => sample("exponential", vec![*mean]),
-            Func::Pareto { min, shape } => sample("pareto", vec![*min, *shape]),
-            Func::Beta { alpha, beta } => sample("beta", vec![*alpha, *beta]),
-            Func::Poisson { mean } => sample("poisson", vec![*mean]),
-            Func::Uuid => Expr::call("_uuid", vec![random()]),
-            Func::Hex { length } | Func::Alphanum { length } => Expr::call(
-                "_random_text",
-                vec![
-                    Expr::string(if matches!(func, Func::Hex { .. }) {
-                        "0123456789abcdef"
-                    } else {
-                        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-                    }),
-                    Expr::number(length),
-                    random(),
-                ],
-            ),
-            Func::Provider { function, args } => {
-                let helper = function
-                    .helper(lang)
-                    .ok_or_else(|| format!("function `{}` is not supported by agent generation", function.name))?;
-                let mut args = args.iter().map(expr).collect::<Result<Vec<_>, _>>()?;
-                // a helper that serves several functions takes the operation and the arguments as one list
-                if let Some(operation) = helper.operation {
-                    args = vec![Expr::string(operation), Expr::Array(args)];
-                }
-                if helper.random {
-                    args.push(random());
-                }
-                Expr::call(helper.name, args)
-            }
-        })
-    }
-}
-
 pub(crate) mod scoring {
-    use crate::dsl::{Number, ScorerArg, ScorerLang, ScorerStep, Value};
+    use crate::mocking::{ScorerArg, ScorerLang, ScorerStep};
+    use bts_lang::{ArrayElem, BinOp, Func, Number, Part, Range, UnaryOp, Value};
     use std::fmt;
 
     use super::code::{Expr, Statement, Variable};
-    use crate::dsl::{ArrayElem, BinOp, CtxRef, Func, Part, Range};
     use std::collections::BTreeSet;
     pub(in crate::mocking::code) fn function(
         item: &Item<'_>,
@@ -8226,7 +8814,7 @@ pub(crate) mod scoring {
             ("metadata".into(), Expr::Object(vec![])),
         ])
     }
-    pub(in crate::mocking::code) struct Compiler {
+    pub(in crate::mocking::code) struct Compiler<'m> {
         pub lang: ScorerLang,
         pub imports: BTreeSet<&'static str>,
         pub helpers: BTreeSet<Helper>,
@@ -8234,8 +8822,14 @@ pub(crate) mod scoring {
         // calls to provider functions, none of which scorer code can run
         pub unsupported: bts_lang::Diags,
         loops: Vec<(String, String)>,
+        // the model the scorer being compiled was written in, where its reads of its own fields lead
+        graph: Option<&'m bts_lang::Model>,
+        // what runs each function the model calls
+        functions: &'m [crate::mocking::Function],
+        // the fields being read, outermost first
+        reading: Vec<bts_lang::BindingId>,
     }
-    impl Compiler {
+    impl<'m> Compiler<'m> {
         pub fn new(lang: ScorerLang) -> Self {
             Self {
                 lang,
@@ -8244,7 +8838,16 @@ pub(crate) mod scoring {
                 next_loop: 0,
                 unsupported: vec![],
                 loops: vec![],
+                graph: None,
+                functions: &[],
+                reading: vec![],
             }
+        }
+        // starts on one scorer, whose expressions are read where it was written
+        pub fn scorer(&mut self, item: &Item<'m>) {
+            self.next_loop = 0;
+            self.graph = Some(item.graph);
+            self.functions = item.functions;
         }
         fn need(&mut self, helper: Helper) {
             match helper {
@@ -8258,10 +8861,10 @@ pub(crate) mod scoring {
             let mut body = Vec::new();
             for step in steps {
                 match step {
-                    ScorerStep::When(when) => {
-                        let condition = self.lower(&when.cond)?;
-                        let mut then_body = self.steps(&when.steps, name)?;
-                        if let Some(score) = &when.score {
+                    ScorerStep::Guarded(guarded) => {
+                        let condition = self.lower(&guarded.cond)?;
+                        let mut then_body = self.steps(&guarded.steps, name)?;
+                        if let Some(score) = &guarded.score {
                             then_body.push(Statement::Return(result(name, self.lower(score)?)));
                         }
                         body.push(Statement::If {
@@ -8270,7 +8873,7 @@ pub(crate) mod scoring {
                             else_body: vec![],
                         });
                     }
-                    ScorerStep::Repeat { count, steps } => {
+                    ScorerStep::Instances { count, steps } => {
                         let value = self.lower(count)?;
                         let id = self.next_loop;
                         self.next_loop += 1;
@@ -8282,8 +8885,8 @@ pub(crate) mod scoring {
                         } else {
                             id.to_string()
                         };
-                        let count = format!("{}{suffix}", if python { "repeat_count" } else { "repeatCount" });
-                        let index = format!("{}{suffix}", if python { "repeat_index" } else { "repeatIndex" });
+                        let count = format!("{}{suffix}", if python { "instance_count" } else { "instanceCount" });
+                        let index = format!("{}{suffix}", if python { "instance_index" } else { "instanceIndex" });
                         body.push(Statement::Variable(Variable::constant(&count, value)));
                         let invalid = if python {
                             Expr::call("isinstance", vec![count.clone().into(), "bool".into()]).binary(
@@ -8298,7 +8901,7 @@ pub(crate) mod scoring {
                             condition: invalid,
                             then_body: vec![Statement::Raise(Expr::New {
                                 class: if python { "ValueError" } else { "Error" }.into(),
-                                args: vec![Expr::string("repeat count must be a non-negative integer")],
+                                args: vec![Expr::string("instance count must be a non-negative integer")],
                             })],
                             else_body: vec![],
                         });
@@ -8322,13 +8925,60 @@ pub(crate) mod scoring {
                 self.lang,
             ))
         }
+        fn known(&self, value: &Value) -> Known {
+            known(self.graph, value, self.hops())
+        }
+        // no chain of reads is longer than the fields there are
+        fn hops(&self) -> usize {
+            self.graph.map_or(0, |graph| graph.bindings.len())
+        }
+        // a read of a field is what the field holds, written where it is read
+        fn read(
+            &mut self,
+            id: bts_lang::BindingId,
+            lower: fn(&mut Self, &Value) -> Result<Expr, Error>,
+        ) -> Result<Expr, Error> {
+            let graph = self.graph.ok_or(Error::Unsupported {
+                what: "a read of a field",
+            })?;
+            if self.reading.contains(&id) {
+                return Err(Error::Unsupported {
+                    what: "a field that reads itself",
+                });
+            }
+            self.reading.push(id);
+            let read = lower(self, &graph.bindings[id.0].value);
+            self.reading.pop();
+            read
+        }
         pub fn lower(&mut self, value: &Value) -> Result<Expr, Error> {
             Ok(match value {
                 Value::Str(text) => Expr::string(text),
                 Value::Num(number) => Expr::Number(num(number)),
                 Value::Bool(value) => Expr::Bool(*value),
                 Value::Null => Expr::Null,
-                Value::ArgRef(arg) => Expr::from(arg_name(*arg)),
+                Value::BindingRef(id, _) => self.read(*id, Self::lower)?,
+                Value::Context { path, .. } => {
+                    let Some(first) = path.first() else {
+                        return Err(Error::Unsupported {
+                            what: "a context read with no key",
+                        });
+                    };
+                    if let Some(key) = loop_key(&path[..1]) {
+                        let pair = self.loops.last().ok_or(Error::Unsupported {
+                            what: "instance context outside an instance group",
+                        })?;
+                        return Ok(Expr::from(if key == 0 { pair.0.clone() } else { pair.1.clone() }));
+                    }
+                    if first == "trace_index" {
+                        return Err(Error::Unsupported { what: "trace.index" });
+                    }
+                    // the caller's arguments, and further keys read inside one
+                    let argument = argument(first).ok_or(Error::Unsupported {
+                        what: "a context key a scorer is not given",
+                    })?;
+                    (path.iter().skip(1)).fold(Expr::from(arg_name(argument)), |value, key| value.index(Expr::string(key)))
+                }
                 Value::Template(template) => Expr::Template(
                     template
                         .parts
@@ -8336,9 +8986,7 @@ pub(crate) mod scoring {
                         .map(|part| match part {
                             Part::Lit(text) => Ok(Expr::string(text)),
                             Part::Dynamic(value) => self.lower(value),
-                            _ => Err(Error::Unsupported {
-                                what: "a context reference",
-                            }),
+                            Part::BindingRef(id) => self.read(*id, Self::lower),
                         })
                         .collect::<Result<_, _>>()?,
                 ),
@@ -8359,37 +9007,40 @@ pub(crate) mod scoring {
                         .map(|field| Ok((field.key.clone(), self.lower(&field.value)?)))
                         .collect::<Result<_, Error>>()?,
                 ),
-                Value::CtxRef(ctx) => {
-                    let pair = self.loops.last().ok_or(Error::Unsupported {
-                        what: "repeat context outside repeat",
-                    })?;
-                    Expr::from(match ctx {
-                        CtxRef::RepeatIndex => pair.0.clone(),
-                        CtxRef::RepeatCount => pair.1.clone(),
-                        _ => return Err(Error::Unsupported { what: "trace.index" }),
-                    })
-                }
-                // the call is reported with its location and the rest of the scorer is still checked
                 Value::Func {
-                    func: Func::Provider { function, .. },
+                    func: Func::Call { function, args, .. },
                     range,
-                } if !function.runs(crate::mocking::Consumer::Scorer) => {
-                    let diag = super::unsupported_call(function, crate::mocking::Consumer::Scorer, *range);
-                    self.unsupported.push(diag);
-                    Expr::Null
+                } => {
+                    let found = (self.functions.iter())
+                        .find(|known| known.name == function)
+                        .ok_or(Error::Unsupported {
+                            what: "a function with no implementation",
+                        })?;
+                    if found.runs(crate::mocking::Consumer::Scorer) {
+                        self.call(found, args)?
+                    } else {
+                        // the call is reported with its location and the rest of the scorer is still checked
+                        let diag = super::unsupported_call(found, crate::mocking::Consumer::Scorer, *range);
+                        self.unsupported.push(diag);
+                        Expr::Null
+                    }
                 }
                 Value::Func { func, .. } => self.func(func)?,
                 Value::Unary { op, operand, .. } => Expr::Unary {
                     op: *op,
                     value: Box::new(self.lower(operand)?),
                 },
+                // whether something written out is null is plain before anything runs
+                Value::Binary { .. } if matches!(self.known(value), Known::Bool(_)) => {
+                    Expr::Bool(self.known(value) == Known::Bool(true))
+                }
                 // two integers divide to an integer, dropping the remainder toward zero
                 Value::Binary {
                     op: BinOp::Div,
                     lhs,
                     rhs,
                     ..
-                } if integer(lhs) && integer(rhs) => {
+                } if self.integer(lhs) && self.integer(rhs) => {
                     let quotient = self.lower(lhs)?.binary(BinOp::Div, self.lower(rhs)?);
                     if self.lang == ScorerLang::Python {
                         Expr::call("int", vec![quotient])
@@ -8404,19 +9055,24 @@ pub(crate) mod scoring {
                     rhs,
                     ..
                 } if self.lang == ScorerLang::Python
-                    && integer(lhs)
-                    && integer(rhs)
-                    && !(non_negative(lhs) && non_negative(rhs)) =>
+                    && self.integer(lhs)
+                    && self.integer(rhs)
+                    && !(self.non_negative(lhs) && self.non_negative(rhs)) =>
                 {
                     self.imports.insert("math");
                     let remainder = Expr::call(Expr::from("math").member("fmod"), vec![self.lower(lhs)?, self.lower(rhs)?]);
                     Expr::call("int", vec![remainder])
                 }
                 Value::Binary { op, lhs, rhs, .. } => self.lower(lhs)?.binary(*op, self.lower(rhs)?),
-                Value::Cond { cond, then, otherwise } => Expr::Conditional {
-                    condition: Box::new(self.lower(cond)?),
-                    yes: Box::new(self.lower(then)?),
-                    no: Box::new(self.lower(otherwise)?),
+                // a condition that is already decided leaves only the branch it takes
+                Value::Cond { cond, then, otherwise } => match self.known(cond) {
+                    Known::Bool(true) => self.lower(then)?,
+                    Known::Bool(false) => self.lower(otherwise)?,
+                    _ => Expr::Conditional {
+                        condition: Box::new(self.lower(cond)?),
+                        yes: Box::new(self.lower(then)?),
+                        no: Box::new(self.lower(otherwise)?),
+                    },
                 },
                 Value::Index { target, index, .. } => self.lower(target)?.index(self.lower(index)?),
                 Value::Slice { target, start, end, .. } => Expr::Slice {
@@ -8424,18 +9080,23 @@ pub(crate) mod scoring {
                     start: start.as_deref().map(|v| self.lower(v).map(Box::new)).transpose()?,
                     end: end.as_deref().map(|v| self.lower(v).map(Box::new)).transpose()?,
                 },
-                Value::VarRef(_) => {
+                Value::Input { .. } => {
                     return Err(Error::Unsupported {
-                        what: "a variable binding",
+                        what: "a value fed along an edge",
                     });
                 }
-                Value::BlockRef { .. } => {
+                Value::DefinitionRef { .. } | Value::GraphRef { .. } | Value::FieldRef(_) => {
                     return Err(Error::Unsupported {
-                        what: "a block reference",
+                        what: "a reference to a graph element",
                     });
                 }
-                Value::Attachment { .. } => return Err(Error::Unsupported { what: "`attachment`" }),
             })
+        }
+        fn integer(&self, value: &Value) -> bool {
+            integer(self.graph, value, self.hops())
+        }
+        fn non_negative(&self, value: &Value) -> bool {
+            non_negative(self.graph, value, self.hops())
         }
         // keep authored numeric types until render or sample has checked them
         fn language_value(&mut self, value: &Value) -> Result<Expr, Error> {
@@ -8459,10 +9120,15 @@ pub(crate) mod scoring {
                         })
                         .collect::<Result<_, _>>()?,
                 ),
-                Value::Cond { cond, then, otherwise } => Expr::Conditional {
-                    condition: Box::new(self.lower(cond)?),
-                    yes: Box::new(self.language_value(then)?),
-                    no: Box::new(self.language_value(otherwise)?),
+                Value::BindingRef(id, _) => self.read(*id, Self::language_value)?,
+                Value::Cond { cond, then, otherwise } => match self.known(cond) {
+                    Known::Bool(true) => self.language_value(then)?,
+                    Known::Bool(false) => self.language_value(otherwise)?,
+                    _ => Expr::Conditional {
+                        condition: Box::new(self.lower(cond)?),
+                        yes: Box::new(self.language_value(then)?),
+                        no: Box::new(self.language_value(otherwise)?),
+                    },
                 },
                 Value::Index { target, index, .. } => self.language_value(target)?.index(self.lower(index)?),
                 Value::Slice { target, start, end, .. } => Expr::Slice {
@@ -8471,7 +9137,7 @@ pub(crate) mod scoring {
                     end: end.as_deref().map(|value| self.lower(value).map(Box::new)).transpose()?,
                 },
                 Value::Unary {
-                    op: crate::dsl::UnaryOp::Neg,
+                    op: UnaryOp::Neg,
                     operand,
                     ..
                 } => Expr::call(
@@ -8640,15 +9306,10 @@ pub(crate) mod scoring {
                 }
             };
             Ok(match func {
-                Func::Check { .. }
-                | Func::Arrivals { .. }
-                | Func::Fold { .. }
-                | Func::FoldAccumulator
-                | Func::FoldArrival
-                | Func::Emissions(_)
-                | Func::ForkPick(_) => {
+                // the caller looks the function up and goes through `call`
+                Func::Call { .. } => {
                     return Err(Error::Unsupported {
-                        what: "runtime schema checks",
+                        what: "a provider function",
                     });
                 }
                 Func::Choice(options) => {
@@ -8821,6 +9482,13 @@ pub(crate) mod scoring {
                         vec![self.lower(array)?, self.language_value(count)?, random],
                     )
                 }
+                Func::Sequence { start, end } => {
+                    self.need(Helper::Language);
+                    Expr::call(
+                        "_language_sequence",
+                        vec![self.language_value(start)?, self.language_value(end)?],
+                    )
+                }
                 Func::Contains { target, needle } => {
                     Expr::Contains(Box::new(self.lower(needle)?), Box::new(self.lower(target)?))
                 }
@@ -8928,33 +9596,34 @@ pub(crate) mod scoring {
                         Expr::call(if hex { "randomHex" } else { "randomAlphanum" }, vec![Expr::number(length)])
                     }
                 }
-                // the capability check reports a call a scorer cannot make first, with its location
-                Func::Provider { function, args } => {
-                    let lang = if python { ScorerLang::Python } else { ScorerLang::Typescript };
-                    let (Some(helper), Some(name)) = (function.helper(lang), function.scorer(lang)) else {
-                        return Err(Error::Unsupported {
-                            what: "a provider function",
-                        });
-                    };
-                    // a scorer file has no runtime module, so the text that defines the call comes along
-                    if let Some(runtime) = helper.runtime {
-                        self.helpers.insert(Helper::Runtime(runtime));
-                    }
-                    let mut args = args.iter().map(|arg| self.lower(arg)).collect::<Result<Vec<_>, _>>()?;
-                    if let Some(operation) = helper.operation {
-                        args = vec![Expr::string(operation), Expr::Array(args)];
-                    }
-                    if helper.random {
-                        args.push(if python {
-                            self.imports.insert("random");
-                            Expr::from("random").member("random")
-                        } else {
-                            Expr::from("Math").member("random")
-                        });
-                    }
-                    Expr::call(name, args)
-                }
             })
+        }
+        // a call to a function a provider supplies, by the name scorer code calls it
+        fn call(&mut self, function: &crate::mocking::Function, args: &[Value]) -> Result<Expr, Error> {
+            let python = self.lang == ScorerLang::Python;
+            // the capability check reports a call a scorer cannot make first, with its location
+            let (Some(helper), Some(name)) = (function.helper(self.lang), function.scorer(self.lang)) else {
+                return Err(Error::Unsupported {
+                    what: "a provider function",
+                });
+            };
+            // a scorer file has no runtime module, so the text that defines the call comes along
+            if let Some(runtime) = helper.runtime {
+                self.helpers.insert(Helper::Runtime(runtime));
+            }
+            let mut args = args.iter().map(|arg| self.lower(arg)).collect::<Result<Vec<_>, _>>()?;
+            if let Some(operation) = helper.operation {
+                args = vec![Expr::string(operation), Expr::Array(args)];
+            }
+            if helper.random {
+                args.push(if python {
+                    self.imports.insert("random");
+                    Expr::from("random").member("random")
+                } else {
+                    Expr::from("Math").member("random")
+                });
+            }
+            Ok(Expr::call(name, args))
         }
     }
 
@@ -8981,20 +9650,15 @@ pub(crate) mod scoring {
         Round,
     }
 
-    // one code scorer's render inputs; several items pack into one module
-    pub(crate) struct Item<'m> {
-        pub(crate) name: &'m str,
-        pub(crate) slug: &'m str,
-        pub(crate) score: &'m Value,
-        pub(crate) steps: &'m [ScorerStep],
-    }
+    pub(crate) use crate::mocking::code::contracts::Item;
 
-    // Every provider function call the scorers would emit, which scorer code cannot run.
-    pub(crate) fn unsupported(name: &str, steps: &[ScorerStep], score: &Value) -> bts_lang::Diags {
+    // Every provider function call the scorer would emit, which scorer code cannot run.
+    pub(crate) fn unsupported(item: &Item<'_>) -> bts_lang::Diags {
         let mut compiler = Compiler::new(ScorerLang::Python);
+        compiler.scorer(item);
         // a failure for another reason is reported when the module is emitted
-        let _ = compiler.steps(steps, name);
-        let _ = compiler.lower(score);
+        let _ = compiler.steps(item.steps, item.name);
+        let _ = compiler.lower(item.score);
         compiler.unsupported
     }
 
@@ -9022,21 +9686,88 @@ pub(crate) mod scoring {
         escaped
     }
 
-    // {:?} keeps a trailing .0 on whole floats, valid in both languages
+    // what a comparison with null comes to before anything runs
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Known {
+        Null,
+        Bool(bool),
+        // something written out that is not null
+        Written,
+        Unknown,
+    }
+
+    // A read of a field is followed, and a condition that is already decided leaves the branch it takes.
+    // The hops bound how many reads are followed, so fields that read each other come to an end.
+    fn known(graph: Option<&bts_lang::Model>, value: &Value, hops: usize) -> Known {
+        match value {
+            Value::Null => Known::Null,
+            Value::Bool(value) => Known::Bool(*value),
+            Value::Str(_) | Value::Num(_) | Value::Array(_) | Value::Object(_) => Known::Written,
+            Value::BindingRef(id, _) => match (graph, hops.checked_sub(1)) {
+                (Some(graph), Some(hops)) => known(Some(graph), &graph.bindings[id.0].value, hops),
+                _ => Known::Unknown,
+            },
+            Value::Cond { cond, then, otherwise } => match known(graph, cond, hops) {
+                Known::Bool(true) => known(graph, then, hops),
+                Known::Bool(false) => known(graph, otherwise, hops),
+                _ => Known::Unknown,
+            },
+            Value::Binary {
+                op: op @ (BinOp::Eq | BinOp::Ne),
+                lhs,
+                rhs,
+                ..
+            } => {
+                let (left, right) = (known(graph, lhs, hops), known(graph, rhs, hops));
+                if left == Known::Unknown || right == Known::Unknown || (left != Known::Null && right != Known::Null) {
+                    return Known::Unknown;
+                }
+                Known::Bool((left == right) == (*op == BinOp::Eq))
+            }
+            _ => Known::Unknown,
+        }
+    }
+
+    // What a condition comes to before anything runs, when that is already plain.
+    pub(crate) fn decided(graph: &bts_lang::Model, condition: &Value) -> Option<bool> {
+        match known(Some(graph), condition, graph.bindings.len()) {
+            Known::Bool(decided) => Some(decided),
+            _ => None,
+        }
+    }
+
+    // the loop value a context key of a scorer names: 0 for the index, 1 for the count
+    fn loop_key(path: &[String]) -> Option<usize> {
+        match path {
+            [key] if key == "index" => Some(0),
+            [key] if key == "count" || key == "item" => Some(1),
+            _ => None,
+        }
+    }
+
     // whether a value is an integer wherever it is computed, as far as the shape alone says
-    fn integer(value: &Value) -> bool {
+    fn integer(graph: Option<&bts_lang::Model>, value: &Value, hops: usize) -> bool {
+        let whole = |value: &Value| integer(graph, value, hops);
         match value {
             Value::Num(Number::Int(_)) => true,
-            Value::CtxRef(CtxRef::RepeatIndex | CtxRef::RepeatCount) => true,
+            Value::Context { path, .. } => loop_key(path).is_some(),
+            Value::BindingRef(id, _) => match (graph, hops.checked_sub(1)) {
+                (Some(graph), Some(hops)) => integer(Some(graph), &graph.bindings[id.0].value, hops),
+                _ => false,
+            },
             Value::Unary {
-                op: crate::dsl::UnaryOp::Neg,
+                op: UnaryOp::Neg,
                 operand,
                 ..
-            } => integer(operand),
+            } => whole(operand),
             Value::Binary { op, lhs, rhs, .. } => {
-                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) && integer(lhs) && integer(rhs)
+                matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) && whole(lhs) && whole(rhs)
             }
-            Value::Cond { then, otherwise, .. } => integer(then) && integer(otherwise),
+            Value::Cond { cond, then, otherwise } => match known(graph, cond, hops) {
+                Known::Bool(true) => whole(then),
+                Known::Bool(false) => whole(otherwise),
+                _ => whole(then) && whole(otherwise),
+            },
             Value::Func { func, .. } => match func {
                 Func::Len { .. }
                 | Func::Poisson { .. }
@@ -9044,31 +9775,40 @@ pub(crate) mod scoring {
                 | Func::Floor { .. }
                 | Func::Ceil { .. }
                 | Func::Range(Range::Int { .. }) => true,
-                Func::Abs { value } => integer(value),
-                Func::Clamp { value, min, max } => integer(value) && integer(min) && integer(max),
-                Func::Min(values) | Func::Max(values) | Func::Choice(values) => values.iter().all(integer),
+                Func::Abs { value } => whole(value),
+                Func::Clamp { value, min, max } => whole(value) && whole(min) && whole(max),
+                Func::Min(values) | Func::Max(values) | Func::Choice(values) => values.iter().all(whole),
                 _ => false,
             },
             _ => false,
         }
     }
     // whether an integer is sure not to be negative
-    fn non_negative(value: &Value) -> bool {
+    fn non_negative(graph: Option<&bts_lang::Model>, value: &Value, hops: usize) -> bool {
+        let positive = |value: &Value| non_negative(graph, value, hops);
         match value {
             Value::Num(Number::Int(value)) => *value >= 0,
-            Value::CtxRef(CtxRef::RepeatIndex | CtxRef::RepeatCount) => true,
-            Value::Binary { op, lhs, rhs, .. } => match op {
-                BinOp::Add | BinOp::Mul | BinOp::Div => non_negative(lhs) && non_negative(rhs),
-                BinOp::Rem => non_negative(lhs),
+            Value::Context { path, .. } => loop_key(path).is_some(),
+            Value::BindingRef(id, _) => match (graph, hops.checked_sub(1)) {
+                (Some(graph), Some(hops)) => non_negative(Some(graph), &graph.bindings[id.0].value, hops),
                 _ => false,
             },
-            Value::Cond { then, otherwise, .. } => non_negative(then) && non_negative(otherwise),
+            Value::Binary { op, lhs, rhs, .. } => match op {
+                BinOp::Add | BinOp::Mul | BinOp::Div => positive(lhs) && positive(rhs),
+                BinOp::Rem => positive(lhs),
+                _ => false,
+            },
+            Value::Cond { cond, then, otherwise } => match known(graph, cond, hops) {
+                Known::Bool(true) => positive(then),
+                Known::Bool(false) => positive(otherwise),
+                _ => positive(then) && positive(otherwise),
+            },
             Value::Func { func, .. } => match func {
                 Func::Len { .. } | Func::Poisson { .. } | Func::Abs { .. } => true,
                 Func::Range(Range::Int { min, .. }) => *min >= 0,
-                Func::Clamp { min, .. } => non_negative(min),
-                Func::Min(values) | Func::Choice(values) => values.iter().all(non_negative),
-                Func::Max(values) => values.iter().any(non_negative),
+                Func::Clamp { min, .. } => positive(min),
+                Func::Min(values) | Func::Choice(values) => values.iter().all(positive),
+                Func::Max(values) => values.iter().any(positive),
                 _ => false,
             },
             _ => false,
@@ -9080,6 +9820,17 @@ pub(crate) mod scoring {
             Number::Int(value) => value.to_string(),
             Number::Float(value) => format!("{value:?}"),
         }
+    }
+
+    // the argument a context key of a scorer names
+    pub(crate) fn argument(key: &str) -> Option<ScorerArg> {
+        Some(match key {
+            "input" => ScorerArg::Input,
+            "output" => ScorerArg::Output,
+            "expected" => ScorerArg::Expected,
+            "metadata" => ScorerArg::Metadata,
+            _ => return None,
+        })
     }
 
     pub(in crate::mocking::code) fn arg_name(arg: ScorerArg) -> &'static str {
@@ -9120,7 +9871,13 @@ pub(crate) mod scoring {
     impl std::error::Error for Error {}
 }
 
-pub(crate) fn cases(model: &Model, dataset: &crate::dsl::Dataset, seed: u64, lang: ScorerLang) -> Result<Vec<Json>, String> {
+pub(crate) fn cases(
+    model: &Model,
+    name: &str,
+    cases: &[crate::mocking::Case],
+    seed: u64,
+    lang: ScorerLang,
+) -> Result<Vec<Json>, String> {
     fn safe_numbers(value: &Json) -> bool {
         match value {
             Json::Number(number) => {
@@ -9136,9 +9893,9 @@ pub(crate) fn cases(model: &Model, dataset: &crate::dsl::Dataset, seed: u64, lan
     }
 
     let mut rows = Vec::new();
-    for case in &dataset.cases {
-        let context = |message: String| format!("generated eval dataset {:?}, case {:?}: {message}", dataset.name, case.name);
-        let key = json!([dataset.name, case.name]).to_string();
+    for case in cases {
+        let context = |message: String| format!("generated eval dataset {:?}, case {:?}: {message}", name, case.name);
+        let key = json!([name, case.name]).to_string();
         let hash = crate::mocking::data::stable_uuid(&key);
         let case_seed = seed ^ u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
         let row = crate::mocking::data::case_snapshot(model, case, case_seed)
@@ -9160,14 +9917,14 @@ pub(crate) fn cases(model: &Model, dataset: &crate::dsl::Dataset, seed: u64, lan
         rows.push(row);
     }
     if rows.is_empty() {
-        return Err(format!("generated eval dataset {:?} has no cases", dataset.name));
+        return Err(format!("generated eval dataset {:?} has no cases", name));
     }
     Ok(rows)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::dsl::ScorerLang;
+    use crate::mocking::ScorerLang;
     use crate::mocking::code::{
         languages::rendering as emission,
         lowering::code::{Expr, Function, Parameter, Statement, Variable},
@@ -9239,7 +9996,7 @@ mod tests {
     }
     #[test]
     fn expression_precedence_preserves_grouping_and_short_circuiting() {
-        use crate::dsl::{BinOp, UnaryOp};
+        use crate::mocking::{BinOp, UnaryOp};
         let subtraction = Expr::from("a").binary(BinOp::Sub, Expr::from("b").binary(BinOp::Sub, "c".into()));
         let comparison = Expr::from("a").binary(BinOp::Lt, "b".into()).binary(BinOp::Eq, "c".into());
         let conditional = Expr::Conditional {
@@ -9319,6 +10076,7 @@ mod tests {
         let output = Dependency::Field("root".into(), "output".into());
         let operation = |key, reads, value| Operation {
             key,
+            provides: Vec::new(),
             reads,
             code: vec![Statement::Evaluate(Expr::string(value))],
         };

@@ -1,6 +1,8 @@
-use crate::dsl::{self, Accessor, Child, Dataset, DatasetSource, Model, NodeId, RefId};
+//! Reconciles datasets, their cases and the traces a case is captured from.
 use crate::mocking::data::Format as _;
 use crate::mocking::data::{self, EventBatch};
+use crate::mocking::{self, CaseSource, Model};
+use crate::providers::braintrust::Dataset;
 use crate::providers::braintrust::config::Config as Braintrust;
 use crate::providers::braintrust::mocking::data as braintrust_data;
 use crate::selection::filter::WriteFilter;
@@ -93,7 +95,7 @@ pub fn sync(request: Request<'_>, client: &Client, report: &mut dyn FnMut(Progre
     })?;
     let removals = state.removals(model, &ResourceKind::Dataset, &selected, selectors.is_empty());
     if datasets.is_empty() && removals.is_empty() {
-        return Err(invalid("module declares no dataset blocks"));
+        return Err(invalid("the shape declares no dataset"));
     }
     // prepare every local case before accessing remote state
     let mut prepared = datasets
@@ -158,7 +160,7 @@ fn prepare_for_project(
             let row_id = row_id(project_id, &dataset.name, &case.name);
             // a case is drawn by its name, so its row reads the same in every project and in a preview
             let case_key = format!("bts/dataset/{}/{}", dataset.name, case.name);
-            let mut data = data::case_data(model, case, seed(&case_key), &braintrust_data::Format).map_err(Error::from)?;
+            let mut data = data::case_data(model, case, seed(&case_key)).map_err(Error::from)?;
             data.resolve_attachment_paths(path).map_err(Error::from)?;
             let mut row =
                 serde_json::to_value(braintrust_data::Format.encode(&data).map_err(Error::Format)?)?["events"][0]["input"]
@@ -176,42 +178,34 @@ fn prepare_for_project(
                     case.name
                 )));
             }
-            let ids = match &case.source {
-                DatasetSource::Inline(_) => Vec::new(),
-                DatasetSource::Trace(id) | DatasetSource::Span(id) => vec![*id],
-                DatasetSource::Group(ids) => ids.clone(),
+            let steps = match &case.source {
+                CaseSource::Inline => Vec::new(),
+                CaseSource::Trace(step) | CaseSource::Span(step) => vec![*step],
+                CaseSource::Group(steps) => steps.clone(),
             };
+            let graph = &model.walked.graph;
             let mut sources = Vec::new();
-            for (index, id) in ids.iter().enumerate() {
-                let reference = &model.refs[id.0 as usize];
-                let root_node = reference
-                    .module
-                    .ok_or_else(|| invalid("dataset source must have a module trace anchor"))?;
-                let trace = model
-                    .traces
-                    .iter()
-                    .find(|trace| trace.node == root_node)
+            for (index, step) in steps.iter().enumerate() {
+                let (agent, _) = located(model, *step).ok_or_else(|| invalid("source trace not found"))?;
+                let trace = mocking::data::span_name(graph, agent.entry)
+                    .ok()
                     .ok_or_else(|| invalid("source trace not found"))?;
-                let (source_key, source_seed) = if matches!(case.source, DatasetSource::Group(_)) {
+                let (source_key, source_seed) = if matches!(case.source, CaseSource::Group(_)) {
                     (format!("{row_id}/group/{index}"), seed(&format!("{case_key}/group/{index}")))
                 } else {
                     (row_id.clone(), seed(&case_key))
                 };
-                let filter: WriteFilter = format!(
-                    "block.kind != \"trace\" || block.name == {}",
-                    serde_json::to_string(&trace.name)?
-                )
-                .parse()
-                .map_err(Error::from)?;
+                let filter: WriteFilter = format!("part.kind != \"entry\" || part.name == {}", serde_json::to_string(&trace)?)
+                    .parse()
+                    .map_err(Error::from)?;
                 let mut batch = data::generate_filtered(
                     model.clone(),
                     1,
                     Duration::from_secs(3600),
-                    data::Distribution::Linear,
+                    data::Distribution::Even,
                     now,
                     source_seed,
                     &filter,
-                    &braintrust_data::Format,
                 )
                 .map_err(Error::from)?;
                 let key = format!("bts/dataset/{project_id}/{source_key}");
@@ -222,7 +216,7 @@ fn prepare_for_project(
                     .cloned()
                     .ok_or_else(|| invalid("generated payload has no events"))?;
                 sources.push(Source {
-                    name: trace.name.clone(),
+                    name: trace,
                     batch,
                     events,
                     changed: false,
@@ -230,8 +224,8 @@ fn prepare_for_project(
                     repairs: Vec::new(),
                 });
             }
-            let span_path = if let DatasetSource::Span(id) = case.source {
-                Some(span_path(model, id)?)
+            let span_path = if let CaseSource::Span(step) = case.source {
+                Some(span_path(model, step)?)
             } else {
                 None
             };
@@ -241,44 +235,38 @@ fn prepare_for_project(
                 data,
                 sources,
                 span_path,
-                default_expected: case.expected.is_none(),
+                default_expected: !(graph.vertices[case.vertex.0].fields.iter())
+                    .any(|field| graph.bindings[field.0].path == ["expected"]),
             })
         })
         .collect()
 }
-fn span_path(model: &Model, id: RefId) -> Result<Vec<(String, String)>, Error> {
-    let reference = &model.refs[id.0 as usize];
-    let Accessor::Block { node, .. } = reference.accessor else {
-        return Err(invalid("span source is not a block"));
-    };
-    let root = model
-        .traces
-        .iter()
-        .find(|trace| Some(trace.node) == reference.module)
-        .ok_or_else(|| invalid("span source trace not found"))?;
-    fn find(children: &[Child], node: NodeId, path: &mut Vec<(String, String)>) -> bool {
-        for child in children {
-            if let Child::Span(span) = child {
-                let kind = match span.kind {
-                    dsl::SpanKind::Task => "task",
-                    dsl::SpanKind::Llm => "llm",
-                    dsl::SpanKind::Tool => "tool",
-                    dsl::SpanKind::Function => "function",
-                };
-                path.push((kind.to_owned(), span.name.clone()));
-                if span.node == node || find(&span.children, node, path) {
-                    return true;
-                }
-                path.pop();
-            }
+// the agent whose plan arrives at a step, and the spans the step runs inside below the entry
+fn located(model: &Model, step: bts_lang::VertexId) -> Option<(&mocking::WalkedAgent, Vec<bts_lang::VertexId>)> {
+    let graph = &model.walked.graph;
+    (model.walked.agents.iter()).find_map(|agent| {
+        if agent.entry == step {
+            return Some((agent, Vec::new()));
         }
-        false
-    }
-    let mut path = Vec::new();
-    if !find(&root.children, node, &mut path) {
-        return Err(invalid("span source requires a static span path"));
-    }
-    Ok(path)
+        crate::providers::agent::lowering::fixed(graph, &agent.plan, step).map(|path| (agent, path))
+    })
+}
+
+// the kind and name of each span from below the entry down to a source span
+fn span_path(model: &Model, step: bts_lang::VertexId) -> Result<Vec<(String, String)>, Error> {
+    let graph = &model.walked.graph;
+    let (_, path) = located(model, step).ok_or_else(|| invalid("span source requires a static span path"))?;
+    (path.into_iter())
+        .map(|vertex| {
+            let kind = mocking::data::span_kind(graph, vertex)
+                .unwrap_or(mocking::data::EventKind::Task)
+                .as_str();
+            let name = mocking::data::span_name(graph, vertex)
+                .ok()
+                .ok_or_else(|| invalid("span source requires a static span path"))?;
+            Ok((kind.to_owned(), name))
+        })
+        .collect()
 }
 fn reconcile(
     dataset: &Dataset,
@@ -1129,15 +1117,15 @@ mod tests {
     fn grouped_sources_keep_order_and_have_distinct_native_trace_references() {
         let config = Braintrust::new("test".to_owned(), uuid::Uuid::nil());
         let model = crate::providers::braintrust::mocking::compile(
-            r#"(one_root:task {name: "one"}) {input: one.input};
-(one:agent) {input: "question", output: null};
-(one)-|:next|->(one_root);
-(dataset_cases_group:case {name: "group"}) {traces: [(one_root) , (one_root)]};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_group)]};"#,
+            r#"(one_root:task{name: "one"} {input: one.input});
+(one:agent {input: "question", output: null});
+(one)-|:control|->(one_root);
+(dataset_cases_group:case{name: "group"} {traces: [(one_root) , (one_root)]});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_group)]});"#,
         )
         .unwrap();
         let mut plans = prepare(
-            &model.datasets[0],
+            &crate::providers::braintrust::resources(&model).datasets[0],
             &model,
             &config,
             Path::new("/tmp/cases.bt"),
@@ -1157,19 +1145,19 @@ mod tests {
     }
     fn inline_plan(client: &Client) -> (Dataset, Vec<Case>) {
         let model = crate::providers::braintrust::mocking::compile(
-            r#"(dataset_cases_one:case {name: "one"}) {input: "new"};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};"#,
+            r#"(dataset_cases_one:case{name: "one"} {input: "new"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});"#,
         )
         .unwrap();
         let plans = prepare(
-            &model.datasets[0],
+            &crate::providers::braintrust::resources(&model).datasets[0],
             &model,
             client.config(),
             Path::new("/tmp/cases.bt"),
             SystemTime::now(),
         )
         .unwrap();
-        (model.datasets[0].clone(), plans)
+        (crate::providers::braintrust::resources(&model).datasets[0].clone(), plans)
     }
     #[test]
     fn replaces_surviving_rows_then_deletes_absent_cases() {
@@ -1243,16 +1231,16 @@ mod tests {
     #[test]
     fn failed_enrichment_repairs_do_not_delete_their_authored_parents() {
         let model = crate::providers::braintrust::mocking::compile(
-            r#"(one_root:task {name: "one"}) {input: one.input};
-(one:agent) {input: null, output: null};
-(one)-|:next|->(one_root);
-(dataset_cases_one:case {name: "one"}) {source: (one_root)};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};"#,
+            r#"(one_root:task{name: "one"} {input: one.input});
+(one:agent {input: null, output: null});
+(one)-|:control|->(one_root);
+(dataset_cases_one:case{name: "one"} {source: (one_root)});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});"#,
         )
         .unwrap();
         let config = Braintrust::new("test".to_owned(), uuid::Uuid::nil());
         let mut plans = prepare(
-            &model.datasets[0],
+            &crate::providers::braintrust::resources(&model).datasets[0],
             &model,
             &config,
             Path::new("/tmp/cases.bt"),
@@ -1283,7 +1271,7 @@ mod tests {
         let client = Client::new(&config).unwrap();
         assert!(
             reconcile(
-                &model.datasets[0],
+                &crate::providers::braintrust::resources(&model).datasets[0],
                 &mut plans,
                 &client,
                 &mut Comparison::default(),
@@ -1431,5 +1419,161 @@ mod tests {
             vec![json!({"id":"enrichment","span_parents":["other","root"],"_is_merge":true,"_merge_paths":[["span_parents"]]})]
         );
         assert!(updates[0].get("metadata").is_none());
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use crate::mocking::Model;
+    use crate::mocking::data::{UnsupportedAttachment, Value};
+    use crate::mocking::data::{case_snapshot, *};
+    use crate::providers::braintrust::mocking::compile;
+    use crate::providers::braintrust::resources;
+    use serde_json::{Value as JsonValue, json};
+
+    fn snapshot(model: &Model, case: usize, seed: u64) -> JsonValue {
+        case_snapshot(model, &resources(model).datasets[0].cases[case], seed)
+            .unwrap()
+            .project(&())
+            .unwrap()
+    }
+
+    #[test]
+    fn inline_references_share_samples_and_respect_the_seed() {
+        let model = compile(
+            r#"(sample_root:task{name: "sample"} {input: sample.input, output: self.input.first + self.input.second});
+(sample:agent {input: {first: range (1 , 1000000000), second: range (1 , 1000000000)}, output: sample_root.output});
+(sample)-|:control|->(sample_root);
+(dataset_cases_inline:case{name: "inline"} {input: (sample_root).input, expected: (sample_root).output, metadata: {first: (sample_root).input.first}, tags: ["sample-${(sample_root).input.second}"]});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_inline)]});"#,
+        )
+        .unwrap();
+        let row = snapshot(&model, 0, 42);
+        let first = row["input"]["first"].as_i64().unwrap();
+        let second = row["input"]["second"].as_i64().unwrap();
+        assert_eq!(row["expected"], first + second);
+        assert_eq!(row["metadata"]["first"], first);
+        assert_eq!(row["tags"], json!([format!("sample-{second}")]));
+        assert_eq!(row, snapshot(&model, 0, 42));
+        assert_ne!(row["input"], snapshot(&model, 0, 43)["input"]);
+    }
+
+    #[test]
+    fn trace_and_nested_span_sources_default_to_output_and_allow_expected_overrides() {
+        let model = compile(
+            r#"(support_root:task{name: "support"} {input: support.input, output: reply.output});
+(answer:task{name: "answer"} {input: support_root.input.request});
+(reply:tool{name: "reply"} {input: {query: answer.input}, output: {answer: "answer", request: self.input.query}});
+(support:agent {input: {request: "question"}, output: support_root.output});
+(support)-|:control|->(support_root)-|:calls|->(answer)-|:calls|->(reply);
+(deferred_root:task{name: "deferred"} {input: deferred.input, output: 1 / range (0 , 0)});
+(deferred:agent {input: "question", output: deferred_root.output});
+(deferred)-|:control|->(deferred_root);
+(dataset_cases_trace:case{name: "trace"} {source: (support_root)});
+(dataset_cases_span:case{name: "span"} {source: (reply)});
+(dataset_cases_trace_override:case{name: "trace-override"} {source: (support_root), expected: "reviewed trace"});
+(dataset_cases_span_override:case{name: "span-override"} {source: (reply), expected: null});
+(dataset_cases_unused_output:case{name: "unused-output"} {source: (deferred_root), expected: "reviewed"});
+(dataset_cases_invalid_default:case{name: "invalid-default"} {source: (deferred_root)});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_trace), (dataset_cases_span), (dataset_cases_trace_override), (dataset_cases_span_override), (dataset_cases_unused_output), (dataset_cases_invalid_default)]});"#,
+        )
+        .unwrap();
+        let expected = json!({"answer": "answer", "request": "question"});
+        assert_eq!(
+            snapshot(&model, 0, 42),
+            json!({"input": {"request": "question"}, "expected": expected})
+        );
+        assert_eq!(
+            snapshot(&model, 1, 42),
+            json!({"input": {"query": "question"}, "expected": expected})
+        );
+        assert_eq!(snapshot(&model, 2, 42)["expected"], "reviewed trace");
+        assert_eq!(
+            snapshot(&model, 3, 42),
+            json!({"input": {"query": "question"}, "expected": null})
+        );
+        assert_eq!(snapshot(&model, 4, 42), json!({"input": "question", "expected": "reviewed"}));
+        let error = case_snapshot(&model, &resources(&model).datasets[0].cases[5], 42).unwrap_err();
+        assert!(matches!(error, Error::Plan(error) if error.kind() == EvaluationErrorKind::DivisionByZero));
+    }
+
+    #[test]
+    fn grouped_sources_preserve_order_and_reuse_repeated_trace_values() {
+        let model = compile(
+            r#"(first_root:task{name: "first"} {input: first.input, output: self.input.number * 2});
+(first:agent {input: {label: "first", number: range (1 , 1000000)}, output: first_root.output});
+(first)-|:control|->(first_root);
+(second_root:task{name: "second"} {input: second.input, output: self.input.number * 2});
+(second:agent {input: {label: "second", number: range (1 , 1000000)}, output: second_root.output});
+(second)-|:control|->(second_root);
+(dataset_cases_group:case{name: "group"} {traces: [(second_root) , (first_root) , (second_root)]});
+(dataset_cases_override:case{name: "override"} {traces: [(second_root) , (first_root)], expected: "reviewed group"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_group), (dataset_cases_override)]});"#,
+        )
+        .unwrap();
+        let row = snapshot(&model, 0, 17);
+        let inputs = row["input"].as_array().unwrap();
+        let expected = row["expected"].as_array().unwrap();
+        assert_eq!(
+            inputs
+                .iter()
+                .map(|value| value["label"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["second", "first", "second"]
+        );
+        assert_eq!(inputs[0], inputs[2]);
+        assert_eq!(expected[0], expected[2]);
+        for (input, output) in inputs.iter().zip(expected) {
+            assert_eq!(*output, input["number"].as_i64().unwrap() * 2);
+        }
+        assert_eq!(snapshot(&model, 1, 17)["expected"], "reviewed group");
+    }
+
+    #[test]
+    fn missing_source_fields_preserve_null_input_and_absent_expected() {
+        let model = compile(
+            r#"(empty_root:task{name: "empty"} {input: empty.input});
+(empty_1:task{name: "empty"} {});
+(empty:agent {input: null, output: null});
+(empty)-|:control|->(empty_root)-|:calls|->(empty_1);
+(answer_root:task{name: "answer"} {output: "answer", input: answer.input});
+(answer:agent {input: null, output: answer_root.output});
+(answer)-|:control|->(answer_root);
+(dataset_cases_trace:case{name: "trace"} {source: (empty_root)});
+(dataset_cases_span:case{name: "span"} {source: (empty_1)});
+(dataset_cases_answer:case{name: "answer"} {source: (answer_root)});
+(dataset_cases_group:case{name: "group"} {traces: [(empty_root) , (answer_root)]});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_trace), (dataset_cases_span), (dataset_cases_answer), (dataset_cases_group)]});"#,
+        )
+        .unwrap();
+        assert_eq!(snapshot(&model, 0, 42), json!({"input": null}));
+        assert_eq!(snapshot(&model, 1, 42), json!({"input": null}));
+        assert_eq!(snapshot(&model, 2, 42), json!({"input": null, "expected": "answer"}));
+        assert_eq!(
+            snapshot(&model, 3, 42),
+            json!({"input": [null, null], "expected": [null, "answer"]})
+        );
+    }
+
+    #[test]
+    fn attachments_stay_typed_and_are_read_without_a_format() {
+        let model = compile(
+            r#"(document_root:task{name: "document"} {input: document.input});
+(document:agent {input: attachment ("report.txt" , "text/plain"), output: null});
+(document)-|:control|->(document_root);
+(dataset_cases_inline:case{name: "inline"} {input: {files: [attachment ("report.txt" , "text/plain")]}});
+(dataset_cases_trace:case{name: "trace"} {source: (document_root)});
+(dataset_cases_projected:case{name: "projected"} {input: (document_root).input.filename});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_inline), (dataset_cases_trace), (dataset_cases_projected)]});"#,
+        )
+        .unwrap();
+        let inline = case_snapshot(&model, &resources(&model).datasets[0].cases[0], 42).unwrap();
+        assert!(matches!(inline["input"]["files"][0], Value::Attachment(_)));
+        assert_eq!(inline.project(&()).unwrap_err(), UnsupportedAttachment);
+        let trace = case_snapshot(&model, &resources(&model).datasets[0].cases[1], 42).unwrap();
+        assert!(matches!(trace["input"], Value::Attachment(_)));
+        assert_eq!(trace.project(&()).unwrap_err(), UnsupportedAttachment);
+        let projected = case_snapshot(&model, &resources(&model).datasets[0].cases[2], 42).unwrap();
+        assert_eq!(projected["input"], Value::from(serde_json::json!("report.txt")));
     }
 }

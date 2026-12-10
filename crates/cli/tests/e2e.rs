@@ -10,52 +10,56 @@ use std::{
 };
 use uuid::Uuid;
 
-const SIMPLE_SHAPE: &str = r#"(conversation_agent:agent {name: "conversation"}) {input: null, output: conversation.output};
-(conversation_agent)-|:next|->(conversation);
-(conversation:task) {
+const SIMPLE_SHAPE: &str = r#"(agent:provider);
+(braintrust:provider);
+(conversation_agent:agent{name: "conversation"} {input: null, output: conversation.output});
+(conversation_agent)-|:control|->(conversation);
+(conversation:task {
     input: conversation_agent.input,
     output: null
-};
+});
 (conversation)-|:calls|->(turn);
 (turn:task);
 (turn)-|:calls|->("gpt-4o-mini");
-("gpt-4o-mini":llm) {
+("gpt-4o-mini":llm {
     input: "Hello ${context.trace_index}",
     output: choice(true, false) ? "Hi!" : "Hey!",
     metrics: {tokens: 2 * 2, latency: range(1, 5) * 100}
-};
+});
 "#;
 
 #[test]
 fn experiment_selection_errors_precede_credentials_and_seed_output() {
-    let experiments = r#"(t_agent:agent {name: "t"}) {input: "fallback", output: t.output};
-(t_agent)-|:next|->(t);
-(t:task) {
+    let experiments = r#"(agent:provider);
+(braintrust:provider);
+(t_agent:agent{name: "t"} {input: "fallback", output: t.output});
+(t_agent)-|:control|->(t);
+(t:task {
     input: t_agent.input,
     output: t.input
-};
-(cases:dataset) {
+});
+(cases:dataset {
     cases: [(one)]
-};
-(one:case) {
+});
+(one:case {
     input: "question"
-};
-(quality:scorer) {
+});
+(quality:scorer {
     score: 1
-};
-(baseline:experiment) {
+});
+(baseline:experiment {
     dataset: (cases),
     task: (t),
     scorers: [(quality)]
-};
-(fixed:experiment) {
+});
+(fixed:experiment {
     dataset: (cases),
     task: (t),
     scorers: [(quality)],
     baseline: (baseline)
-};"#;
+});"#;
     let cases = [
-        (SIMPLE_SHAPE, None, "module declares no experiment blocks", false),
+        (SIMPLE_SHAPE, None, "the shape declares no experiment", false),
         (
             experiments,
             Some("dataset.cases"),
@@ -106,71 +110,73 @@ fn experiment_selection_errors_precede_credentials_and_seed_output() {
 }
 
 #[test]
-fn experiment_dry_run_selects_tasks_without_auth_or_scorer_calls() {
+fn experiment_local_dry_run_selects_tasks_without_auth_or_scorer_calls() {
     let shape = write_shape(
-        r#"(workflow_agent:agent {name: "workflow"}) {input: null, output: workflow.output};
-(workflow_agent)-|:next|->(workflow);
-(workflow:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(workflow_agent:agent{name: "workflow"} {input: null, output: workflow.output});
+(workflow_agent)-|:control|->(workflow);
+(workflow:task {
     input: workflow_agent.input,
     output: null
-};
-(workflow) =|:repeat {count: range(- 2, - 1)}|=>[-|:calls|->(unused_unused)];
-(unused_unused:tool {name: "unused"}) {
+});
+(workflow) =|:each{items: 0..range(- 2, - 1) - 1}|=>[-|:calls|->(unused_unused)];
+(unused_unused:tool{name: "unused"} {
     output: "unused"
-};
+});
 (workflow)-|:calls|->(answer);
-(answer:task) {
+(answer:task {
     input: "fallback",
     output: self.input == "blocked" ? "Cannot recover this account" : "Recovery instructions sent"
-};
+});
 (answer)-|:calls|->(reply);
-(reply:llm) {
+(reply:llm {
     input: answer.input,
     output: answer.output
-};
+});
 (answer)-|:calls|->(quality);
-(quality:scorer) {
+(quality:scorer {
     score: 0
-};
-(unrelated_agent:agent {name: "unrelated"}) {input: null, output: unrelated.output};
-(unrelated_agent)-|:next|->(unrelated);
-(unrelated:task) {
+});
+(unrelated_agent:agent{name: "unrelated"} {input: null, output: unrelated.output});
+(unrelated_agent)-|:control|->(unrelated);
+(unrelated:task {
     input: unrelated_agent.input,
     output: null
-};
-(unrelated) =|:repeat {count: range(- 2, - 1)}|=>[-|:calls|->(unused_unused_)];
-(unused_unused_:tool {name: "unused"}) {
+});
+(unrelated) =|:each{items: 0..range(- 2, - 1) - 1}|=>[-|:calls|->(unused_unused_)];
+(unused_unused_:tool{name: "unused"} {
     output: "unused"
-};
-(scorer_quality:scorer {name: "quality"}) {
+});
+(scorer_quality:scorer{name: "quality"} {
     score: context.output == context.expected ? 1 : 0
-};
-(cases:dataset) {
+});
+(cases:dataset {
     cases: [(blocked), (normal)]
-};
-(blocked:case) {
+});
+(blocked:case {
     input: "blocked",
     expected: "Cannot recover this account"
-};
-(normal:case) {
+});
+(normal:case {
     input: "normal",
     expected: "Recovery instructions sent"
-};
-(selected:experiment) {
+});
+(selected:experiment {
     dataset: (cases),
     task: (answer),
     scorers: [(quality)]
-};
-(other:experiment) {
+});
+(other:experiment {
     dataset: (cases),
     task: (workflow),
     scorers: [(quality)]
-};"#,
+});"#,
     );
     let output = bts()
         .args(["write", "experiments", "--from"])
         .arg(&shape)
-        .args(["--select", "experiment.selected", "--seed", "42", "--dry-run"])
+        .args(["--select", "experiment.selected", "--seed", "42", "--dry-run", "--local"])
         .env_remove("BRAINTRUST_API_KEY")
         .env("BRAINTRUST_API_URL", "http://127.0.0.1:1")
         .output()
@@ -201,32 +207,34 @@ fn experiment_upload_failure_reports_completed_runs_in_human_and_json_output() {
     let shape = root.join("shape.bt");
     fs::write(
         &shape,
-        r#"(t_agent:agent {name: "t"}) {input: "fallback", output: t.output};
-(t_agent)-|:next|->(t);
-(t:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(t_agent:agent{name: "t"} {input: "fallback", output: t.output});
+(t_agent)-|:control|->(t);
+(t:task {
     input: t_agent.input,
     output: t.input
-};
-(cases:dataset) {
+});
+(cases:dataset {
     cases: [(one)]
-};
-(one:case) {
+});
+(one:case {
     input: "question"
-};
-(quality:scorer) {
+});
+(quality:scorer {
     score: 1
-};
-(baseline:experiment) {
+});
+(baseline:experiment {
     dataset: (cases),
     task: (t),
     scorers: [(quality)]
-};
-(fixed:experiment) {
+});
+(fixed:experiment {
     dataset: (cases),
     task: (t),
     scorers: [(quality)],
     baseline: (baseline)
-};"#,
+});"#,
     )
     .unwrap();
     for json in [false, true] {
@@ -273,6 +281,101 @@ fn experiment_upload_failure_reports_completed_runs_in_human_and_json_output() {
 }
 
 #[test]
+fn experiment_dry_run_reads_the_synced_dataset_and_checks_scorers_without_writing() {
+    let project = Uuid::new_v4();
+    let root = write_project_context(project);
+    let shape = root.join("shape.bt");
+    fs::write(
+        &shape,
+        r#"(agent:provider);
+(braintrust:provider);
+(t_agent:agent{name: "t"} {input: "fallback", output: t.output});
+(t_agent)-|:control|->(t);
+(t:task {
+    input: t_agent.input,
+    output: t.input
+});
+(cases:dataset {
+    cases: [(one)]
+});
+(one:case {
+    input: "question"
+});
+(quality:scorer {
+    score: 1
+});
+(baseline:experiment {
+    dataset: (cases),
+    task: (t),
+    scorers: [(quality)]
+});
+(fixed:experiment {
+    dataset: (cases),
+    task: (t),
+    scorers: [(quality)],
+    baseline: (baseline)
+});"#,
+    )
+    .unwrap();
+    let run = |replies: Vec<JsonValue>, flags: &[&str]| {
+        let (api, requests) = serve_json_sequence(replies);
+        let output = bts()
+            .current_dir(&root)
+            .args(["write", "experiments", "--from"])
+            .arg(&shape)
+            .args(["--select", "experiment.baseline", "--seed", "42"])
+            .args(flags)
+            .env("BRAINTRUST_API_KEY", "test-key")
+            .env("BRAINTRUST_API_URL", &api)
+            .env("BTS_LOG", "off")
+            .output()
+            .unwrap();
+        (output, requests)
+    };
+    let function = serde_json::json!({"objects":[{"id":"function","project_id":project.to_string(),"slug":"quality","function_type":"scorer","_xact_id":"20"}]});
+    // the rows are the synced ones, a row added by hand among them, and nothing follows the three reads
+    let (output, requests) = run(
+        vec![
+            function,
+            serde_json::json!({"objects":[{"id":"dataset","project_id":project.to_string(),"name":"cases"}]}),
+            serde_json::json!({"events":[{"id":"by-hand","input":"added","_xact_id":"10"}]}),
+        ],
+        &["--dry-run"],
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let preview: JsonValue = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(preview["dataset_source"], "remote");
+    assert_eq!(preview["scorers_executed"], false);
+    let experiment = &preview["experiments"][0];
+    assert_eq!(experiment["dataset_id"], "dataset");
+    assert_eq!(experiment["dataset_version"], "10");
+    assert_eq!(experiment["results"][0]["case_id"], "by-hand");
+    assert_eq!(experiment["results"][0]["events"][0]["output"], "added");
+    assert_eq!(requests.recv_timeout(Duration::from_secs(2)).unwrap().len(), 3);
+
+    // a scorer that is not deployed stops the dry run as it stops a write
+    let (output, _) = run(vec![serde_json::json!({"objects":[]})], &["--dry-run"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("expected one synced function \"quality\", found 0"),
+        "{stderr}"
+    );
+
+    // the file's own cases are read only when asked for, and only in a dry run
+    let (output, _) = run(vec![], &["--dry-run", "--local"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let preview: JsonValue = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(preview["dataset_source"], "local");
+    assert_eq!(preview["experiments"][0]["results"][0]["events"][0]["output"], "question");
+    assert!(preview["experiments"][0].get("dataset_id").is_none());
+    let (output, _) = run(vec![], &["--local"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--dry-run"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn explicit_trace_write_matches_legacy_write_generation() {
     let shape = write_shape(SIMPLE_SHAPE);
     let run = |explicit: bool| {
@@ -301,6 +404,49 @@ fn explicit_trace_write_matches_legacy_write_generation() {
     }
     assert_eq!(run(true), run(false));
     fs::remove_file(shape).unwrap();
+}
+
+#[test]
+fn a_dry_run_takes_each_agent_at_the_rate_its_shape_states() {
+    let stated = format!(
+        r#"(time:provider);
++(traffic:graph
+    -|:entry|->(between:timer{{rate: "30/h"}})
+        -|:start|->(between),
+    (between)-|:exit|->,
+)
+    -|:times|->(start);
+(shift:traffic)
+    -|:control|->("hello-world");
+{AGENT_HELLO_WORLD}"#
+    );
+    let roots = |source: &str, flags: &[&str]| {
+        let shape = write_shape(source);
+        let output = bts()
+            .args(["write", "traces", "--from"])
+            .arg(&shape)
+            .args(["--over", "2h", "--seed", "42", "--dry-run"])
+            .args(flags)
+            .output()
+            .unwrap();
+        fs::remove_file(shape).unwrap();
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        let payload: JsonValue = serde_json::from_slice(&output.stdout).unwrap();
+        Ok(payload["events"].as_array().unwrap().len())
+    };
+    // thirty an hour over two hours
+    assert_eq!(roots(&stated, &[]), Ok(60));
+    // what the run states is used in place of what the shape does
+    assert_eq!(roots(&stated, &["--count", "3"]), Ok(3));
+    assert_eq!(roots(&stated, &["--rate", "2/h"]), Ok(4));
+    // a shape that states none needs the run to
+    let error = roots(AGENT_HELLO_WORLD, &[]).unwrap_err();
+    assert!(
+        error.contains("pass `--count` or `--rate`, or state how often `hello-world` starts in the shape"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -353,24 +499,26 @@ fn dry_run_expands_a_shape_into_the_requested_window() {
 #[test]
 fn write_filter_omits_synthetic_scorers_without_changing_application_values() {
     let shape = write_shape(
-        r#"(support_agent:agent {name: "support"}) {input: "question ${context.trace_index}", output: support.output};
-(support_agent)-|:next|->(support);
-(support:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(support_agent:agent{name: "support"} {input: "question ${context.trace_index}", output: support.output});
+(support_agent)-|:control|->(support);
+(support:task {
     input: support_agent.input,
     output: weighted(["resolved", 3],["escalated", 1])
-};
+});
 (support)-|:calls|->("Chat Completion");
-("Chat Completion":llm) {
+("Chat Completion":llm {
     output: support.output
-};
+});
 ("Chat Completion")-|:calls|->("answer-quality");
-("answer-quality":scorer) {
+("answer-quality":scorer {
     score: clamp(normal(0.75, 0.1), 0, 1),
     reason: format("Observed {}", support.output)
-};
-("scorer_answer-quality":scorer {name: "answer-quality"}) {
+});
+("scorer_answer-quality":scorer{name: "answer-quality"} {
     score: context.output == "resolved" ? 1 : 0
-};"#,
+});"#,
     );
     let run = |filter: Option<&str>| {
         let mut command = bts();
@@ -396,8 +544,8 @@ fn write_filter_omits_synthetic_scorers_without_changing_application_values() {
             .clone()
     };
     let with_scores = run(None);
-    let without_scores = run(Some("block.kind != \"scorer\""));
-    let without_llms = run(Some("block.name != \"Chat Completion\""));
+    let without_scores = run(Some("part.kind != \"scorer\""));
+    let without_llms = run(Some("part.name != \"Chat Completion\""));
     fs::remove_file(shape).unwrap();
 
     assert_eq!(with_scores.len(), 9);
@@ -429,24 +577,26 @@ fn write_filter_omits_synthetic_scorers_without_changing_application_values() {
 }
 
 #[test]
-fn dry_run_varies_trace_shapes_through_dynamic_blocks() {
+fn dry_run_varies_trace_shapes_through_drawn_counts() {
     let shape = write_shape(
-        r#"(session_agent:agent {name: "session"}) {input: null, output: session.output};
-(session_agent)-|:next|->(session);
-(session:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(session_agent:agent{name: "session"} {input: null, output: session.output});
+(session_agent)-|:control|->(session);
+(session:task {
     input: session_agent.input,
     output: null
-};
-(session) =|:repeat {count: range(1, 4)}|=>[-|:calls|->(turn)];
-(turn:task) {
+});
+(session) =|:each{items: 0..range(1, 4) - 1}|=>[-|:calls|->(turn)];
+(turn:task {
     input: "question ${context.index}"
-};
+});
 (turn)-|:calls|->(draft);
 (draft:llm);
-(session) =|:weighted|=>[-|:calls {weight: 1}|->(get_order_status), -|:calls {weight: 1}|->(summarize_session)];
+(session) =|:exclusive|=>[-|:calls{weight: 1}|->(get_order_status), -|:calls{weight: 1}|->(summarize_session)];
 (get_order_status:tool);
 (summarize_session:function);
-(session) =|:conditional|=>[-|:calls {when: chance(0.25)}|->(escalation)];
+(session) =|:inclusive|=>[-|:calls{guard: chance(0.25)}|->(escalation)];
 (escalation:task);
 "#,
     );
@@ -491,19 +641,21 @@ fn dry_run_varies_trace_shapes_through_dynamic_blocks() {
 #[test]
 fn dry_run_resolves_context_references_in_expressions() {
     let shape = write_shape(
-        r#"(conversation_agent:agent {name: "conversation"}) {input: null, output: conversation.output};
-(conversation_agent)-|:next|->(conversation);
-(conversation:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(conversation_agent:agent{name: "conversation"} {input: null, output: conversation.output});
+(conversation_agent)-|:control|->(conversation);
+(conversation:task {
     input: conversation_agent.input,
     output: null,
     local: {messages: ["q0", "a0", "q1", "a1", "q2", "a2"]}
-};
-(conversation) =|:repeat {count: 3}|=>[-|:calls|->(chat)];
-(chat:llm) {
+});
+(conversation) =|:each{items: 0..2}|=>[-|:calls|->(chat)];
+(chat:llm {
     input: conversation.local.messages[: ${context.index * 2} + 1],
     output: conversation.local.messages[${context.index * 2} + 1],
     metrics: {turn: context.index + 1, of: context.count}
-};
+});
 "#,
     );
     let output = bts()
@@ -576,16 +728,18 @@ fn dry_run_fills_an_absolute_window_at_the_requested_rate() {
 #[test]
 fn dry_run_honors_span_durations() {
     let shape = write_shape(
-        r#"(session_agent:agent {name: "session"}) {input: null, output: session.output};
-(session_agent)-|:next|->(session);
-(session:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(session_agent:agent{name: "session"} {input: null, output: session.output});
+(session_agent)-|:control|->(session);
+(session:task {
     input: session_agent.input,
     output: null
-};
+});
 (session)-|:calls|->(chat);
-(chat:llm) {
+(chat:llm {
     duration: 2.5
-};
+});
 "#,
     );
     let output = bts()
@@ -611,12 +765,14 @@ fn dry_run_honors_span_durations() {
 #[test]
 fn renders_a_generation_diagnostic_for_dynamic_division_by_zero() {
     let shape = write_shape(
-        r#"(t_agent:agent {name: "t"}) {input: 100 / range(0, 0), output: t.output};
-(t_agent)-|:next|->(t);
-(t:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(t_agent:agent{name: "t"} {input: 100 / range(0, 0), output: t.output});
+(t_agent)-|:control|->(t);
+(t:task {
     input: t_agent.input,
     output: null
-};
+});
 "#,
     );
     let output = bts()
@@ -631,7 +787,7 @@ fn renders_a_generation_diagnostic_for_dynamic_division_by_zero() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("generation failed:"), "stderr: {stderr}");
     assert!(
-        stderr.contains(":1:37: generation error: expression divides by zero"),
+        stderr.contains(":3:35: generation error: expression divides by zero"),
         "stderr: {stderr}"
     );
 }
@@ -639,18 +795,20 @@ fn renders_a_generation_diagnostic_for_dynamic_division_by_zero() {
 #[test]
 fn threads_referenced_content_across_spans() {
     let shape = write_shape(
-        r#"(support_agent:agent {name: "support"}) {input: "Can I get invoices with our VAT number on them?", output: support.output};
-(support_agent)-|:next|->(support);
-(support:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(support_agent:agent{name: "support"} {input: "Can I get invoices with our VAT number on them?", output: support.output});
+(support_agent)-|:control|->(support);
+(support:task {
     input: support_agent.input,
     output: chat.output.content
-};
+});
 (support)-|:calls|->(chat);
-(chat:llm) {
+(chat:llm {
     input: [{role: "user", content: support.input}],
     output: {role: "assistant", content: choice("Yes -- add it under Billing Settings.", "Yes, in Tax IDs.")},
     metrics: {prompt_tokens: round(lognormal(400, 0.3)), completion_tokens: round(lognormal(40, 0.5)), tokens: self.metrics.prompt_tokens + self.metrics.completion_tokens}
-};
+});
 "#,
     );
     let output = bts()
@@ -717,7 +875,7 @@ fn uploads_an_attachment_before_inserting_its_reference() {
     fs::write(&file, contents).unwrap();
     let path_literal = serde_json::to_string(&file.display().to_string()).unwrap();
     let shape = write_shape(&format!(
-        "(review_agent:agent) {{input: {{document: attachment({path_literal}, \"application/pdf\")}}, output: null}}; (review_agent)-|:next|->(review:task) {{input: review_agent.input}};"
+        "(agent:provider); (braintrust:provider); (review_agent:agent {{input: {{document: attachment({path_literal}, \"application/pdf\")}}, output: null}}); (review_agent)-|:control|->(review:task {{input: review_agent.input}});"
     ));
     let project_id = Uuid::new_v4();
     let root = write_project_context(project_id);
@@ -779,27 +937,29 @@ fn uploads_an_attachment_before_inserting_its_reference() {
 #[test]
 fn filtered_blocks_do_not_upload_attachments_or_emit_scorer_spans() {
     let shape = write_shape(
-        r#"(review_agent:agent {name: "review"}) {input: null, output: review.output};
-(review_agent)-|:next|->(review);
-(review:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(review_agent:agent{name: "review"} {input: null, output: review.output});
+(review_agent)-|:control|->(review);
+(review:task {
     input: review_agent.input,
     output: null
-};
+});
 (review)-|:calls|->("attachment-holder");
-("attachment-holder":task) {
+("attachment-holder":task {
     output: attachment("filtered-out.pdf", "application/pdf")
-};
+});
 (review)-|:calls|->(scored);
-(scored:task) {
+(scored:task {
     output: "ok"
-};
+});
 (scored)-|:calls|->("inline-score");
-("inline-score":scorer) {
+("inline-score":scorer {
     score: 1
-};
-("scorer_inline-score":scorer {name: "inline-score"}) {
+});
+("scorer_inline-score":scorer{name: "inline-score"} {
     score: 1
-};"#,
+});"#,
     );
     let project_id = Uuid::new_v4();
     let root = write_project_context(project_id);
@@ -814,7 +974,7 @@ fn filtered_blocks_do_not_upload_attachments_or_emit_scorer_spans() {
             "--over",
             "1h",
             "--filter",
-            "block.name != \"attachment-holder\" && block.kind != \"scorer\"",
+            "part.name != \"attachment-holder\" && part.kind != \"scorer\"",
         ])
         .env("BRAINTRUST_API_KEY", "test-secret")
         .env("BRAINTRUST_API_URL", api_url)
@@ -848,7 +1008,7 @@ fn attachment_keys_are_run_scoped_and_distinguish_full_paths() {
     fs::write(
         &shape,
         format!(
-            "(review_agent:agent) {{input: {{first: attachment({first_name}, \"application/pdf\"), same: attachment({first_path}, \"application/pdf\"), second: attachment({second_path}, \"application/pdf\"), other_type: attachment({first_path}, \"text/plain\")}}, output: null}}; (review_agent)-|:next|->(review:task) {{input: review_agent.input}};"
+            "(agent:provider); (braintrust:provider); (review_agent:agent {{input: {{first: attachment({first_name}, \"application/pdf\"), same: attachment({first_path}, \"application/pdf\"), second: attachment({second_path}, \"application/pdf\"), other_type: attachment({first_path}, \"text/plain\")}}, output: null}}); (review_agent)-|:control|->(review:task {{input: review_agent.input}});"
         ),
     )
     .unwrap();
@@ -892,12 +1052,14 @@ fn resolves_relative_attachments_from_the_shape_directory() {
     fs::write(&file, contents).unwrap();
     fs::write(
         &shape,
-        r#"(review_agent:agent {name: "review"}) {input: {document: attachment("report.pdf", "application/pdf")}, output: review.output};
-(review_agent)-|:next|->(review);
-(review:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(review_agent:agent{name: "review"} {input: {document: attachment("report.pdf", "application/pdf")}, output: review.output});
+(review_agent)-|:control|->(review);
+(review:task {
     input: review_agent.input,
     output: null
-};
+});
 "#,
     )
     .unwrap();
@@ -966,7 +1128,7 @@ fn emits_a_json_summary_when_requested() {
 // run from the temp dir so run logs land in a throwaway .bt, not the repo
 #[test]
 fn build_writes_scorer_sources_without_credentials() {
-    let shape = write_shape(include_str!("../../../examples/scoring_automations.bt"));
+    let shape = write_shape(include_str!("../../core/tests/fixtures/scoring_automations.bt"));
     let root = write_project_context(Uuid::new_v4());
     let out = root.join("generated");
     let output = bts()
@@ -997,7 +1159,7 @@ fn build_writes_scorer_sources_without_credentials() {
     assert!(code.starts_with("# generated by bts; edits will be overwritten"));
     let implementation = fs::read_to_string(out.join("src/scorers/reset_outcome_honesty_impl.py")).unwrap();
     assert!(implementation.contains("def scorer_reset_outcome_honesty(output, input=None, expected=None, metadata=None):"));
-    assert!(implementation.contains("for repeat_index in range("));
+    assert!(implementation.contains("for instance_index in range("));
     assert!(!code.contains("def scorer_reset_outcome_honesty("));
     assert!(code.contains("handler=scorer_reset_outcome_honesty"));
     assert!(code.contains("project = braintrust.projects.create(name=\"test-project\")"));
@@ -1008,7 +1170,7 @@ fn build_writes_scorer_sources_without_credentials() {
     assert!(!out.join("package.json").exists());
 
     // the language override flips the extension
-    let shape = write_shape(include_str!("../../../examples/scoring_automations.bt"));
+    let shape = write_shape(include_str!("../../core/tests/fixtures/scoring_automations.bt"));
     let output = bts()
         .current_dir(&root)
         .args(["build", "--from"])
@@ -1035,7 +1197,7 @@ fn build_writes_scorer_sources_without_credentials() {
     let implementation = fs::read_to_string(out.join("src/scorers/reset-outcome-honesty.impl.ts")).unwrap();
     let signature: String = implementation.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(signature.replace(",}", "}").contains("functionscorer_reset_outcome_honesty({input,output,expected,metadata}:{input?:any;output:any;expected?:any;metadata?:any;}):{name:string;score:number;metadata:Record<string,unknown>}{"));
-    assert!(implementation.contains("for (let repeatIndex = 0;"));
+    assert!(implementation.contains("for (let instanceIndex = 0;"));
     assert!(!code.contains("function scorer_reset_outcome_honesty("));
     assert!(code.contains("project.scorers.create({"));
     let package: JsonValue = serde_json::from_str(&fs::read_to_string(out.join("package.json")).unwrap()).unwrap();
@@ -1049,7 +1211,7 @@ fn build_writes_scorer_sources_without_credentials() {
 
 #[test]
 fn scoring_example_generates_each_reset_outcome_and_scored_span() {
-    let shape = write_shape(include_str!("../../../examples/scoring_automations.bt"));
+    let shape = write_shape(include_str!("../../core/tests/fixtures/scoring_automations.bt"));
     let output = bts()
         .args(["write", "--from"])
         .arg(&shape)
@@ -1121,28 +1283,30 @@ fn scoring_example_generates_each_reset_outcome_and_scored_span() {
     );
 }
 
-const AUTOMATION_SYNC_SHAPE: &str = r#"("reset-instructions":scorer) {
+const AUTOMATION_SYNC_SHAPE: &str = r#"(agent:provider);
+(braintrust:provider);
+("reset-instructions":scorer {
     score: 1
-};
-("response-helpfulness":scorer) {
+});
+("response-helpfulness":scorer {
     score: 1
-};
-("score-reset-instructions":automation) {
+});
+("score-reset-instructions":automation {
     type: "scorer",
     scorers: ["reset-instructions"],
     scope: "span",
     span_names: ["password-reset-answer"],
     sampling_rate: 1.0,
     enabled: true
-};
-("judge-final-response":automation) {
+});
+("judge-final-response":automation {
     type: "scorer",
     scorers: ["response-helpfulness"],
     scope: "span",
     span_names: ["password-reset-assistant"],
     sampling_rate: 1.0,
     enabled: true
-};"#;
+});"#;
 
 #[test]
 fn sync_automations_resolves_pushed_scorers_and_creates_rules() {
@@ -1161,7 +1325,7 @@ fn sync_automations_resolves_pushed_scorers_and_creates_rules() {
     let (api_url, requests) = serve_json_sequence(replies);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .env("BRAINTRUST_API_KEY", "test-secret")
         .env("BRAINTRUST_API_URL", api_url)
@@ -1206,7 +1370,7 @@ fn sync_automations_dry_run_does_not_put_rules() {
     let (api_url, requests) = serve_json_sequence(replies);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .arg("--dry-run")
         .env("BRAINTRUST_API_KEY", "test-secret")
@@ -1252,7 +1416,7 @@ fn sync_automations_skips_unchanged_rules_and_updates_changed_bindings() {
     let (api_url, requests) = serve_json_sequence(replies);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .env("BRAINTRUST_API_KEY", "test-secret")
         .env("BRAINTRUST_API_URL", api_url)
@@ -1416,33 +1580,35 @@ fn split_request(request: &[u8]) -> (&str, &[u8]) {
     (headers, &request[header_end + 4..])
 }
 
-const TOPICS_SYNC_SHAPE: &str = r#"("Churn risk":facet) {
+const TOPICS_SYNC_SHAPE: &str = r#"(agent:provider);
+(braintrust:provider);
+("Churn risk":facet {
     prompt: "Summarize churn risk.",
     description: "Retention",
     no_match_pattern: "^NONE$"
-};
-(Ignored:facet) {
+});
+(Ignored:facet {
     prompt: "Do not sync this facet."
-};
-("not-pushed":scorer) {
+});
+("not-pushed":scorer {
     score: 1
-};
-("support-topics":automation) {
+});
+("support-topics":automation {
     type: "topics",
     facets: ["Churn risk"],
     scope: "trace"
-};
-("other-topics":automation) {
+});
+("other-topics":automation {
     type: "topics",
     facets: ["Ignored"],
     scope: "trace"
-};
-(score:automation) {
+});
+(score:automation {
     type: "scorer",
     scorers: ["not-pushed"],
     scope: "span",
     root: true
-};"#;
+});"#;
 
 fn topic_function(project: Uuid, id: &str, map: bool) -> JsonValue {
     serde_json::json!({
@@ -1478,7 +1644,7 @@ fn run_topic_sync(project: Uuid, api: &str, dry_run: bool) -> std::process::Outp
     let mut command = bts();
     command
         .current_dir(&root)
-        .args(["sync", "automation", "topics", "--from"])
+        .args(["sync", "automations", "topics", "--from"])
         .arg(&shape)
         .args([
             "--select",
@@ -1638,7 +1804,7 @@ fn topic_sync_command(root: &std::path::Path, shape: &std::path::Path, api: &str
     let mut command = bts();
     command
         .current_dir(root)
-        .args(["sync", "automation", "topics", "--from"])
+        .args(["sync", "automations", "topics", "--from"])
         .arg(shape)
         .args(["--select", "automation[\"support-topics\"]"])
         .env("BRAINTRUST_API_KEY", "test-secret")
@@ -1837,15 +2003,17 @@ fn sync_scorers_removes_owned_rules_without_deleting_pushed_functions() {
     let shape = root.join("shape.bt");
     fs::write(
         &shape,
-        r#"(brand:scorer) {
+        r#"(agent:provider);
+(braintrust:provider);
+(brand:scorer {
     score: 1
-};
-(rule:automation) {
+});
+(rule:automation {
     type: "scorer",
     scorers: ["brand"],
     scope: "span",
     root: true
-};"#,
+});"#,
     )
     .unwrap();
     let rule = serde_json::json!({"id":"rule-id","project_id":project.to_string(),"name":"rule","score_type":"online","config":{"online":{"sampling_rate":1,"scorers":[{"type":"function","id":"fn-id"}],"status":"active","apply_to_root_span":true,"apply_to_span_names":[],"scope":{"type":"span"}}}});
@@ -1855,7 +2023,7 @@ fn sync_scorers_removes_owned_rules_without_deleting_pushed_functions() {
     ]);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .env("BRAINTRUST_API_KEY", "test-secret")
         .env("BRAINTRUST_API_URL", &api)
@@ -1867,7 +2035,7 @@ fn sync_scorers_removes_owned_rules_without_deleting_pushed_functions() {
     let (api, requests) = serve_json_sequence(vec![serde_json::json!({"objects":[rule]}), serde_json::json!({})]);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .args(["--select", "automation.rule"])
         .env("BRAINTRUST_API_KEY", "test-secret")
@@ -1899,7 +2067,7 @@ fn sync_scorer_selection_keeps_all_functions_in_shared_automation() {
     ]);
     let output = bts()
         .current_dir(&root)
-        .args(["sync", "automation", "scorers", "--from"])
+        .args(["sync", "automations", "scorers", "--from"])
         .arg(&shape)
         .args(["--select", "scorer[\"reset-instructions\"]"])
         .env("BRAINTRUST_API_KEY", "test-secret")
@@ -1921,24 +2089,26 @@ fn sync_dataset_selection_skips_unselected_source_generation() {
     let project = Uuid::new_v4();
     let root = write_project_context(project);
     let shape = write_shape(
-        r#"(unavailable_agent:agent {name: "unavailable"}) {input: attachment("missing-selection.jpg", "image/jpeg"), output: unavailable.output};
-(unavailable_agent)-|:next|->(unavailable);
-(unavailable:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(unavailable_agent:agent{name: "unavailable"} {input: attachment("missing-selection.jpg", "image/jpeg"), output: unavailable.output});
+(unavailable_agent)-|:control|->(unavailable);
+(unavailable:task {
     input: unavailable_agent.input,
     output: null
-};
-(keep:dataset) {
+});
+(keep:dataset {
     cases: [(inline)]
-};
-(inline:case) {
+});
+(inline:case {
     input: "hello"
-};
-(skip:dataset) {
+});
+(skip:dataset {
     cases: [(source_case)]
-};
-(source_case:case {name: "source"}) {
+});
+(source_case:case{name: "source"} {
     source: (unavailable)
-};"#,
+});"#,
     );
     let (api, requests) = serve_json_sequence(vec![serde_json::json!({ "objects": [] })]);
     let output = bts()
@@ -1971,13 +2141,13 @@ fn dataset_sync_command(root: &std::path::Path, shape: &std::path::Path, api: &s
 }
 
 #[test]
-fn sync_commands_share_one_state_file_and_remove_dataset_blocks() {
+fn sync_commands_share_one_state_file_and_remove_datasets() {
     let project = Uuid::new_v4();
     let root = write_project_context(project);
     let shape = root.join("shape.bt");
     fs::write(
         &shape,
-        format!("{TOPICS_SYNC_SHAPE}\n(cases:dataset) {{cases: [(one)]}}; (one:case) {{input: \"hello\"}};"),
+        format!("{TOPICS_SYNC_SHAPE}\n(cases:dataset {{cases: [(one)]}}); (one:case {{input: \"hello\"}});"),
     )
     .unwrap();
     let (api, requests) = serve_json_sequence(existing_topics(project));
@@ -2041,9 +2211,11 @@ fn sync_datasets_keeps_shared_datasets_until_the_last_shape_removes_them() {
     for shape in [&first, &second] {
         fs::write(
             shape,
-            r#"(cases:dataset) {
+            r#"(agent:provider);
+(braintrust:provider);
+(cases:dataset {
     cases: []
-};"#,
+});"#,
         )
         .unwrap();
         let (api, requests) = serve_json_sequence(vec![
@@ -2073,9 +2245,11 @@ fn sync_datasets_recovers_an_ambiguous_create_without_creating_a_duplicate() {
     let shape = root.join("shape.bt");
     fs::write(
         &shape,
-        r#"(cases:dataset) {
+        r#"(agent:provider);
+(braintrust:provider);
+(cases:dataset {
     cases: []
-};"#,
+});"#,
     )
     .unwrap();
     let (api, requests) = serve_json_sequence(vec![serde_json::json!({"objects":[]}), serde_json::json!({})]);
@@ -2102,42 +2276,58 @@ fn sync_datasets_recovers_an_ambiguous_create_without_creating_a_duplicate() {
 
 #[test]
 fn syntax_check_validates_files_and_stdin_semantics() {
-    let shape = write_shape(
-        r#"(valid_agent:agent {name: "valid"}) {input: null, output: valid.output};
-(valid_agent)-|:next|->(valid);
-(valid:task) {
-    output: "hello",
-    input: valid_agent.input
-};
-"#,
-    );
-    let output = bts().args(["check", "syntax"]).arg(&shape).output().unwrap();
-    fs::remove_file(&shape).unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(String::from_utf8_lossy(&output.stdout).ends_with(": valid\n"));
+    let tree = r#"(tree_fixture:graph{class:["tree"]} (a:vertex)-|road:link|-(b:vertex));"#;
+    let scorer = include_str!("../../core/tests/fixtures/code_scorer.bt");
+    let plain = tree.replace(r#"{class:["tree"]}"#, "");
+    for source in [
+        tree.to_owned(),
+        plain.clone(),
+        format!("{scorer}\n{tree}"),
+        format!("{scorer}\n{plain}"),
+    ] {
+        let shape = write_shape(&source);
+        let output = bts().args(["check", "syntax"]).arg(&shape).output().unwrap();
+        fs::remove_file(&shape).unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).ends_with(": valid\n"));
+    }
 
+    let cycle = tree.replace("(b:vertex)", "(b:vertex)-|back:link|-(a)");
     for (source, expected) in [
+        (tree, None),
         (
-            r#"(valid_agent:agent {name: "valid"}) {input: null, output: valid.output};
-(valid_agent)-|:next|->(valid);
-(valid:task) {
+            cycle.as_str(),
+            Some("<stdin>:1:1: validation error: subgraph contains an underlying cycle"),
+        ),
+        (
+            "(agent:provider);\n(quality:scorer {scroe:1});",
+            Some("<stdin>:2:18: validation error: unknown field `scroe`"),
+        ),
+        (
+            r#"(agent:provider);
+(braintrust:provider);
+(valid_agent:agent{name: "valid"} {input: null, output: valid.output});
+(valid_agent)-|:control|->(valid);
+(valid:task {
     output: "hello",
     input: valid_agent.input
-};
+});
 "#,
             None,
         ),
         (
-            r#"(invalid_agent:agent {name: "invalid"}) {input: null, output: invalid.output};
-(invalid_agent)-|:next|->(invalid);
-(invalid:task) {
+            r#"(agent:provider);
+(braintrust:provider);
+(invalid_agent:agent{name: "invalid"} {input: null, output: invalid.output});
+(invalid_agent)-|:control|->(invalid);
+(invalid:task {
     output: missing.output,
     input: invalid_agent.input
-};
+});
 "#,
             Some("validation error"),
         ),
-        ("(run:task) {output: }", Some("parsing error")),
+        ("(run:task {output: })", Some("parsing error")),
     ] {
         let mut child = bts()
             .args(["check", "syntax", "-"])
@@ -2163,12 +2353,14 @@ fn syntax_check_validates_files_and_stdin_semantics() {
     }
 }
 
-const AGENT_HELLO_WORLD: &str = r#"("hello-world":agent) {input: "Hello, world!", output: ("trace_hello-world").output};
-("hello-world")-|:next|->("trace_hello-world");
-("trace_hello-world":task {name: "hello-world"}) {
+const AGENT_HELLO_WORLD: &str = r#"(agent:provider);
+(braintrust:provider);
+("hello-world":agent {input: "Hello, world!", output: ("trace_hello-world").output});
+("hello-world")-|:control|->("trace_hello-world");
+("trace_hello-world":task{name: "hello-world"} {
     input: ("hello-world").input,
     output: self.input
-};
+});
 "#;
 
 fn write_eval_sdk_stub(root: &std::path::Path, lang: &str) {
@@ -2256,6 +2448,101 @@ assert run(False) is False
 }
 
 #[test]
+fn a_build_follows_the_providers_the_shape_declares() {
+    let root = std::env::temp_dir().join(format!("bts-declared-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root).unwrap();
+    let plain = AGENT_HELLO_WORLD.replace("(braintrust:provider);\n", "");
+    for (name, source) in [("plain", plain.as_str()), ("traced", AGENT_HELLO_WORLD)] {
+        fs::write(root.join(format!("{name}.bt")), source).unwrap();
+        for (lang, manifest, agent) in [
+            ("python", "pyproject.toml", "src/agents/hello_world_agent.py"),
+            ("typescript", "package.json", "src/agents/hello_world_agent.mts"),
+        ] {
+            let out = root.join(name).join(lang);
+            let output = bts()
+                .current_dir(&root)
+                .args(["build", "agent", "--from", &format!("{name}.bt"), "--lang", lang, "--out"])
+                .arg(&out)
+                .env_remove("BRAINTRUST_API_KEY")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let manifest = fs::read_to_string(out.join(manifest)).unwrap();
+            let agent = fs::read_to_string(out.join(agent)).unwrap();
+            // the agent provider alone builds code that takes no logger and depends on no service
+            assert_eq!(manifest.contains("braintrust"), name == "traced", "{manifest}");
+            assert_eq!(agent.contains("logger"), name == "traced", "{agent}");
+        }
+    }
+    let script = Command::new("python3")
+        .arg(root.join("plain/python/src/agents/hello_world_agent.py"))
+        .output()
+        .unwrap();
+    assert!(script.status.success(), "{}", String::from_utf8_lossy(&script.stderr));
+    assert_eq!(String::from_utf8_lossy(&script.stdout), "Hello, world!\n");
+
+    // traces go to braintrust, so a shape that does not declare it has nowhere to send them
+    let output = bts()
+        .current_dir(&root)
+        .args([
+            "write",
+            "traces",
+            "--from",
+            "plain.bt",
+            "--count",
+            "1",
+            "--over",
+            "1h",
+            "--dry-run",
+        ])
+        .env_remove("BRAINTRUST_API_KEY")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("add `(braintrust:provider);`"), "{stderr}");
+
+    // a shape that declares nothing is checked against the language alone
+    let bare = AGENT_HELLO_WORLD.replace("(agent:provider);\n(braintrust:provider);\n", "");
+    fs::write(root.join("bare.bt"), bare).unwrap();
+    let output = bts()
+        .current_dir(&root)
+        .args(["check", "syntax", "bare.bt"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .contains("`agent` is a kind of the provider `agent`, which the module does not declare, add `(agent:provider);`"),
+        "{stderr}"
+    );
+
+    // a form from an older bts is told what to write now, whatever a provider left undeclared has
+    let old = r#"(agent:provider);
+(braintrust:provider);
+(support:agent {input: 1, output: finish.output});
+(support)-|:control|->(request:task {input: support.input, output: finish.output});
+(request)
+    =|:parallel|=>[
+        -|known:calls|->(lookup:tool {output: "found", wait: 3}),
+        -|unknown:calls|->(search:tool {output: "missing"}),
+    ]
+        [|known|, |unknown|]=|:merge|=>(finish:task {output: 1});
+"#;
+    fs::write(root.join("old.bt"), old).unwrap();
+    let output = bts().current_dir(&root).args(["check", "syntax", "old.bt"]).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown join kind `merge`, use multimerge"), "{stderr}");
+    assert!(
+        stderr.contains("unknown field `wait` for kind `tool`, put a `timer` vertex before the step"),
+        "{stderr}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn agent_typescript_builds_and_runs_without_project_or_sdk() {
     let root = std::env::temp_dir().join(format!("bts-agent-ts-{}", Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
@@ -2264,12 +2551,14 @@ fn agent_typescript_builds_and_runs_without_project_or_sdk() {
         format!(
             "{}\n{}",
             AGENT_HELLO_WORLD,
-            r#"(literals:agent) {input: null, output: trace_literals.output};
-(literals)-|:next|->(trace_literals);
-(trace_literals:task {name: "literals"}) {
+            r#"(agent:provider);
+(braintrust:provider);
+(literals:agent {input: null, output: trace_literals.output});
+(literals)-|:control|->(trace_literals);
+(trace_literals:task{name: "literals"} {
     output: {label: "ordinary key", values:[true, false, null, 42, 1.5, "hello\nworld"]},
     input: literals.input
-};
+});
 "#,
         ),
     )
@@ -2314,7 +2603,7 @@ assert.equal(run(false), false);
 assert.equal(run(0), 0);
 assert.equal(run(''), '');
 assert.equal(literals().label, 'ordinary key');
-assert.deepEqual(literals().values, [true, false, null, 42, 1.5, String.raw`hello\nworld`]);
+assert.deepEqual(literals().values, [true, false, null, 42, 1.5, 'hello\nworld']);
 const previous = literals();
 previous.values.push('changed');
 assert.equal(literals().values.length, 6);
@@ -2331,7 +2620,7 @@ assert.equal(literals().values.length, 6);
 fn agent_example_preserves_child_data_flow_in_both_languages() {
     let root = write_project_context(Uuid::new_v4());
     fs::create_dir_all(&root).unwrap();
-    let source = include_str!("../../../examples/customer_support_agent.bt");
+    let source = include_str!("../../core/tests/fixtures/customer_support_agent.bt");
     let shape = root.join("customer_support_agent.bt");
     fs::write(&shape, source).unwrap();
     for lang in ["python", "typescript"] {
@@ -2603,9 +2892,11 @@ for (const value of [{}, null, [null], [{name: 'Maya', reservation_id: 123, mess
 fn agent_scalar_expressions_preserve_integer_and_short_circuit_semantics() {
     let root = std::env::temp_dir().join(format!("bts-agent-expressions-{}", Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
-    let source = r#"(expressions:agent) {input: {n: - 7, d: 3, guard: false}, output: values.output};
-(expressions)-|:next|->(values);
-(values:task) {
+    let source = r#"(agent:provider);
+(braintrust:provider);
+(expressions:agent {input: {n: - 7, d: 3, guard: false}, output: values.output});
+(expressions)-|:control|->(values);
+(values:task {
     input: expressions.input,
     output: {sum: values.local.amount + self.input.d, difference: values.local.amount - self.input.d, product: values.local.amount * self.input.d, quotient: values.local.amount / self.input.d, sum_quotient: ${values.local.amount + self.input.d} / 4, sum_text: format("{}", values.local.amount + self.input.d), remainder: values.local.amount % self.input.d, negated: - values.local.amount, less: values.local.amount < self.input.d, at_most: values.local.amount <= self.input.d, greater: values.local.amount > self.input.d, at_least: values.local.amount >= self.input.d, unequal: values.local.amount != self.input.d, guarded: self.input.guard && values.local.guarded_value, fallback: ! self.input.guard || values.local.guarded_value, text: "n=${self.input.n}, flag=${self.input.guard}"},
     local: {
@@ -2613,18 +2904,18 @@ fn agent_scalar_expressions_preserve_integer_and_short_circuit_semantics() {
         guarded_value: self.input.missing,
         unused_value: self.input.also_missing,
     }
-};
-("float-values":agent) {input: {n: 6.0, nested:[6.0]}, output: ("trace_float-values").output};
-("float-values")-|:next|->("trace_float-values");
-("trace_float-values":task {name: "float-values"}) {
+});
+("float-values":agent {input: {n: 6.0, nested:[6.0]}, output: ("trace_float-values").output});
+("float-values")-|:control|->("trace_float-values");
+("trace_float-values":task{name: "float-values"} {
     input: ("float-values").input,
     metadata: {number: number.output},
     output: {input_quotient: self.input.n / 4, input_text: format("{}", self.input.n), array_quotient: self.input.nested[0] / 4, child_quotient: number.output / 4, child_text: format("{}", number.output), metadata_quotient: self.metadata.number / 4, metadata_text: format("{}", self.metadata.number), arithmetic_quotient: ${6.5 - 0.5} / 4, arithmetic_text: format("{}", 6.5 - 0.5)}
-};
+});
 ("trace_float-values")-|:calls|->(number);
-(number:tool) {
+(number:tool {
     output: 6.0
-};
+});
 "#;
     fs::write(root.join("shape.bt"), source).unwrap();
     let preview = bts()
@@ -2746,50 +3037,52 @@ fn agent_collections_and_nested_repeats_run_in_both_languages() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("collections.bt"),
-        r#"(collections:agent) {input: {values:[10, 20, 30], start: 1, end: 99, index: 0, text: "a😀é"}, output: t.output};
-(collections)-|:next|->(t);
-(t:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(collections:agent {input: {values:[10, 20, 30], start: 1, end: 99, index: 0, text: "a😀é"}, output: t.output});
+(collections)-|:control|->(t);
+(t:task {
     input: collections.input,
     output: {names:[("same-name").output, ("same name").output, ("123 lookup").output, class.output, ("!!!").output], selected: self.input.values[self.input.index], sliced: self.input.values[self.input.start : self.input.end], length: len(self.input.text), results: row_results.output, first: row_results.output[0], tail: row_results.output[1 : 99], empty: never_results.output}
-};
+});
 (t)-|:calls|->("same-name");
-("same-name":tool) {
+("same-name":tool {
     output: "first"
-};
+});
 (t)-|:calls|->("same name");
-("same name":tool) {
+("same name":tool {
     output: "second"
-};
+});
 (t)-|:calls|->("123 lookup");
-("123 lookup":tool) {
+("123 lookup":tool {
     output: "numeric"
-};
+});
 (t)-|:calls|->(class);
-(class:tool) {
+(class:tool {
     output: "keyword"
-};
+});
 (t)-|:calls|->("!!!");
-("!!!":tool) {
+("!!!":tool {
     output: "punctuation"
-};
+});
 (t)
-    =|:repeat {count: 2}|=>[-|row_arrival:calls|->(row)]
-        >|:reduce {observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]} |row_arrival||>>(row_results:task) {output: context.accumulator};
-(row:task) {
+    =|:each{items: 0..1}|=>[-|row_arrival:calls|->(row)]
+        [|row_arrival|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(row_results:task {output: context.accumulator});
+(row:task {
     output: cell_results.output
-};
+});
 (row)
-    =|:repeat {count: 2}|=>[-|cell_arrival:calls|->(cell)]
-        >|:reduce {observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]} |cell_arrival||>>(cell_results:task) {output: context.accumulator};
-(cell:tool) {
+    =|:each{items: 0..1}|=>[-|cell_arrival:calls|->(cell)]
+        [|cell_arrival|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(cell_results:task {output: context.accumulator});
+(cell:tool {
     output: {index: context.index, count: context.count, label: "cell-${context.index}"}
-};
+});
 (t)
-    =|:repeat {count: 0}|=>[-|never_arrival:calls|->(never)]
-        >|:reduce {observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]} |never_arrival||>>(never_results:task) {output: context.accumulator};
-(never:tool) {
+    =|:each{items: 0..-1}|=>[-|never_arrival:calls|->(never)]
+        [|never_arrival|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(never_results:task {output: context.accumulator});
+(never:tool {
     output: "unreachable"
-};
+});
 "#,
     )
     .unwrap();
@@ -2853,8 +3146,10 @@ fn agent_branches_preserve_selection_nulls_and_lazy_execution() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("branches.bt"),
-        r#"(branches:agent) {input: {}, output: root.output};
-(branches)-|:next|->(root:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(branches:agent {input: {}, output: root.output});
+(branches)-|:control|->(root:task {
     input: branches.input,
     local: {route: range(0, 1)},
     output: {
@@ -2866,28 +3161,28 @@ fn agent_branches_preserve_selection_nulls_and_lazy_execution() {
         present: good.output,
         batch: results.output,
     },
-};
+});
 (root) =|:exclusive|=>[
-    -|:calls {when: source.local.route == 0}|->(left_route:tool) {output: {side: "left", other: null}},
-    -|:calls {when: source.local.route == 1}|->(right_route:tool) {output: {side: "right", other: null}},
+    -|:calls{guard: source.local.route == 0}|->(left_route:tool {output: {side: "left", other: null}}),
+    -|:calls{guard: source.local.route == 1}|->(right_route:tool {output: {side: "right", other: null}}),
 ];
-(root) =|:conditional|=>[
-    -|:calls {when: false}|->(bad:tool) {output: root.input.missing},
-    -|:calls {when: true}|->(good:tool) {output: "yes"},
+(root) =|:inclusive|=>[
+    -|:calls{guard: false}|->(bad:tool {output: root.input.missing}),
+    -|:calls{guard: true}|->(good:tool {output: "yes"}),
 ];
 (root)
-    =|:repeat {count: 2}|=>[-|item:calls|->(row:task) {
+    =|:each{items: 0..1}|=>[-|item:calls|->(row:task {
         local: {included: chance(0.5), pick: self.local.included ? range(0, 1) : -1},
         output: {
             included: self.local.included, chosen: self.local.included ? self.local.pick : null,
             result: self.local.included && self.local.pick == 0 ? fast.output : null,
             other: self.local.included && self.local.pick == 1 ? manual.output : null,
         },
-    }]
-        >|:reduce {observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]} |item||>>(results:task) {output: context.accumulator};
+    })]
+        [|item|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(results:task {output: context.accumulator});
 (row) =|:exclusive|=>[
-    -|:calls {when: source.local.included && source.local.pick == 0}|->(fast:tool) {output: format("request-{}", context.index)},
-    -|:calls {when: source.local.included && source.local.pick == 1}|->(manual:tool) {output: format("request-{}", context.index)},
+    -|:calls{guard: source.local.included && source.local.pick == 0}|->(fast:tool {output: format("request-{}", context.index)}),
+    -|:calls{guard: source.local.included && source.local.pick == 1}|->(manual:tool {output: format("request-{}", context.index)}),
 ];
 "#,
     )
@@ -2968,9 +3263,11 @@ fn agent_text_numeric_fields_and_forward_references_match_planner() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("fields.bt"),
-        r#"(fields:agent) {input: {text: "  Straße|HELLO  ", number: - 2.5, items:["alpha", 2, true], separator: "|", index: 0, duration: 0.25}, output: t.output};
-(fields)-|:next|->(t);
-(t:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(fields:agent {input: {text: "  Straße|HELLO  ", number: - 2.5, items:["alpha", 2, true], separator: "|", index: 0, duration: 0.25}, output: t.output});
+(fields)-|:control|->(t);
+(t:task {
     input: fields.input,
     expected: {answer: "ready"},
     error: null,
@@ -2979,30 +3276,30 @@ fn agent_text_numeric_fields_and_forward_references_match_planner() {
     tags: ["support", "fields"],
     duration: self.input.duration,
     output: {upper: upper(trim(self.input.text)), lower: lower(trim(self.input.text)), replaced: replace(self.input.text, "|", "/"), unchanged: replace(self.input.text, "", "ignored"), parts: split(trim(self.input.text), self.input.separator), joined: join(self.input.items, ","), rendered: render("{{{name}}}: {n} {ok}", {name: self.metadata.first, n: 6.0, ok: true}), composed: compose([null, "", "Hi!", render("{text}", {text: self.metadata.first})]), sampled: sample(["one", "two"], 2), sample_empty: sample([], 0), has: contains(self.input.items, "alpha"), distinct: contains(self.input.items, 1), starts: starts_with(trim(self.input.text), "Straße"), ends: ends_with(trim(self.input.text), "HELLO"), formatted: format("{}:{}", self.metadata.first, self.metrics.total), spread:["start",...self.input.items, "end"], float_division: self.input.number / - 2, float_remainder: self.input.number % 2, float_text: format("{}", max(self.input.number, 4)), clamped: clamp(self.input.number, - 2, 2), rounded: round(self.input.number), floored: floor(self.input.number), ceiling: ceil(self.input.number), absolute: abs(self.input.number), smallest: min(self.input.number, 4, - 1), largest: max(self.input.number, 4, - 1), forward: earlier.output, expected: self.expected.answer, absent_error: self.error, error_only: ("error-only").error, selected:[self.input.text, self.input.does_not_exist][self.input.index]}
-};
+});
 (t)-|:calls|->("error-only");
-("error-only":tool) {
+("error-only":tool {
     error: "timeout",
     duration: 0.01
-};
+});
 (t)-|:calls|->(earlier);
-(earlier:tool) {
+(earlier:tool {
     input: later.output,
     output: self.input,
     metadata: {status: self.output},
     duration: 0.15
-};
+});
 (t)-|:calls|->(later);
-(later:tool) {
+(later:tool {
     input: inner.output,
     output: format("{}", self.input),
     error: "reservation-unavailable"
-};
+});
 (later)-|:calls|->(inner);
-(inner:function) {
+(inner:function {
     output: t.metadata.first,
     duration: 0.2
-};
+});
 "#,
     )
     .unwrap();
@@ -3158,24 +3455,26 @@ fn agent_random_values_are_cached_scoped_and_lazy() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("random.bt"),
-        r#"(random:agent) {input: {}, output: t.output};
-(random)-|:next|->(t);
-(t:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(random:agent {input: {}, output: t.output});
+(random)-|:control|->(t);
+(t:task {
     input: random.input,
     output: {shared: t.local.shared, copy: t.local.shared, forward: later.output, forward_copy: later.output, chosen: choice("safe", self.input.missing), weighted: weighted([self.input.missing, 0],["safe", 1]), certain: chance(1), impossible: chance(0), float_division: range(1.0, 1.0) / 2, float_text: format("{}", range(1.0, 1.0)), normal: normal(10, 2), lognormal: lognormal(2, 0.3), exponential: exponential(3), pareto: pareto(2, 3), beta: beta(2, 3), poisson: poisson(6), large_poisson: poisson(1000000), uuid: uuid(), hex: hex(12), alphanum: alphanum(16), noise: noise(20), rows: row_results.output},
     local: {shared: range(10, 20)}
-};
+});
 (t)-|:calls|->(later);
-(later:tool) {
+(later:tool {
     output: range(100, 200)
-};
+});
 (t)
-    =|:repeat {count: 2}|=>[-|row_arrival:calls|->(row)]
-        >|:reduce {observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]} |row_arrival||>>(row_results:task) {output: context.accumulator};
-(row:tool) {
+    =|:each{items: 0..1}|=>[-|row_arrival:calls|->(row)]
+        [|row_arrival|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(row_results:task {output: context.accumulator});
+(row:tool {
     local: {row_value: range(1, 100)},
     output: {value: row.local.row_value, copy: row.local.row_value}
-};
+});
 "#,
     )
     .unwrap();
@@ -3264,25 +3563,27 @@ fn agent_traces_execution_and_preserves_partial_failures() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("trace.bt"),
-        r#"(workflow:agent) {input: {divisor: 2}, output: trace_workflow.output};
-(workflow)-|:next|->(trace_workflow);
-(trace_workflow:task {name: "workflow"}) {
+        r#"(agent:provider);
+(braintrust:provider);
+(workflow:agent {input: {divisor: 2}, output: trace_workflow.output});
+(workflow)-|:control|->(trace_workflow);
+(trace_workflow:task{name: "workflow"} {
     input: workflow.input,
     output: compute.output
-};
+});
 (trace_workflow)-|:calls|->(first);
-(first:tool) {
+(first:tool {
     output: range(1, 2)
-};
+});
 (trace_workflow)-|:calls|->(compute);
-(compute:tool) {
+(compute:tool {
     input: trace_workflow.input,
     output: 10 / self.input.divisor
-};
+});
 (trace_workflow)-|:calls|->("never-on-failure");
-("never-on-failure":tool) {
+("never-on-failure":tool {
     output: "done"
-};
+});
 "#,
     )
     .unwrap();
@@ -3378,23 +3679,25 @@ fn agent_native_values_preserve_results_names_and_lazy_failures() {
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("native.bt"),
-        r#"(native:agent) {input: {}, output: t.output};
-(native)-|:next|->(t);
-(t:task) {
+        r#"(agent:provider);
+(braintrust:provider);
+(native:agent {input: {}, output: t.output});
+(native)-|:control|->(t);
+(t:task {
     input: native.input,
     output: {value: calculate.output, guarded: false && t.local.unused},
     local: {root_request: 6, unused: self.input.missing}
-};
+});
 (t)-|:calls|->(calculate);
-(calculate:tool) {
+(calculate:tool {
     input: {base: t.local.root_request},
     output: {amount: calculate.local.next * 2, copy: calculate.local.next, label: upper("ready")},
     local: {next: self.input.base + 1}
-};
-(t) =|:repeat {count: 2}|=>[-|:calls|->(check)];
-(check:tool) {
+});
+(t) =|:each{items: 0..1}|=>[-|:calls|->(check)];
+(check:tool {
     output: context.index
-};
+});
 "#,
     )
     .unwrap();
@@ -3448,27 +3751,29 @@ assert.deepEqual(runDetails().spans.filter(s=>s.name==='check').map(s=>s.output)
 fn scorer_rebuild_updates_existing_agent_evals_in_both_languages() {
     let root = write_project_context(Uuid::new_v4());
     let shape = root.join("support.bt");
-    let source = r#"(support:agent) {input: "hello", output: trace_support.output};
-(support)-|:next|->(trace_support);
-(trace_support:task {name: "support"}) {
+    let source = r#"(agent:provider);
+(braintrust:provider);
+(support:agent {input: "hello", output: trace_support.output});
+(support)-|:control|->(trace_support);
+(trace_support:task{name: "support"} {
     input: support.input,
     output: self.input
-};
-(cases:dataset) {
+});
+(cases:dataset {
     cases: [(hello)]
-};
-(hello:case) {
+});
+(hello:case {
     input: "hello",
     expected: "hello"
-};
-(quality:scorer) {
+});
+(quality:scorer {
     score: 0.25
-};
-(experiment_support:experiment {name: "support"}) {
+});
+(experiment_support:experiment{name: "support"} {
     dataset: (cases),
     task: (trace_support),
     scorers: [(quality)]
-};"#;
+});"#;
     for lang in ["python", "typescript"] {
         fs::write(&shape, source).unwrap();
         let build = |target: &str| {
@@ -3557,7 +3862,7 @@ assert.equal(scorers[0]({output, expected: row.expected}).score, Number(process.
 #[test]
 #[ignore = "installs TypeScript and the generated agents' dependencies and is run explicitly in CI"]
 fn every_example_agent_type_checks() {
-    // nothing else compiles the generated TypeScript, and Node runs it without checking a type
+    // nothing else compiles the generated TypeScript, and Vertex runs it without checking a type
     let root = write_project_context(Uuid::new_v4());
     let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut shapes: Vec<_> = fs::read_dir(&examples)
@@ -3599,7 +3904,7 @@ fn every_example_agent_type_checks() {
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&built.stderr);
-        if stderr.contains("the shape declares no agent blocks") {
+        if stderr.contains("the shape declares no agent") {
             without_agents.push(name);
             continue;
         }
@@ -3614,21 +3919,23 @@ fn every_example_agent_type_checks() {
         );
         checked.push(name);
     }
-    assert_eq!(without_agents, ["code_scorer", "judge_scorer"]);
+    // every example declares an agent
+    assert_eq!(without_agents, Vec::<String>::new());
     assert!(
         checked.len() >= 14 && checked.contains(&"skill_world".to_owned()),
         "{checked:?}"
     );
 
-    // the check has teeth: an agent that reads no walk takes no seed, and tsc says so where Node would not
-    let agent = root.join("agent_tool_loop");
+    // the check has teeth: an agent takes an input, a random source, a seed, a trace and a logger, and tsc
+    // says so of a call that hands it more, where Vertex would not
+    let agent = root.join("card_dispute");
     fs::write(
         agent.join("src/agents/seeded.mts"),
-        "import { runDetails } from \"./ops_agent.mts\";\nconsole.log(runDetails(undefined, Math.random, 7, 3));\n",
+        "import { runDetails } from \"./disputes_agent.mts\";\nconsole.log(runDetails(undefined, Math.random, 7, 3, null, 1));\n",
     )
     .unwrap();
     let (compiled, said) = npm(&agent, &["run", "build"]);
-    assert!(!compiled && said.contains("Expected 0-2 arguments, but got 4"), "{said}");
+    assert!(!compiled && said.contains("Expected 0-5 arguments, but got 6"), "{said}");
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -3640,49 +3947,51 @@ fn agent_evals_register_and_run_with_braintrust_sdks() {
         root.join("support.bt"),
         format!(
             "{}\n{}",
-            include_str!("../../../examples/customer_support_agent.bt"),
-            r#"(class:scorer) {
+            include_str!("../../core/tests/fixtures/customer_support_agent.bt"),
+            r#"(agent:provider);
+(braintrust:provider);
+(class:scorer {
     score: 1
-};
-(foo:scorer) {
+});
+(foo:scorer {
     score: 0
-};
-("foo-scorer":scorer) {
+});
+("foo-scorer":scorer {
     score: 0.5
-};
-(judged:agent) {input: {question: "ticket"}, output: trace_judged.output};
-(judged)-|:next|->(trace_judged);
-(trace_judged:task {name: "judged"}) {
+});
+(judged:agent {input: {question: "ticket"}, output: trace_judged.output});
+(judged)-|:control|->(trace_judged);
+(trace_judged:task{name: "judged"} {
     input: judged.input,
     output: self.input.question
-};
-("judged-cases":dataset) {
+});
+("judged-cases":dataset {
     cases: [(one)]
-};
-(one:case) {
+});
+(one:case {
     input: {question: "ticket"},
     expected: "answer",
     metadata: {rubric: "helpful"}
-};
-("local-judge":scorer) {
+});
+("local-judge":scorer {
     judge: {model: "gpt-4o-mini", prompt: "Question ${context.input.question}. Output ${context.output}. Expected ${context.expected}. Rubric ${context.metadata.rubric}.", options: {pass: 1, fail: 0}}
-};
-("judged-candidate":experiment) {
+});
+("judged-candidate":experiment {
     dataset: ("judged-cases"),
     task: (trace_judged),
     scorers: [("local-judge")],
     baseline: ("judged-baseline")
-};
-("judged-baseline":experiment) {
+});
+("judged-baseline":experiment {
     dataset: ("judged-cases"),
     task: (trace_judged),
     scorers: [("local-judge")]
-};
-("callable-check":experiment) {
+});
+("callable-check":experiment {
     dataset: ("judged-cases"),
     task: (trace_judged),
     scorers: [(class), (foo), ("foo-scorer")]
-};"#
+});"#
         ),
     )
     .unwrap();
@@ -3866,81 +4175,83 @@ fn selected_agent_evals_snapshot_dynamic_and_source_cases() {
     let root = write_project_context(Uuid::new_v4());
     fs::write(
         root.join("cases.bt"),
-        r#"(echo:agent) {input: 0, output: trace_echo.output};
-(echo)-|:next|->(trace_echo);
-(trace_echo:task {name: "echo"}) {
+        r#"(agent:provider);
+(braintrust:provider);
+(echo:agent {input: 0, output: trace_echo.output});
+(echo)-|:control|->(trace_echo);
+(trace_echo:task{name: "echo"} {
     input: echo.input,
     output: self.input
-};
-(group:agent) {input: [0], output: trace_group.output};
-(group)-|:next|->(trace_group);
-(trace_group:task {name: "group"}) {
+});
+(group:agent {input: [0], output: trace_group.output});
+(group)-|:control|->(trace_group);
+(trace_group:task{name: "group"} {
     input: group.input,
     output: self.input
-};
-(unrelated:agent) {input: null, output: trace_unrelated.output};
-(unrelated)-|:next|->(trace_unrelated);
-(trace_unrelated:task {name: "unrelated"}) {
+});
+(unrelated:agent {input: null, output: trace_unrelated.output});
+(unrelated)-|:control|->(trace_unrelated);
+(trace_unrelated:task{name: "unrelated"} {
     output: attachment("unused.pdf", "application/pdf"),
     input: unrelated.input
-};
-(source_agent:agent {name: "source"}) {input: range(1, 1000000), output: source_task.output};
-(source_agent)-|:next|->(source_task);
-(source_task:task {name: "source"}) {
+});
+(source_agent:agent{name: "source"} {input: range(1, 1000000), output: source_task.output});
+(source_agent)-|:control|->(source_task);
+(source_task:task{name: "source"} {
     input: source_agent.input,
     output: self.input
-};
+});
 (source_task)-|:calls|->(part);
-(part:tool) {
+(part:tool {
     input: 7,
     output: self.input
-};
-(second_agent:agent {name: "second"}) {input: 8, output: second.output};
-(second_agent)-|:next|->(second);
-(second:task) {
+});
+(second_agent:agent{name: "second"} {input: 8, output: second.output});
+(second_agent)-|:control|->(second);
+(second:task {
     input: second_agent.input,
     output: self.input
-};
-(third_agent:agent {name: "third"}) {input: 9, output: third.output};
-(third_agent)-|:next|->(third);
-(third:task) {
+});
+(third_agent:agent{name: "third"} {input: 9, output: third.output});
+(third_agent)-|:control|->(third);
+(third:task {
     input: third_agent.input,
     output: self.input
-};
-(cases:dataset) {
+});
+(cases:dataset {
     cases: [(dynamic), (trace), (span)]
-};
-(dynamic:case) {
+});
+(dynamic:case {
     input: source_task.input,
     expected: source_task.output,
     metadata: {kind: lower("DYNAMIC")},
     tags: ["CASE"]
-};
-(trace:case) {
+});
+(trace:case {
     source: (source_task)
-};
-(span:case) {
+});
+(span:case {
     source: (part)
-};
-(groups:dataset) {
+});
+(groups:dataset {
     cases: [(ordered)]
-};
-(ordered:case) {
+});
+(ordered:case {
     traces: [(second), (third)]
-};
-(exact:scorer) {
+});
+(exact:scorer {
     score: context.output == context.expected ? 1 : 0
-};
-(check:experiment) {
+});
+(check:experiment {
     dataset: (cases),
     task: (trace_echo),
     scorers: [(exact)]
-};
-("group-check":experiment) {
+});
+("group-check":experiment {
     dataset: (groups),
     task: (trace_group),
     scorers: [(exact)]
-};"#,
+});"#,
     )
     .unwrap();
     for lang in ["python", "typescript"] {
@@ -4050,7 +4361,38 @@ console.log(JSON.stringify(cases));
 }
 
 #[test]
-fn graph_fixture_runs_cycles_weighted_forks_and_juncts_through_the_cli() {
+fn check_syntax_reports_what_generation_would_refuse() {
+    // a verb with no forms and a step with no parent span both compile, and neither can be generated from
+    let verb = write_shape(
+        r#"(agent:provider);
+(braintrust:provider);
+(world:provider);
+(notes:list)
+    -|:control|->(:statement{subject: "the retry", verb: "zorble", complement: "twice"});
+(bot:agent {input: "x", output: work.output});
+(bot)-|:control|->(work:task{name: "work"} {input: bot.input, output: notes.text});
+"#,
+    );
+    let checked = bts().args(["check", "syntax"]).arg(&verb).output().unwrap();
+    assert!(!checked.status.success());
+    let stderr = String::from_utf8_lossy(&checked.stderr);
+    assert!(stderr.contains(r#"unknown English verb "zorble""#), "{stderr}");
+    let orphan = write_shape(
+        r#"(agent:provider);
+(braintrust:provider);
+(bot:agent {input: "x", output: work.output});
+(bot)-|:control|->(work:task{name: "work"} {input: bot.input, output: 1})
+    -|:control|->(late:tool{name: "late"} {input: 1, output: 2});
+"#,
+    );
+    let checked = bts().args(["check", "syntax"]).arg(&orphan).output().unwrap();
+    assert!(!checked.status.success());
+    let stderr = String::from_utf8_lossy(&checked.stderr);
+    assert!(stderr.contains("`late` has no parent span"), "{stderr}");
+}
+
+#[test]
+fn graph_fixture_runs_cycles_weighted_splits_and_juncts_through_the_cli() {
     let source = include_str!("../../wasm/tests/fixtures/valid.bt");
     let shape = write_shape(source);
     let checked = bts().args(["check", "syntax"]).arg(&shape).output().unwrap();
@@ -4107,7 +4449,10 @@ fn all_examples_compile_and_trace_examples_generate() {
         );
         let source = fs::read_to_string(&path).unwrap();
         // the providers the cli selects
-        let selected = bts_core::providers::With(bts_core::providers::braintrust::Bundle, bts_core::providers::world::Bundle);
+        let selected = bts_core::providers::With(
+            bts_core::providers::With(bts_core::providers::braintrust::PROVIDER, bts_core::providers::world::Bundle),
+            bts_core::providers::time::Bundle,
+        );
         let model = bts_core::providers::Provider::compile(&selected, &source).unwrap();
         if model.agents.is_empty() {
             assert!(!model.scorers.is_empty(), "{} has no executable example", path.display());
@@ -4139,16 +4484,32 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
         .skip(1)
         .map(|section| section.split_once("\n```").unwrap().0)
         .collect();
-    assert_eq!(blocks.len(), 5);
+    assert_eq!(blocks.len(), 11);
     for source in [
         blocks[0].to_owned(),
         blocks[1].to_owned(),
-        format!("{}\n{}", blocks[0], blocks[2]).replace("(search:tool)", "(search:billing_lookup {service: \"billing\"})"),
+        format!("{}\n{}", blocks[0], blocks[2]).replace("(search:tool)", "(search:billing_lookup{service: \"billing\"})"),
         format!(
-            "{}\n{}\n(search)-|:next|->(cleaned:clean_query) {{input: \"  Billing HELP \"}};",
+            "{}\n{}\n(search)-|:control|->(cleaned:clean_query {{input: \"  Billing HELP \"}});",
             blocks[0], blocks[3]
         ),
+        // the family, the pattern and the rule are appended to the first shape
         format!("{}\n{}", blocks[0], blocks[4]),
+        // the steps that call a tool stand under a task of an agent
+        format!(
+            "(agent:provider);\n(braintrust:provider);\n(desk:agent {{input: \"change\", output: run.output}});\n(desk)-|:control|->(run:task {{input: desk.input, output: answer.output}})\n    -|:calls|->{}",
+            blocks[5].replace('\n', "\n    ")
+        ),
+        // a system the tool answers for stands on its own
+        blocks[6].to_owned(),
+        blocks[7].to_owned(),
+        // the graph that times the customer is composed beside a clock, as the lines after it show
+        format!("(time:provider);\n{}\n{}", blocks[7], blocks[8]).replace(
+            "        (shopper:customer),\n",
+            "        (clock:clock),\n        (shopper:customer),\n        (keys:typing),\n",
+        ),
+        format!("{}\n{}", blocks[0], blocks[9]),
+        format!("{}\n{}", blocks[0], blocks[10]),
     ] {
         let shape = write_shape(&source);
         let generated = bts()
@@ -4165,11 +4526,11 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
 
 #[test]
 fn recovery_example_previews_both_versions_against_all_cases() {
-    let shape = write_shape(include_str!("../../../examples/experiments.bt"));
+    let shape = write_shape(include_str!("../../core/tests/fixtures/experiments.bt"));
     let output = bts()
         .args(["write", "experiments", "--from"])
         .arg(&shape)
-        .args(["--seed", "42", "--dry-run"])
+        .args(["--seed", "42", "--dry-run", "--local"])
         .env_remove("BRAINTRUST_API_KEY")
         .output()
         .unwrap();

@@ -1,6 +1,6 @@
 //! Select generation targets and resolve their names and dependencies.
 
-use crate::dsl::{Accessor, Model, Scorer, ScorerLang, Trace};
+use crate::mocking::{Model, ScorerLang};
 use std::collections::HashSet;
 
 // Normalize names consistently before constructing language identifiers.
@@ -55,13 +55,13 @@ pub(crate) fn callable_name(stem: &str, lang: ScorerLang) -> String {
 pub(crate) struct Agent<'m> {
     pub name: &'m str,
     pub file: String,
-    pub trace: &'m Trace,
-    pub output: &'m crate::dsl::Value,
+    // the agent as the language unfolds it
+    pub walked: &'m crate::mocking::WalkedAgent,
 }
 
 pub(crate) fn agents(model: &Model, lang: ScorerLang) -> Result<Vec<Agent<'_>>, String> {
     if model.agents.is_empty() {
-        return Err("the shape declares no agent blocks".into());
+        return Err("the shape declares no agent".into());
     }
     let mut names = HashSet::new();
     model
@@ -74,15 +74,14 @@ pub(crate) fn agents(model: &Model, lang: ScorerLang) -> Result<Vec<Agent<'_>>, 
             if !names.insert(file.clone()) {
                 return Err(format!("multiple agents generate {file}"));
             }
-            let Accessor::Block { node, .. } = model.refs[agent.entrypoint.0 as usize].accessor else {
-                unreachable!("validated agent entrypoint")
-            };
-            let trace = model.traces.iter().find(|trace| trace.node == node).expect("validated trace");
+            let entry = agent.entry;
+            let walked = (model.walked.agents.iter())
+                .find(|walked| walked.entry == entry)
+                .ok_or_else(|| format!("agent {:?} has no plan", agent.name))?;
             Ok(Agent {
                 name: &agent.name,
                 file,
-                trace,
-                output: &agent.output,
+                walked,
             })
         })
         .collect()
@@ -105,91 +104,21 @@ pub(crate) fn module_stem(name: &str) -> Result<String, String> {
     })
 }
 
-pub(crate) struct Evaluation<'m> {
-    pub experiment: &'m crate::dsl::Experiment,
-    pub dataset: &'m crate::dsl::Dataset,
-    pub agent: String,
-    pub module: String,
-    pub scorers: Vec<&'m Scorer>,
-}
-
-pub(crate) fn evals(model: &Model) -> Result<Vec<Evaluation<'_>>, String> {
-    let mut plans = Vec::new();
-    let mut names = HashSet::new();
-    for experiment in &model.experiments {
-        let task = &model.refs[experiment.task.0 as usize].accessor;
-        let matches = model
-            .agents
-            .iter()
-            .filter(|agent| {
-                matches!((task, &model.refs[agent.entrypoint.0 as usize].accessor),
-                (Accessor::Block {node: a, ..}, Accessor::Block {node: b, ..}) if a == b)
-            })
-            .collect::<Vec<_>>();
-        if matches.len() != 1 {
-            return Err(format!(
-                "experiment {:?} must target exactly one agent's trace entrypoint",
-                experiment.name
-            ));
-        }
-        let stem = module_stem(&matches[0].name)?;
-        let stem = if stem.ends_with("_agent") {
-            stem
-        } else {
-            format!("{stem}_agent")
-        };
-        let eval_stem = module_stem(&experiment.name)?;
-        if !names.insert(eval_stem.clone()) {
-            return Err(format!("multiple experiments generate {eval_stem}"));
-        }
-        let dataset = model
-            .datasets
-            .iter()
-            .find(|d| d.name == experiment.dataset)
-            .expect("validated dataset");
-        let scorers = experiment
-            .scorers
-            .iter()
-            .map(|name| model.scorers.iter().find(|s| &s.name == name).expect("validated scorer"))
-            .collect();
-        plans.push(Evaluation {
-            experiment,
-            dataset,
-            agent: stem,
-            module: eval_stem,
-            scorers,
-        });
-    }
-    let mut ordered = Vec::with_capacity(plans.len());
-    let mut completed = HashSet::new();
-    while !plans.is_empty() {
-        let next = plans.iter().position(|plan| {
-            plan.experiment
-                .baseline
-                .as_ref()
-                .is_none_or(|baseline| completed.contains(baseline.as_str()))
-        });
-        let Some(index) = next else {
-            return Err("generated eval baselines must be present and have no dependency cycles".into());
-        };
-        let plan = plans.remove(index);
-        completed.insert(plan.experiment.name.as_str());
-        ordered.push(plan);
-    }
-    Ok(ordered)
-}
-
 pub(crate) struct Operation {
     pub key: super::lowering::code::Dependency,
+    // what else the operation makes, when it makes more than its key
+    pub provides: Vec<super::lowering::code::Dependency>,
     pub reads: HashSet<super::lowering::code::Dependency>,
     pub code: Vec<super::lowering::code::Statement>,
 }
 pub(crate) fn order(mut operations: Vec<Operation>, frame: &str) -> Result<Vec<super::lowering::code::Statement>, String> {
     let mut ordered = Vec::new();
     while !operations.is_empty() {
-        let next = operations
-            .iter()
-            .position(|op| !operations.iter().any(|other| op.reads.contains(&other.key)));
+        let next = operations.iter().position(|op| {
+            !operations
+                .iter()
+                .any(|other| op.reads.contains(&other.key) || other.provides.iter().any(|made| op.reads.contains(made)))
+        });
         let Some(index) = next else {
             return Err(format!(
                 "scope {frame} requires deferred field dependencies: {:?}",

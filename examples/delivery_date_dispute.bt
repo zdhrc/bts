@@ -1,0 +1,205 @@
+# A customer asks a furniture shop about a delivery.
+# The order record is what is true, and both sides of the conversation can check it.
+# The day the customer remembers is the customer's own, and now and then it is the wrong one.
+# When it is, the customer's second message disputes the day the assistant gave.
+# The shop's order system stands outside the agent and is mocked whole. It answers the lookup from
+# its own records and counts each time an order is asked about, and it runs slow for half an
+# hour while the warehouse syncs its stock.
+
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+(time:provider);
+
+# the messages the two sides exchange
++(user_act:edge {role: {type: "string", default: "user"}, content: {type: "string"}})
+    -|:extends|->(action);
++(ask:edge)-|:extends|->(user_act);
++(accept:edge)-|:extends|->(user_act);
++(dispute:edge)-|:extends|->(user_act);
++(agent_act:edge {role: {type: "string", default: "assistant"}, content: {type: "string"}})
+    -|:extends|->(action);
++(answer:edge)-|:extends|->(agent_act);
++(explain:edge)-|:extends|->(agent_act);
++(wrap_up:edge)-|:extends|->(agent_act);
+
+# what a tool can ask of the order system
++(lookup_order:edge {order: {type: "string"}})
+    -|:extends|->(action);
+
+# how the order system keeps up: quick, then slow for half an hour while the warehouse syncs
++(sync:graph
+    -|:entry|->(quick:vertex {latency: range(0.1, 0.3)})
+        -|:control|->(syncing:timer{
+            after: {amount: 1, unit: "h"},
+            duration: {amount: 30, unit: "m"},
+        } {latency: lognormal(1.3, 0.3)})
+            -|:control|->(quick),
+);
+
+# what the order system does with a lookup: it answers from the record and counts the contact
++(order_desk:graph
+    -|:entry|->(open:vertex)
+        -|:lookup_order {
+            orders[lookup_order.order].contacts: orders[lookup_order.order].contacts + 1,
+            reply: {
+                id: lookup_order.order,
+                item: orders[lookup_order.order].item,
+                dispatch: orders[lookup_order.order].dispatch,
+                delivery: orders[lookup_order.order].delivery,
+                contacts: orders[lookup_order.order].contacts + 1,
+            },
+        }|->(open),
+)
+    -|:accepts|->(lookup_order);
+
+# the order system: each order as the shop recorded it and how often it has been asked about
+(order_book:system{name: "order_book"} {
+    orders: {
+        "4417": {item: "a three-seat sofa", dispatch: "Tuesday", delivery: "Thursday", contacts: 0},
+        "5120": {item: "an oak bookcase", dispatch: "Wednesday", delivery: "Friday", contacts: 0},
+    },
+}
+    (clock:clock),
+    (health:sync),
+    (records:order_desk),
+);
+
+# a customer who objects says what the email said, then what it cost them
++(objector:graph
+    -|:entry|->(silent:vertex)
+        -|:correction {text: claim.text, about: ["delivery_day"]}|->(corrected:vertex)
+            -|:detail {text: cost.text}|->(told:vertex)
+                -|:exit|->,
+)
+    -|:emits|->(say);
+
++(customer:graph
+    # the day the customer remembers: most often the delivery day, sometimes the day the order ships
+    (recalled:fact)
+        =|:exclusive|=>[
+            -|:control{weight: 3}|->(:given{value: order.attributes.delivery}),
+            -|:control{weight: 1}|->(:given{value: order.attributes.dispatch}),
+        ],
+    # what the customer may say, in the customer's own way of talking
+    (voice:persona)
+        -|:control|->(opener:statement{
+            subject: "I",
+            person: "first",
+            verb: "check",
+            aspect: "progressive",
+            complement: format("on order {}", order.attributes.id),
+        })
+        -|:control|->(claim:statement{subject: "the confirmation email", verb: "say", tense: "past", complement: recalled.value})
+        -|:control|->(cost:statement{subject: "I", person: "first", verb: "book", tense: "past", complement: "that day off work"})
+        -|:control|->(relief:statement{subject: "that", verb: "match", complement: "what I have"})
+        -|:control|->(settled:statement{
+            subject: "I",
+            person: "first",
+            modal: "will",
+            verb: "plan",
+            complement: format("for {}", order.attributes.delivery),
+        }),
+
+    -|:entry|->(opening:vertex)
+        -|:ask {content: opener.text}|->(waiting:vertex)
+            -|:answer|->(deciding:vertex)
+                =|:exclusive|=>[
+                    -|:accept{guard: recalled.value == order.attributes.delivery} {content: relief.text}|->(satisfied:vertex),
+                    -|:control{guard: recalled.value != order.attributes.delivery}|->(objecting:vertex),
+                ],
+    (objecting)-|:calls|->(words:composition {text: paragraph(context.actions)}
+        (voice:objector),
+        (form:message),
+    ),
+    (objecting)-|:dispute {content: words.text}|->(disputed:vertex)
+        -|:explain|->(corrected:vertex)
+            -|:accept {content: settled.text}|->(satisfied),
+    (satisfied)-|:wrap_up|->(done:vertex)
+        -|:exit|->,
+)
+    -|:emits|->(user_act)
+    -|:accepts|->(agent_act);
+
+# one reply of the assistant: a model call that sees the conversation so far
++(reply:vertex{
+    name: {default: "compose_reply"},
+    system: {
+        type: "string",
+        default: "You answer delivery questions for a furniture shop. Look up the order before you answer, and quote the record when a customer remembers a different day.",
+    },
+} {
+    input: {value: [{role: "system", content: self.props.system}, ...context.actions]},
+    metadata: {value: {model: "claude-sonnet-4-5"}},
+    duration: {value: range(0.6, 1.6)},
+})
+    -|:extends|->(llm);
+
++(assistant:graph
+    -|:entry|->(idle:vertex)
+        -|:ask|->(lookup:tool{
+            name: "lookup_order",
+            system: order_book,
+            description: "Read an order's item, the day it ships and the day it is delivered.",
+        } {
+            input: {order: order.attributes.id},
+            duration: order_book.health.latency,
+        })
+            -|:control|->(answering:reply {
+                output: {
+                    role: "assistant",
+                    content: "Order ${lookup.output.id}, ${lookup.output.item}, is booked for delivery on ${lookup.output.delivery}.",
+                },
+            })
+                -|:answer {content: answering.output.content}|->(answered:vertex)
+                    -|:accept|->(closing:reply {
+                        output: {role: "assistant", content: "You'll get a text with a two-hour window the evening before."},
+                    })
+                        -|:wrap_up {content: closing.output.content}|->(closed:vertex)
+                            -|:exit|->,
+    (answered)-|:dispute|->(explaining:reply {
+        output: {
+            role: "assistant",
+            content: "${lookup.output.dispatch} is the day the order leaves our warehouse. The record shows delivery to you on ${lookup.output.delivery}.",
+        },
+    })
+        -|:explain {content: explaining.output.content}|->(explained:vertex)
+            -|:accept|->(closing),
+)
+    -|:emits|->(agent_act)
+    -|:accepts|->(user_act);
+
+# how long the customer takes to write: the first message is at once, each later one takes a while
++(typing:graph
+    -|:entry|->(ready:vertex)
+        -|:user_act|->(composing:timer{rate: "2/m"})
+            -|:user_act|->(composing),
+    (composing)-|:exit|->,
+)
+    -|:times|->(user_act);
+
+(support:agent {input: talk.opened, output: conversation.output});
+(support)-|:control|->(conversation:task{name: "conversation"} {
+    input: support.input,
+    output: {message: talk.closed, turns: talk.turns},
+    metadata: {order: (talk).(order).attributes.id},
+})
+    -|:calls|->(talk:composition {
+        opened: context.actions[0].content,
+        closed: context.actions[len(context.actions) - 1].content,
+        turns: len(context.actions),
+    }
+        # the order as the shop recorded it
+        (order:entity)
+            =|:exclusive|=>[
+                -|:control{weight: 2}|->(:given{value: {id: "4417", item: "a three-seat sofa", dispatch: "Tuesday", delivery: "Thursday"}}),
+                -|:control{weight: 1}|->(:given{value: {id: "5120", item: "an oak bookcase", dispatch: "Wednesday", delivery: "Friday"}}),
+            ],
+        # the time the conversation keeps, which every timer measures against
+        (clock:clock),
+        (shopper:customer),
+        # how long the customer takes to write
+        (keys:typing),
+        (desk:assistant),
+    );

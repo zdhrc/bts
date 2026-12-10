@@ -1,1 +1,1 @@
-(hello:task) {input: };
+(hello:task {input: });

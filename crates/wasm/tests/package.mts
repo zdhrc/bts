@@ -18,10 +18,20 @@ function assert(condition: unknown, message: string): asserts condition {
 export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     await init({ module_or_path: bytes });
 
-    const source = '(a:agent) {input: null, output: run.output}; (a)-|:next|->(run:task) {input: a.input, output: "hello"};';
+    const providers = "(agent:provider); (braintrust:provider); ";
+    const source = providers + '(a:agent {input: null, output: run.output}); (a)-|:control|->(run:task {input: a.input, output: "hello"});';
     const validation = validate(source);
     assert(validation.valid && validation.diagnostics.length === 0, "valid source was rejected");
-    const invalid = validate('(a:agent) {input: null, output: missing.output};');
+    const module = {
+        "agent.bt": providers + "(dispatch:agent {input: null, output: request.output}); (dispatch)-|:control|->(request);",
+        "request.bt": '(request:task {input: dispatch.input, output: "ready"});',
+    };
+    assert(validate(module).valid, "cross-file reference failed");
+    const duplicate = "\n(request:task);";
+    const diagnostics = validate({ ...module, "z.bt": duplicate }).diagnostics;
+    assert(diagnostics.some(d => d.source === "z.bt" && duplicate.slice(d.range.start, d.range.end) === "request"),
+        "duplicate name lost its file or range");
+    const invalid = validate(providers + '(a:agent {input: null, output: missing.output});');
     assert(!invalid.valid && invalid.diagnostics[0]?.phase === "validation", "missing semantic diagnostic");
     assert(typeof spec() === "object" && spec() !== null, "missing language reference");
     assert(skill().includes("generate(source, options)"), "missing browser guidance");
@@ -39,11 +49,11 @@ export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     assert(generated.value.event_count === 2 && generated.value.payload.events.length === 2, "missing events");
     assert(generated.value.payload.events.every(event => event.output === "hello"), "unexpected event output");
 
-    const rejected = generate('(a:agent) {input: null, output: missing.output};', options);
+    const rejected = generate(providers + '(a:agent {input: null, output: missing.output});', options);
     if (rejected.ok) throw new Error("invalid source generated successfully");
     assert(rejected.error.stage === "compile" && rejected.error.diagnostics.length > 0, "missing operation error");
 
-    const built = build('(quality:scorer) {score: 0.5};', {
+    const built = build(providers + '(quality:scorer {score: 0.5});', {
         project: "Package Check",
         lang: "typescript",
     });
@@ -60,19 +70,22 @@ export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
         files: { "hello_agent.mts": previous },
     };
     const agentSource = `
-(hello:agent) {input: {name: "Ada"}, output: request.output};
-(hello)-|:next|->(request:task) {input: hello.input, output: "Hello \${self.input.name}"};
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+(hello:agent {input: {name: "Ada"}, output: request.output});
+(hello)-|:control|->(request:task {input: hello.input, output: "Hello \${self.input.name}"});
 `;
     const agent = build(agentSource, agentOptions);
     if (!agent.ok) throw new Error(`${agent.error.stage}: ${agent.error.message}`);
     assert(agent.value.files.some(file => file.path === "src/agents/hello_agent.mts" && file.contents.includes("export function run(")), "missing callable agent");
-    assert(agent.value.files.some(file => file.path === "src/agents/hello_agent_runtime.mts"), "missing agent runtime");
+    assert(agent.value.files.some(file => file.path === "src/agents/agent_runtime.mts"), "missing agent runtime");
     assert(agent.value.removals.length === 1 && agent.value.removals[0].path === "hello_agent.mts"
         && agent.value.removals[0].expected === previous, "missing guarded removal");
     const evaluationSource = `${agentSource}
-(quality:scorer) {score: context.output == context.expected ? 1 : 0};
-(cases:dataset) {cases: [(sampled)]}; (sampled:case) {input: {name: choice("Ada", "Grace", "Linus")}, expected: "Hello Ada"};
-(hello_eval:experiment {name: "hello"}) {dataset: (cases), task: (request), scorers: [(quality)]};
+(quality:scorer {score: context.output == context.expected ? 1 : 0});
+(cases:dataset {cases: [(sampled)]}); (sampled:case {input: {name: choice("Ada", "Grace", "Linus")}, expected: "Hello Ada"});
+(hello_eval:experiment{name: "hello"} {dataset: (cases), task: (request), scorers: [(quality)]});
 `;
     const evaluation = build(evaluationSource, {
         target: "agent", lang: "python", project: "Package Check", seed: "18446744073709551615",

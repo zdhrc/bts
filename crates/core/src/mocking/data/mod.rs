@@ -13,12 +13,13 @@ pub mod generation;
 pub mod request;
 pub mod value;
 
-pub use contracts::{AttachmentFormat, Format, Sink};
+pub use contracts::{AttachmentFormat, Format, Sink, at_once, emits, span_kind, span_name};
 pub use delivery::{RunError, RunResult, WriteError, Written, run, write};
 pub use events::{Event, EventBatch, EventKind, stable_uuid};
 pub use generation::{
     Distribution, Error, EvaluationError, EvaluationErrorKind, MaterializationError, MaterializationErrorKind, PrepareError,
-    case_data, case_snapshot, experiment_result, generate, generate_filtered, prepare,
+    RATE_PRESETS, Rate, RateError, case_data, case_snapshot, experiment_result, generate, generate_filtered, generate_streams,
+    prepare,
 };
-pub use request::Request;
+pub use request::{Request, Stream};
 pub use value::{Attachment, UnsupportedAttachment, Value};

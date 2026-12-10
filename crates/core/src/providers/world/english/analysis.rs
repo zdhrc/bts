@@ -1,3 +1,4 @@
+//! Reads a sentence for what variation may change in it.
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;

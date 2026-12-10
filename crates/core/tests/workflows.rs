@@ -10,16 +10,26 @@ use std::{
 #[test]
 fn previews_experiments_through_the_public_api() {
     let model = bts_core::providers::braintrust::mocking::compile(
-        r#"(answer_root:task {name: "answer"}) {input: answer.input, output: answer_root.input};
-(answer:agent) {input: "fallback", output: answer_root.output};
-(answer)-|:next|->(answer_root);
-(dataset_cases_question:case {name: "question"}) {input: "hello"};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_question)]};
-("quality":scorer) {score: context.input == context.output ? 1 : 0};
-(experiment_trial:experiment {name: "trial"}) {dataset: (dataset_cases), task: (answer_root), scorers: [("quality")]};"#,
+        r#"(answer_root:task{name: "answer"} {input: answer.input, output: answer_root.input});
+(answer:agent {input: "fallback", output: answer_root.output});
+(answer)-|:control|->(answer_root);
+(dataset_cases_question:case{name: "question"} {input: "hello"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_question)]});
+("quality":scorer {score: context.input == context.output ? 1 : 0});
+(experiment_trial:experiment{name: "trial"} {dataset: (dataset_cases), task: (answer_root), scorers: [("quality")]});"#,
     )
     .unwrap();
-    let preview = experiments::preview(&model, &[], Path::new("shape.bt"), 42, UNIX_EPOCH + Duration::from_secs(3600)).unwrap();
+    let preview = experiments::preview(
+        experiments::Request {
+            model: &model,
+            path: Path::new("shape.bt"),
+            selectors: &[],
+            seed: 42,
+            now: UNIX_EPOCH + Duration::from_secs(3600),
+        },
+        None,
+    )
+    .unwrap();
     assert_eq!(preview["scorers_executed"], false);
     assert_eq!(preview["experiments"][0]["name"], "trial");
     assert_eq!(preview["experiments"][0]["results"][0]["events"][0]["output"], "hello");
@@ -59,24 +69,22 @@ fn prepares_preview_attachments_without_reading_or_uploading_files() {
     let root = std::env::temp_dir().join(format!("bts-preview-{}", uuid::Uuid::new_v4()));
     let source = root.join("shape.bt");
     let model = bts_core::providers::braintrust::mocking::compile(
-        r#"(review_root:task {name: "review"}) {input: review.input};
-(review:agent) {input: {first: attachment("report.pdf", "application/pdf"), second: attachment("report.pdf", "application/pdf")}, output: null};
-(review)-|:next|->(review_root);"#,
+        r#"(review_root:task{name: "review"} {input: review.input});
+(review:agent {input: {first: attachment("report.pdf", "application/pdf"), second: attachment("report.pdf", "application/pdf")}, output: null});
+(review)-|:control|->(review_root);"#,
     )
     .unwrap();
-    let batch = data::prepare(
-        data::Request {
-            model,
-            count: 2,
-            over: Duration::from_secs(60),
-            distribution: data::Distribution::Linear,
-            until: UNIX_EPOCH + Duration::from_secs(3600),
-            seed: 42,
-            filter: &WriteFilter::default(),
-            source: &source,
-        },
-        &(),
-    )
+    let batch = data::prepare(data::Request {
+        model,
+        count: 2,
+        over: Duration::from_secs(60),
+        distribution: data::Distribution::Even,
+        until: UNIX_EPOCH + Duration::from_secs(3600),
+        seed: 42,
+        filter: &WriteFilter::default(),
+        source: &source,
+        streams: Vec::new(),
+    })
     .unwrap();
     assert_eq!(batch.trace_count(), 2);
     assert_eq!(batch.attachments.len(), 1);
@@ -87,7 +95,7 @@ fn prepares_preview_attachments_without_reading_or_uploading_files() {
 #[test]
 fn renders_a_language_skill_without_an_interface_spec() {
     let spec = &bts_lang::spec::SPEC;
-    let skill = bts_core::skill::render(spec, &bts_core::providers::braintrust::Bundle);
+    let skill = bts_core::skill::render(spec, &bts_core::providers::braintrust::PROVIDER);
     assert!(skill.starts_with("---\nname: bts\n"));
     assert!(skill.contains(spec.surface.grammar.trim()));
     assert!(skill.contains(&bts_core::skill::reference(spec)));
@@ -134,17 +142,16 @@ fn client_keeps_its_own_configuration() {
 fn generation_errors_keep_their_kind_range_and_diagnostic_conversion() {
     use bts_core::mocking::data::{self, Distribution, generation};
     use std::error::Error as _;
-    let source = r#"(run_root:task {name: "run"}) {output: 1 / context.trace_index, input: run.input};
-(run:agent) {input: null, output: run_root.output};
-(run)-|:next|->(run_root);"#;
+    let source = r#"(run_root:task{name: "run"} {output: 1 / context.trace_index, input: run.input});
+(run:agent {input: null, output: run_root.output});
+(run)-|:control|->(run_root);"#;
     let error = data::generate(
         bts_core::providers::braintrust::mocking::compile(source).unwrap(),
         1,
         Duration::from_secs(60),
-        Distribution::Linear,
+        Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap_err();
     let evaluation = error.source().unwrap().downcast_ref::<generation::EvaluationError>().unwrap();
@@ -164,17 +171,16 @@ fn materialization_errors_expose_the_failure_and_event() {
     use bts_core::mocking::data::{self, Distribution, generation};
     let error = data::generate(
         bts_core::providers::braintrust::mocking::compile(
-            r#"(run_root:task {name: "run"}) {input: run.input};
-(run:agent) {input: null, output: null};
-(run)-|:next|->(run_root);"#,
+            r#"(run_root:task{name: "run"} {input: run.input});
+(run:agent {input: null, output: null});
+(run)-|:control|->(run_root);"#,
         )
         .unwrap(),
         1,
         Duration::from_nanos(1),
-        Distribution::Linear,
+        Distribution::Even,
         UNIX_EPOCH + Duration::from_secs(3600),
         42,
-        &(),
     )
     .unwrap_err();
     let data::Error::Materialize(error) = error else {
@@ -221,18 +227,27 @@ fn experiment_preview_keeps_the_underlying_generation_failure() {
     use bts_core::mocking::data::generation;
     let model = bts_core::providers::braintrust::mocking::compile(
         r#"
-        (run:agent) {input: null, output: null};
-        (run)-|:next|->(root:task) {input: run.input};
-        (root)=|:repeat {count: range(-2, -1)}|=>[-|:calls|->(step:tool)];
-        (one:case) {input: "hello"};
-        (cases:dataset) {cases: [(one)]};
-        (quality:scorer) {score: 1};
-        (trial:experiment) {dataset: (cases), task: (root), scorers: [(quality)]};
+        (run:agent {input: null, output: null});
+        (run)-|:control|->(root:task {input: run.input});
+        (root)=|:each{items: 0..1 / range(0, 0)}|=>[-|:calls|->(step:tool)];
+        (one:case {input: "hello"});
+        (cases:dataset {cases: [(one)]});
+        (quality:scorer {score: 1});
+        (trial:experiment {dataset: (cases), task: (root), scorers: [(quality)]});
     "#,
     )
     .unwrap();
-    let error =
-        experiments::preview(&model, &[], Path::new("shape.bt"), 42, UNIX_EPOCH + Duration::from_secs(3600)).unwrap_err();
+    let error = experiments::preview(
+        experiments::Request {
+            model: &model,
+            path: Path::new("shape.bt"),
+            selectors: &[],
+            seed: 42,
+            now: UNIX_EPOCH + Duration::from_secs(3600),
+        },
+        None,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("experiment \"trial\", row"));
     let mut cause: &dyn std::error::Error = &error;
     while let Some(source) = cause.source() {
@@ -240,6 +255,6 @@ fn experiment_preview_keeps_the_underlying_generation_failure() {
     }
     assert_eq!(
         cause.downcast_ref::<generation::EvaluationError>().unwrap().kind(),
-        generation::EvaluationErrorKind::NegativeRepeatCount
+        generation::EvaluationErrorKind::DivisionByZero
     );
 }

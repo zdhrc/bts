@@ -1,5 +1,5 @@
 use bts_core::mocking::data::{self, Distribution, Value};
-use bts_core::providers::braintrust::Bundle;
+use bts_core::providers::agent::Bundle;
 use bts_core::providers::{Contributor, Provider};
 use bts_lang::semantics::{Source, compile_module_with_provider};
 
@@ -24,7 +24,7 @@ const SOURCE: &str = include_str!("fixtures/generation.bt");
 fn generates_correlated_session_events() {
     let model = compile(SOURCE).unwrap();
     let now = UNIX_EPOCH + Duration::from_secs(86_400);
-    let batch = data::generate(model, 20, Duration::from_secs(3_600), Distribution::Linear, now, 42, &()).unwrap();
+    let batch = data::generate(model, 20, Duration::from_secs(3_600), Distribution::Even, now, 42).unwrap();
 
     assert_eq!(batch.trace_count, 20);
     let roots: Vec<_> = batch.events.iter().filter(|event| event.span_parents.is_empty()).collect();
@@ -86,10 +86,9 @@ fn reproduces_the_same_events_with_a_fixed_seed() {
             compile(SOURCE).unwrap(),
             3,
             Duration::from_secs(600),
-            Distribution::Sine,
+            "daily".parse().unwrap(),
             now,
             42,
-            &(),
         )
         .unwrap();
         batch.assign_stable_ids("generation-test");
@@ -102,7 +101,7 @@ fn reproduces_the_same_events_with_a_fixed_seed() {
 #[test]
 fn preserves_native_seeded_samples() {
     let source = r#"
-        (sampling:task) {
+        (sampling:task {
             input: sampler.input,
             output: {
                 integer: range(-10, 10),
@@ -113,32 +112,32 @@ fn preserves_native_seeded_samples() {
                 hex: hex(8),
                 alphanum: alphanum(8),
             },
-        };
-        (sampler:agent) {input: null, output: sampling.output};
-        (sampler)-|:next|->(sampling);
+        });
+        (sampler:agent {input: null, output: sampling.output});
+        (sampler)-|:control|->(sampling);
     "#;
-    // captured from the original 64-bit native generator
+    // captured from the generator, and fixed by the seed, the trace and the place of each draw in the plan
     let expected = [
         (
             0,
             serde_json::json!([
                 {
-                    "integer": 10,
+                    "integer": 5,
                     "choice": "alpha",
                     "weighted": "burst",
                     "chance": true,
-                    "uuid": "0db107f7-53c0-422c-b3fd-475fe0114ae9",
-                    "hex": "9daf119a",
-                    "alphanum": "MjIhecBT"
+                    "uuid": "106b8084-99b4-4c03-93ff-eb5c2dfdb740",
+                    "hex": "b147fa39",
+                    "alphanum": "EesemCck"
                 },
                 {
-                    "integer": -5,
-                    "choice": "alpha",
+                    "integer": 9,
+                    "choice": "beta",
                     "weighted": "steady",
                     "chance": true,
-                    "uuid": "1e007435-896d-4761-874d-0067e9312c69",
-                    "hex": "6b559921",
-                    "alphanum": "qhDh7XAq"
+                    "uuid": "72e9f058-670c-4f15-a16c-c7a3b3b63934",
+                    "hex": "d251cdc3",
+                    "alphanum": "3N0TjFNL"
                 }
             ]),
         ),
@@ -146,22 +145,22 @@ fn preserves_native_seeded_samples() {
             42,
             serde_json::json!([
                 {
-                    "integer": -6,
+                    "integer": -2,
                     "choice": "gamma",
                     "weighted": "steady",
                     "chance": false,
-                    "uuid": "fa0552f9-657f-45da-8cf7-06f5fed89d5b",
-                    "hex": "2a9e71e2",
-                    "alphanum": "qVjkXWW7"
+                    "uuid": "cd1c1de4-2ec1-45e6-85a7-ba223911f7b6",
+                    "hex": "5966ea3d",
+                    "alphanum": "uvDePKor"
                 },
                 {
-                    "integer": -6,
-                    "choice": "alpha",
-                    "weighted": "burst",
+                    "integer": 10,
+                    "choice": "gamma",
+                    "weighted": "steady",
                     "chance": false,
-                    "uuid": "35ef89eb-f8d8-48b7-8586-fda39ba3b61f",
-                    "hex": "4cb85c37",
-                    "alphanum": "Rl10wJDE"
+                    "uuid": "11f2add5-d046-4d2c-9646-51dda47d465e",
+                    "hex": "d59545e3",
+                    "alphanum": "p5tFJfru"
                 }
             ]),
         ),
@@ -169,22 +168,22 @@ fn preserves_native_seeded_samples() {
             u64::MAX,
             serde_json::json!([
                 {
-                    "integer": -8,
-                    "choice": "beta",
+                    "integer": 8,
+                    "choice": "gamma",
                     "weighted": "burst",
                     "chance": true,
-                    "uuid": "b09f5e2d-909c-43a1-a275-f3e3d182ea20",
-                    "hex": "e544e8b6",
-                    "alphanum": "GEdnZET4"
+                    "uuid": "9102c722-5247-4d9f-afce-e559014b6e55",
+                    "hex": "d62a59e6",
+                    "alphanum": "pLaDAt8z"
                 },
                 {
-                    "integer": -10,
+                    "integer": 10,
                     "choice": "beta",
                     "weighted": "steady",
-                    "chance": false,
-                    "uuid": "55bef189-0e4b-485f-8cbb-e060614354c9",
-                    "hex": "6b1e2c38",
-                    "alphanum": "NMGGYH8B"
+                    "chance": true,
+                    "uuid": "8bda2f12-f0a1-4592-ba79-7904fdb25776",
+                    "hex": "ee698c2b",
+                    "alphanum": "bGhHCJRK"
                 }
             ]),
         ),
@@ -194,10 +193,9 @@ fn preserves_native_seeded_samples() {
             compile(source).unwrap(),
             2,
             Duration::from_secs(60),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(1_735_689_660),
             seed,
-            &(),
         )
         .unwrap();
         let outputs: Vec<_> = batch
@@ -213,7 +211,7 @@ fn preserves_native_seeded_samples() {
 #[test]
 fn language_composition_is_seeded_and_preserves_structure() {
     let source = r#"
-(language:task) {
+(language:task {
     input: author.input,
     local: {selected: sample([0, 1, 2, 3, 4, 5], 3)},
     output: {
@@ -227,19 +225,18 @@ fn language_composition_is_seeded_and_preserves_structure() {
         duplicates: sample(["same", "same"], 2),
         zero: sample([], 0),
     },
-};
-(author:agent) {input: null, output: language.output};
-(author)-|:next|->(language);
+});
+(author:agent {input: null, output: language.output});
+(author)-|:control|->(language);
 "#;
     let generate = || {
         data::generate(
             compile(source).unwrap(),
             32,
             Duration::from_secs(3600),
-            Distribution::Linear,
+            Distribution::Even,
             UNIX_EPOCH + Duration::from_secs(86400),
             42,
-            &(),
         )
         .unwrap()
     };
@@ -269,7 +266,7 @@ fn language_composition_is_seeded_and_preserves_structure() {
     assert!(selections.len() > 1);
     assert_eq!(
         first.events[0].output.as_ref().unwrap()["selected"].as_array().unwrap(),
-        &[Value::from(0), Value::from(1), Value::from(2)]
+        &[Value::from(0), Value::from(2), Value::from(3)]
     );
 }
 
@@ -290,7 +287,7 @@ fn language_composition_rejects_invalid_values() {
         "sample([1], 1.0)",
     ] {
         let source = format!(
-            "(t:task) {{input: a.input, output: {expression}}}; (a:agent) {{input: null, output: t.output}}; (a)-|:next|->(t);"
+            "(t:task {{input: a.input, output: {expression}}}); (a:agent {{input: null, output: t.output}}); (a)-|:control|->(t);"
         );
         let model = compile(&source).unwrap();
         assert!(
@@ -298,10 +295,9 @@ fn language_composition_rejects_invalid_values() {
                 model,
                 1,
                 Duration::from_secs(3600),
-                Distribution::Linear,
+                Distribution::Even,
                 UNIX_EPOCH + Duration::from_secs(86400),
-                42,
-                &()
+                42
             )
             .is_err(),
             "{expression}"

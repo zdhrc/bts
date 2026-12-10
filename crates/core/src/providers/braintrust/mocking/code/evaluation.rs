@@ -1,18 +1,89 @@
+//! The eval entrypoints of a built agent, one for each experiment.
 use super::{CodeTarget, Error, registrations};
-use crate::dsl::{Model, Scorer, ScorerKind, ScorerLang};
 use crate::mocking::code::{
     self, Assembly, CodeGroup, CodebaseContext, CodebasePlan, Judge, Module, SourceFile, Target, languages::Languages,
     lowering, planning,
 };
+use crate::mocking::{Model, Scorer, ScorerKind, ScorerLang};
 use crate::providers::braintrust::naming::slugify;
+use crate::providers::braintrust::{Dataset, Experiment, resources};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
 };
 
+struct Evaluation<'m> {
+    pub experiment: &'m Experiment,
+    pub dataset: &'m Dataset,
+    pub agent: String,
+    pub module: String,
+    pub scorers: Vec<&'m Scorer>,
+}
+
+fn evals(model: &Model) -> Result<Vec<Evaluation<'_>>, String> {
+    let mut plans = Vec::new();
+    let mut names = HashSet::new();
+    let resources = resources(model);
+    for experiment in &resources.experiments {
+        let matches = (model.agents.iter())
+            .filter(|agent| agent.entry == experiment.task)
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return Err(format!(
+                "experiment {:?} must target exactly one agent's trace entrypoint",
+                experiment.name
+            ));
+        }
+        let stem = planning::module_stem(&matches[0].name)?;
+        let stem = if stem.ends_with("_agent") {
+            stem
+        } else {
+            format!("{stem}_agent")
+        };
+        let eval_stem = planning::module_stem(&experiment.name)?;
+        if !names.insert(eval_stem.clone()) {
+            return Err(format!("multiple experiments generate {eval_stem}"));
+        }
+        let dataset = resources
+            .datasets
+            .iter()
+            .find(|d| d.name == experiment.dataset)
+            .expect("validated dataset");
+        let scorers = experiment
+            .scorers
+            .iter()
+            .map(|name| model.scorers.iter().find(|s| &s.name == name).expect("validated scorer"))
+            .collect();
+        plans.push(Evaluation {
+            experiment,
+            dataset,
+            agent: stem,
+            module: eval_stem,
+            scorers,
+        });
+    }
+    let mut ordered = Vec::with_capacity(plans.len());
+    let mut completed = HashSet::new();
+    while !plans.is_empty() {
+        let next = plans.iter().position(|plan| {
+            plan.experiment
+                .baseline
+                .as_ref()
+                .is_none_or(|baseline| completed.contains(baseline.as_str()))
+        });
+        let Some(index) = next else {
+            return Err("generated eval baselines must be present and have no dependency cycles".into());
+        };
+        let plan = plans.remove(index);
+        completed.insert(plan.experiment.name.as_str());
+        ordered.push(plan);
+    }
+    Ok(ordered)
+}
+
 pub(super) fn assemble(model: &Model, lang: ScorerLang, project: &str, seed: u64) -> Result<Vec<SourceFile>, Error> {
-    let plans = planning::evals(model).map_err(Error::Agent)?;
-    if model.experiments.is_empty() {
+    let plans = evals(model).map_err(Error::Agent)?;
+    if plans.is_empty() {
         return Ok(Vec::new());
     }
     let target = EvaluationTarget {
@@ -23,7 +94,7 @@ pub(super) fn assemble(model: &Model, lang: ScorerLang, project: &str, seed: u64
         .iter()
         .flat_map(|plan| plan.scorers.iter().map(|scorer| &scorer.name))
         .collect::<BTreeSet<_>>();
-    let group = |scorer: &crate::dsl::Scorer| {
+    let group = |scorer: &crate::mocking::Scorer| {
         matches!(scorer.kind, ScorerKind::Code { .. })
             .then(|| scorer.file.clone().or_else(|| target.slug(&scorer.name)))
             .flatten()
@@ -52,11 +123,12 @@ pub(super) fn assemble(model: &Model, lang: ScorerLang, project: &str, seed: u64
             }
         }
     }
-    let scorers = code::assemble(&scorers, Some(lang), &Languages, &target).map_err(|error| Error::Agent(error.to_string()))?;
+    let scorers =
+        code::assemble(model, &scorers, Some(lang), &Languages, &target).map_err(|error| Error::Agent(error.to_string()))?;
     let exports = target.exports.into_inner();
     let mut files = Vec::new();
     for plan in &plans {
-        let rows = lowering::cases(model, plan.dataset, seed, lang).map_err(Error::Agent)?;
+        let rows = lowering::cases(model, &plan.dataset.name, &plan.dataset.cases, seed, lang).map_err(Error::Agent)?;
         files.extend(evaluation(plan, &rows, lang, project, &exports));
     }
     files.push(runner(&plans, lang, project));
@@ -142,7 +214,7 @@ impl Target for EvaluationTarget {
 }
 
 fn evaluation(
-    plan: &planning::Evaluation<'_>,
+    plan: &Evaluation<'_>,
     rows: &[serde_json::Value],
     lang: ScorerLang,
     project: &str,
@@ -221,7 +293,7 @@ fn evaluation(
     ]
 }
 
-fn runner(plans: &[planning::Evaluation<'_>], lang: ScorerLang, project: &str) -> SourceFile {
+fn runner(plans: &[Evaluation<'_>], lang: ScorerLang, project: &str) -> SourceFile {
     let project = serde_json::to_string(project).unwrap();
     let mut imports = String::new();
     let mut steps = Vec::new();
@@ -336,29 +408,32 @@ if (import.meta.main) {{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::{Number, Value};
+    use bts_lang::{Number, Value};
     use code::Item;
 
     #[test]
     fn selected_scorers_reject_output_collisions_with_unselected_definitions() {
         let model = crate::providers::braintrust::mocking::compile(
-            r#"(task_root:task {name: "task"}) {input: task.input, output: self.input};
-(task:agent) {input: "hello", output: task_root.output};
-(task)-|:next|->(task_root);
-(dataset_cases_one:case {name: "one"}) {input: "hello"};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};
-("first":scorer {file: "a-b"}) {score: 1};
-("second":scorer {file: "a_b"}) {score: 0.5};
-("judge-a":scorer) {judge: {model: "gpt-4o-mini", prompt: "Check ${context.output}", options: {yes: 1, no: 0}}};
-("judge_a":scorer) {judge: {model: "gpt-4o-mini", prompt: "Check ${context.output}", options: {yes: 1, no: 0}}};
-("safe":scorer) {score: 1};
-(experiment_code:experiment {name: "code"}) {task: (task_root), dataset: (dataset_cases), scorers: [("first")]};
-(experiment_judge:experiment {name: "judge"}) {task: (task_root), dataset: (dataset_cases), scorers: [("judge-a")]};
-(experiment_safe:experiment {name: "safe"}) {task: (task_root), dataset: (dataset_cases), scorers: [("safe")]};"#,
+            r#"(task_root:task{name: "task"} {input: task.input, output: self.input});
+(task:agent {input: "hello", output: task_root.output});
+(task)-|:control|->(task_root);
+(dataset_cases_one:case{name: "one"} {input: "hello"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});
+("first":scorer{file: "a-b"} {score: 1});
+("second":scorer{file: "a_b"} {score: 0.5});
+("judge-a":scorer {judge: {model: "gpt-4o-mini", prompt: "Check ${context.output}", options: {yes: 1, no: 0}}});
+("judge_a":scorer {judge: {model: "gpt-4o-mini", prompt: "Check ${context.output}", options: {yes: 1, no: 0}}});
+("safe":scorer {score: 1});
+(experiment_code:experiment{name: "code"} {task: (task_root), dataset: (dataset_cases), scorers: [("first")]});
+(experiment_judge:experiment{name: "judge"} {task: (task_root), dataset: (dataset_cases), scorers: [("judge-a")]});
+(experiment_safe:experiment{name: "safe"} {task: (task_root), dataset: (dataset_cases), scorers: [("safe")]});"#,
         )
         .unwrap();
         for lang in [ScorerLang::Python, ScorerLang::Typescript] {
-            let select = |name| crate::selection::agents(&model, &[format!("experiment.{name}").parse().unwrap()]).unwrap();
+            let select = |name| {
+                crate::providers::braintrust::mocking::select_agents(&model, &[format!("experiment.{name}").parse().unwrap()])
+                    .unwrap()
+            };
             let error = assemble(&select("judge"), lang, "test", 42).err().unwrap();
             assert!(error.to_string().contains("both generate"));
             assert!(error.to_string().contains("judge-a"));
@@ -376,17 +451,17 @@ mod tests {
     #[test]
     fn selected_evaluations_preserve_complete_packed_scorer_modules() {
         let model = crate::providers::braintrust::mocking::compile(
-            r#"(task_root:task {name: "task"}) {input: task.input, output: self.input};
-(task:agent) {input: "hello", output: task_root.output};
-(task)-|:next|->(task_root);
-(dataset_cases_one:case {name: "one"}) {input: "hello"};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};
-("quality":scorer) {score: 1};
-("coverage":scorer {file: "quality"}) {score: 0.5};
-("length":scorer {file: "quality"}) {score: 0.75};
-("unrelated":scorer) {score: 0};
-(experiment_first:experiment {name: "first"}) {task: (task_root), dataset: (dataset_cases), scorers: [("quality")]};
-(experiment_second:experiment {name: "second"}) {task: (task_root), dataset: (dataset_cases), scorers: [("coverage")]};"#,
+            r#"(task_root:task{name: "task"} {input: task.input, output: self.input});
+(task:agent {input: "hello", output: task_root.output});
+(task)-|:control|->(task_root);
+(dataset_cases_one:case{name: "one"} {input: "hello"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});
+("quality":scorer {score: 1});
+("coverage":scorer{file: "quality"} {score: 0.5});
+("length":scorer{file: "quality"} {score: 0.75});
+("unrelated":scorer {score: 0});
+(experiment_first:experiment{name: "first"} {task: (task_root), dataset: (dataset_cases), scorers: [("quality")]});
+(experiment_second:experiment{name: "second"} {task: (task_root), dataset: (dataset_cases), scorers: [("coverage")]});"#,
         )
         .unwrap();
         for lang in [ScorerLang::Python, ScorerLang::Typescript] {
@@ -394,7 +469,11 @@ mod tests {
             let mut existing = BTreeMap::new();
             let mut previous = None;
             for name in ["first", "second"] {
-                let selected = crate::selection::agents(&model, &[format!("experiment.{name}").parse().unwrap()]).unwrap();
+                let selected = crate::providers::braintrust::mocking::select_agents(
+                    &model,
+                    &[format!("experiment.{name}").parse().unwrap()],
+                )
+                .unwrap();
                 let built = assemble(&selected, lang, "test", 42).unwrap();
                 assert!(built.iter().all(|file| !file.name.contains("unrelated")));
                 let source = &built.iter().find(|file| file.name == callable).unwrap().contents;
@@ -425,11 +504,14 @@ mod tests {
             exports: RefCell::default(),
         };
         let score = Value::Num(Number::Int(1));
+        let graph = bts_lang::Model::default();
         let items = [Item {
             name: "quality",
             slug: "quality",
             score: &score,
             steps: &[],
+            graph: &graph,
+            functions: &[],
         }];
         let source = target
             .code(
@@ -458,17 +540,17 @@ mod tests {
         use std::{fs, process::Command};
 
         let model = crate::providers::braintrust::mocking::compile(
-            r#"(baseline_root:task {name: "baseline"}) {input: baseline.input, output: "baseline"};
-(baseline:agent) {input: "question", output: baseline_root.output};
-(baseline)-|:next|->(baseline_root);
-(candidate_root:task {name: "candidate"}) {input: candidate.input, output: "candidate"};
-(candidate:agent) {input: "question", output: candidate_root.output};
-(candidate)-|:next|->(candidate_root);
-(dataset_cases_one:case {name: "one"}) {input: "question", expected: "answer"};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};
-("helpful":scorer) {judge: {model: "gpt-4o-mini", prompt: "Check ${context.output} for ${context.input}", options: {yes: 1, no: 0}}};
-(experiment_candidate:experiment {name: "candidate"}) {dataset: (dataset_cases), task: (candidate_root), scorers: [("helpful")], baseline: (experiment_baseline)};
-(experiment_baseline:experiment {name: "baseline"}) {dataset: (dataset_cases), task: (baseline_root), scorers: [("helpful")]};"#,
+            r#"(baseline_root:task{name: "baseline"} {input: baseline.input, output: "baseline"});
+(baseline:agent {input: "question", output: baseline_root.output});
+(baseline)-|:control|->(baseline_root);
+(candidate_root:task{name: "candidate"} {input: candidate.input, output: "candidate"});
+(candidate:agent {input: "question", output: candidate_root.output});
+(candidate)-|:control|->(candidate_root);
+(dataset_cases_one:case{name: "one"} {input: "question", expected: "answer"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});
+("helpful":scorer {judge: {model: "gpt-4o-mini", prompt: "Check ${context.output} for ${context.input}", options: {yes: 1, no: 0}}});
+(experiment_candidate:experiment{name: "candidate"} {dataset: (dataset_cases), task: (candidate_root), scorers: [("helpful")], baseline: (experiment_baseline)});
+(experiment_baseline:experiment{name: "baseline"} {dataset: (dataset_cases), task: (baseline_root), scorers: [("helpful")]});"#,
         )
         .unwrap();
         for lang in [ScorerLang::Python, ScorerLang::Typescript] {

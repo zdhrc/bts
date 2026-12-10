@@ -1,3 +1,4 @@
+//! Writes a planned codebase into a directory.
 mod diff;
 
 use super::{CodebasePlan, ExistingFiles};
@@ -185,7 +186,7 @@ impl std::error::Error for Error {
     }
 }
 
-use crate::dsl::ScorerLang;
+use crate::mocking::ScorerLang;
 use std::io::Write;
 use std::process::{Command, Stdio};
 

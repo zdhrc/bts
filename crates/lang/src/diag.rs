@@ -1,3 +1,4 @@
+//! Diagnostics: what is wrong, in which phase and where in the source.
 use std::fmt;
 
 /// A diagnostic describing a failure and its location in source.
@@ -87,7 +88,7 @@ impl fmt::Display for DiagPhase {
 /// `start` is inclusive and `end` is exclusive. These are not character indexes.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct SrcRange {
-    /// Source index within a compilation, with user source at zero.
+    /// Source index within a compilation, with user files first.
     pub source: usize,
     /// The inclusive starting byte offset.
     pub start: usize,

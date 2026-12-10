@@ -1,15 +1,17 @@
+//! The `write experiments` command.
 use crate::config::Settings;
 use crate::diag::SourceDiags;
 use crate::logging;
 use crate::selection::ResourceSelector;
 use bts_core::providers::DataProvider;
 use bts_core::providers::Provider as _;
+use bts_core::providers::braintrust::features::experiments;
 
 use serde_json::json;
-use std::{fmt, fs, path::PathBuf, time::SystemTime};
+use std::{fmt, path::PathBuf, time::SystemTime};
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// The bts module containing experiments, datasets, tasks, and scorers.
+    /// The bts file or module directory containing experiments, datasets, tasks, and scorers.
     #[arg(long, value_name = "PATH")]
     from: PathBuf,
     /// Select an experiment. Repeat to select more, including any referenced baseline.
@@ -18,10 +20,13 @@ pub struct Args {
     /// The seed for task generation. It does not control randomness in deployed scorers.
     #[arg(long)]
     seed: Option<u64>,
-    /// Preview local dataset cases and generated tasks without invoking scorers.
+    /// Generate from the synced dataset and check the deployed scorers without invoking them or writing.
     #[arg(long)]
     dry_run: bool,
-    /// Print the final run summary as JSON.
+    /// With --dry-run, read cases from the dataset definitions in the file and contact nothing.
+    #[arg(long, requires = "dry_run")]
+    local: bool,
+    /// Print the final run summary as JSON. Cannot be used with --dry-run.
     #[arg(long, conflicts_with = "dry_run")]
     json: bool,
     /// Print phase timings to standard error.
@@ -44,34 +49,34 @@ impl Args {
     }
 
     fn execute(self, settings: &Settings) -> Result<(), Error> {
-        let source = fs::read_to_string(&self.from).map_err(Error::Read)?;
+        let source = crate::source::Module::read(&self.from).map_err(Error::Read)?;
         let model = crate::providers::SELECTED
-            .compile_module(&source, false)
-            .map_err(|errors| Error::Invalid(SourceDiags::new(&self.from.display().to_string(), &source, errors)))?;
-        bts_core::providers::braintrust::features::experiments::validate_selection(&model, &self.select)?;
+            .compile_declared(&source.files(), false)
+            .map_err(|errors| Error::Invalid(SourceDiags::module(&source, errors)))?;
+        experiments::validate_selection(&model, &self.select)?;
         let seed = self.seed.unwrap_or_else(rand::random);
         eprintln!("seed: {seed}");
-        let now = SystemTime::now();
-        if self.dry_run {
-            let preview =
-                bts_core::providers::braintrust::features::experiments::preview(&model, &self.select, &self.from, seed, now)?;
+        let request = experiments::Request {
+            model: &model,
+            path: &self.from,
+            selectors: &self.select,
+            seed,
+            now: SystemTime::now(),
+        };
+        if self.local {
+            let preview = experiments::preview(request, None)?;
             println!("{}", serde_json::to_string_pretty(&preview).map_err(Error::Encode)?);
             return Ok(());
         }
         let client = crate::providers::SELECTED
             .client(&crate::providers::braintrust::config(settings)?)
             .map_err(Error::Client)?;
-        let result = bts_core::providers::braintrust::features::experiments::run(
-            &model,
-            &self.select,
-            &self.from,
-            seed,
-            now,
-            &client,
-            &mut |experiments, calls| {
-                eprintln!("generating {experiments} experiments; invoking scorers {calls} times");
-            },
-        )?;
+        if self.dry_run {
+            let preview = experiments::preview(request, Some(&client)).map_err(Error::Core)?;
+            println!("{}", serde_json::to_string_pretty(&preview).map_err(Error::Encode)?);
+            return Ok(());
+        }
+        let result = experiments::run(request, &client, &mut |event| eprintln!("{}", render_progress(event)))?;
         let summaries = result.summaries;
         let outcome = result.result;
         if self.json {
@@ -82,9 +87,7 @@ impl Args {
             println!("{summary}");
         } else {
             for summary in summaries {
-                if let bts_core::providers::braintrust::features::experiments::Status::Complete { results, spans } =
-                    summary.status
-                {
+                if let experiments::Status::Complete { results, spans } = summary.status {
                     println!(
                         "wrote {}: {} results, {} spans (experiment {})",
                         summary.name, results, spans, summary.id
@@ -109,10 +112,20 @@ pub enum Error {
     ProviderConfig(bts_core::providers::braintrust::config::Error),
     Client(crate::client::Error),
     Encode(serde_json::Error),
-    Core(bts_core::providers::braintrust::features::experiments::Error),
+    Core(experiments::Error),
 }
-fn render_core_error(error: &bts_core::providers::braintrust::features::experiments::Error) -> String {
-    use bts_core::providers::braintrust::features::experiments::Error;
+fn render_progress(event: experiments::Progress) -> String {
+    match event {
+        experiments::Progress::Planned {
+            experiments,
+            scorer_calls,
+        } => format!("generating {experiments} experiments; invoking scorers {scorer_calls} times"),
+        experiments::Progress::Created { name, id } => format!("created {name} (experiment {id}); writing results"),
+    }
+}
+
+fn render_core_error(error: &experiments::Error) -> String {
+    use experiments::Error;
     match error {
         Error::Selection(message) => format!("--select: {message}"),
         Error::MissingBaseline { baseline, .. } => format!("{error}; add --select 'experiment[\"{baseline}\"]'"),
@@ -157,8 +170,8 @@ impl From<crate::config::Error> for Error {
         Self::Config(error)
     }
 }
-impl From<bts_core::providers::braintrust::features::experiments::Error> for Error {
-    fn from(error: bts_core::providers::braintrust::features::experiments::Error) -> Self {
+impl From<experiments::Error> for Error {
+    fn from(error: experiments::Error) -> Self {
         Self::Core(error)
     }
 }

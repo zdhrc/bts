@@ -1,21 +1,22 @@
+//! The `build` command: scorer files or a callable mock agent, written from a shape.
 use crate::config::Settings;
 use crate::diag::SourceDiags;
 use crate::logging;
-use crate::providers::{AgentAdapter, CodeAdapter, braintrust};
+use crate::providers::{AgentAdapter, CodeAdapter, Plain, braintrust};
 use crate::{code, selection};
 use bts_core::providers::CodeProvider;
 use bts_core::providers::Provider as _;
 use code::AgentTarget as _;
-use std::{env, fmt, fs, path::PathBuf};
+use std::{env, fmt, path::PathBuf};
 
 #[derive(Debug, clap::Args)]
-#[command(about = "build scorer files or a callable mock agent")]
+#[command(about = "Build scorer files or a callable mock agent.")]
 pub struct Args {
     /// The artifact to generate; defaults to scorers.
     #[arg(value_enum, default_value = "scorers")]
     target: Artifact,
 
-    /// The bts shape file to build.
+    /// The bts file or module directory to build.
     #[arg(long, value_name = "PATH")]
     from: PathBuf,
 
@@ -64,7 +65,7 @@ impl Lang {
 
 impl Args {
     pub fn run(self) -> Result<(), Error> {
-        let settings = Settings::load()?;
+        let settings = Settings::load().map_err(|error| Error::Braintrust(Box::new(error.into())))?;
         let log_path = logging::init("build", self.profile, &settings);
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
@@ -72,9 +73,27 @@ impl Args {
             "run started",
         );
 
-        let result = match self.target {
-            Artifact::Scorers => self.execute(&braintrust::Adapter),
-            Artifact::Agent => self.execute_agent(&braintrust::Adapter),
+        // a module that declares braintrust builds for it, and any other builds code that depends on no service
+        let options = matches!(self.target, Artifact::Scorers) && (!self.select.is_empty() || self.seed.is_some());
+        let result = match self.compile::<braintrust::Adapter>() {
+            // options a scorer build does not take are reported before the shape is read
+            _ if options => Err(Error::Braintrust(Box::new(BuildError::AgentOptions))),
+            Err(error) => Err(Error::Braintrust(Box::new(error))),
+            Ok(compiled) => {
+                let declared = &compiled.0.walked.graph.providers;
+                match (self.target, declared.iter().any(|provider| provider == "braintrust")) {
+                    (Artifact::Scorers, true) => self
+                        .execute(&braintrust::Adapter, compiled)
+                        .map_err(|error| Error::Braintrust(Box::new(error))),
+                    (Artifact::Agent, true) => self
+                        .execute_agent(&braintrust::Adapter, compiled)
+                        .map_err(|error| Error::Braintrust(Box::new(error))),
+                    (Artifact::Scorers, false) => self.execute(&Plain, compiled).map_err(|error| Error::Plain(Box::new(error))),
+                    (Artifact::Agent, false) => self
+                        .execute_agent(&Plain, compiled)
+                        .map_err(|error| Error::Plain(Box::new(error))),
+                }
+            }
         };
         if let Err(error) = &result {
             tracing::error!(%error, "run failed");
@@ -86,11 +105,10 @@ impl Args {
         result
     }
 
-    fn execute<A: CodeAdapter>(self, adapter: &A) -> Result<(), ExecutionError<A>> {
+    fn execute<A: CodeAdapter>(self, adapter: &A, (model, source): Compiled) -> Result<(), ExecutionError<A>> {
         if !self.select.is_empty() || self.seed.is_some() {
             return Err(BuildError::AgentOptions);
         }
-        let (model, source) = self.compile::<A>()?;
         if model.scorers.is_empty() {
             return Err(BuildError::NoScorers);
         }
@@ -100,9 +118,8 @@ impl Args {
         let target = provider.code(&config);
         let emitter = provider.emitter();
         let assembly = tracing::info_span!("assemble")
-            .in_scope(|| code::assemble(&model.scorers, lang, &emitter, &target))
+            .in_scope(|| code::assemble(&model, &model.scorers, lang, &emitter, &target))
             .map_err(|error| match error {
-                // a function scorer code cannot run is a mistake in the shape, shown where it is called
                 code::AssemblyError::Unsupported(diags) => self.invalid(&source, diags),
                 error => BuildError::Plan(error),
             })?;
@@ -115,12 +132,12 @@ impl Args {
         self.write(plan, adapter, model.scorers.len())
     }
 
-    fn execute_agent<A: AgentAdapter>(self, adapter: &A) -> Result<(), ExecutionError<A>>
+    fn execute_agent<A: AgentAdapter>(self, adapter: &A, (model, source): Compiled) -> Result<(), ExecutionError<A>>
     where
         <A::Provider as CodeProvider>::Target: code::AgentTarget,
     {
-        let (model, source) = self.compile::<A>()?;
-        let model = selection::agents(&model, &self.select).map_err(BuildError::Selection)?;
+        let model =
+            bts_core::providers::braintrust::mocking::select_agents(&model, &self.select).map_err(BuildError::Selection)?;
         let lang = self
             .lang
             .map(Lang::into_model)
@@ -131,7 +148,6 @@ impl Args {
         let assembly = tracing::info_span!("assemble")
             .in_scope(|| adapter.assemble_agents(&model, lang, &target))
             .map_err(|error| match error {
-                // a function the agent cannot run is a mistake in the shape, shown where it is called
                 code::AgentError::Unsupported(diags) => self.invalid(&source, diags),
                 code::AgentError::Generation(reason) => BuildError::Agent(reason),
             })?;
@@ -147,20 +163,20 @@ impl Args {
     }
 
     // the source is returned with the model so a later stage can show a mistake where it was written
-    fn compile<A: CodeAdapter>(&self) -> Result<(bts_core::mocking::Model, String), ExecutionError<A>> {
-        let source = fs::read_to_string(&self.from).map_err(|source| BuildError::ReadShape {
+    fn compile<A: CodeAdapter>(&self) -> Result<Compiled, ExecutionError<A>> {
+        let source = crate::source::Module::read(&self.from).map_err(|source| BuildError::ReadShape {
             path: self.from.clone(),
             source,
         })?;
         let model = tracing::info_span!("compile")
-            .in_scope(|| crate::providers::SELECTED.compile_module(&source, false))
+            .in_scope(|| crate::providers::SELECTED.compile_declared(&source.files(), false))
             .map_err(|diags| self.invalid(&source, diags))?;
         Ok((model, source))
     }
 
-    fn invalid<A, E, T>(&self, source: &str, diags: crate::dsl::Diags) -> BuildError<A, E, T> {
+    fn invalid<A, E, T>(&self, source: &crate::source::Module, diags: bts_lang::Diags) -> BuildError<A, E, T> {
         BuildError::InvalidShape {
-            details: SourceDiags::new(&self.from.display().to_string(), source, diags),
+            details: SourceDiags::module(source, diags),
         }
     }
 
@@ -204,7 +220,32 @@ impl Args {
     }
 }
 
-pub type Error = ExecutionError<braintrust::Adapter>;
+type Compiled = (bts_core::mocking::Model, crate::source::Module);
+
+/// Why a build failed, for the provider the module was built with.
+#[derive(Debug)]
+pub enum Error {
+    Braintrust(Box<ExecutionError<braintrust::Adapter>>),
+    Plain(Box<ExecutionError<Plain>>),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Braintrust(source) => source.fmt(formatter),
+            Self::Plain(source) => source.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Braintrust(source) => std::error::Error::source(source),
+            Self::Plain(source) => std::error::Error::source(source),
+        }
+    }
+}
 
 type ExecutionError<A> = BuildError<
     <A as CodeAdapter>::Error,
@@ -234,10 +275,10 @@ impl<A: fmt::Display, E: fmt::Display, T: fmt::Display> fmt::Display for BuildEr
             Self::ReadShape { path, source } => {
                 write!(formatter, "failed to read shape {}: {source}", path.display())
             }
-            Self::InvalidShape { details } => write!(formatter, "invalid shape:\n{details}"),
+            Self::InvalidShape { details } => write!(formatter, "cannot build this shape:\n{details}"),
             Self::Agent(reason) => write!(formatter, "failed to build agents: {reason}"),
             Self::Format(reason) => write!(formatter, "failed to format generated code: {reason}"),
-            Self::NoScorers => formatter.write_str("the shape declares no scorer blocks"),
+            Self::NoScorers => formatter.write_str("the shape declares no scorer"),
             Self::AgentOptions => formatter.write_str("--select and --seed require the agent build target"),
             Self::Selection(source) => write!(formatter, "--select: {source}"),
             Self::Plan(source) => {
@@ -286,6 +327,7 @@ impl<A, E, T> From<crate::config::Error> for BuildError<A, E, T> {
 mod tests {
     use super::*;
     use clap::Parser as _;
+    use std::fs;
 
     #[derive(Debug, clap::Parser)]
     struct TestCli {
@@ -336,7 +378,13 @@ mod tests {
         for flags in [["--select", "agent.support"], ["--seed", "42"]] {
             let cli = TestCli::parse_from(["build", "--from", "missing.bt", flags[0], flags[1]]);
             assert!(matches!(
-                cli.args.execute(&braintrust::Adapter),
+                cli.args.execute(
+                    &braintrust::Adapter,
+                    (
+                        Default::default(),
+                        crate::source::Module::single("missing.bt".to_owned(), String::new())
+                    )
+                ),
                 Err(BuildError::AgentOptions)
             ));
         }
@@ -366,7 +414,7 @@ mod tests {
             ) -> Result<bts_core::providers::braintrust::mocking::code::CodeTarget, Self::Error> {
                 assert_eq!(model.agents.len(), 1);
                 assert_eq!(model.agents[0].name, "standalone");
-                assert!(model.experiments.is_empty());
+                assert!(bts_core::providers::braintrust::resources(model).experiments.is_empty());
                 assert_eq!(model.scorers.len(), 1);
                 assert_eq!(model.scorers[0].name, "quality");
                 Err(std::io::Error::other(format!("selected seed {seed}")))
@@ -375,32 +423,33 @@ mod tests {
         let path = std::env::temp_dir().join(format!("bts-agent-selection-{}.bt", uuid::Uuid::new_v4()));
         fs::write(
             &path,
-            r#"(agent_standalone:agent {name: "standalone"}) {input: null, output: standalone.output};
-(agent_standalone)-|:next|->(standalone);
-(standalone:task) {
+            r#"(braintrust:provider);
+(agent_standalone:agent{name: "standalone"} {input: null, output: standalone.output});
+(agent_standalone)-|:control|->(standalone);
+(standalone:task {
     output: "hello",
     input: agent_standalone.input
-};
-(agent_unrelated:agent {name: "unrelated"}) {input: null, output: unrelated.output};
-(agent_unrelated)-|:next|->(unrelated);
-(unrelated:task) {
+});
+(agent_unrelated:agent{name: "unrelated"} {input: null, output: unrelated.output});
+(agent_unrelated)-|:control|->(unrelated);
+(unrelated:task {
     output: "other",
     input: agent_unrelated.input
-};
-(cases:dataset) {
+});
+(cases:dataset {
     cases: [(one)]
-};
-(one:case) {
+});
+(one:case {
     input: "question"
-};
-(quality:scorer) {
+});
+(quality:scorer {
     score: 1
-};
-(experiment_unrelated:experiment {name: "unrelated"}) {
+});
+(experiment_unrelated:experiment{name: "unrelated"} {
     task: (unrelated),
     dataset: (cases),
     scorers: [(quality)]
-};"#,
+});"#,
         )
         .unwrap();
         let cli = TestCli::parse_from([
@@ -414,7 +463,7 @@ mod tests {
             "19",
         ]);
         assert!(matches!(
-            cli.args.execute_agent(&SelectedAgent),
+            cli.args.compile::<SelectedAgent>().and_then(|compiled| cli.args.execute_agent(&SelectedAgent, compiled)),
             Err(BuildError::Adapter(error)) if error.to_string() == "selected seed 19"
         ));
         let cli = TestCli::parse_from([
@@ -426,7 +475,9 @@ mod tests {
             "agent.missing",
         ]);
         assert!(matches!(
-            cli.args.execute_agent(&SelectedAgent),
+            cli.args
+                .compile::<SelectedAgent>()
+                .and_then(|compiled| cli.args.execute_agent(&SelectedAgent, compiled)),
             Err(BuildError::Selection(selection::Error::Unknown { .. }))
         ));
         fs::remove_file(path).unwrap();
@@ -456,13 +507,14 @@ mod tests {
         let path = std::env::temp_dir().join(format!("bts-scorer-adapter-{}.bt", uuid::Uuid::new_v4()));
         fs::write(
             &path,
-            r#"(quality:scorer) {
+            r#"(agent:provider);
+(quality:scorer {
     score: 1
-};"#,
+});"#,
         )
         .unwrap();
         let cli = TestCli::parse_from(["build", "--from", path.to_str().unwrap()]);
-        let result = cli.args.execute(&ScorerOnly);
+        let result = (cli.args.compile::<ScorerOnly>()).and_then(|compiled| cli.args.execute(&ScorerOnly, compiled));
         fs::remove_file(path).unwrap();
         assert!(matches!(result, Err(BuildError::Adapter(error)) if error.to_string() == "scorer settings"));
     }

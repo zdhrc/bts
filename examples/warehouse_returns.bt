@@ -1,0 +1,167 @@
+# A warehouse returns desk decides what to do with an item a customer sent back.
+# The authorization number and the item travel along the path through ports: the lookup gives them
+# and each later step takes them, so no step reaches back by name for what it was handed.
+# The warehouse system stands outside the agent and is mocked whole: it holds the authorizations
+# and what has been refunded, so a parcel scanned a second time is refused its second refund.
+# No tool names that system. One rule matches every tool that works on a return and points it there.
+
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
+# the return as it arrives at the dock: the item, why it came back and the state it is in
+(parcel:entity)
+    -|:control|->(:given{value: {carrier: "UPS", dock: "D4"}})
+    =|:exclusive|=>[
+        -|:control{weight: 4}|->(:given{value: {
+            tracking: "1Z84A20E0391557421",
+            rma: "RMA-20418",
+            sku: "KETTLE-1.7L-STEEL",
+            reason: "arrived dented",
+            condition: "damaged",
+            price: 64.00,
+        }}),
+        -|:control{weight: 3}|->(:given{value: {
+            tracking: "1Z84A20E0391560877",
+            rma: "RMA-20455",
+            sku: "DESK-LAMP-BRASS",
+            reason: "changed my mind",
+            condition: "unopened",
+            price: 89.50,
+        }}),
+        -|:control{weight: 2}|->(:given{value: {
+            tracking: "1Z84A20E0391562203",
+            rma: "RMA-20471",
+            sku: "THROW-WOOL-GREY",
+            reason: "not as described",
+            condition: "used",
+            price: 120.00,
+        }}),
+    ];
+
+# a tool that works on one return carries its authorization number and its item
++(return_tool:vertex {rma: {type: "string"}, sku: {type: "string"}})-|:extends|->(tool);
+
+# what a tool can ask of the warehouse system, each with what it is asked with
++(find_authorization:edge {tracking: {type: "string"}})
+    -|:extends|->(action);
++(record_inspection:edge {rma: {type: "string"}, dock: {type: "string"}, condition: {type: "string"}})
+    -|:extends|->(action);
++(issue_refund:edge {rma: {type: "string"}, amount: {type: "number"}, restock: {type: "boolean"}})
+    -|:extends|->(action);
+
+# what the warehouse does with a call: the first edge that can take it answers
++(returns_ledger:graph
+    -|:entry|->(open:vertex)
+        -|:find_authorization {reply: authorizations[find_authorization.tracking]}|->(open),
+    (open)-|:record_inspection {
+        returns[record_inspection.rma].condition: record_inspection.condition,
+        returns[record_inspection.rma].dock: record_inspection.dock,
+        inspections: inspections + 1,
+        reply: {condition: record_inspection.condition, inspection: inspections + 1},
+    }|->(open),
+    # a return is refunded once, so the same parcel scanned again is refused
+    (open)-|:issue_refund{guard: returns[issue_refund.rma].refunded == 0} {
+        returns[issue_refund.rma].refunded: issue_refund.amount,
+        paid_out: paid_out + issue_refund.amount,
+        reply: {rma: issue_refund.rma, refunded: issue_refund.amount, restocked: issue_refund.restock},
+        error: "this return was already refunded",
+    }|->(open),
+)
+    -|:accepts|->(find_authorization)
+    -|:accepts|->(record_inspection)
+    -|:accepts|->(issue_refund);
+
+# the warehouse system: the authorizations it issued, each return as it stands, and its running totals
+(wms:system{name: "wms"} {
+    authorizations: {
+        "1Z84A20E0391557421": {rma: "RMA-20418", sku: "KETTLE-1.7L-STEEL", reason: "arrived dented"},
+        "1Z84A20E0391560877": {rma: "RMA-20455", sku: "DESK-LAMP-BRASS", reason: "changed my mind"},
+        "1Z84A20E0391562203": {rma: "RMA-20471", sku: "THROW-WOOL-GREY", reason: "not as described"},
+    },
+    returns: {
+        "RMA-20418": {condition: "unseen", dock: "", refunded: 0},
+        "RMA-20455": {condition: "unseen", dock: "", refunded: 0},
+        "RMA-20471": {condition: "unseen", dock: "", refunded: 0},
+    },
+    inspections: 0,
+    paid_out: 0,
+}
+    (ledger:returns_ledger),
+);
+
+(returns_desk:agent {input: {tracking: parcel.attributes.tracking, dock: parcel.attributes.dock}, output: receive.output});
+(returns_desk)-|:control|->(receive:task{name: "process_return"} {
+    input: returns_desk.input,
+    output: refund.output,
+    metadata: {carrier: parcel.attributes.carrier},
+    tags: ["returns"],
+})
+    # the lookup gives the authorization number and the item to whatever follows it
+    -|:calls|->(lookup:return_tool{
+        name: "find_authorization",
+        description: "Find the return authorization for a parcel by its tracking number.",
+    } {
+        rma: ~|:data {parcel.attributes.rma}|~>,
+        sku: ~|:data {parcel.attributes.sku}|~>,
+        input: {tracking: receive.input.tracking},
+        duration: range(0.1, 0.3),
+    })
+        # the inspection takes both and relays them onward with what it found
+        -|:control|->(inspect:return_tool{
+            name: "record_inspection",
+            description: "Record the condition an item came back in at a dock.",
+        } {
+            rma: <~|:data rma|~>,
+            sku: <~|:data sku|~>,
+            input: {rma: self.rma, dock: receive.input.dock, condition: parcel.attributes.condition},
+            duration: range(0.4, 1.2),
+        })
+            -|:control|->(decide:llm{name: "decide_disposition"} {
+                input: [
+                    {
+                        role: "system",
+                        content: "Decide what happens to a returned item. Unopened items are restocked. Damaged items are refunded in full and scrapped. Used items are refunded less a 20 percent fee.",
+                    },
+                    {
+                        role: "user",
+                        content: format(
+                            "{} came back as {} because it {}.",
+                            lookup.output.sku,
+                            inspect.output.condition,
+                            lookup.output.reason,
+                        ),
+                    },
+                ],
+                output: {
+                    role: "assistant",
+                    content: inspect.output.condition == "unopened"
+                        ? "Restock it and refund the full price."
+                        : inspect.output.condition == "damaged"
+                            ? "Scrap it and refund the full price."
+                            : "Refund the price less the 20 percent fee and send it to outlet.",
+                },
+                metadata: {model: "claude-haiku-4-5", temperature: 0},
+                duration: lognormal(0.9, 0.3),
+            })
+                # the model issues the refund itself: its reply carries the call, and the arguments
+                # take the authorization number from the inspection, two steps back
+                -|:tool_call|->(refund:return_tool{
+                    name: "issue_refund",
+                    description: "Refund a return once. Fails when the return was already refunded.",
+                } {
+                    rma: <~|(inspect).rma|~,
+                    sku: <~|(inspect).sku|~,
+                    input: {
+                        rma: self.rma,
+                        amount: inspect.output.condition == "used"
+                            ? decimal(parcel.attributes.price * 0.8, 2)
+                            : parcel.attributes.price,
+                        restock: inspect.output.condition == "unopened",
+                    },
+                    duration: range(0.2, 0.6),
+                });
+
+# every tool that works on a return runs against the warehouse system and records the dock it ran at
+/:all (t:return_tool)/ => (t{system: wms} {metadata: {dock: parcel.attributes.dock}});

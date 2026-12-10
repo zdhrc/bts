@@ -1,3 +1,4 @@
+//! The line diff shown before a build overwrites a file.
 // Compare generated output with an existing local file before overwriting it.
 // Keep whitespace significant: a build should report any byte change.
 pub(super) fn changed(old: &str, new: &str) -> Option<String> {

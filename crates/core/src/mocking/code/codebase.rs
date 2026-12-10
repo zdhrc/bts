@@ -1,3 +1,4 @@
+//! The plan of the files a build writes and removes, made against what is already there.
 use super::contracts::{Assembly, Target};
 use std::path::{Path, PathBuf};
 

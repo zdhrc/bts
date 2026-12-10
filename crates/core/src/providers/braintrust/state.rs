@@ -6,9 +6,10 @@
 use crate::providers::braintrust::client;
 use crate::providers::braintrust::client::{ApiError, checked as check_response, get_objects, single};
 use crate::{
-    dsl::{Automation, AutomationKind, Dataset, Model},
+    mocking::Model,
     providers::braintrust::client::Client,
-    selection::{self, ResourceSelector},
+    providers::braintrust::{Automation, AutomationKind, Dataset},
+    selection::ResourceSelector,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -242,11 +243,12 @@ impl SyncState {
         selectors: &[ResourceSelector],
     ) -> Result<(Vec<&'a Automation>, HashSet<String>), Error> {
         let selection_type = match kind {
-            ResourceKind::TopicsAutomation => selection::AutomationType::Topics,
-            ResourceKind::ScorerAutomation => selection::AutomationType::Scorers,
+            ResourceKind::TopicsAutomation => crate::providers::braintrust::mocking::AutomationType::Topics,
+            ResourceKind::ScorerAutomation => crate::providers::braintrust::mocking::AutomationType::Scorers,
             _ => unreachable!(),
         };
-        let locals = selection::automations(model, selection_type, &[]).map_err(Error::Selection)?;
+        let locals =
+            crate::providers::braintrust::mocking::select_automations(model, selection_type, &[]).map_err(Error::Selection)?;
         let mut known: Vec<(String, Vec<String>)> = self
             .shape()
             .resources
@@ -265,7 +267,7 @@ impl SyncState {
                 known.push((rule.name.clone(), dependencies.clone()));
             }
         }
-        let names: HashSet<_> = selection::automation_names(selection_type, &known, selectors)
+        let names: HashSet<_> = crate::providers::braintrust::mocking::automation_names(selection_type, &known, selectors)
             .map_err(Error::Selection)?
             .into_iter()
             .collect();
@@ -277,7 +279,7 @@ impl SyncState {
         model: &'a Model,
         selectors: &[ResourceSelector],
     ) -> Result<(Vec<&'a Dataset>, HashSet<String>), Error> {
-        let local = selection::datasets(model, &[]).map_err(Error::Selection)?;
+        let local = crate::providers::braintrust::mocking::select_datasets(model, &[]).map_err(Error::Selection)?;
         let mut known = local
             .iter()
             .map(|d| d.name.clone())
@@ -289,7 +291,7 @@ impl SyncState {
                 .filter(|r| r.kind == ResourceKind::Dataset)
                 .map(|r| r.name.clone()),
         );
-        let names: HashSet<_> = selection::dataset_names(&known, selectors)
+        let names: HashSet<_> = crate::providers::braintrust::mocking::dataset_names(&known, selectors)
             .map_err(Error::Selection)?
             .into_iter()
             .collect();
@@ -366,7 +368,7 @@ impl SyncState {
         selected: &HashSet<String>,
         all: bool,
     ) -> Vec<TrackedResource> {
-        let mut local_names: HashSet<_> = model
+        let mut local_names: HashSet<_> = crate::providers::braintrust::resources(model)
             .automations
             .iter()
             .filter(|r| {
@@ -379,7 +381,12 @@ impl SyncState {
             .map(|r| r.name.as_str())
             .collect();
         if *kind == ResourceKind::Dataset {
-            local_names.extend(model.datasets.iter().map(|d| d.name.as_str()));
+            local_names.extend(
+                crate::providers::braintrust::resources(model)
+                    .datasets
+                    .iter()
+                    .map(|d| d.name.as_str()),
+            );
         }
         let mut removed: Vec<_> = self
             .shape()
@@ -389,7 +396,11 @@ impl SyncState {
             .cloned()
             .collect();
         if *kind == ResourceKind::TopicsAutomation {
-            let local_facets: HashSet<_> = model.facets.iter().map(|f| f.name.as_str()).collect();
+            let local_facets: HashSet<_> = crate::providers::braintrust::resources(model)
+                .facets
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect();
             let affected: HashSet<_> = self
                 .shape()
                 .resources
@@ -569,7 +580,10 @@ impl SyncState {
             if &resource.kind == kind
                 && matches!(kind, ResourceKind::TopicsAutomation | ResourceKind::ScorerAutomation)
                 && selected.contains(&resource.name)
-                && let Some(rule) = model.automations.iter().find(|rule| rule.name == resource.name)
+                && let Some(rule) = crate::providers::braintrust::resources(model)
+                    .automations
+                    .iter()
+                    .find(|rule| rule.name == resource.name)
             {
                 resource.dependencies = match &rule.kind {
                     AutomationKind::Topics { facets } => facets.clone(),
@@ -666,23 +680,24 @@ mod tests {
 
     #[test]
     fn selected_sync_keeps_unselected_removed_rules_and_facets() {
-        let model = crate::dsl::Model {
-            facets: vec![crate::dsl::Facet {
+        let mut model = crate::mocking::Model::default();
+        model.add(crate::providers::braintrust::Resources {
+            facets: vec![crate::providers::braintrust::Facet {
                 name: "new".into(),
                 prompt: "Extract.".into(),
                 description: None,
                 no_match_pattern: None,
             }],
-            automations: vec![crate::dsl::Automation {
+            automations: vec![Automation {
                 name: "new-rule".into(),
-                kind: crate::dsl::AutomationKind::Topics {
+                kind: AutomationKind::Topics {
                     facets: vec!["new".into()],
                 },
                 sampling_rate: 1.0,
                 enabled: true,
             }],
             ..Default::default()
-        };
+        });
         let path = path();
         let mut state = SyncState::open(path.clone(), "p", "a.bt".to_owned(), true).unwrap();
         state.shape_mut().resources = vec![
@@ -711,23 +726,24 @@ mod tests {
 
     #[test]
     fn changing_bindings_keeps_old_dependencies_until_cleanup_succeeds() {
-        let model = crate::dsl::Model {
-            facets: vec![crate::dsl::Facet {
+        let mut model = crate::mocking::Model::default();
+        model.add(crate::providers::braintrust::Resources {
+            facets: vec![crate::providers::braintrust::Facet {
                 name: "new".into(),
                 prompt: "Extract.".into(),
                 description: None,
                 no_match_pattern: None,
             }],
-            automations: vec![crate::dsl::Automation {
+            automations: vec![Automation {
                 name: "rule".into(),
-                kind: crate::dsl::AutomationKind::Topics {
+                kind: AutomationKind::Topics {
                     facets: vec!["new".into()],
                 },
                 sampling_rate: 1.0,
                 enabled: true,
             }],
             ..Default::default()
-        };
+        });
         let mut state = SyncState::open(path(), "p", "a.bt".to_owned(), true).unwrap();
         state.shape_mut().resources = vec![
             owned(ResourceKind::TopicsAutomation, "rule", &["old"]),

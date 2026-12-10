@@ -13,7 +13,7 @@ const SOURCE: &str = include_str!("fixtures/building.bt");
 #[test]
 fn builds_packed_python_scorers_and_a_judge() {
     let model = compile(SOURCE).unwrap();
-    let assembly = code::assemble(&model.scorers, None, &Languages, &CodeTarget::new("test-project")).unwrap();
+    let assembly = code::assemble(&model, &model.scorers, None, &Languages, &CodeTarget::new("test-project")).unwrap();
     assert_eq!(assembly.files.len(), 3);
     let out = std::env::temp_dir().join(format!("bts-building-test-{}", uuid::Uuid::new_v4()));
 
@@ -49,6 +49,7 @@ fn builds_packed_python_scorers_and_a_judge() {
 fn builds_typescript_scorers_and_their_codebase_files() {
     let model = compile(SOURCE).unwrap();
     let assembly = code::assemble(
+        &model,
         &model.scorers,
         Some(ScorerLang::Typescript),
         &Languages,
@@ -78,21 +79,21 @@ fn builds_typescript_scorers_and_their_codebase_files() {
 #[test]
 fn agent_build_preserves_scorers_from_other_shapes_with_matching_experiment_names() {
     let target = CodeTarget::new("test-project");
-    let scorers = compile(r#"("checks":scorer) {score: 1};"#).unwrap();
+    let scorers = compile(r#"("checks":scorer {score: 1});"#).unwrap();
     let agents = compile(
-        r#"(support_root:task {name: "support"}) {input: support.input, output: "hello"};
-(support:agent) {input: "hi", output: support_root.output};
-(support)-|:next|->(support_root);
-(dataset_cases_one:case {name: "one"}) {input: "hi", expected: "hello"};
-(dataset_cases:dataset {name: "cases"}) {cases: [(dataset_cases_one)]};
-("quality":scorer) {score: 1};
-(experiment_checks:experiment {name: "checks"}) {task: (support_root), dataset: (dataset_cases), scorers: [("quality")]};
-(experiment_checks_impl:experiment {name: "checks_impl"}) {task: (support_root), dataset: (dataset_cases), scorers: [("quality")]};"#,
+        r#"(support_root:task{name: "support"} {input: support.input, output: "hello"});
+(support:agent {input: "hi", output: support_root.output});
+(support)-|:control|->(support_root);
+(dataset_cases_one:case{name: "one"} {input: "hi", expected: "hello"});
+(dataset_cases:dataset{name: "cases"} {cases: [(dataset_cases_one)]});
+("quality":scorer {score: 1});
+(experiment_checks:experiment{name: "checks"} {task: (support_root), dataset: (dataset_cases), scorers: [("quality")]});
+(experiment_checks_impl:experiment{name: "checks_impl"} {task: (support_root), dataset: (dataset_cases), scorers: [("quality")]});"#,
     )
     .unwrap();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let out = std::env::temp_dir().join(format!("bts-scorer-preservation-test-{}", uuid::Uuid::new_v4()));
-        let scorers = code::assemble(&scorers.scorers, Some(lang), &Languages, &target).unwrap();
+        let scorers = code::assemble(&scorers, &scorers.scorers, Some(lang), &Languages, &target).unwrap();
         build(&scorers, &out).unwrap();
         let mut preserved = scorers
             .files
@@ -148,7 +149,7 @@ fn build(assembly: &code::Assembly, out: &std::path::Path) -> Result<Vec<code::w
 
 #[test]
 fn preserves_existing_manifest_settings_and_unread_tsconfig() {
-    let model = compile(r#"("quality":scorer) {score: 0.5};"#).unwrap();
+    let model = compile(r#"("quality":scorer {score: 0.5});"#).unwrap();
     let out = std::env::temp_dir().join(format!("bts-building-test-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&out).unwrap();
     let pyproject = "# project notes\n[project] # settings\nname = \"kept\"\ndependencies = [\"braintrust==0.40.0\", \"requests>=2\"] # dependencies\n\n[tool.example]\nactive = true\n";
@@ -159,7 +160,7 @@ fn preserves_existing_manifest_settings_and_unread_tsconfig() {
 
     let target = CodeTarget::new("test-project");
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
-        let assembly = code::assemble(&model.scorers, Some(lang), &Languages, &target).unwrap();
+        let assembly = code::assemble(&model, &model.scorers, Some(lang), &Languages, &target).unwrap();
         build(&assembly, &out).unwrap();
     }
     let merged = fs::read_to_string(out.join("pyproject.toml")).unwrap();
@@ -229,15 +230,15 @@ fn removes_unchanged_snapshots_and_preserves_files_edited_after_planning() {
 #[test]
 fn python_packages_include_agents_and_scorers_in_either_build_order() {
     let model = compile(
-        r#"(support_root:task {name: "support"}) {output: "hello", input: support.input};
-(support:agent) {input: null, output: support_root.output};
-(support)-|:next|->(support_root);
-("quality":scorer) {score: 0.5};"#,
+        r#"(support_root:task{name: "support"} {output: "hello", input: support.input});
+(support:agent {input: null, output: support_root.output});
+(support)-|:control|->(support_root);
+("quality":scorer {score: 0.5});"#,
     )
     .unwrap();
     let target = CodeTarget::new("test-project");
     let agents = code::assemble_agents(&model, ScorerLang::Python, &target).unwrap();
-    let scorers = code::assemble(&model.scorers, Some(ScorerLang::Python), &Languages, &target).unwrap();
+    let scorers = code::assemble(&model, &model.scorers, Some(ScorerLang::Python), &Languages, &target).unwrap();
 
     for agents_first in [true, false] {
         let out = std::env::temp_dir().join(format!("bts-package-order-test-{}", uuid::Uuid::new_v4()));
@@ -365,8 +366,9 @@ dependencies = ["braintrust==0.40.0"] # pinned
 {packaging}"#
     );
     fs::write(out.join("pyproject.toml"), &original).unwrap();
-    let model = compile(r#"("quality":scorer) {score: 0.5};"#).unwrap();
+    let model = compile(r#"("quality":scorer {score: 0.5});"#).unwrap();
     let assembly = code::assemble(
+        &model,
         &model.scorers,
         Some(ScorerLang::Python),
         &Languages,

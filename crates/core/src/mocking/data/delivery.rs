@@ -1,3 +1,4 @@
+//! Encodes a batch of events with a format and sends it through a sink.
 use super::{EventBatch, Format, PrepareError, Request, Sink};
 use std::{error::Error, fmt};
 
@@ -26,7 +27,7 @@ pub fn run<F: Format + ?Sized, S: Sink<Input = F::Output> + ?Sized>(
     format: &F,
     sink: &S,
 ) -> RunResult<S::Receipt, F::Error, S::Error> {
-    let events = super::prepare(request, &format).map_err(RunError::Prepare)?;
+    let events = super::prepare(request).map_err(RunError::Prepare)?;
     let receipt = write(&events, format, sink).map_err(RunError::Write)?;
     Ok(Written { events, receipt })
 }

@@ -1,0 +1,177 @@
+# In-house counsel reviews a vendor's services agreement against the company playbook.
+# The agreement's terms are facts of the world and its clauses are English built from them, so the
+# clause text a tool extracts and the number a rule is checked against cannot disagree.
+# Every clause is reviewed by one graph definition, once for each clause, and the definition holds
+# a second graph that looks up the playbook position. Deviations are collected into a redline summary.
+# The contract system where counsel reads comments stands outside the agent and is mocked whole. It
+# keeps the comment open on each clause of the agreement, so a clause flagged in one review is not
+# flagged again when the same agreement is reviewed later in the run.
+
+# the providers this shape is written with
+(agent:provider);
+(braintrust:provider);
+(world:provider);
+
+# what this vendor's paper says, drawn term by term
+(cap_months:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 2}|->(:given{value: 12}),
+        -|:control{weight: 3}|->(:given{value: 3}),
+    ];
+(payment_days:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 3}|->(:given{value: 30}),
+        -|:control{weight: 2}|->(:given{value: 60}),
+    ];
+(notice_days:fact)
+    =|:exclusive|=>[
+        -|:control{weight: 4}|->(:given{value: 30}),
+        -|:control{weight: 1}|->(:given{value: 90}),
+    ];
+
+# the clauses as the agreement words them
+(agreement:list)
+    -|:control|->(liability:statement{
+        subject: "the vendor's total liability",
+        verb: "be",
+        complement: format("capped at the fees paid in the preceding {} months", cap_months.value),
+    })
+    -|:control|->(payment:statement{
+        subject: "the customer",
+        modal: "must",
+        verb: "pay",
+        complement: format("each invoice within {} days", payment_days.value),
+    })
+    -|:control|->(termination:statement{
+        subject: "either party",
+        modal: "may",
+        verb: "end",
+        complement: format("the agreement on {} days of written notice", notice_days.value),
+    });
+
+# the playbook: the position on each clause, and the range a term has to fall in
+(playbook:list)
+    -|:control|->(cap_rule:policy{subject: "a liability cap", modal: "must", verb: "cover", complement: "at least twelve months of fees"})
+    -|:control|->(payment_rule:policy{subject: "payment terms", number: "plural", modal: "must", verb: "be", complement: "thirty days or shorter"})
+    -|:control|->(notice_rule:policy{subject: "notice of termination", modal: "must", verb: "be", complement: "thirty days or shorter"});
+(positions:entity)
+    -|:control|->(:given{value: {
+        liability: {rule: cap_rule.text, least: 12, most: 120},
+        payment: {rule: payment_rule.text, least: 0, most: 30},
+        termination: {rule: notice_rule.text, least: 0, most: 30},
+    }});
+
+# what a tool can ask of the contract system
++(flag_for_counsel:edge {document: {type: "string"}, clause: {type: "string"}, position: {type: "string"}})
+    -|:extends|->(action);
+
+# what the contract system does with a flag: a clause carries one open comment at a time
++(comment_threads:graph
+    -|:entry|->(open:vertex)
+        -|:flag_for_counsel{guard: documents[flag_for_counsel.document][flag_for_counsel.clause].comment == ""} {
+            documents[flag_for_counsel.document][flag_for_counsel.clause].comment: flag_for_counsel.position,
+            comments: comments + 1,
+            reply: {comment_id: format("c_{}", hex(6)), open_comments: comments + 1},
+            error: "this clause already has an open comment for counsel",
+        }|->(open),
+)
+    -|:accepts|->(flag_for_counsel);
+
+# the contract system: the comment open on each clause of each agreement, and how many are open
+(contract_desk:system{name: "contract_desk"} {
+    documents: {
+        "MSA-0912": {
+            liability: {comment: ""},
+            payment: {comment: ""},
+            termination: {comment: ""},
+        },
+    },
+    comments: 0,
+}
+    (threads:comment_threads),
+);
+
+# the playbook lookup, a graph of its own so other reviews can use it
++(precedent:graph
+    -|:entry|->(position:tool{name: "lookup_playbook_position"} {
+        input: {clause: context.item.name},
+        output: positions.attributes[context.item.name],
+        duration: range(0.04, 0.15),
+    })
+        -|:exit|->,
+);
+
+# one clause: extract it, find the playbook position, compare, and flag it when it deviates
+# context.item is the clause the round is for, which the each split below supplies
++(clause:graph
+    -|:entry|->(extract:tool{name: "extract_clause"} {
+        input: {document: "MSA-0912", clause: context.item.name},
+        output: {text: context.item.text, term: context.item.term},
+        duration: range(0.1, 0.4),
+    })
+        # a graph between two steps
+        -|:control|->(standard:precedent)
+            -|:control|->(compare:llm{name: "compare_with_playbook"} {
+                input: [
+                    {role: "system", content: "Say whether the clause meets the playbook position."},
+                    {role: "user", content: json({clause: extract.output.text, position: (standard).(position).output.rule})},
+                ],
+                output: {
+                    clause: context.item.name,
+                    position: (standard).(position).output.rule,
+                    deviates: extract.output.term < (standard).(position).output.least || extract.output.term > (standard).(position).output.most,
+                },
+                metadata: {model: "claude-sonnet-4-5"},
+                duration: range(0.5, 1.3),
+            })
+                =|:inclusive|=>[
+                    -|:control{guard: compare.output.deviates}|->(flag:tool{
+                        name: "flag_for_counsel",
+                        system: contract_desk,
+                        description: "Open a comment for counsel on a clause that deviates. Fails when the clause already has one open.",
+                    } {
+                        input: {document: "MSA-0912", clause: compare.output.clause, position: compare.output.position},
+                    }),
+                ],
+    (compare)-|:exit|->,
+);
+
+(counsel:agent {
+    input: {
+        document: "MSA-0912",
+        clauses: [
+            {name: "liability", text: liability.text, term: cap_months.value},
+            {name: "payment", text: payment.text, term: payment_days.value},
+            {name: "termination", text: termination.text, term: notice_days.value},
+        ],
+    },
+    output: review.output,
+});
+(counsel)-|:control|->(review:task{name: "contract_review"} {
+    input: counsel.input,
+    output: redline.output.content,
+    metadata: {document: counsel.input.document, playbook: "vendor services"},
+    tags: ["legal", "contract-review"],
+})
+    =|:each{items: review.input.clauses}|=>[
+        -|reviewed:calls|->(examine:task{name: "review_clause"} {input: context.item.name, output: (check).(compare).output}),
+    ]
+        ->(examine)-|:calls|->(check:clause)
+        [|reviewed|]=|:reduce{
+            observe: "result",
+            initial: [],
+            combine: context.arrival.value.deviates ? [...context.accumulator, context.arrival.value.clause] : context.accumulator,
+        }|=>(redline:llm{name: "write_redline_summary"} {
+            input: [
+                {role: "system", content: compose(["Summarize the deviations for the deal team.", playbook.text])},
+                {role: "user", content: json(context.accumulator)},
+            ],
+            output: {
+                role: "assistant",
+                content: len(context.accumulator) == 0
+                    ? "All three clauses meet the playbook. The agreement can go to signature."
+                    : format("Redlines are needed on {}. The other clauses meet the playbook.", join(context.accumulator, " and ")),
+            },
+            metadata: {model: "claude-sonnet-4-5"},
+            duration: range(0.8, 1.9),
+        });
