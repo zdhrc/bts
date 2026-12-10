@@ -3,6 +3,10 @@
 # each thing that is missing, one request at a time, and the account is quoted, referred to an
 # underwriter or declined. Reading holds the appetite check inside it, and each request to the
 # broker is an instance of one exchange graph.
+# The underwriting workbench stands outside the agent and is mocked whole. It classifies trades,
+# rates accounts and keeps the referral queue, which holds two accounts and then refuses a third.
+# Its rating engine runs slow for a stretch of the run. One rule at the end matches each tool the
+# completed file leads to and records the submission on it, so no outcome states that for itself.
 
 # the providers this shape is written with
 (agent:provider);
@@ -74,11 +78,79 @@
         ]
     -|:control|->(deadline:statement{subject: "the client", verb: "need", complement: "terms by the end of the month"});
 
+# what a tool can ask of the underwriting workbench, each with what it is asked with
++(classify_trade:edge {trade: {type: "string"}})
+    -|:extends|->(action);
++(rate_account:edge {class: {type: "string"}, insured_value: {type: "number"}})
+    -|:extends|->(action);
++(refer_to_underwriter:edge {reference: {type: "string"}, losses: {type: "number"}})
+    -|:extends|->(action);
++(decline_submission:edge {reference: {type: "string"}, reason: {type: "string"}})
+    -|:extends|->(action);
+
+# how the rating engine keeps up: quick, then slow for forty minutes while it reprices its book
++(repricing:graph
+    -|:entry|->(quick:vertex {latency: range(0.2, 0.5)})
+        -|:control|->(slow:timer{
+            after: {amount: 90, unit: "m"},
+            duration: {amount: 40, unit: "m"},
+        } {latency: lognormal(1.4, 0.3)})
+            -|:control|->(quick),
+);
+
+# what the workbench does with a call: the first edge that can take it answers
++(desk:graph
+    -|:entry|->(open:vertex)
+        -|:classify_trade {reply: {class: classes[classify_trade.trade]}}|->(open),
+    (open)-|:rate_account {
+        quoted: quoted + 1,
+        reply: {
+            premium: round(rate_account.insured_value * rates[rate_account.class]),
+            quote: quoted + 1,
+        },
+    }|->(open),
+    # the queue holds two accounts, so the third referral is refused
+    (open)-|:refer_to_underwriter{guard: len(queue) < 2} {
+        queue: [...queue, refer_to_underwriter.reference],
+        reply: {position: len(queue) + 1},
+        error: "the referral queue is full",
+    }|->(open),
+    (open)-|:decline_submission {
+        declined: declined + 1,
+        reply: {reference: decline_submission.reference, reason: decline_submission.reason},
+    }|->(open),
+)
+    -|:accepts|->(classify_trade)
+    -|:accepts|->(rate_account)
+    -|:accepts|->(refer_to_underwriter)
+    -|:accepts|->(decline_submission);
+
+# the workbench: the class of each trade, the rate for each class, and what it has done this run
+(workbench:system{name: "workbench"} {
+    classes: {
+        "retail bakery": "retail",
+        "machine shop": "light manufacturing",
+        "restaurant": "hospitality",
+        "roofing contractor": "roofing",
+    },
+    rates: {retail: 0.0042, "light manufacturing": 0.0055, hospitality: 0.0061},
+    queue: [],
+    quoted: 0,
+    declined: 0,
+}
+    (clock:clock),
+    (health:repricing),
+    (counter:desk),
+);
+
 # checking appetite: the class of business, the guide for it, then a fit
 +(appetite_check:graph
-    -|:entry|->(classify:tool{name: "classify_trade"} {
+    -|:entry|->(classify:tool{
+        name: "classify_trade",
+        system: workbench,
+        description: "Say which class of business a trade falls in.",
+    } {
         input: {trade: submission.attributes.trade},
-        output: {class: submission.attributes.class},
     })
         -|:control|->(guide:tool{name: "lookup_appetite"} {
             input: {class: classify.output.class},
@@ -166,40 +238,25 @@
     =|:exclusive|=>[
         -|unwanted:control{guard: file.output.fit == "out of appetite"}|->(decline:tool{
             name: "decline_submission",
+            system: workbench,
+            description: "Decline a submission and record why.",
         } {
             input: {reference: submission.attributes.reference, reason: "class out of appetite"},
-            output: {
-                message: format(
-                    "We do not write {} risks, so we are declining {}.",
-                    submission.attributes.class,
-                    submission.attributes.insured,
-                ),
-            },
         }),
         -|heavy:control{guard: file.output.fit != "out of appetite" && submission.attributes.losses > 2}|->(refer:tool{
             name: "refer_to_underwriter",
+            system: workbench,
+            description: "Put an account in the queue for an underwriter. Fails when the queue is full.",
         } {
             input: {reference: submission.attributes.reference, losses: submission.attributes.losses},
-            output: {
-                message: format(
-                    "{} has {} losses in five years, so an underwriter will review it this week.",
-                    submission.attributes.insured,
-                    submission.attributes.losses,
-                ),
-            },
         }),
         -|wanted:control{guard: file.output.fit != "out of appetite" && submission.attributes.losses <= 2}|->(rate:tool{
             name: "rate_account",
+            system: workbench,
+            description: "Price an account from its class and insured value.",
         } {
             input: {class: submission.attributes.class, insured_value: submission.attributes.insured_value},
-            output: {
-                premium: round(submission.attributes.insured_value * 0.0042),
-                message: format(
-                    "We can offer terms for {} at an annual premium of {} dollars.",
-                    submission.attributes.insured,
-                    format_number(round(submission.attributes.insured_value * 0.0042)),
-                ),
-            },
+            duration: workbench.health.latency,
         }),
     ]
         [|unwanted|, |heavy|, |wanted|]=|:discriminator{observe: "result"}|=>(reply:llm{name: "reply_to_broker"} {
@@ -208,7 +265,35 @@
                 {role: "user", content: request.input.note},
                 {role: "user", content: json(context.arrivals[0].value)},
             ],
-            output: {role: "assistant", content: context.arrivals[0].value.message},
+            # the workbench answered one of the three calls, or refused the referral
+            output: {
+                role: "assistant",
+                content: file.output.fit == "out of appetite"
+                    ? format(
+                        "We do not write {} risks, so we are declining {}.",
+                        submission.attributes.class,
+                        submission.attributes.insured,
+                    )
+                    : submission.attributes.losses <= 2
+                        ? format(
+                            "We can offer terms for {} at an annual premium of {} dollars.",
+                            submission.attributes.insured,
+                            format_number(context.arrivals[0].value.premium),
+                        )
+                        : context.arrivals[0].value == null
+                            ? format(
+                                "Our underwriters have a full queue, so please resubmit {} next week.",
+                                submission.attributes.insured,
+                            )
+                            : format(
+                                "{} has {} losses in five years, so an underwriter will review it this week.",
+                                submission.attributes.insured,
+                                submission.attributes.losses,
+                            ),
+            },
             metadata: {model: "claude-sonnet-4-5"},
             duration: range(0.6, 1.5),
         });
+
+# each tool that closes the file is recorded under the submission, so one rule states it for all three
+/:all (file)-|:control|->(t:tool)/ => (t {metadata: {reference: submission.attributes.reference}});

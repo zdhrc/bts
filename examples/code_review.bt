@@ -2,7 +2,10 @@
 # Three reviewers read the same change, each through its own lens, and a lead posts one review.
 # A reviewer is written once as a graph, and a critique pass is a graph inside it.
 # Each lens is a small graph of its own: a brief, then one instance of the reviewer.
-# The template reads the brief of whichever lens it stands in.
+# The three lenses are one family, written once and generated for each index, and the template
+# reads the brief of whichever lens it stands in.
+# The code host stands outside the agent and is mocked whole. It holds each pull request and takes
+# one review for it, so a second run on the same pull request is refused.
 
 # the providers this shape is written with
 (agent:provider);
@@ -14,28 +17,28 @@
     -|:control|->(:given{value: {repo: "payments-api", base: "main", author: "dana"}})
     =|:exclusive|=>[
         -|:control{weight: 3}|->(:given{value: {
-            number: 2114,
+            number: "2114",
             title: "Retry ledger writes on serialization failure",
             files: ["ledger/writer.py", "ledger/retry.py", "tests/test_writer.py"],
             additions: 86,
             touches: "correctness",
         }}),
         -|:control{weight: 2}|->(:given{value: {
-            number: 2120,
+            number: "2120",
             title: "Accept v2 webhook signatures",
             files: ["webhooks/verify.py", "webhooks/handlers.py"],
             additions: 41,
             touches: "security",
         }}),
         -|:control{weight: 2}|->(:given{value: {
-            number: 2127,
+            number: "2127",
             title: "Rename settlement helpers",
             files: ["settlement/helpers.py", "settlement/batch.py", "settlement/report.py"],
             additions: 64,
             touches: "style",
         }}),
         -|:control{weight: 1}|->(:given{value: {
-            number: 2131,
+            number: "2131",
             title: "Bump the HTTP client to 4.2",
             files: ["requirements.txt"],
             additions: 1,
@@ -62,6 +65,42 @@
         verb: "use",
         complement: "the old helper names",
     });
+
+# what a tool can ask of the code host, each with what it is asked with
++(read_diff:edge {pull: {type: "string"}})
+    -|:extends|->(action);
++(submit_review:edge {pull: {type: "string"}, verdict: {type: "string"}, body: {type: "string"}, comments: {type: "number"}})
+    -|:extends|->(action);
+
+# what the code host does with a call: a pull request is read freely and reviewed once
++(pull_requests:graph
+    -|:entry|->(open:vertex)
+        -|:read_diff {
+            pulls[read_diff.pull].reads: pulls[read_diff.pull].reads + 1,
+            reply: {files: pulls[read_diff.pull].files, additions: pulls[read_diff.pull].additions},
+        }|->(open),
+    (open)-|:submit_review{guard: pulls[submit_review.pull].review == "none"} {
+        pulls[submit_review.pull].review: submit_review.verdict,
+        reviews: reviews + 1,
+        reply: {verdict: submit_review.verdict, comments: submit_review.comments, review: reviews + 1},
+        error: "this pull request already has a review from the bot",
+    }|->(open),
+)
+    -|:accepts|->(read_diff)
+    -|:accepts|->(submit_review);
+
+# the code host: each open pull request, how often it was read and the review it has
+(forge:system{name: "forge"} {
+    pulls: {
+        "2114": {files: ["ledger/writer.py", "ledger/retry.py", "tests/test_writer.py"], additions: 86, reads: 0, review: "none"},
+        "2120": {files: ["webhooks/verify.py", "webhooks/handlers.py"], additions: 41, reads: 0, review: "none"},
+        "2127": {files: ["settlement/helpers.py", "settlement/batch.py", "settlement/report.py"], additions: 64, reads: 0, review: "none"},
+        "2131": {files: ["requirements.txt"], additions: 1, reads: 0, review: "none"},
+    },
+    reviews: 0,
+}
+    (host:pull_requests),
+);
 
 # one critique pass: the model drafts a comment and calls a tool to find where the diff supports it
 +(critique:graph
@@ -91,43 +130,47 @@
         input: {lens: brief.lens, pull: change.attributes.number},
         output: {lens: brief.lens, blocking: (pass).(verify).output.anchored, comment: (pass).(draft).output.content},
     })
-        -|:calls|->(read:tool{name: "read_diff"} {
-            input: {repo: change.attributes.repo, pull: change.attributes.number, paths: change.attributes.files},
-            output: {files: change.attributes.files, additions: change.attributes.additions},
+        -|:calls|->(read:tool{
+            name: "read_diff",
+            system: forge,
+            description: "Read the files a pull request changes.",
+        } {
+            input: {pull: change.attributes.number},
             duration: range(0.1, 0.4),
         })
             -|:control|->(pass:critique),
     (work)-|:exit|->,
 );
 
+# the three lenses: one graph written once, generated for each index with its own brief
+(lane[i in 0..2]:graph
+    -|:entry|->(brief:vars {
+        lens: ["security", "correctness", "style"][i],
+        note: [security_note.text, correctness_note.text, style_note.text][i],
+    })
+        -|:control|->(lens:reviewer)
+            -|:exit|->,
+);
+
 (review_bot:agent {input: {repo: change.attributes.repo, pull: change.attributes.number}, output: request.output});
 (review_bot)-|:control|->(request:task{name: "review_pull_request"} {
     input: review_bot.input,
     output: post.output,
-    metadata: {title: change.attributes.title, author: change.attributes.author},
+    # a pattern counts the lenses this task calls, so adding one to the family needs no change here
+    metadata: {
+        title: change.attributes.title,
+        author: change.attributes.author,
+        lenses: /:all {select: count()} (request)-|:calls|->(:graph)/[0],
+    },
     tags: ["code-review"],
 })
     =|:parallel|=>[
-        -|security_review:calls|->(security:graph
-            -|:entry|->(brief:vars {lens: "security", note: security_note.text})
-                -|:control|->(lens:reviewer)
-                    -|:exit|->,
-        ),
-        -|correctness_review:calls|->(correctness:graph
-            -|:entry|->(brief:vars {lens: "correctness", note: correctness_note.text})
-                -|:control|->(lens:reviewer)
-                    -|:exit|->,
-        ),
-        -|style_review:calls|->(style:graph
-            -|:entry|->(brief:vars {lens: "style", note: style_note.text})
-                -|:control|->(lens:reviewer)
-                    -|:exit|->,
-        ),
+        -|pass[i in 0..2]:calls|->(lane[i]),
     ]
-        [|security_review|, |correctness_review|, |style_review|]=|:synchronize{observe: "result"}|=>(summary:llm{name: "summarize_review"} {
+        [|pass|]=|:synchronize{observe: "result"}|=>(summary:llm{name: "summarize_review"} {
             local: {
-                reviews: [(security).(lens).(work).output, (correctness).(lens).(work).output, (style).(lens).(work).output],
-                blocked: (security).(lens).(work).output.blocking || (correctness).(lens).(work).output.blocking,
+                reviews: [(lane[0]).(lens).(work).output, (lane[1]).(lens).(work).output, (lane[2]).(lens).(work).output],
+                blocked: (lane[0]).(lens).(work).output.blocking || (lane[1]).(lens).(work).output.blocking,
             },
             input: [
                 {role: "system", content: "Write one review from the reviewers' findings. Request changes only for security or correctness."},
@@ -143,12 +186,16 @@
             duration: lognormal(1.2, 0.3),
         })
             # the model posts the review itself: its reply carries the call and the tool takes the arguments
-            -|:tool_call|->(post:tool{name: "submit_review"} {
+            -|:tool_call|->(post:tool{
+                name: "submit_review",
+                system: forge,
+                description: "Post one review on a pull request. Fails when the bot already reviewed it.",
+            } {
                 input: {
                     pull: change.attributes.number,
-                    event: summary.local.blocked ? "REQUEST_CHANGES" : "APPROVE",
+                    verdict: summary.local.blocked ? "REQUEST_CHANGES" : "APPROVE",
                     body: summary.output.content,
+                    comments: change.attributes.touches == "nothing" ? 0 : 1,
                 },
-                output: {event: self.input.event, comments: change.attributes.touches == "nothing" ? 0 : 1},
                 duration: range(0.1, 0.3),
             });

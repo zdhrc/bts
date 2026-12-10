@@ -170,6 +170,37 @@ A world holds more than sentences. A `fact` is one value and an `entity` has att
 
 The provider writes what people say as graph. A `statement` is one sentence written as its grammar, and a `sentence` is built from parts, with a split wherever there is more than one way to say it, so it is worded differently from trace to trace. A `compound` joins sentences, and a `condition` gives one an `if` clause. A message with several pieces, such as a request and the reason for it, is a composition: a speaker graph says each piece as a `say` action and the `message` graph accepts the orders that make a message. None of these emits a span. See [flight change](examples/flight_change.bt) and [hotel late arrival](examples/hotel_late_arrival.bt).
 
+### Match, generate and rewrite
+
+A shape can be written by the graph as well as by hand. A family generates its members, a pattern matches part of the graph, and a rule rewrites what a pattern matches. Append this to `support.bt`:
+
+```bts
+# three indexes, written once and generated for each number
+(index[i in 0..2]:tool{name: "search_index"} {
+    input: {index: i, query: request.input.question},
+    output: {index: i, hits: i + 1},
+});
+(reply)-|:control|->(index[0]);
+(index[i in 0..1])-|:control|->(index[i + 1]);
+
+# a pattern counts the tools in the shape wherever a value is written
+(index[2])-|:control|->(tally:task {
+    input: {tools: /:all {select: count()} (t:tool)/[0]},
+    output: self.input,
+});
+
+# a rule matches every tool and adds a field to each one
+/:all (t:tool)/ => (t {metadata: {team: "support"}});
+```
+
+A name with a bound index, as in `index[i in 0..2]`, is a family: one declaration generates a member for each number, and `i` can be read in its properties, its body and its edges. `(index[0])` names one member, and `(index[i in 0..1])-|:control|->(index[i + 1])` joins each member to the next.
+
+A pattern is written between slashes. `all` matches every path with shared names, `any` matches each alternative and `none` requires that nothing matches. Its body is a query over the matches, with `filter`, `group`, `select`, `having`, `order` and `limit`. Here `count()` gives one number, so the task reads how many tools the shape holds and stays right when a tool is added. Write `.(name)` or `.|name|` after the closing slash to select the matched vertex or edge instead.
+
+A rule is a pattern, `=>`, and what to apply once for each match. It can set properties, as in `(t{system: wms})`, add body fields, add a path between matched vertices, or remove what it matched with `!`. Rules match the shape as it is written, so a rule does not reach inside a graph definition. A field already present cannot be added again.
+
+See [parallel reviewers](examples/code_review.bt), where three lenses are one family and a pattern counts them, [a visit note scribe](examples/visit_note_scribe.bt), where a pattern counts the sections, [warehouse returns](examples/warehouse_returns.bt), where one rule points every return tool at the warehouse system, and [underwriting triage](examples/underwriting_triage.bt), where one rule records the submission on each tool that closes it.
+
 ### Call tools
 
 A `control` edge to a `tool` means the agent ran it. A `tool_call` edge from an `llm` step means the model asked for it, and the trace shows what a chat API reports:
@@ -270,7 +301,7 @@ What a system holds lives for one run. `bts write traces` starts every run from 
 
 How the system keeps up is a graph too. A graph of the system that accepts nothing and whose states are timers is a timing graph. It moves by the clock of the system alone, and each of its states says what holds while the system stands in it. A timer takes `after`, how far into the run it is entered, and `duration`, how long it lasts, each an amount with its unit. A step reads the state the system stands in by the name of the graph, as in `reservations.health.latency`, and every state of that graph states the field. Above, every call is slow from two hours into the run until a quarter of an hour later. The clock starts where the window of the run starts, so `--start` and `--end` put the run at any moment you want.
 
-The built agent keeps the system apart from itself. `bts build agent` writes a module named after the system, here `reservations`, with what the system holds, a function for each timing graph, and one function for each tool, which takes the request and returns the answer. The `description` of the tool is the comment on its function. The tool step of the agent logs the request, calls that function and logs what came back, so swapping the module for a client of the real system changes nothing else. The module keeps what calls change for as long as it is loaded, and its clock starts with the first run. Pass `now` to say when a run begins, as in `run(input, now="2026-03-02T10:05:00Z")`, and a later run finds the system that much further on. See [a pharmacy refill desk](examples/pharmacy_refill.bt), where a fill uses up a refill and a backlog makes calls slow and some of them time out.
+The built agent keeps the system apart from itself. `bts build agent` writes a module named after the system, here `reservations`, with what the system holds, a function for each timing graph, and one function for each tool, which takes the request and returns the answer. The `description` of the tool is the comment on its function. The tool step of the agent logs the request, calls that function and logs what came back, so swapping the module for a client of the real system changes nothing else. The module keeps what calls change for as long as it is loaded, and its clock starts with the first run. Pass `now` to say when a run begins, as in `run(input, now="2026-03-02T10:05:00Z")`, and a later run finds the system that much further on. See [a pharmacy refill desk](examples/pharmacy_refill.bt), where a fill uses up a refill and a backlog makes calls slow and some of them time out. See also [warehouse returns](examples/warehouse_returns.bt), where a parcel scanned twice is refused its second refund, [underwriting triage](examples/underwriting_triage.bt), where a referral queue fills up, [parallel reviewers](examples/code_review.bt), where a pull request takes one review, and [a visit note scribe](examples/visit_note_scribe.bt), where a formulary counts its lookups.
 
 ### Compose graphs
 

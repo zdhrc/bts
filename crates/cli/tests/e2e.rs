@@ -4484,7 +4484,7 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
         .skip(1)
         .map(|section| section.split_once("\n```").unwrap().0)
         .collect();
-    assert_eq!(blocks.len(), 10);
+    assert_eq!(blocks.len(), 11);
     for source in [
         blocks[0].to_owned(),
         blocks[1].to_owned(),
@@ -4493,21 +4493,23 @@ fn readme_graph_examples_compile_with_their_documented_additions() {
             "{}\n{}\n(search)-|:control|->(cleaned:clean_query {{input: \"  Billing HELP \"}});",
             blocks[0], blocks[3]
         ),
+        // the family, the pattern and the rule are appended to the first shape
+        format!("{}\n{}", blocks[0], blocks[4]),
         // the steps that call a tool stand under a task of an agent
         format!(
             "(agent:provider);\n(braintrust:provider);\n(desk:agent {{input: \"change\", output: run.output}});\n(desk)-|:control|->(run:task {{input: desk.input, output: answer.output}})\n    -|:calls|->{}",
-            blocks[4].replace('\n', "\n    ")
+            blocks[5].replace('\n', "\n    ")
         ),
         // a system the tool answers for stands on its own
-        blocks[5].to_owned(),
         blocks[6].to_owned(),
+        blocks[7].to_owned(),
         // the graph that times the customer is composed beside a clock, as the lines after it show
-        format!("(time:provider);\n{}\n{}", blocks[6], blocks[7]).replace(
+        format!("(time:provider);\n{}\n{}", blocks[7], blocks[8]).replace(
             "        (shopper:customer),\n",
             "        (clock:clock),\n        (shopper:customer),\n        (keys:typing),\n",
         ),
-        format!("{}\n{}", blocks[0], blocks[8]),
         format!("{}\n{}", blocks[0], blocks[9]),
+        format!("{}\n{}", blocks[0], blocks[10]),
     ] {
         let shape = write_shape(&source);
         let generated = bts()

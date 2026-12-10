@@ -34,15 +34,49 @@
         }}),
     ];
 
-# how the plan pays for each medication
-(formulary:fact)
-    -|:control|->(:given{value: {
+# what a tool can ask of the plan's formulary
++(check_formulary:edge {drug: {type: "string"}})
+    -|:extends|->(action);
+
+# how the formulary keeps up: quick, then slow for twenty minutes while the plan reloads its drug list an hour in
++(reload:graph
+    -|:entry|->(quick:vertex {latency: range(0.05, 0.25)})
+        -|:control|->(reloading:timer{
+            after: {amount: 1, unit: "h"},
+            duration: {amount: 20, unit: "m"},
+        } {latency: lognormal(0.8, 0.3)})
+            -|:control|->(quick),
+);
+
+# what the formulary does with a lookup: it answers from its tiers and counts the lookup
++(benefits:graph
+    -|:entry|->(open:vertex)
+        -|:check_formulary {
+            lookups[check_formulary.drug]: lookups[check_formulary.drug] + 1,
+            reply: {
+                drug: check_formulary.drug,
+                tier: tiers[check_formulary.drug],
+                asked_before: lookups[check_formulary.drug],
+            },
+        }|->(open),
+)
+    -|:accepts|->(check_formulary);
+
+# the plan's formulary: how it pays for each medication and how often each has been asked about
+(formulary:system{name: "formulary"} {
+    tiers: {
         lisinopril: "preferred",
         albuterol: "preferred",
         sertraline: "preferred",
         ibuprofen: "over the counter",
         melatonin: "not covered",
-    }});
+    },
+    lookups: {lisinopril: 0, albuterol: 0, sertraline: 0, ibuprofen: 0, melatonin: 0},
+}
+    (clock:clock),
+    (health:reload),
+    (desk:benefits),
+);
 
 # what was said in the room, each speaker in their own way
 (patient:persona)
@@ -125,7 +159,8 @@
         ),
     ]
         [|past|, |present|, |future|]=|:synchronize{observe: "result"}|=>(assemble:task{name: "assemble_note"} {
-            input: {sections: 3},
+            # a pattern counts the section graphs this task calls, so a fourth section needs no change here
+            input: {sections: /:all {select: count()} (note)-|:calls|->(:graph)/[0]},
             output: {
                 history: (subjective).(body).(write).output,
                 assessment: (objective).(body).(write).output,
@@ -134,10 +169,13 @@
         })
             # each medication the patient takes is checked for itself
             =|:each{items: encounter.attributes.medications}|=>[
-                -|checked:calls|->(coverage:tool{name: "check_formulary"} {
+                -|checked:calls|->(coverage:tool{
+                    name: "check_formulary",
+                    system: formulary,
+                    description: "Say how the plan pays for one medication.",
+                } {
                     input: {drug: context.item},
-                    output: {drug: context.item, tier: formulary.value[context.item]},
-                    duration: range(0.05, 0.25),
+                    duration: formulary.health.latency,
                 }),
             ]
                 [|checked|]=|:reduce{observe: "result", initial: [], combine: [...context.accumulator, context.arrival.value]}|=>(reconcile:llm{name: "reconcile_medications"} {
