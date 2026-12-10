@@ -7,6 +7,10 @@ description = "A framework for turning graph definitions into behavior models"
 license = "AGPL-3.0-only"
 publish = false
 
+# not on crates.io, and still what a release builds
+[package.metadata.dist]
+dist = true
+
 [dependencies]
 bts-core = { path = "../core" }
 bts-lang = { path = "../lang" }
