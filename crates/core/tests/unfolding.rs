@@ -2,8 +2,7 @@
 use bts_core::providers::{Contributor, With, braintrust, time, world};
 use bts_lang::semantics::{Source, compile_module_with_provider};
 
-#[path = "support/reads.rs"]
-mod reads;
+use crate::reads;
 
 const SELECTED: With<With<braintrust::Provider, world::Bundle>, time::Bundle> =
     With(With(braintrust::PROVIDER, world::Bundle), time::Bundle);

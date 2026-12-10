@@ -6,6 +6,12 @@ edition = "2024"
 description = "Providers and mock generation over a compiled bts model"
 license = "AGPL-3.0-only"
 publish = false
+# one test binary, so a fresh build has one new program to launch
+autotests = false
+
+[[test]]
+name = "tests"
+path = "tests/main.rs"
 
 [features]
 default = ["native"]

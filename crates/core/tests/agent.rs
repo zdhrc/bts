@@ -52,8 +52,7 @@ fn lower(source: &str) -> Result<bts_core::mocking::Model, String> {
     Ok(lowered)
 }
 
-#[path = "support/reads.rs"]
-mod reads;
+use crate::reads;
 
 #[test]
 fn intake_fixture_routes_known_and_unknown_patients() {
