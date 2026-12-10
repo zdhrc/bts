@@ -11,6 +11,9 @@ autotests = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+# the tests live in tests, and an empty run still builds and launches a program
+test = false
+doctest = false
 
 [[test]]
 name = "tests"
