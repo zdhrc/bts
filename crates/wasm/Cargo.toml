@@ -6,9 +6,15 @@ edition = "2024"
 description = "Browser interfaces for bts authoring and mock generation"
 license = "AGPL-3.0-only"
 publish = false
+# one test binary, so a fresh build has one new program to launch
+autotests = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+[[test]]
+name = "tests"
+path = "tests/main.rs"
 
 [dependencies]
 bts-core = { path = "../core", default-features = false }

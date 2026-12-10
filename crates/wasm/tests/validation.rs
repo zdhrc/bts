@@ -3,8 +3,6 @@
 use serde_json::Value;
 use wasm_bindgen_test::*;
 
-wasm_bindgen_test_configure!(run_in_browser);
-
 fn validate(source: &str) -> Value {
     serde_wasm_bindgen::from_value(bts_wasm::validate(source).expect("validation must not throw")).unwrap()
 }
