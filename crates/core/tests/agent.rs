@@ -5712,8 +5712,9 @@ fn a_conversation_that_comes_back_is_a_loop_in_data_and_code() {
     };
     let asked: std::collections::BTreeSet<usize> = traces.iter().map(|trace| rounds(trace)).collect();
     assert!(asked.contains(&1) && asked.len() > 1, "{asked:?}");
-    let python = "from bot_agent import run_details\nimport json\nprint(json.dumps([run_details() for _ in range(16)]))";
-    let typescript = "import {runDetails} from './bot_agent.mts'; console.log(JSON.stringify([...Array(16).keys()].map(() => runDetails())));";
+    // the runs draw from a seeded source, so the rounds they take are the same wherever the test runs
+    let python = "from bot_agent import run_details\nimport json, random\ndraw = random.Random(7).random\nprint(json.dumps([run_details(random_source=draw) for _ in range(16)]))";
+    let typescript = "import {runDetails} from './bot_agent.mts'; let state = 7; const draw = () => (state = (state * 48271) % 2147483647) / 2147483647; console.log(JSON.stringify([...Array(16).keys()].map(() => runDetails(undefined, draw))));";
     for (lang, program, file, runner) in [
         (ScorerLang::Python, "python3", "check.py", python),
         (ScorerLang::Typescript, "node", "check.mts", typescript),
