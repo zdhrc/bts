@@ -40,7 +40,11 @@
 +(dispensing:graph
     -|:entry|->(open:vertex)
         -|:find_prescription {reply: prescriptions[find_prescription.rx]}|->(open),
-    (open)-|:request_fill{guard: health.times_out} {error: "the dispensary did not answer in time"}|->(open),
+    # a call that times out takes the whole wait, which this edge says for itself
+    (open)-|:request_fill{guard: health.times_out} {
+        error: "the dispensary did not answer in time",
+        duration: 30,
+    }|->(open),
     (open)-|:request_fill{guard: prescriptions[request_fill.rx].refills > 0} {
         prescriptions[request_fill.rx].refills: prescriptions[request_fill.rx].refills - 1,
         shelf[prescriptions[request_fill.rx].drug].on_hand:
@@ -57,7 +61,8 @@
     -|:accepts|->(request_fill);
 
 # the dispensing system: the prescriptions on file, what is on the shelf, and how it behaves
-(dispensary:system{name: "dispensary"} {
+# every answer takes as long as the system is slow just then, said once here for both tools
+(dispensary:system{name: "dispensary", duration: health.latency} {
     prescriptions: {
         RX58120: {drug: "lisinopril", strength: "10 mg", refills: 6, supply_days: 30},
         RX40377: {drug: "atorvastatin", strength: "20 mg", refills: 0, supply_days: 90},
@@ -104,7 +109,6 @@
             description: "Look up a prescription on file by its number.",
         } {
             input: {rx: handle.input.rx},
-            duration: dispensary.health.latency,
         })
             # the model reads what came back and asks for the fill, on the same thread
             -|:control|->(plan:llm{name: "plan_refill"} {
@@ -119,7 +123,6 @@
                     description: "Fill a prescription from the shelf. Fails when no refills remain.",
                 } {
                     input: {rx: handle.input.rx, supply_days: find.output.supply_days},
-                    duration: dispensary.health.latency,
                 })
                     -|:control|->(answer:llm{name: "answer_patient"} {
                         output: {

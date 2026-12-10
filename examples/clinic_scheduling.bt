@@ -4,6 +4,9 @@
 # learns of it only when the first opening does not suit.
 # Finding a slot is a graph that holds the calendar graph, and the assistant uses it once for the
 # first opening and again when the patient asks for a morning.
+# The clinic's booking system stands outside the agent and is mocked whole. It holds how many
+# places each opening has left, so an opening fills up as the run goes on and a patient who
+# accepts a full one is told it has just been taken.
 
 # the providers this shape is written with
 (agent:provider);
@@ -21,6 +24,39 @@
     -|:extends|->(action);
 +(propose:edge)-|:extends|->(agent_act);
 +(confirm:edge)-|:extends|->(agent_act);
+
+# what a tool can ask of the booking system
++(book_appointment:edge {slot: {type: "string"}, visit_type: {type: "string"}})
+    -|:extends|->(action);
+
+# what the booking system does with a call: an opening is booked while it has a place left
++(bookings:graph
+    -|:entry|->(open:vertex)
+        -|:book_appointment{guard: slots[book_appointment.slot].places > 0} {
+            slots[book_appointment.slot].places: slots[book_appointment.slot].places - 1,
+            booked: booked + 1,
+            reply: {
+                status: "booked",
+                reference: format("APT-{}", alphanum(6)),
+                clinician: slots[book_appointment.slot].clinician,
+                places_left: slots[book_appointment.slot].places - 1,
+            },
+            error: "that opening has just been taken",
+        }|->(open),
+)
+    -|:accepts|->(book_appointment);
+
+# the booking system: the places each opening has left and how many it has booked this run
+(clinic_calendar:system{name: "clinic_calendar"} {
+    slots: {
+        slot_1540: {clinician: "Dr. Reyes", places: 2},
+        slot_0910: {clinician: "Dr. Imani", places: 2},
+        slot_0840: {clinician: "Dr. Imani", places: 2},
+    },
+    booked: 0,
+}
+    (desk:bookings),
+);
 
 # the opening message asks for the appointment and then says what it is for
 # once the request has named the appointment, the reason calls it by its pronoun
@@ -131,12 +167,21 @@
                     -|:exit|->,
             ),
     (searching)-|:propose {content: searching.output, slot: earliest.attributes.id}|->(proposed:vertex)
-        -|:accept|->(booking:tool{name: "book_appointment"} {
+        -|:accept|->(booking:tool{
+            name: "book_appointment",
+            system: clinic_calendar,
+            description: "Book an opening for a patient. Fails when the opening has no place left.",
+        } {
             input: {slot: context.actions[len(context.actions) - 2].slot, visit_type: visit.value.code},
-            output: {status: "booked", reference: format("APT-{}", alphanum(6))},
         })
+            # an opening that filled while the patient was deciding is not booked
             -|:control|->(closing:reply {
-                output: {role: "assistant", content: "You're booked. A reminder goes out the day before."},
+                output: {
+                    role: "assistant",
+                    content: booking.error == null
+                        ? "You're booked. A reminder goes out the day before."
+                        : "I'm sorry, that time has just been taken. We will call you today with the next opening.",
+                },
             })
                 -|:confirm {content: closing.output.content, slot: booking.input.slot}|->(closed:vertex)
                     -|:exit|->,

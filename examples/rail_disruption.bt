@@ -4,6 +4,11 @@
 # lookup, which reads the notice once there is one, so the first answer says delayed and the second may
 # say cancelled.
 # A cancelled train is rerouted by a graph used as one step, with a step-free access check nested inside it.
+# The replacement coach desk stands outside the assistant and is mocked whole. It holds the coach
+# laid on for each train, each coach's wheelchair spaces and the boarding help already booked, so
+# the first passenger who needs a ramp gets the space and the next one on that coach is refused.
+# The desk is slow to answer for a while when the cancellations come in. The board and dispatch
+# stay plain tools, because what they say is the status this conversation was dealt.
 
 # the providers this shape is written with
 (agent:provider);
@@ -24,6 +29,78 @@
 +(offer:edge)-|:extends|->(agent_act);
 +(confirm:edge)-|:extends|->(agent_act);
 +(wrap_up:edge)-|:extends|->(agent_act);
+
+# what a tool can ask of the coach desk, each with what it is asked with
++(find_replacement:edge {departure: {type: "string"}, destination: {type: "string"}})
+    -|:extends|->(action);
++(lookup_vehicle:edge {departure: {type: "string"}})
+    -|:extends|->(action);
++(book_boarding_assistance:edge {stop: {type: "string"}, departs: {type: "string"}, need: {type: "string"}})
+    -|:extends|->(action);
+
+# how the coach desk keeps up: quick, then slow for forty minutes while the cancellations come in
++(rush:graph
+    -|:entry|->(quiet:vertex {latency: range(0.2, 0.6)})
+        -|:control|->(swamped:timer{
+            after: {amount: 1, unit: "h"},
+            duration: {amount: 40, unit: "m"},
+        } {latency: lognormal(5, 0.3)})
+            -|:control|->(quiet),
+);
+
+# what the coach desk does with a call: it reads its coaches freely and gives each wheelchair space once
++(coaching:graph
+    -|:entry|->(open:vertex)
+        -|:find_replacement {
+            coaches[find_replacement.departure].asked: coaches[find_replacement.departure].asked + 1,
+            reply: {
+                mode: "coach",
+                from: coaches[find_replacement.departure].from,
+                departs: coaches[find_replacement.departure].departs,
+                arrives: coaches[find_replacement.departure].arrives,
+            },
+        }|->(open),
+    (open)-|:lookup_vehicle {
+        reply: {
+            low_floor: vehicles[lookup_vehicle.departure].low_floor,
+            wheelchair_spaces: vehicles[lookup_vehicle.departure].wheelchair_spaces,
+        },
+    }|->(open),
+    (open)-|:book_boarding_assistance{guard: vehicles[book_boarding_assistance.departs].wheelchair_spaces > 0} {
+        vehicles[book_boarding_assistance.departs].wheelchair_spaces:
+            vehicles[book_boarding_assistance.departs].wheelchair_spaces - 1,
+        bookings: bookings + 1,
+        reply: {
+            status: "booked",
+            meet_at: stops[book_boarding_assistance.stop].meeting_point,
+            booking: bookings + 1,
+        },
+        error: "the wheelchair space on this coach is already taken",
+    }|->(open),
+)
+    -|:accepts|->(find_replacement)
+    -|:accepts|->(lookup_vehicle)
+    -|:accepts|->(book_boarding_assistance);
+
+# the coach desk: the coach for each train, each coach as a vehicle, where staff meet passengers and the help booked
+(coach_desk:system{name: "coach_desk"} {
+    coaches: {
+        "RG-1742": {from: "junction forecourt", departs: "18:05", arrives: "18:40", asked: 0},
+        "RG-1751": {from: "junction forecourt", departs: "18:15", arrives: "18:35", asked: 0},
+    },
+    vehicles: {
+        "18:05": {low_floor: true, wheelchair_spaces: 1},
+        "18:15": {low_floor: true, wheelchair_spaces: 1},
+    },
+    stops: {
+        "junction forecourt": {meeting_point: "forecourt help point"},
+    },
+    bookings: 0,
+}
+    (clock:clock),
+    (health:rush),
+    (desk:coaching),
+);
 
 # some passengers say when they have to arrive before they ask, and some only ask
 +(opener:graph
@@ -120,23 +197,25 @@
         input: {stop: service.attributes.coach_stop},
         output: forecourt.attributes,
     })
-        -|:control|->(vehicle:tool{name: "lookup_vehicle"} {
+        -|:control|->(vehicle:tool{
+            name: "lookup_vehicle",
+            system: coach_desk,
+            description: "Say whether a coach is low floor and how many wheelchair spaces it has left.",
+        } {
             input: {departure: service.attributes.coach_departs},
-            output: {low_floor: true, wheelchair_spaces: 1},
         })
             -|:exit|->,
 );
 
 # rerouting finds the replacement coach, checks access to it, and words the route
 +(routing:graph
-    -|:entry|->(coach:tool{name: "find_replacement"} {
+    -|:entry|->(coach:tool{
+        name: "find_replacement",
+        system: coach_desk,
+        description: "Find the replacement coach laid on for a cancelled train.",
+    } {
         input: {departure: lookup.output.departure, destination: service.attributes.destination},
-        output: {
-            mode: "coach",
-            from: service.attributes.coach_stop,
-            departs: service.attributes.coach_departs,
-            arrives: service.attributes.coach_arrives,
-        },
+        duration: coach_desk.health.latency,
     })
         -|:control|->(access:access_check)
             -|:control|->(plan:reply{name: "draft_route"} {
@@ -205,14 +284,20 @@
     (rerouting)-|:offer {content: rerouting.output}|->(offered:vertex)
         -|:accept|->(closing),
     # the booking reads the stop the access check found, inside the routing graph an earlier state called
-    (offered)-|:assist|->(booking:tool{name: "book_boarding_assistance"} {
+    # the coach desk gives the wheelchair space once, so a second passenger on the same coach is refused
+    (offered)-|:assist|->(booking:tool{
+        name: "book_boarding_assistance",
+        system: coach_desk,
+        description: "Book staff and the wheelchair space for a passenger on a coach. Fails when the space is taken.",
+    } {
         input: {stop: (route).(access).(stop).output.name, departs: service.attributes.coach_departs, need: "ramp"},
-        output: {status: "booked", meet_at: (route).(access).(stop).output.meeting_point},
     })
         -|:control|->(confirming:reply {
             output: {
                 role: "assistant",
-                content: format("Done. Staff will meet you at the {} ten minutes before the coach leaves.", booking.output.meet_at),
+                content: booking.error == null
+                    ? format("Done. Staff will meet you at the {} ten minutes before the coach leaves.", booking.output.meet_at)
+                    : "The wheelchair space on that coach is already taken. I have asked the station to send an accessible taxi to the forecourt for you.",
             },
         })
             -|:confirm {content: confirming.output.content}|->(confirmed:vertex)

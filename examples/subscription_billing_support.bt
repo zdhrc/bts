@@ -2,6 +2,9 @@
 # Each message is a trace of its own, and the traces of one thread share a customer, a plan and an invoice.
 # The world is drawn once for a thread, so the invoice the customer names is the one the lookup returns.
 # The lookup is a graph used as a step, and the refund review that holds it is a graph too.
+# The billing system stands outside the agent and is mocked whole. It holds each invoice and the
+# refund opened for it, so the first message about an invoice opens a refund and every later one,
+# in this thread or another, is told one is already open.
 
 # the providers this shape is written with
 (agent:provider);
@@ -97,13 +100,56 @@
     -|:control|->(:sentence)
         -|:control|->(:part{subject: "you", person: "second", verb: "be", complement: "welcome"});
 
+# what a tool can ask of the billing system, each with what it is asked with
++(find_invoice:edge {invoice: {type: "string"}})
+    -|:extends|->(action);
++(open_refund:edge {invoice: {type: "string"}, interval: {type: "string"}, rule: {type: "string"}})
+    -|:extends|->(action);
+
+# what billing does with a call: an invoice is read freely and refunded once
++(ledger:graph
+    -|:entry|->(open:vertex)
+        -|:find_invoice {
+            invoices[find_invoice.invoice].lookups: invoices[find_invoice.invoice].lookups + 1,
+            reply: {
+                id: find_invoice.invoice,
+                issued: invoices[find_invoice.invoice].issued,
+                currency: invoices[find_invoice.invoice].currency,
+                refund: invoices[find_invoice.invoice].refund,
+            },
+        }|->(open),
+    (open)-|:open_refund{guard: invoices[open_refund.invoice].refund == "none"} {
+        invoices[open_refund.invoice].refund: "open",
+        refunds: refunds + 1,
+        reply: {eligible: true, rule: open_refund.rule, refund: refunds + 1},
+        error: "a refund is already open for this invoice",
+    }|->(open),
+)
+    -|:accepts|->(find_invoice)
+    -|:accepts|->(open_refund);
+
+# the billing system: each invoice, how often it was looked up and whether a refund is open for it
+(billing_system:system{name: "billing"} {
+    invoices: {
+        "INV-20418": {issued: "2026-10-02", currency: "USD", lookups: 0, refund: "none"},
+        "INV-20733": {issued: "2026-10-17", currency: "USD", lookups: 0, refund: "none"},
+    },
+    refunds: 0,
+}
+    (books:ledger),
+);
+
 # the account lookup, written once: the invoice, then the plan it bills
 +(account_lookup:graph
-    -|:entry|->(find:tool{name: "find_invoice"} {
-        input: {message: handle.input.message},
-        output: invoice.attributes,
+    -|:entry|->(find:tool{
+        name: "find_invoice",
+        system: billing_system,
+        description: "Look up an invoice by its number.",
+    } {
+        input: {invoice: invoice.attributes.id},
         duration: range(0.08, 0.3),
     })
+        # the plan is the customer's own, so it is read from the world and not from billing
         -|:control|->(billing:tool{name: "get_plan"} {
             input: {invoice: find.output.id},
             output: invoice.related.billed[0],
@@ -116,12 +162,24 @@
 +(refund_review:graph
     -|:entry|->(review:task{name: "review_refund"} {
         input: handle.input.message,
-        output: {invoice: (account).(find).output.id, rule: window.output.rule},
+        output: {
+            invoice: (account).(find).output.id,
+            refund: window.error == null ? "opened" : "already open",
+            rule: refund.text,
+        },
     })
         -|:calls|->(account:account_lookup)
-            -|:control|->(window:tool{name: "check_refund_window"} {
-                input: {issued: (account).(find).output.issued, interval: (account).(billing).output.interval},
-                output: {eligible: true, rule: refund.text},
+            # billing opens one refund for an invoice and refuses a second
+            -|:control|->(window:tool{
+                name: "open_refund",
+                system: billing_system,
+                description: "Open a refund for an invoice inside its refund window. Fails when one is already open.",
+            } {
+                input: {
+                    invoice: (account).(find).output.id,
+                    interval: (account).(billing).output.interval,
+                    rule: refund.text,
+                },
             }),
     (review)-|:exit|->,
 );
@@ -140,7 +198,20 @@
         -|:control|->(reply:llm{name: "chat_completion"} {
             # the rules, every earlier turn with its reply, and the message of this turn
             input: conversation({system: policies.text, user: customer.said, assistant: helper.said, turn: thread.turn}),
-            output: {role: "assistant", content: helper.said[thread.turn]},
-            metadata: {model: "claude-sonnet-4-5", reviewed: (check).(review).output.invoice},
+            # a refund that is already open is said plainly, and anything else gets the reply for this turn
+            output: {
+                role: "assistant",
+                content: (check).(review).output.refund == "already open"
+                    ? format(
+                        "A refund for invoice {} is already open, so there is nothing more you need to do.",
+                        (check).(review).output.invoice,
+                    )
+                    : helper.said[thread.turn],
+            },
+            metadata: {
+                model: "claude-sonnet-4-5",
+                reviewed: (check).(review).output.invoice,
+                refund: (check).(review).output.refund,
+            },
             duration: range(0.6, 1.8),
         });

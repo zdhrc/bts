@@ -2,6 +2,9 @@
 # The parcel record belongs to the conversation, so the lookup and the question are about one parcel.
 # Who will go to the counter is the customer's own business until they say so.
 # When it is a housemate, the assistant hands the question to a subagent that rules on it.
+# The courier's depot system stands outside the agent and is mocked whole. It holds each parcel and
+# who may collect it, so the lookup answers from its records, and a parcel that already has someone
+# registered to collect it refuses a second name.
 
 # the providers this shape is written with
 (agent:provider);
@@ -20,6 +23,55 @@
 +(answer:edge)-|:extends|->(agent_act);
 +(authorize:edge)-|:extends|->(agent_act);
 +(wrap_up:edge)-|:extends|->(agent_act);
+
+# what a tool can ask of the depot system, each with what it is asked with
++(lookup_parcel:edge {code: {type: "string"}})
+    -|:extends|->(action);
++(register_collector:edge {code: {type: "string"}, collector: {type: "string"}})
+    -|:extends|->(action);
+
+# what the depot does with a call: a parcel is looked up freely and handed to one other person at most
++(counter_desk:graph
+    -|:entry|->(open:vertex)
+        -|:lookup_parcel {
+            lookups[lookup_parcel.code]: lookups[lookup_parcel.code] + 1,
+            reply: parcels[lookup_parcel.code],
+        }|->(open),
+    (open)-|:register_collector{guard: parcels[register_collector.code].collector == "owner"} {
+        parcels[register_collector.code].collector: register_collector.collector,
+        reply: {code: register_collector.code, collector: register_collector.collector},
+        error: "someone else is already registered to collect this parcel",
+    }|->(open),
+)
+    -|:accepts|->(lookup_parcel)
+    -|:accepts|->(register_collector);
+
+# the depot system: each parcel waiting at a counter, who may collect it and how often it was asked about
+(depot:system{name: "depot"} {
+    parcels: {
+        "PK-2291": {
+            code: "PK-2291",
+            item: "lamp",
+            counter: "The Paper Mill",
+            street: "Birch Street",
+            closes: "six",
+            held_until: "Saturday",
+            collector: "owner",
+        },
+        "PK-7740": {
+            code: "PK-7740",
+            item: "kettle",
+            counter: "Oak Pharmacy",
+            street: "Market Street",
+            closes: "eight",
+            held_until: "Monday",
+            collector: "owner",
+        },
+    },
+    lookups: {"PK-2291": 0, "PK-7740": 0},
+}
+    (desk:counter_desk),
+);
 
 # an opening message is a request and the reason for it, in the order this customer tends to use
 +(opener:graph
@@ -106,6 +158,14 @@
         input: {counter: parcel.attributes.counter},
         output: {rules: handbook.items},
     })
+        # the depot takes one other name for a parcel, and refuses a second
+        -|:control|->(register:tool{
+            name: "register_collector",
+            system: depot,
+            description: "Register another adult to collect a parcel. Fails when someone is already registered.",
+        } {
+            input: {code: parcel.attributes.code, collector: "housemate"},
+        })
         -|:control|->(ruling:llm{name: "rule_on_collection"} {
             input: [
                 {role: "system", content: compose(["Decide whether someone else may collect the parcel.", handbook.text])},
@@ -113,7 +173,9 @@
             ],
             output: {
                 role: "assistant",
-                content: "Yes. Your housemate needs the code ${parcel.attributes.code} and their own photo ID.",
+                content: register.error == null
+                    ? "Yes. Your housemate needs the code ${parcel.attributes.code} and their own photo ID."
+                    : "Someone is already registered to collect ${parcel.attributes.code}, so bring your own photo ID or call us to change the name.",
             },
             metadata: {model: "claude-haiku-4-5"},
             duration: range(0.3, 0.8),
@@ -133,9 +195,12 @@
         }),
 
     -|:entry|->(idle:vertex)
-        -|:ask|->(lookup:tool{name: "lookup_parcel"} {
+        -|:ask|->(lookup:tool{
+            name: "lookup_parcel",
+            system: depot,
+            description: "Look up a parcel waiting at a pickup counter by its code.",
+        } {
             input: {code: parcel.attributes.code},
-            output: parcel.attributes,
         })
             -|:control|->(answering:reply {
                 output: {

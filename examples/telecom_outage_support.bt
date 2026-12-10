@@ -4,6 +4,10 @@
 # The assistant answers from its knowledge base through a retrieval graph, and when the line tests clean
 # and the customer still has no service, a field service subagent books a technician.
 # The retrieval graph is written once and stands in two places, one of them inside the subagent.
+# The network's own system stands outside the assistant and is mocked whole. It holds each line as
+# the network sees it, the technician slots and the visits already booked, so a line is tested from
+# its record, a second visit for the same line is refused, and line tests queue for a while when
+# the outage floods the test rig.
 
 # the providers this shape is written with
 (agent:provider);
@@ -22,6 +26,66 @@
 +(diagnose:edge)-|:extends|->(agent_act);
 +(schedule:edge)-|:extends|->(agent_act);
 +(wrap_up:edge)-|:extends|->(agent_act);
+
+# what a tool can ask of the network, each with what it is asked with
++(run_line_test:edge {line: {type: "string"}})
+    -|:extends|->(action);
++(find_technician_slot:edge {address: {type: "string"}})
+    -|:extends|->(action);
++(open_ticket:edge {line: {type: "string"}, slot: {type: "string"}, reason: {type: "string"}})
+    -|:extends|->(action);
+
+# how the test rig keeps up: a test takes a few seconds, then far longer while the outage floods it
++(rig:graph
+    -|:entry|->(clear:vertex {latency: range(1.5, 4)})
+        -|:control|->(flooded:timer{
+            after: {amount: 1, unit: "h"},
+            duration: {amount: 45, unit: "m"},
+        } {latency: lognormal(14, 0.3)})
+            -|:control|->(clear),
+);
+
+# what the network does with a call: it tests a line from its record and books one visit for a line
++(operations:graph
+    -|:entry|->(open:vertex)
+        -|:run_line_test {
+            lines[run_line_test.line].tests: lines[run_line_test.line].tests + 1,
+            reply: {
+                status: lines[run_line_test.line].status,
+                signal_db: lines[run_line_test.line].signal_db,
+                tests_today: lines[run_line_test.line].tests + 1,
+            },
+        }|->(open),
+    (open)-|:find_technician_slot {reply: {earliest: slots[find_technician_slot.address]}}|->(open),
+    (open)-|:open_ticket{guard: lines[open_ticket.line].visit == "none"} {
+        lines[open_ticket.line].visit: open_ticket.slot,
+        tickets: tickets + 1,
+        reply: {ticket: format("FS-{}", open_ticket.line), status: "scheduled", opened: tickets + 1},
+        error: "a technician visit is already booked for this line",
+    }|->(open),
+)
+    -|:accepts|->(run_line_test)
+    -|:accepts|->(find_technician_slot)
+    -|:accepts|->(open_ticket);
+
+# the network: each line as it stands, the next technician slot at each address and the tickets opened
+(network:system{name: "network"} {
+    lines: {
+        "L-30418": {status: "outage", signal_db: -61, tests: 0, visit: "none"},
+        "L-77120": {status: "clean", signal_db: -14, tests: 0, visit: "none"},
+        "L-55206": {status: "clean", signal_db: -17, tests: 0, visit: "none"},
+    },
+    slots: {
+        "14 Canal Row": "Thursday morning",
+        "3 Ferry Lane": "Friday afternoon",
+        "9 Mill Street": "Thursday afternoon",
+    },
+    tickets: 0,
+}
+    (clock:clock),
+    (health:rig),
+    (desk:operations),
+);
 
 +(subscriber:graph
     # what the customer thinks is wrong before anyone has looked
@@ -115,14 +179,21 @@
             verb: "visit",
             complement: format("on {} and needs an adult at home", slots.output.earliest),
         }),
-    -|:entry|->(slots:tool{name: "find_technician_slot"} {
+    -|:entry|->(slots:tool{
+        name: "find_technician_slot",
+        system: network,
+        description: "Find the next technician slot at an address.",
+    } {
         input: {address: line.attributes.address},
-        output: {earliest: line.attributes.slot},
     })
         -|:control|->(terms:retrieval)
-            -|:control|->(ticket:tool{name: "open_ticket"} {
+            # the network books one visit for a line and refuses a second
+            -|:control|->(ticket:tool{
+                name: "open_ticket",
+                system: network,
+                description: "Open a field service ticket for a line. Fails when a visit is already booked.",
+            } {
                 input: {line: line.attributes.id, slot: slots.output.earliest, reason: "no service, line tests clean"},
-                output: {ticket: format("FS-{}", line.attributes.id), status: "scheduled"},
             })
                 -|:exit|->,
 );
@@ -164,10 +235,13 @@
             input: context.actions[len(context.actions) - 1].content,
             output: (answer).(grounding).output.content,
         })
-            -|:calls|->(probe:tool{name: "run_line_test"} {
+            -|:calls|->(probe:tool{
+                name: "run_line_test",
+                system: network,
+                description: "Test a line from the exchange and report its status and signal.",
+            } {
                 input: {line: line.attributes.id},
-                output: {status: line.attributes.status, signal_db: line.attributes.signal},
-                duration: range(1.5, 4),
+                duration: network.health.latency,
             })
                 -|:control|->(answer:retrieval),
     (diagnosing)-|:diagnose {content: diagnosing.output}|->(diagnosed:vertex)
@@ -178,12 +252,20 @@
                 -|:exit|->,
     (diagnosed)-|:insist|->(dispatching:task{name: "field_service_agent"} {
         input: context.actions[len(context.actions) - 1].content,
-        output: {ticket: (visit).(ticket).output.ticket, message: (visit).(terms).(grounding).output.content},
+        output: {
+            ticket: (visit).(ticket).error == null ? (visit).(ticket).output.ticket : null,
+            message: (visit).(terms).(grounding).output.content,
+        },
     })
         -|:calls|->(visit:field_service),
     (dispatching)-|:schedule {content: dispatching.output.message}|->(scheduled:vertex)
         -|:accept|->(confirming:reply {
-            output: {role: "assistant", content: "Your ticket is ${dispatching.output.ticket}. The technician will call before arriving."},
+            output: {
+                role: "assistant",
+                content: dispatching.output.ticket != null
+                    ? "Your ticket is ${dispatching.output.ticket}. The technician will call before arriving."
+                    : "A technician is already booked for your line, so that visit stands. They will call before arriving.",
+            },
         })
             -|:wrap_up {content: confirming.output.content}|->(closed),
 )
@@ -211,15 +293,28 @@
         closed: context.actions[len(context.actions) - 1].content,
         turns: len(context.actions),
     }
-        # the line as the network sees it
+        # the line the customer is on, which the network holds a record of
         (line:entity)
             =|:exclusive|=>[
-                -|:control{weight: 1}|->(:given{value: {id: "L-30418", address: "14 Canal Row", street: "Canal Row", slot: "Thursday morning"}}),
-                -|:control{weight: 1}|->(:given{value: {id: "L-77120", address: "3 Ferry Lane", street: "Ferry Lane", slot: "Friday afternoon"}}),
-            ]
-            =|:exclusive|=>[
-                -|:control{weight: 2}|->(:given{value: {status: "outage", signal: -61, restored: "6 pm"}}),
-                -|:control{weight: 1}|->(:given{value: {status: "clean", signal: -14}}),
+                -|:control{weight: 2}|->(:given{value: {
+                    id: "L-30418",
+                    address: "14 Canal Row",
+                    street: "Canal Row",
+                    status: "outage",
+                    restored: "6 pm",
+                }}),
+                -|:control{weight: 1}|->(:given{value: {
+                    id: "L-77120",
+                    address: "3 Ferry Lane",
+                    street: "Ferry Lane",
+                    status: "clean",
+                }}),
+                -|:control{weight: 1}|->(:given{value: {
+                    id: "L-55206",
+                    address: "9 Mill Street",
+                    street: "Mill Street",
+                    status: "clean",
+                }}),
             ],
         # the time the conversation keeps, which every timer measures against
         (clock:clock),

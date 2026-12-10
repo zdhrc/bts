@@ -3,19 +3,23 @@
 # of rules written as English, and the decision reads both.
 # Evidence is gathered by a graph that holds another graph: the records pull sits inside it.
 # The outcome is one of three, and whichever happens is what the decision records.
+# The plan's own system stands outside the agent and is mocked whole. It holds each member's chart
+# and the authorizations it has issued, so a second request for a member who already holds one is
+# refused. Its chart archive runs slow for a stretch of the run.
 
 # the providers this shape is written with
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the request as the clinic sent it, with what the member's chart will show
 (order:entity)
-    -|:control|->(:given{value: {member: "M-55102", service: "an MRI of the lumbar spine", code: "72148"}})
+    -|:control|->(:given{value: {service: "an MRI of the lumbar spine", code: "72148"}})
     =|:exclusive|=>[
-        -|:control{weight: 5}|->(:given{value: {weeks_of_therapy: 8, red_flag: false, note: "physical therapy twice a week with no relief"}}),
-        -|:control{weight: 3}|->(:given{value: {weeks_of_therapy: 3, red_flag: false, note: "home exercises started this month"}}),
-        -|:control{weight: 2}|->(:given{value: {weeks_of_therapy: 2, red_flag: true, note: "new weakness in the left foot"}}),
+        -|:control{weight: 5}|->(:given{value: {member: "M-55102", weeks_of_therapy: 8}}),
+        -|:control{weight: 3}|->(:given{value: {member: "M-61840", weeks_of_therapy: 3}}),
+        -|:control{weight: 2}|->(:given{value: {member: "M-70233", weeks_of_therapy: 2}}),
     ];
 
 # the plan's rules for this service, the second with the condition it depends on
@@ -35,12 +39,65 @@
         complement: format("{} weeks of conservative therapy", order.attributes.weeks_of_therapy),
     });
 
+# what a tool can ask of the plan's system, each with what it is asked with
++(fetch_clinical_records:edge {member: {type: "string"}, months: {type: "number"}})
+    -|:extends|->(action);
++(issue_authorization:edge {member: {type: "string"}, code: {type: "string"}})
+    -|:extends|->(action);
+
+# how the chart archive keeps up: quick, then slow for half an hour while it is backed up
++(backup:graph
+    -|:entry|->(quick:vertex {latency: lognormal(0.5, 0.4)})
+        -|:control|->(backing_up:timer{
+            after: {amount: 90, unit: "m"},
+            duration: {amount: 30, unit: "m"},
+        } {latency: lognormal(3.0, 0.3)})
+            -|:control|->(quick),
+);
+
+# what the plan's system does with a call: the first edge that can take it answers
++(utilization:graph
+    -|:entry|->(open:vertex)
+        -|:fetch_clinical_records {
+            pulls: pulls + 1,
+            reply: charts[fetch_clinical_records.member],
+        }|->(open),
+    # a member holds one authorization for a service at a time
+    (open)-|:issue_authorization{guard: authorizations[issue_authorization.member] == "none"} {
+        authorizations[issue_authorization.member]: format("PA-{}", issued + 20418),
+        issued: issued + 1,
+        reply: {status: "approved", reference: format("PA-{}", issued + 20418), valid_days: 60},
+        error: "this member already holds an authorization for this service",
+    }|->(open),
+)
+    -|:accepts|->(fetch_clinical_records)
+    -|:accepts|->(issue_authorization);
+
+# the plan's system: each member's chart, the authorization each holds, and what it has done this run
+(plan:system{name: "plan"} {
+    charts: {
+        "M-55102": {weeks_of_therapy: 8, red_flag: false, note: "physical therapy twice a week with no relief"},
+        "M-61840": {weeks_of_therapy: 3, red_flag: false, note: "home exercises started this month"},
+        "M-70233": {weeks_of_therapy: 2, red_flag: true, note: "new weakness in the left foot"},
+    },
+    authorizations: {"M-55102": "none", "M-61840": "none", "M-70233": "none"},
+    issued: 0,
+    pulls: 0,
+}
+    (clock:clock),
+    (health:backup),
+    (desk:utilization),
+);
+
 # the records pull, a step other reviews share
 +(records:graph
-    -|:entry|->(pull:tool{name: "fetch_clinical_records"} {
+    -|:entry|->(pull:tool{
+        name: "fetch_clinical_records",
+        system: plan,
+        description: "Pull the last months of a member's chart.",
+    } {
         input: {member: order.attributes.member, months: 6},
-        output: {weeks_of_therapy: order.attributes.weeks_of_therapy, red_flag: order.attributes.red_flag, note: order.attributes.note},
-        duration: lognormal(0.5, 0.4),
+        duration: plan.health.latency,
     })
         -|:exit|->,
 );
@@ -90,9 +147,13 @@
                 duration: range(0.5, 1.2),
             })
                 =|:exclusive|=>[
-                    -|met:control{guard: weigh.output.outcome == "approve"}|->(approve:tool{name: "issue_authorization"} {
+                    # the plan refuses a second authorization for a member who already holds one
+                    -|met:control{guard: weigh.output.outcome == "approve"}|->(approve:tool{
+                        name: "issue_authorization",
+                        system: plan,
+                        description: "Issue an authorization for a service. Fails when the member already holds one.",
+                    } {
                         input: {member: review.input.member, code: review.input.code},
-                        output: {status: "approved", reference: format("PA-{}", alphanum(8)), valid_days: 60},
                     }),
                     -|unmet:control{guard: weigh.output.outcome == "deny"}|->(deny:llm{name: "draft_denial"} {
                         input: [
@@ -109,5 +170,8 @@
                 ]
                     [|met|, |unmet|, |flagged|]=|:discriminator{observe: "result"}|=>(decision:task{name: "record_decision"} {
                         input: context.arrivals[0].value,
-                        output: {service: review.input.service, decision: self.input},
+                        output: {
+                            service: review.input.service,
+                            decision: self.input == null ? {status: "already authorized"} : self.input,
+                        },
                     });

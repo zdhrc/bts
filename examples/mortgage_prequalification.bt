@@ -1,20 +1,26 @@
 # A borrower asks a lender's assistant what they could borrow before they look at houses.
-# Income, debts and savings are the borrower's situation, and the rate is the market's.
+# Income, debts and savings are the borrower's situation, and the rate is the lender's.
 # The sizing is a kind of its own that computes its result from what it is given, so the
 # arithmetic is written once. It sits in a graph that holds another graph, and the reply
 # quotes the same numbers the tools returned.
+# The lender's origination system stands outside the agent and is mocked whole. It holds the rate
+# sheet, the letters it has drafted and the loan officers' queue. The rate sheet is a timing graph,
+# so the rate goes up two hours into the run and every loan sized after that is smaller. A borrower
+# who already holds a letter for at least as much is refused another. Payroll and the credit bureau belong
+# to other companies and answer from the borrower's situation, so they stay plain tools.
 
 # the providers this shape is written with
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the borrower's finances
 (income:entity)
     =|:exclusive|=>[
-        -|:control{weight: 3}|->(:given{value: {annual: 84000, employment: "salaried"}}),
-        -|:control{weight: 2}|->(:given{value: {annual: 61000, employment: "salaried"}}),
-        -|:control{weight: 1}|->(:given{value: {annual: 132000, employment: "self-employed"}}),
+        -|:control{weight: 3}|->(:given{value: {applicant: "APP-20871", annual: 84000, employment: "salaried"}}),
+        -|:control{weight: 2}|->(:given{value: {applicant: "APP-20914", annual: 61000, employment: "salaried"}}),
+        -|:control{weight: 1}|->(:given{value: {applicant: "APP-21007", annual: 132000, employment: "self-employed"}}),
     ];
 (debts:entity)
     =|:exclusive|=>[
@@ -28,12 +34,59 @@
         -|:control{weight: 1}|->(:given{value: 18000}),
     ];
 
-# today's thirty-year rate, with the monthly payment it means for each thousand dollars borrowed
-(market:entity)
-    =|:exclusive|=>[
-        -|:control{weight: 1}|->(:given{value: {rate: 6.5, per_thousand: 6.32}}),
-        -|:control{weight: 1}|->(:given{value: {rate: 7.0, per_thousand: 6.65}}),
-    ];
+# what a tool can ask of the origination system, each with what it is asked with
++(lookup_rates:edge {product: {type: "string"}})
+    -|:extends|->(action);
++(draft_prequalification_letter:edge {applicant: {type: "string"}, loan: {type: "number"}})
+    -|:extends|->(action);
++(refer_to_loan_officer:edge {applicant: {type: "string"}, reason: {type: "string"}})
+    -|:extends|->(action);
+
+# the thirty-year rate with the monthly payment it means for each thousand dollars borrowed:
+# the morning sheet, then the sheet the lender reprices to two hours in
++(rate_sheet:graph
+    -|:entry|->(morning:vertex {apr: 6.5, per_thousand: 6.32, latency: range(0.1, 0.3)})
+        -|:control|->(repriced:timer{
+            after: {amount: 2, unit: "h"},
+            duration: {amount: 2, unit: "h"},
+        } {apr: 7.0, per_thousand: 6.65, latency: range(0.1, 0.3)})
+            -|:control|->(morning),
+);
+
+# what the origination system does with a call: the first edge that can take it answers
++(origination:graph
+    -|:entry|->(open:vertex)
+        -|:lookup_rates {
+            reply: {product: lookup_rates.product, rate: sheet.apr, per_thousand: sheet.per_thousand},
+        }|->(open),
+    # a letter is drafted only for more than the borrower already holds a letter for
+    (open)-|:draft_prequalification_letter{
+        guard: letters[draft_prequalification_letter.applicant] < draft_prequalification_letter.loan,
+    } {
+        letters[draft_prequalification_letter.applicant]: draft_prequalification_letter.loan,
+        drafted: drafted + 1,
+        reply: {status: "drafted", valid_days: 90, letter: drafted + 1},
+        error: "a letter for at least this amount is already on file for this applicant",
+    }|->(open),
+    (open)-|:refer_to_loan_officer {
+        queue: [...queue, refer_to_loan_officer.applicant],
+        reply: {status: "referred", needs: "two years of accounts", position: len(queue) + 1},
+    }|->(open),
+)
+    -|:accepts|->(lookup_rates)
+    -|:accepts|->(draft_prequalification_letter)
+    -|:accepts|->(refer_to_loan_officer);
+
+# the origination system: the loan each applicant has a letter for, and the loan officers' queue
+(lender:system{name: "lender"} {
+    letters: {"APP-20871": 0, "APP-20914": 0, "APP-21007": 0},
+    drafted: 0,
+    queue: [],
+}
+    (clock:clock),
+    (sheet:rate_sheet),
+    (desk:origination),
+);
 
 # the rules the lender sizes a loan under
 (rules:list)
@@ -114,9 +167,13 @@
 # a prequalification: the file, today's rate, then the sizing
 +(prequalification:graph
     -|:entry|->(profile:file)
-        -|:control|->(rates:tool{name: "lookup_rates"} {
+        -|:control|->(rates:tool{
+            name: "lookup_rates",
+            system: lender,
+            description: "Read today's rate for a loan product from the rate sheet.",
+        } {
             input: {product: "30 year fixed"},
-            output: market.attributes,
+            duration: lender.sheet.latency,
         })
             -|:control|->(size:sizing{name: "size_loan"} {
                 input: {
@@ -128,7 +185,7 @@
                 -|:exit|->,
 );
 
-(lending:agent {input: {applicant: "APP-20871", message: paragraph([wish.text, pay.text])}, output: reply.output.content});
+(lending:agent {input: {applicant: income.attributes.applicant, message: paragraph([wish.text, pay.text])}, output: reply.output.content});
 (lending)-|:control|->(request:task{name: "prequalify"} {
     input: lending.input,
     output: reply.output.content,
@@ -137,13 +194,19 @@
 })
     -|:calls|->(assessment:prequalification)
         =|:exclusive|=>[
-            -|plain:control{guard: income.attributes.employment == "salaried"}|->(letter:tool{name: "draft_prequalification_letter"} {
+            -|plain:control{guard: income.attributes.employment == "salaried"}|->(letter:tool{
+                name: "draft_prequalification_letter",
+                system: lender,
+                description: "Draft a prequalification letter for a loan amount. Fails when a letter for as much is on file.",
+            } {
                 input: {applicant: request.input.applicant, loan: (assessment).(size).output.loan},
-                output: {status: "drafted", valid_days: 90},
             }),
-            -|referred:control{guard: income.attributes.employment != "salaried"}|->(referral:tool{name: "refer_to_loan_officer"} {
+            -|referred:control{guard: income.attributes.employment != "salaried"}|->(referral:tool{
+                name: "refer_to_loan_officer",
+                system: lender,
+                description: "Put an applicant in the queue for a loan officer.",
+            } {
                 input: {applicant: request.input.applicant, reason: "self-employed income"},
-                output: {status: "referred", needs: "two years of accounts"},
             }),
         ]
             [|plain|, |referred|]=|:discriminator{observe: "result"}|=>(reply:llm{name: "compose_reply"} {
@@ -161,9 +224,12 @@
                         format_number((assessment).(size).output.payment),
                         format_number(savings.value),
                         format_number((assessment).(size).output.loan + savings.value),
-                        income.attributes.employment == "salaried"
-                            ? "Your letter is good for 90 days."
-                            : "A loan officer will ask for two years of accounts first.",
+                        # the system drafted a letter, refused a second one, or queued the borrower
+                        income.attributes.employment != "salaried"
+                            ? "A loan officer will ask for two years of accounts first."
+                            : context.arrivals[0].value == null
+                                ? "You already hold a letter from us for at least that much, so that one stands."
+                                : "Your letter is good for 90 days.",
                     ),
                 },
                 metadata: {model: "claude-sonnet-4-5"},

@@ -4,11 +4,16 @@
 # and for a client who asked for it a checker goes back to the sources.
 # A researcher is one graph written once. Gathering sources is a graph inside it,
 # and the checker uses that same gathering graph on its own.
+# The search service stands outside the agent and is mocked whole. It keeps a quota for the run, so
+# once the searches are used up it refuses and a researcher falls back to the overview page it
+# already knows. The service also runs slow for a stretch of the run. Reading a page stays a plain
+# tool, because what a page says is the market's and not the search service's.
 
 # the providers this shape is written with
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the market the client asked about
 (market:entity)
@@ -73,18 +78,64 @@
         complement: market.attributes.need,
     });
 
+# what a tool can ask of the search service, with what it is asked with
++(web_search:edge {query: {type: "string"}, angle: {type: "string"}})
+    -|:extends|->(action);
+
+# how the search service keeps up: steady, then slow for forty minutes while its index is rebuilt
++(indexing:graph
+    -|:entry|->(steady:vertex {latency: lognormal(0.8, 0.4)})
+        -|:control|->(rebuilding:timer{
+            after: {amount: 70, unit: "m"},
+            duration: {amount: 40, unit: "m"},
+        } {latency: lognormal(2.6, 0.3)})
+            -|:control|->(steady),
+);
+
+# what the search service does with a call: it answers while quota is left and counts the search
++(search_desk:graph
+    -|:entry|->(open:vertex)
+        -|:web_search{guard: used < quota} {
+            used: used + 1,
+            reply: {
+                results: [
+                    {url: format("https://research.example/{}/overview", web_search.angle), rank: 1},
+                    {url: format("https://research.example/{}/report-2026", web_search.angle), rank: 2},
+                ],
+                remaining: quota - used - 1,
+            },
+            error: "the search quota for this run is used up",
+        }|->(open),
+)
+    -|:accepts|->(web_search);
+
+# the search service: how many searches the run may make and how many it has made
+(search_api:system{name: "search_api"} {
+    quota: 24,
+    used: 0,
+}
+    (clock:clock),
+    (health:indexing),
+    (desk:search_desk),
+);
+
 # gathering sources for the brief it stands behind: search, then read the best result
 +(gathering:graph
-    -|:entry|->(search:tool{name: "web_search"} {
-        input: {query: format("{} {}", market.attributes.name, brief.angle)},
-        output: {results: [
-            {url: format("https://research.example/{}/overview", brief.angle), rank: 1},
-            {url: format("https://research.example/{}/report-2026", brief.angle), rank: 2},
-        ]},
-        duration: lognormal(0.8, 0.4),
+    -|:entry|->(search:tool{
+        name: "web_search",
+        system: search_api,
+        description: "Search the web for sources on one angle of a market. Fails when the quota is used up.",
+    } {
+        input: {query: format("{} {}", market.attributes.name, brief.angle), angle: brief.angle},
+        duration: search_api.health.latency,
     })
+        # with no results the researcher reads the overview page it already knows
         -|:control|->(read:tool{name: "fetch_page"} {
-            input: {url: search.output.results[0].url},
+            input: {
+                url: search.error == null
+                    ? search.output.results[0].url
+                    : format("https://research.example/{}/overview", brief.angle),
+            },
             output: {url: self.input.url, excerpt: brief.finding},
             duration: lognormal(1.1, 0.4),
         })
@@ -111,7 +162,12 @@
 (research)-|:control|->(request:task{name: "write_market_brief"} {
     input: research.input,
     output: synthesis.output.content,
-    metadata: {market: market.attributes.name, fact_checked: scrutiny.value},
+    # a pattern counts the threads the plan fans out to, so a fourth thread needs no change here
+    metadata: {
+        market: market.attributes.name,
+        fact_checked: scrutiny.value,
+        threads: /:all {select: count()} (plan)-|:control|->(:graph)/[0],
+    },
     tags: ["research"],
 })
     -|:calls|->(plan:llm{name: "plan_research"} {

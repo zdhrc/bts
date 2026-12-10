@@ -295,5 +295,6 @@
             duration: range(0.6, 1.5),
         });
 
-# each tool that closes the file is recorded under the submission, so one rule states it for all three
-/:all (file)-|:control|->(t:tool)/ => (t {metadata: {reference: submission.attributes.reference}});
+# every tool is recorded under the submission. One rule states it for all six, and it reaches the
+# tools inside the graph definitions as it reaches the ones written here
+/:all (t:tool)/ => (t {metadata: {reference: submission.attributes.reference}});

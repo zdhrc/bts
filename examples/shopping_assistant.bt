@@ -4,6 +4,9 @@
 # the same two products. The shopper's budget is their own, and the assistant learns of it only
 # when the shopper turns the first suggestion down.
 # A recommendation is a graph that holds a retrieval graph, and the assistant uses it twice.
+# The shop's own system stands outside the assistant and is mocked whole. It holds the shelves,
+# the stock of each product and the baskets it has opened, so each sale takes one off the shelf,
+# a later shopper is told when a product has run out, and the basket refuses what is no longer there.
 
 # the providers this shape is written with
 (agent:provider);
@@ -21,6 +24,54 @@
     -|:extends|->(action);
 +(offer:edge)-|:extends|->(agent_act);
 +(confirm:edge)-|:extends|->(agent_act);
+
+# what a tool can ask of the shop, each with what it is asked with
++(search_catalogue:edge {query: {type: "string"}, shelf: {type: "string"}, limit: {type: "number"}})
+    -|:extends|->(action);
++(check_stock:edge {sku: {type: "string"}})
+    -|:extends|->(action);
++(add_to_basket:edge {sku: {type: "string"}, quantity: {type: "number"}})
+    -|:extends|->(action);
+
+# what the shop does with a call: it reads its shelves freely and sells only what it has
++(counter:graph
+    -|:entry|->(open:vertex)
+        -|:search_catalogue {reply: {skus: shelves[search_catalogue.shelf]}}|->(open),
+    (open)-|:check_stock {
+        reply: {
+            sku: check_stock.sku,
+            in_stock: stock[check_stock.sku].on_hand > 0,
+            on_hand: stock[check_stock.sku].on_hand,
+            price: stock[check_stock.sku].price,
+        },
+    }|->(open),
+    (open)-|:add_to_basket{guard: stock[add_to_basket.sku].on_hand >= add_to_basket.quantity} {
+        stock[add_to_basket.sku].on_hand: stock[add_to_basket.sku].on_hand - add_to_basket.quantity,
+        baskets: baskets + 1,
+        reply: {basket: format("bsk_{}", baskets + 1), items: add_to_basket.quantity},
+        error: "the last one has just been sold",
+    }|->(open),
+)
+    -|:accepts|->(search_catalogue)
+    -|:accepts|->(check_stock)
+    -|:accepts|->(add_to_basket);
+
+# the shop: what is on each shelf, how many of each product are left and how many baskets it has opened
+(shop:system{name: "shop"} {
+    shelves: {
+        pack: ["PK-2204", "PK-1180"],
+        tent: ["TN-0612", "TN-0377"],
+    },
+    stock: {
+        "PK-2204": {on_hand: 2, price: 89},
+        "PK-1180": {on_hand: 3, price: 59},
+        "TN-0612": {on_hand: 1, price: 249},
+        "TN-0377": {on_hand: 4, price: 65},
+    },
+    baskets: 0,
+}
+    (till:counter),
+);
 
 # an opening message says what the shopper wants and why, in the order they tend to use
 +(opener:graph
@@ -100,9 +151,12 @@
 # retrieval: search the catalogue, rank what came back for this shopper, and check the winner is in stock
 # pick is not declared here, so each use reads the pick that stands beside it
 +(retrieval:graph
-    -|:entry|->(search:tool{name: "search_catalogue"} {
-        input: {query: need.value.thing, limit: 5},
-        output: {skus: [top.attributes.sku, runner_up.attributes.sku]},
+    -|:entry|->(search:tool{
+        name: "search_catalogue",
+        system: shop,
+        description: "Search one shelf of the catalogue for what a shopper describes.",
+    } {
+        input: {query: need.value.thing, shelf: need.value.kind, limit: 5},
         duration: lognormal(0.3, 0.3),
     })
         -|:control|->(rerank:llm{name: "rerank_candidates"} {
@@ -114,9 +168,12 @@
             metadata: {model: "claude-haiku-4-5"},
             duration: range(0.2, 0.6),
         })
-            -|:control|->(stock:tool{name: "check_stock"} {
+            -|:control|->(stock:tool{
+                name: "check_stock",
+                system: shop,
+                description: "Say how many of a product are left and what it costs.",
+            } {
                 input: {sku: rerank.output.best},
-                output: {sku: rerank.output.best, in_stock: true, price: pick.attributes.price},
                 duration: range(0.05, 0.2),
             })
                 -|:exit|->,
@@ -128,11 +185,17 @@
         -|:control|->(pitch:reply {
             output: {
                 role: "assistant",
-                content: format(
-                    "I'd suggest {} at {} dollars. It's in stock and can ship today.",
-                    pick.attributes.label,
-                    (found).(stock).output.price,
-                ),
+                content: (found).(stock).output.in_stock
+                    ? format(
+                        "I'd suggest {} at {} dollars. It's in stock and can ship today.",
+                        pick.attributes.label,
+                        (found).(stock).output.price,
+                    )
+                    : format(
+                        "I'd suggest {} at {} dollars. We've just sold the last one, so I can only take a back order.",
+                        pick.attributes.label,
+                        (found).(stock).output.price,
+                    ),
             },
         })
             -|:exit|->,
@@ -148,12 +211,21 @@
                     -|:exit|->,
             ),
     (suggesting)-|:offer {content: suggesting.output, sku: top.attributes.sku}|->(offered:vertex)
-        -|:accept|->(adding:tool{name: "add_to_basket"} {
+        # the shop takes one off the shelf, and refuses when the shelf is empty
+        -|:accept|->(adding:tool{
+            name: "add_to_basket",
+            system: shop,
+            description: "Put a product in a new basket. Fails when none are left.",
+        } {
             input: {sku: context.actions[len(context.actions) - 2].sku, quantity: 1},
-            output: {basket: format("bsk_{}", hex(8)), items: 1},
         })
             -|:control|->(closing:reply {
-                output: {role: "assistant", content: "It's in your basket. Checkout is one tap from there."},
+                output: {
+                    role: "assistant",
+                    content: adding.error == null
+                        ? "It's in your basket. Checkout is one tap from there."
+                        : "I'm sorry, the last one has just gone. I've put you on the list for the next delivery.",
+                },
             })
                 -|:confirm {content: closing.output.content, sku: adding.input.sku}|->(closed:vertex)
                     -|:exit|->,

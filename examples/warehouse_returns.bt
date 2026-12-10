@@ -99,14 +99,20 @@
     tags: ["returns"],
 })
     # the lookup gives the authorization number and the item to whatever follows it
-    -|:calls|->(lookup:return_tool{name: "find_authorization"} {
+    -|:calls|->(lookup:return_tool{
+        name: "find_authorization",
+        description: "Find the return authorization for a parcel by its tracking number.",
+    } {
         rma: ~|:data {parcel.attributes.rma}|~>,
         sku: ~|:data {parcel.attributes.sku}|~>,
         input: {tracking: receive.input.tracking},
         duration: range(0.1, 0.3),
     })
         # the inspection takes both and relays them onward with what it found
-        -|:control|->(inspect:return_tool{name: "record_inspection"} {
+        -|:control|->(inspect:return_tool{
+            name: "record_inspection",
+            description: "Record the condition an item came back in at a dock.",
+        } {
             rma: <~|:data rma|~>,
             sku: <~|:data sku|~>,
             input: {rma: self.rma, dock: receive.input.dock, condition: parcel.attributes.condition},
@@ -141,7 +147,10 @@
             })
                 # the model issues the refund itself: its reply carries the call, and the arguments
                 # take the authorization number from the inspection, two steps back
-                -|:tool_call|->(refund:return_tool{name: "issue_refund"} {
+                -|:tool_call|->(refund:return_tool{
+                    name: "issue_refund",
+                    description: "Refund a return once. Fails when the return was already refunded.",
+                } {
                     rma: <~|(inspect).rma|~,
                     sku: <~|(inspect).sku|~,
                     input: {

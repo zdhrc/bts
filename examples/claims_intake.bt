@@ -3,11 +3,16 @@
 # is a graph declared once, and the assessment graph holds the coverage graph and the
 # estimate graph inside it. The claim number is stated once on the intake and every step
 # under it reads it from context.
+# The insurer's claims system stands outside the agent and is mocked whole. It keeps the claims
+# paid to each policyholder, the day's repair reserve and the investigations queue, so a holder
+# with two paid claims starts to screen as a fraud risk, the reserve runs out, and the queue
+# refuses a third referral. Its payment batch makes approvals slow for a stretch of the run.
 
 # the providers this shape is written with
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
 # the policy the claim is made on
 (policy:entity)
@@ -54,6 +59,94 @@
     })
     -|:control|->(plea:statement{subject: "I", person: "first", verb: "need", complement: "the car for work"});
 
+# what a tool can ask of the claims system, each with what it is asked with
++(price_repair:edge {damage: {type: "string"}, vehicle: {type: "string"}, parts: {type: "number"}, labor_hours: {type: "number"}})
+    -|:extends|->(action);
++(list_prior_claims:edge {claim: {type: "string"}, holder: {type: "string"}})
+    -|:extends|->(action);
++(refer_to_investigations:edge {claim: {type: "string"}, prior_claims: {type: "number"}})
+    -|:extends|->(action);
++(record_denial:edge {claim: {type: "string"}, reason: {type: "string"}})
+    -|:extends|->(action);
++(approve_repair:edge {
+    claim: {type: "string"},
+    holder: {type: "string"},
+    amount: {type: "number"},
+    repair: {type: "number"},
+    deductible: {type: "number"},
+})
+    -|:extends|->(action);
+
+# how the claims system keeps up: quick, then slow for half an hour while the payment batch runs
++(batch:graph
+    -|:entry|->(quick:vertex {latency: range(0.2, 0.5)})
+        -|:control|->(paying:timer{
+            after: {amount: 1, unit: "h"},
+            duration: {amount: 30, unit: "m"},
+        } {latency: lognormal(1.5, 0.3)})
+            -|:control|->(quick),
+);
+
+# what the claims system does with a call: the first edge that can take it answers
++(claims_desk:graph
+    -|:entry|->(open:vertex)
+        -|:price_repair {
+            priced: priced + 1,
+            reply: {
+                parts: price_repair.parts,
+                labor: price_repair.labor_hours * labor_rate,
+                total: price_repair.parts + price_repair.labor_hours * labor_rate,
+            },
+        }|->(open),
+    (open)-|:list_prior_claims {reply: {prior_claims: holders[list_prior_claims.holder].paid_claims}}|->(open),
+    # two investigators are on today, so the third referral is refused
+    (open)-|:refer_to_investigations{guard: len(referrals) < 2} {
+        referrals: [...referrals, refer_to_investigations.claim],
+        reply: {status: "referred", message: "An investigator will call you within two working days before we go further."},
+        error: "the investigations queue is full",
+    }|->(open),
+    (open)-|:record_denial {
+        denied: denied + 1,
+        reply: {status: "denied", message: "Your policy does not include collision cover, so we cannot pay for this repair."},
+    }|->(open),
+    # a repair is paid out of the day's reserve, and a paid claim counts against the holder
+    (open)-|:approve_repair{guard: reserve >= approve_repair.amount} {
+        reserve: reserve - approve_repair.amount,
+        holders[approve_repair.holder].paid_claims: holders[approve_repair.holder].paid_claims + 1,
+        reply: {
+            status: approve_repair.amount < 2500 ? "fast track" : "adjuster review",
+            message: format(
+                "The repair is estimated at {} dollars and we pay {} after your {} dollar deductible.",
+                format_number(approve_repair.repair),
+                format_number(approve_repair.amount),
+                approve_repair.deductible,
+            ),
+        },
+        error: "the repair reserve for today is used up",
+    }|->(open),
+)
+    -|:accepts|->(price_repair)
+    -|:accepts|->(list_prior_claims)
+    -|:accepts|->(refer_to_investigations)
+    -|:accepts|->(record_denial)
+    -|:accepts|->(approve_repair);
+
+# the claims system: the labor rate, each holder's paid claims, the day's reserve and its queues
+(claims_core:system{name: "claims_core"} {
+    labor_rate: 95,
+    holders: {
+        "Dana Whitlock": {paid_claims: 0},
+    },
+    reserve: 3000,
+    referrals: [],
+    priced: 0,
+    denied: 0,
+}
+    (clock:clock),
+    (health:batch),
+    (desk:claims_desk),
+);
+
 # an intake states its claim number, and every step it leads to reads it
 +(claimed:schema{claim: {type: "string", required: true}})
     -|:on|->(vertex)
@@ -89,12 +182,17 @@
         output: {damage: claim.attributes.damage, drivable: claim.attributes.labor_hours < 12},
         duration: range(1.2, 3.0),
     })
-        -|:control|->(price:tool{name: "price_repair"} {
-            input: {damage: photos.output.damage, vehicle: policy.attributes.vehicle},
-            output: {
+        # the shop's parts and hours go in with the request, and the system prices the labor
+        -|:control|->(price:tool{
+            name: "price_repair",
+            system: claims_core,
+            description: "Price a repair from the parts and the labor hours it needs.",
+        } {
+            input: {
+                damage: photos.output.damage,
+                vehicle: policy.attributes.vehicle,
                 parts: claim.attributes.parts,
-                labor: claim.attributes.labor_hours * 95,
-                total: claim.attributes.parts + claim.attributes.labor_hours * 95,
+                labor_hours: claim.attributes.labor_hours,
             },
         })
             -|:exit|->,
@@ -109,16 +207,23 @@
 
 # fraud signals: the claimant's history, then a score
 +(signals:graph
-    -|:entry|->(history:tool{name: "list_prior_claims"} {
+    -|:entry|->(history:tool{
+        name: "list_prior_claims",
+        system: claims_core,
+        description: "Count the claims already paid to a policyholder.",
+    } {
         input: {claim: context.claim, holder: policy.attributes.holder},
-        output: {prior_claims: policy.attributes.months_in_force == 0 ? 2 : 0, months_in_force: policy.attributes.months_in_force},
     })
         -|:control|->(score:llm{name: "score_fraud_signals"} {
             input: [
                 {role: "system", content: "Score the claim for fraud signals as low or high."},
-                {role: "user", content: json(history.output)},
+                {role: "user", content: json({prior_claims: history.output.prior_claims, months_in_force: policy.attributes.months_in_force})},
             ],
-            output: {role: "assistant", content: history.output.months_in_force == 0 ? "high" : "low"},
+            # a policy bought this month is a signal, and so is a third paid claim
+            output: {
+                role: "assistant",
+                content: policy.attributes.months_in_force == 0 || history.output.prior_claims >= 2 ? "high" : "low",
+            },
             metadata: {model: "claude-haiku-4-5"},
         })
             -|:exit|->,
@@ -166,25 +271,33 @@
             });
 (decision)
     =|:exclusive|=>[
-        -|suspect:control{guard: screener.output.risk == "high"}|->(refer:tool{name: "refer_to_investigations"} {
+        -|suspect:control{guard: screener.output.risk == "high"}|->(refer:tool{
+            name: "refer_to_investigations",
+            system: claims_core,
+            description: "Put a claim in the investigations queue. Fails when the queue is full.",
+        } {
             input: {claim: context.claim, prior_claims: screener.output.prior_claims},
-            output: {status: "referred", message: "An investigator will call you within two working days before we go further."},
         }),
-        -|excluded:control{guard: screener.output.risk != "high" && !assessor.output.covered}|->(decline:tool{name: "record_denial"} {
+        -|excluded:control{guard: screener.output.risk != "high" && !assessor.output.covered}|->(decline:tool{
+            name: "record_denial",
+            system: claims_core,
+            description: "Record that a claim is denied and why.",
+        } {
             input: {claim: context.claim, reason: "peril not covered"},
-            output: {status: "denied", message: "Your policy does not include collision cover, so we cannot pay for this repair."},
         }),
-        -|payable:control{guard: screener.output.risk != "high" && assessor.output.covered}|->(settle:tool{name: "approve_repair"} {
-            input: {claim: context.claim, amount: decision.local.payable},
-            output: {
-                status: decision.local.payable < 2500 ? "fast track" : "adjuster review",
-                message: format(
-                    "The repair is estimated at {} dollars and we pay {} after your {} dollar deductible.",
-                    format_number(assessor.output.repair),
-                    format_number(decision.local.payable),
-                    assessor.output.deductible,
-                ),
+        -|payable:control{guard: screener.output.risk != "high" && assessor.output.covered}|->(settle:tool{
+            name: "approve_repair",
+            system: claims_core,
+            description: "Approve a repair and pay it from the day's reserve. Fails when the reserve is used up.",
+        } {
+            input: {
+                claim: context.claim,
+                holder: policy.attributes.holder,
+                amount: decision.local.payable,
+                repair: assessor.output.repair,
+                deductible: assessor.output.deductible,
             },
+            duration: claims_core.health.latency,
         }),
     ]
         [|suspect|, |excluded|, |payable|]=|:discriminator{observe: "result"}|=>(notice:llm{name: "notify_claimant"} {
@@ -193,7 +306,21 @@
                 {role: "user", content: fnol.input.account},
                 {role: "user", content: json(context.arrivals)},
             ],
-            output: {role: "assistant", content: format("Claim {} is open. {}", context.claim, context.arrivals[0].value.message)},
+            # a call the claims system refused comes back with nothing, and a handler takes the claim
+            output: {
+                role: "assistant",
+                content: format(
+                    "Claim {} is open. {}",
+                    context.claim,
+                    context.arrivals[0].value == null
+                        ? "We could not finish this step today, so a claims handler will call you tomorrow."
+                        : context.arrivals[0].value.message,
+                ),
+            },
             metadata: {model: "claude-sonnet-4-5"},
             duration: range(0.7, 1.8),
         });
+
+# every tool is recorded under the policy it worked for. One rule says it for all six, and it reaches
+# the tools inside the specialists' graphs as it reaches the ones written under the supervisor
+/:all (t:tool)/ => (t {metadata: {policy: policy.attributes.number}});

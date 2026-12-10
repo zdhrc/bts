@@ -3,6 +3,9 @@
 # clause text a tool extracts and the number a rule is checked against cannot disagree.
 # Every clause is reviewed by one graph definition, once for each clause, and the definition holds
 # a second graph that looks up the playbook position. Deviations are collected into a redline summary.
+# The contract system where counsel reads comments stands outside the agent and is mocked whole. It
+# keeps the comment open on each clause of the agreement, so a clause flagged in one review is not
+# flagged again when the same agreement is reviewed later in the run.
 
 # the providers this shape is written with
 (agent:provider);
@@ -58,6 +61,36 @@
         termination: {rule: notice_rule.text, least: 0, most: 30},
     }});
 
+# what a tool can ask of the contract system
++(flag_for_counsel:edge {document: {type: "string"}, clause: {type: "string"}, position: {type: "string"}})
+    -|:extends|->(action);
+
+# what the contract system does with a flag: a clause carries one open comment at a time
++(comment_threads:graph
+    -|:entry|->(open:vertex)
+        -|:flag_for_counsel{guard: documents[flag_for_counsel.document][flag_for_counsel.clause].comment == ""} {
+            documents[flag_for_counsel.document][flag_for_counsel.clause].comment: flag_for_counsel.position,
+            comments: comments + 1,
+            reply: {comment_id: format("c_{}", hex(6)), open_comments: comments + 1},
+            error: "this clause already has an open comment for counsel",
+        }|->(open),
+)
+    -|:accepts|->(flag_for_counsel);
+
+# the contract system: the comment open on each clause of each agreement, and how many are open
+(contract_desk:system{name: "contract_desk"} {
+    documents: {
+        "MSA-0912": {
+            liability: {comment: ""},
+            payment: {comment: ""},
+            termination: {comment: ""},
+        },
+    },
+    comments: 0,
+}
+    (threads:comment_threads),
+);
+
 # the playbook lookup, a graph of its own so other reviews can use it
 +(precedent:graph
     -|:entry|->(position:tool{name: "lookup_playbook_position"} {
@@ -92,9 +125,12 @@
                 duration: range(0.5, 1.3),
             })
                 =|:inclusive|=>[
-                    -|:control{guard: compare.output.deviates}|->(flag:tool{name: "flag_for_counsel"} {
-                        input: {clause: compare.output.clause, position: compare.output.position},
-                        output: {comment_id: format("c_{}", hex(6))},
+                    -|:control{guard: compare.output.deviates}|->(flag:tool{
+                        name: "flag_for_counsel",
+                        system: contract_desk,
+                        description: "Open a comment for counsel on a clause that deviates. Fails when the clause already has one open.",
+                    } {
+                        input: {document: "MSA-0912", clause: compare.output.clause, position: compare.output.position},
                     }),
                 ],
     (compare)-|:exit|->,

@@ -3,6 +3,9 @@
 # The traveler holds which day they want and what they are willing to pay.
 # The agent holds the change policies, and rebooking is a graph used as a step with a fare graph nested inside it.
 # The same fare graph prices the change again before the card is charged.
+# The reservation system stands outside the agent and is mocked whole. It holds the seats left on
+# each later flight, so every ticket issued takes one, and once a flight is full the next traveler
+# who accepts the offer is told it sold out.
 
 # the providers this shape is written with
 (agent:provider);
@@ -93,6 +96,41 @@
 })
     -|:extends|->(llm);
 
+# what a tool can ask of the reservation system, each with what it is asked with
++(search_flights:edge {booking: {type: "string"}, day: {type: "string"}})
+    -|:extends|->(action);
++(issue_ticket:edge {booking: {type: "string"}, day: {type: "string"}})
+    -|:extends|->(action);
+
+# what the reservation system does with a call: a search reads the flight, a ticket takes a seat on it
++(inventory:graph
+    -|:entry|->(open:vertex)
+        -|:search_flights {reply: flights[search_flights.day]}|->(open),
+    (open)-|:issue_ticket{guard: flights[issue_ticket.day].seats > 0} {
+        flights[issue_ticket.day].seats: flights[issue_ticket.day].seats - 1,
+        issued: issued + 1,
+        reply: {
+            ticket: format("{}-R{}", issue_ticket.booking, issued + 1),
+            flight: flights[issue_ticket.day].flight,
+            status: "issued",
+        },
+        error: "that flight has no seats left",
+    }|->(open),
+)
+    -|:accepts|->(search_flights)
+    -|:accepts|->(issue_ticket);
+
+# the reservation system: the later flights with the seats left on each, and the tickets issued this run
+(reservations:system{name: "reservations"} {
+    flights: {
+        today: {flight: "AB 126", date: "2026-11-20", departs: "17:30", seats: 2},
+        tomorrow: {flight: "AB 102", date: "2026-11-21", departs: "07:15", seats: 1},
+    },
+    issued: 0,
+}
+    (seats:inventory),
+);
+
 # what a change costs: the fare difference the schedule holds and the fee the policies state
 +(fare:graph
     -|:entry|->(difference:tool{name: "price_difference"} {
@@ -108,9 +146,12 @@
 
 # rebooking finds the later flight, prices it with a fare graph, and words the offer
 +(rebooking:graph
-    -|:entry|->(search:tool{name: "search_flights"} {
+    -|:entry|->(search:tool{
+        name: "search_flights",
+        system: reservations,
+        description: "Find the later flight on the day the traveler asked for, with the seats left on it.",
+    } {
         input: {booking: booking.attributes.id, day: intent.output.day},
-        output: schedule.attributes[intent.output.day],
     })
         -|:control|->(quote:fare)
             -|:control|->(pitch:reply{name: "draft_offer"} {
@@ -137,20 +178,29 @@
             input: {booking: booking.attributes.id, amount: (recheck).(total).output.total},
             output: {status: "paid", amount: (recheck).(total).output.total},
         })
-            -|:control|->(issue:tool{name: "issue_ticket"} {
-                input: {booking: booking.attributes.id, flight: schedule.attributes[intent.output.day]},
-                output: {ticket: format("{}-R1", booking.attributes.id), flight: self.input.flight.flight, status: "issued"},
+            # the system refuses when the last seat went to an earlier traveler
+            -|:control|->(issue:tool{
+                name: "issue_ticket",
+                system: reservations,
+                description: "Issue the new ticket and take a seat on the flight. Fails when the flight is full.",
+            } {
+                input: {booking: booking.attributes.id, day: intent.output.day},
             })
                 -|:control|->(receipt:reply{name: "draft_receipt"} {
                     input: [{role: "system", content: compose(["Follow the change policies.", policies.text])}, ...context.actions],
                     output: {
                         role: "assistant",
-                        content: format(
-                            "You're booked on flight {}. Ticket {} is in your email and the card was charged {} USD.",
-                            issue.output.flight,
-                            issue.output.ticket,
-                            charge.output.amount,
-                        ),
+                        content: issue.error == null
+                            ? format(
+                                "You're booked on flight {}. Ticket {} is in your email and the card was charged {} USD.",
+                                issue.output.flight,
+                                issue.output.ticket,
+                                charge.output.amount,
+                            )
+                            : format(
+                                "The last seat on that flight was just taken, so your original flight stands and the {} USD charge is being reversed.",
+                                charge.output.amount,
+                            ),
                     },
                 })
                     -|:exit|->,
@@ -252,12 +302,8 @@
                 -|:control{weight: 4}|->(:given{value: {window: "open"}}),
                 -|:control{weight: 1}|->(:given{value: {window: "closed"}}),
             ],
-        # the later flights: the times never change, and the fare difference is drawn for the conversation
+        # what moving costs: the fare difference is drawn for the conversation
         (schedule:entity)
-            -|:control|->(:given{value: {
-                today: {flight: "AB 126", date: "2026-11-20", departs: "17:30"},
-                tomorrow: {flight: "AB 102", date: "2026-11-21", departs: "07:15"},
-            }})
             =|:exclusive|=>[
                 -|:control{weight: 1}|->(:given{value: {fare_difference: 95}}),
                 -|:control{weight: 1}|->(:given{value: {fare_difference: 180}}),

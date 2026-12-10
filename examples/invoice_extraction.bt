@@ -4,6 +4,8 @@
 # The invoice and its purchase order are two entities joined by a hyperedge.
 # The vendor is stated once on the entry task and reaches every step through context.
 # Reading the document is a graph, and the page pass inside it is another.
+# The ledger stands outside the agent and is mocked whole. It keeps every invoice it has posted,
+# so a supplier who sends the same invoice again is refused, and the status it records says so.
 
 # the providers this shape is written with
 (agent:provider);
@@ -79,6 +81,46 @@
 +(vendor_task:vertex)
     -|:extends|->(task)
     -|:has|->(vendor_scoped);
+
+# what a tool can ask of the ledger, each with what it is asked with
++(post_to_ledger:edge {invoice: {type: "string"}, vendor: {type: "string"}, terms: {type: "string"}})
+    -|:extends|->(action);
++(update_invoice_status:edge {invoice: {type: "string"}, outcome: {type: "string"}})
+    -|:extends|->(action);
+
+# what the ledger does with a call: an invoice is posted once, and its status is whatever was last recorded
++(payables_ledger:graph
+    -|:entry|->(open:vertex)
+        -|:post_to_ledger{guard: invoices[post_to_ledger.invoice].batch == "none"} {
+            invoices[post_to_ledger.invoice].batch: format("AP-{}", 4100 + batches + 1),
+            batches: batches + 1,
+            reply: {status: "scheduled", batch: format("AP-{}", 4100 + batches + 1), terms: post_to_ledger.terms},
+            error: "an invoice with this number is already posted",
+        }|->(open),
+    (open)-|:update_invoice_status {
+        invoices[update_invoice_status.invoice].status: update_invoice_status.outcome,
+        invoices[update_invoice_status.invoice].seen: invoices[update_invoice_status.invoice].seen + 1,
+        reply: {
+            invoice: update_invoice_status.invoice,
+            status: update_invoice_status.outcome,
+            received: invoices[update_invoice_status.invoice].seen + 1,
+        },
+    }|->(open),
+)
+    -|:accepts|->(post_to_ledger)
+    -|:accepts|->(update_invoice_status);
+
+# the ledger: each invoice it knows of, the payment batch it went into and how often it has arrived
+(ledger:system{name: "ledger"} {
+    invoices: {
+        "HP-88213": {status: "new", batch: "none", seen: 0},
+        "NF-2026-1190": {status: "new", batch: "none", seen: 0},
+        "BW-7741": {status: "new", batch: "none", seen: 0},
+    },
+    batches: 0,
+}
+    (books:payables_ledger),
+);
 
 # one pass over the pages: render them, then recognise the text
 +(page_pass:graph
@@ -158,17 +200,27 @@
                         duration: range(0.4, 0.9),
                     })
                         =|:exclusive|=>[
-                            -|clean:control{guard: decide.local.matched}|->(post:tool{name: "post_to_ledger"} {
+                            -|clean:control{guard: decide.local.matched}|->(post:tool{
+                                name: "post_to_ledger",
+                                system: ledger,
+                                description: "Post an invoice for payment. Fails when that invoice number is already posted.",
+                            } {
                                 input: {invoice: invoice.attributes.number, vendor: context.vendor, terms: invoice.attributes.terms},
-                                output: {status: "scheduled", batch: format("AP-{}", alphanum(6))},
                             }),
                             -|held:control{guard: !decide.local.matched}|->(exception:task{name: "open_exception"} {
                                 input: {invoice: invoice.attributes.number, assignee: find.output.buyer},
                                 output: {status: "awaiting buyer", assignee: self.input.assignee},
                             }),
                         ]
-                            [|clean|, |held|]=|:discriminator{observe: "result"}|=>(record:tool{name: "update_invoice_status"} {
-                                input: {invoice: invoice.attributes.number, matched: decide.local.matched},
-                                output: {invoice: self.input.invoice, status: self.input.matched ? "approved" : "exception"},
+                            [|clean|, |held|]=|:discriminator{observe: "result"}|=>(record:tool{
+                                name: "update_invoice_status",
+                                system: ledger,
+                                description: "Record how an invoice came out: approved, exception or duplicate.",
+                            } {
+                                # a posting the ledger refused was a duplicate
+                                input: {
+                                    invoice: invoice.attributes.number,
+                                    outcome: !decide.local.matched ? "exception" : post.error == null ? "approved" : "duplicate",
+                                },
                                 duration: range(0.05, 0.2),
                             });

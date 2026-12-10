@@ -2,6 +2,9 @@
 # The order record is what is true, and both sides of the conversation can check it.
 # The day the customer remembers is the customer's own, and now and then it is the wrong one.
 # When it is, the customer's second message disputes the day the assistant gave.
+# The shop's order system stands outside the agent and is mocked whole. It answers the lookup from
+# its own records and counts each time an order is asked about, and it runs slow for half an
+# hour while the warehouse syncs its stock.
 
 # the providers this shape is written with
 (agent:provider);
@@ -20,6 +23,48 @@
 +(answer:edge)-|:extends|->(agent_act);
 +(explain:edge)-|:extends|->(agent_act);
 +(wrap_up:edge)-|:extends|->(agent_act);
+
+# what a tool can ask of the order system
++(lookup_order:edge {order: {type: "string"}})
+    -|:extends|->(action);
+
+# how the order system keeps up: quick, then slow for half an hour while the warehouse syncs
++(sync:graph
+    -|:entry|->(quick:vertex {latency: range(0.1, 0.3)})
+        -|:control|->(syncing:timer{
+            after: {amount: 1, unit: "h"},
+            duration: {amount: 30, unit: "m"},
+        } {latency: lognormal(1.3, 0.3)})
+            -|:control|->(quick),
+);
+
+# what the order system does with a lookup: it answers from the record and counts the contact
++(order_desk:graph
+    -|:entry|->(open:vertex)
+        -|:lookup_order {
+            orders[lookup_order.order].contacts: orders[lookup_order.order].contacts + 1,
+            reply: {
+                id: lookup_order.order,
+                item: orders[lookup_order.order].item,
+                dispatch: orders[lookup_order.order].dispatch,
+                delivery: orders[lookup_order.order].delivery,
+                contacts: orders[lookup_order.order].contacts + 1,
+            },
+        }|->(open),
+)
+    -|:accepts|->(lookup_order);
+
+# the order system: each order as the shop recorded it and how often it has been asked about
+(order_book:system{name: "order_book"} {
+    orders: {
+        "4417": {item: "a three-seat sofa", dispatch: "Tuesday", delivery: "Thursday", contacts: 0},
+        "5120": {item: "an oak bookcase", dispatch: "Wednesday", delivery: "Friday", contacts: 0},
+    },
+}
+    (clock:clock),
+    (health:sync),
+    (records:order_desk),
+);
 
 # a customer who objects says what the email said, then what it cost them
 +(objector:graph
@@ -93,9 +138,13 @@
 
 +(assistant:graph
     -|:entry|->(idle:vertex)
-        -|:ask|->(lookup:tool{name: "lookup_order"} {
+        -|:ask|->(lookup:tool{
+            name: "lookup_order",
+            system: order_book,
+            description: "Read an order's item, the day it ships and the day it is delivered.",
+        } {
             input: {order: order.attributes.id},
-            output: order.attributes,
+            duration: order_book.health.latency,
         })
             -|:control|->(answering:reply {
                 output: {

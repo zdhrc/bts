@@ -2,32 +2,33 @@
 # Three documents are checked at once, each by an instance of one check graph, and that
 # graph holds a reading graph of its own. A sanctions screen follows, and the application
 # is approved, sent back for a document or escalated to a compliance analyst.
+# Two systems stand outside the agent and are mocked whole. The screening service holds the names
+# on its lists and runs slow while it reloads them. The core banking system opens one account for
+# a registration, so a company that applies again is refused a second one.
 
 # the providers this shape is written with
 (agent:provider);
 (braintrust:provider);
 (world:provider);
+(time:provider);
 
-# the company applying, and whether its director appears on a sanctions list
+# the company applying
 (company:entity)
     =|:exclusive|=>[
         -|:control{weight: 5}|->(:given{value: {
             name: "Tidewater Joinery Ltd",
             registration: "11482907",
             director: "Maren Holt",
-            listed: false,
         }}),
         -|:control{weight: 4}|->(:given{value: {
             name: "Kestrel Freight Partners",
             registration: "09377215",
             director: "Idris Vale",
-            listed: false,
         }}),
         -|:control{weight: 1}|->(:given{value: {
             name: "Northgate Metals Trading",
             registration: "12006631",
             director: "Pavel Dragan",
-            listed: true,
         }}),
     ];
 
@@ -78,6 +79,61 @@
         complement: "a current copy within ten days",
     });
 
+# what a tool can ask of the two systems, each with what it is asked with
++(screen_sanctions:edge {name: {type: "string"}, company: {type: "string"}})
+    -|:extends|->(action);
++(open_account:edge {registration: {type: "string"}})
+    -|:extends|->(action);
+
+# how the screening service keeps up: quick, then slow for half an hour while it reloads its lists
++(list_reload:graph
+    -|:entry|->(quick:vertex {latency: range(0.2, 0.7)})
+        -|:control|->(reloading:timer{
+            after: {amount: 80, unit: "m"},
+            duration: {amount: 30, unit: "m"},
+        } {latency: lognormal(6, 0.3)})
+            -|:control|->(quick),
+);
+
+# what the screening service does with a name: it answers from its lists and counts the screen
++(watchlists:graph
+    -|:entry|->(open:vertex)
+        -|:screen_sanctions {
+            screens: screens + 1,
+            reply: {hit: listed[screen_sanctions.name], lists_checked: lists, screen: screens + 1},
+        }|->(open),
+)
+    -|:accepts|->(screen_sanctions);
+
+# the screening service: who is on a list, the lists it checks and how many screens it has run
+(screening:system{name: "screening"} {
+    listed: {"Maren Holt": false, "Idris Vale": false, "Pavel Dragan": true},
+    lists: ["OFAC SDN", "UK HMT", "EU consolidated"],
+    screens: 0,
+}
+    (clock:clock),
+    (health:list_reload),
+    (lists_desk:watchlists),
+);
+
+# what core banking does with an application: a registration gets one account
++(accounts:graph
+    -|:entry|->(open:vertex)
+        -|:open_account{guard: opened[open_account.registration] == "none"} {
+            opened[open_account.registration]: format("GB29-{}", open_account.registration),
+            reply: {decision: "approved", account: format("GB29-{}", open_account.registration)},
+            error: "an account is already open for this registration",
+        }|->(open),
+)
+    -|:accepts|->(open_account);
+
+# core banking: the account each registration holds, if it has one
+(core_banking:system{name: "core_banking"} {
+    opened: {"11482907": "none", "09377215": "none", "12006631": "none"},
+}
+    (book:accounts),
+);
+
 # a step that checks a document says which one, and every step under it reads it from context
 +(filed:schema{document: {type: "object", required: true}})
     -|:on|->(vertex)
@@ -121,7 +177,11 @@
 (kyc)-|:control|->(onboarding:task{name: "onboard_business"} {
     input: kyc.input,
     output: record.output,
-    metadata: {registration: company.attributes.registration},
+    # a pattern counts the document checks this task calls, so a fourth document needs no change here
+    metadata: {
+        registration: company.attributes.registration,
+        documents: /:all {select: count()} (onboarding)-|:calls|->(:examination)/[0],
+    },
     tags: ["kyc", "business"],
 })
     =|:parallel|=>[
@@ -148,10 +208,13 @@
             },
             output: {documents_clear: self.local.clear, sanctions_hit: screen.output.hit},
         })
-            -|:calls|->(screen:tool{name: "screen_sanctions"} {
+            -|:calls|->(screen:tool{
+                name: "screen_sanctions",
+                system: screening,
+                description: "Check a director and a company against the sanctions lists.",
+            } {
                 input: {name: company.attributes.director, company: company.attributes.name},
-                output: {hit: company.attributes.listed, lists_checked: ["OFAC SDN", "UK HMT", "EU consolidated"]},
-                duration: range(0.2, 0.7),
+                duration: screening.health.latency,
             });
 (review)
     =|:exclusive|=>[
@@ -167,12 +230,20 @@
             output: {role: "assistant", content: letter.text},
             metadata: {model: "claude-sonnet-4-5"},
         }),
-        -|clean:control{guard: !screen.output.hit && review.local.clear}|->(open:tool{name: "open_account"} {
+        -|clean:control{guard: !screen.output.hit && review.local.clear}|->(open:tool{
+            name: "open_account",
+            system: core_banking,
+            description: "Open a business account for a registration. Fails when it already has one.",
+        } {
             input: {registration: company.attributes.registration},
-            output: {decision: "approved", account: format("GB29-{}", company.attributes.registration)},
         }),
     ]
         [|flagged|, |lacking|, |clean|]=|:discriminator{observe: "result"}|=>(record:task{name: "record_decision"} {
             input: review.output,
-            output: screen.output.hit ? "escalated" : review.local.clear ? "approved" : "documents requested",
+            # core banking refuses a second account, so a company that applies again is already a customer
+            output: screen.output.hit
+                ? "escalated"
+                : !review.local.clear
+                    ? "documents requested"
+                    : open.error == null ? "approved" : "already a customer",
         });
