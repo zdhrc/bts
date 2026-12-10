@@ -3555,13 +3555,14 @@ impl Emitter<'_> {
                         let mut known = None;
                         for key in &path.elem {
                             let graph::ArrayElem::Item(key) = key else { continue };
-                            if let Value::Str(name) = resolved(graph, key) {
+                            if let Value::Str(name) = key {
                                 known = Some(name.clone());
                             }
+                            // a key the call was asked with stays a read of the request, so it is lowered as written
                             match (&head, resolved(graph, key)) {
                                 (None, Value::Str(field)) => head = Some(self.kept_field(system, field)),
                                 (None, _) => return Err("a change names what the system holds".into()),
-                                (Some(_), key) => keys.push(lower(key)?),
+                                (Some(_), _) => keys.push(lower(key)?),
                             }
                         }
                         let head = head.ok_or("a change names what the system holds")?;

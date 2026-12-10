@@ -2406,6 +2406,10 @@ fn outside(
                     *value = calls.clone();
                 }
             });
+            // a tool written once in a graph that is used several times is one function of the system
+            if known.functions.iter().any(|function| function.name == asked.name) {
+                continue;
+            }
             native(&mut asked.body);
             known.functions.push(asked);
         }

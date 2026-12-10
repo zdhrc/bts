@@ -6660,3 +6660,56 @@ fn a_population_agrees_in_data_and_code() {
         errors[0].what
     );
 }
+
+#[test]
+fn a_system_tool_in_a_graph_used_twice_is_one_function_keyed_by_its_request() {
+    // the tool is written once in a graph kind, so the system has one function for it, and the place
+    // it changes is found by what each call was asked with
+    let source = r#"
++(count:edge {key: {type: "string"}})
+    -|:extends|->(action);
++(tally:graph
+    -|:entry|->(open:vertex)
+        -|:count {
+            seen[count.key]: seen[count.key] + 1,
+            reply: {seen: seen[count.key] + 1},
+        }|->(open),
+)
+    -|:accepts|->(count);
+(board:system{name: "board"} {seen: {a: 0, b: 0}}
+    (marks:tally),
+);
++(marking:graph
+    -|:entry|->(mark:tool{name: "count", system: board} {
+        input: {key: run.input.key},
+    })
+        -|:exit|->,
+);
+(desk:agent {input: {key: "a"}, output: run.output});
+(desk)-|:control|->(run:task{name: "run"} {input: desk.input, output: (second).(mark).output})
+    -|:calls|->(first:marking)
+        -|:control|->(second:marking);
+"#;
+    let model = lower(source).unwrap();
+    let python = "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details({'key': key}) for key in ['a', 'b', 'a']]))";
+    let typescript = "import {runDetails} from './desk_agent.mts'; console.log(JSON.stringify(['a', 'b', 'a'].map((key) => runDetails({key}))))";
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", python),
+        (ScorerLang::Typescript, "node", "check.mts", typescript),
+    ] {
+        let runs = execute_generated(&model, lang, program, file, runner);
+        let seen: Vec<Vec<Value>> = (runs.as_array().unwrap().iter())
+            .map(|run| {
+                (run["spans"].as_array().unwrap().iter())
+                    .filter(|span| span["name"] == "count")
+                    .map(|span| span["output"]["seen"].clone())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [[json!(1), json!(2)], [json!(1), json!(2)], [json!(3), json!(4)]],
+            "{lang:?}"
+        );
+    }
+}
