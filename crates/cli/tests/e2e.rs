@@ -3859,6 +3859,31 @@ assert.equal(scorers[0]({output, expected: row.expected}).score, Number(process.
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Does the work for every item, a worker for each core taking the next item nobody has taken, and gives
+/// the results in the order of the items.
+fn across<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = thread::available_parallelism().map_or(4, |count| count.get());
+    let mut results: Vec<(usize, R)> = thread::scope(|scope| {
+        let working: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut results = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(index) else { break };
+                        results.push((index, work(item)));
+                    }
+                    results
+                })
+            })
+            .collect();
+        working.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
 #[test]
 #[ignore = "installs TypeScript and the generated agents' dependencies and is run explicitly in CI"]
 fn every_example_agent_type_checks() {
@@ -3890,37 +3915,65 @@ fn every_example_agent_type_checks() {
         );
         (output.status.success(), said)
     };
-    let mut without_agents = Vec::new();
-    let mut checked = Vec::new();
-    for shape in &shapes {
+    let build = |shape: &std::path::PathBuf| {
         let name = shape.file_stem().unwrap().to_str().unwrap().to_owned();
-        let out = root.join(&name);
         let built = bts()
             .current_dir(&root)
             .args(["build", "agent", "--lang", "typescript", "--from"])
             .arg(shape)
             .arg("--out")
-            .arg(&out)
+            .arg(root.join(&name))
             .output()
             .unwrap();
-        let stderr = String::from_utf8_lossy(&built.stderr);
+        (
+            name,
+            built.status.success(),
+            String::from_utf8_lossy(&built.stderr).into_owned(),
+        )
+    };
+    // a build formats what it writes with a tool it has to start, so the agents are built side by side,
+    // after one build alone has fetched that tool for the rest
+    let mut built = across(&shapes[..1], build);
+    built.extend(across(&shapes[1..], build));
+    let mut without_agents = Vec::new();
+    let mut checked = Vec::new();
+    for (name, succeeded, stderr) in built {
         if stderr.contains("the shape declares no agent") {
             without_agents.push(name);
             continue;
         }
-        assert!(built.status.success(), "{name}: {stderr}");
-        let (installed, said) = npm(&out, &["install", "--no-audit", "--no-fund"]);
-        assert!(installed, "{name}: npm install failed in {}:\n{said}", out.display());
-        let (compiled, said) = npm(&out, &["run", "build"]);
-        assert!(
-            compiled,
-            "{name}: tsc rejected the generated agent in {}:\n{said}",
-            out.display()
-        );
+        assert!(succeeded, "{name}: {stderr}");
         checked.push(name);
     }
     // every example declares an agent
     assert_eq!(without_agents, Vec::<String>::new());
+
+    // the agents ask for the same packages, so one install in the folder above them serves them all, and
+    // an agent that asks for something else installs its own
+    let needs = |directory: &std::path::Path| {
+        let package: JsonValue = serde_json::from_slice(&fs::read(directory.join("package.json")).unwrap()).unwrap();
+        (package["dependencies"].clone(), package["devDependencies"].clone())
+    };
+    fs::copy(root.join(&checked[0]).join("package.json"), root.join("package.json")).unwrap();
+    let install = |directory: &std::path::Path| {
+        let (installed, said) = npm(directory, &["install", "--no-audit", "--no-fund"]);
+        assert!(installed, "npm install failed in {}:\n{said}", directory.display());
+    };
+    install(&root);
+    for name in &checked {
+        if needs(&root.join(name)) != needs(&root) {
+            install(&root.join(name));
+        }
+    }
+    let rejected: Vec<String> = across(&checked, |name| {
+        let out = root.join(name);
+        let (compiled, said) = npm(&out, &["run", "build"]);
+        (!compiled).then(|| format!("{name}: tsc rejected the generated agent in {}:\n{said}", out.display()))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(rejected.is_empty(), "{}", rejected.join("\n"));
     assert!(
         checked.len() >= 14 && checked.contains(&"skill_world".to_owned()),
         "{checked:?}"
@@ -4476,16 +4529,37 @@ fn all_examples_compile_and_trace_examples_generate() {
     }
 }
 
-#[test]
-fn readme_graph_examples_compile_with_their_documented_additions() {
-    let readme = include_str!("../../../README.md");
-    let blocks: Vec<_> = readme
-        .split("```bts\n")
+/// The bts examples a page shows, in its order.
+fn shapes_on(page: &str) -> Vec<&str> {
+    page.split("```bts\n")
         .skip(1)
         .map(|section| section.split_once("\n```").unwrap().0)
-        .collect();
+        .collect()
+}
+
+#[test]
+fn documented_graph_examples_compile_with_their_documented_additions() {
+    let readme = shapes_on(include_str!("../../../README.md"));
+    assert_eq!(readme.len(), 2);
+    let blocks: Vec<_> = [
+        include_str!("../../../docs/02-language/01-read-a-shape.md"),
+        include_str!("../../../docs/02-language/02-branch-and-reconcile.md"),
+        include_str!("../../../docs/02-language/03-extend-a-kind.md"),
+        include_str!("../../../docs/02-language/04-match-generate-rewrite.md"),
+        include_str!("../../../docs/03-core/01-call-tools.md"),
+        include_str!("../../../docs/03-core/02-mock-systems.md"),
+        include_str!("../../../docs/02-language/05-compose-graphs.md"),
+        include_str!("../../../docs/03-core/03-generate-traces.md"),
+        include_str!("../../../docs/03-core/05-cases-and-scorers.md"),
+    ]
+    .into_iter()
+    .flat_map(shapes_on)
+    .collect();
     assert_eq!(blocks.len(), 11);
     for source in [
+        // the two shapes the readme shows stand on their own
+        readme[0].to_owned(),
+        readme[1].to_owned(),
         blocks[0].to_owned(),
         blocks[1].to_owned(),
         format!("{}\n{}", blocks[0], blocks[2]).replace("(search:tool)", "(search:billing_lookup{service: \"billing\"})"),

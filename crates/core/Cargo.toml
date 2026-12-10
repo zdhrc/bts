@@ -1,11 +1,21 @@
 [package]
 name = "bts-core"
 repository = "https://github.com/zdhrc/bts"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 description = "Providers and mock generation over a compiled bts model"
 license = "AGPL-3.0-only"
 publish = false
+# one test binary, so a fresh build has one new program to launch
+autotests = false
+
+[lib]
+# nothing here has a doc test, and an empty run still builds and launches a program
+doctest = false
+
+[[test]]
+name = "tests"
+path = "tests/main.rs"
 
 [features]
 default = ["native"]
