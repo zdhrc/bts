@@ -9,6 +9,10 @@ publish = false
 # one test binary, so a fresh build has one new program to launch
 autotests = false
 
+[lib]
+# nothing here has a doc test, and an empty run still builds and launches a program
+doctest = false
+
 [[test]]
 name = "tests"
 path = "tests/main.rs"
