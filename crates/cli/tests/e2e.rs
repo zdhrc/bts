@@ -4529,16 +4529,37 @@ fn all_examples_compile_and_trace_examples_generate() {
     }
 }
 
-#[test]
-fn readme_graph_examples_compile_with_their_documented_additions() {
-    let readme = include_str!("../../../README.md");
-    let blocks: Vec<_> = readme
-        .split("```bts\n")
+/// The bts examples a page shows, in its order.
+fn shapes_on(page: &str) -> Vec<&str> {
+    page.split("```bts\n")
         .skip(1)
         .map(|section| section.split_once("\n```").unwrap().0)
-        .collect();
+        .collect()
+}
+
+#[test]
+fn documented_graph_examples_compile_with_their_documented_additions() {
+    let readme = shapes_on(include_str!("../../../README.md"));
+    assert_eq!(readme.len(), 2);
+    let blocks: Vec<_> = [
+        include_str!("../../../docs/02-language/01-read-a-shape.md"),
+        include_str!("../../../docs/02-language/02-branch-and-reconcile.md"),
+        include_str!("../../../docs/02-language/03-extend-a-kind.md"),
+        include_str!("../../../docs/02-language/04-match-generate-rewrite.md"),
+        include_str!("../../../docs/03-core/01-call-tools.md"),
+        include_str!("../../../docs/03-core/02-mock-systems.md"),
+        include_str!("../../../docs/02-language/05-compose-graphs.md"),
+        include_str!("../../../docs/03-core/03-generate-traces.md"),
+        include_str!("../../../docs/03-core/05-cases-and-scorers.md"),
+    ]
+    .into_iter()
+    .flat_map(shapes_on)
+    .collect();
     assert_eq!(blocks.len(), 11);
     for source in [
+        // the two shapes the readme shows stand on their own
+        readme[0].to_owned(),
+        readme[1].to_owned(),
         blocks[0].to_owned(),
         blocks[1].to_owned(),
         format!("{}\n{}", blocks[0], blocks[2]).replace("(search:tool)", "(search:billing_lookup{service: \"billing\"})"),
