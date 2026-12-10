@@ -6,6 +6,12 @@ edition = "2024"
 description = "The bts language: graph definitions compiled into a resolved model"
 license = "AGPL-3.0-only"
 publish = false
+# one test binary, so a fresh build has one new program to launch
+autotests = false
+
+[[test]]
+name = "tests"
+path = "tests/main.rs"
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
