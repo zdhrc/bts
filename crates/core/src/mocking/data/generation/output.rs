@@ -797,6 +797,7 @@ fn failed(graph: &bts_lang::Model, plan: &Walk, failure: &Failure) -> Error {
         FailureKind::IndexOutOfBounds => ErrorKind::IndexOutOfBounds,
         FailureKind::NonIntegerIndex => ErrorKind::NonIntegerIndex,
         FailureKind::MissingKey => ErrorKind::MissingObjectKey,
+        FailureKind::NullRead => ErrorKind::NullRead,
         FailureKind::NonIntegerSliceBound => ErrorKind::NonIntegerSliceBound,
         FailureKind::NegativeSliceBound => ErrorKind::NegativeSliceBound,
         FailureKind::NegativeCount => ErrorKind::NegativeInstanceCount,
@@ -1172,6 +1173,7 @@ pub enum ErrorKind {
     IndexOutOfBounds,
     NonIntegerIndex,
     MissingObjectKey,
+    NullRead,
     NonIntegerSliceBound,
     NegativeSliceBound,
     NegativeInstanceCount,
@@ -1208,6 +1210,9 @@ impl fmt::Display for ErrorKind {
             Self::IndexOutOfBounds => "array index is out of bounds",
             Self::NonIntegerIndex => "array index is not an integer",
             Self::MissingObjectKey => "object key is not present",
+            Self::NullRead => {
+                "this reads inside a value that is null here, and a step that was refused or did not run has no output, so check first, as in `step.error == null ? step.output.field : ...`"
+            }
             Self::NonIntegerSliceBound => "slice bound is not an integer",
             Self::NegativeSliceBound => "slice bound is negative",
             Self::NegativeInstanceCount => "instance count is negative",

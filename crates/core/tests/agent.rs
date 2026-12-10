@@ -5336,6 +5336,172 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
 }
 
 #[test]
+fn a_call_takes_as_long_as_its_edge_or_its_system_says_and_a_model_lists_its_tools() {
+    // the same desk, with the time a call takes moved off the tools: the system says it once, and the
+    // edge that fills says its own
+    let lines: Vec<&str> = (OUTSIDE.lines())
+        .filter(|line| line.trim() != "duration: dispensary.health.latency,")
+        .collect();
+    let source = (lines.join("\n"))
+        .replace(
+            "(dispensary:system{name: \"dispensary\"} {",
+            "(dispensary:system{name: \"dispensary\", duration: health.latency} {",
+        )
+        .replace(
+            "        error: \"no refills remain\",\n",
+            "        error: \"no refills remain\",\n        duration: 7,\n",
+        )
+        .replace(
+            "-|:find_prescription {reply: prescriptions[find_prescription.rx]}|->(open),",
+            "-|:find_prescription {\n            prescriptions[find_prescription.rx].asked: true,\n            reply: prescriptions[find_prescription.rx],\n        }|->(open),",
+        );
+    assert!(source.contains("duration: 7,") && source.contains("asked: true") && !source.contains("dispensary.health"));
+    let model = lower(&source).unwrap();
+    let began = UNIX_EPOCH + Duration::from_secs(3600);
+    let batch = data::generate(
+        model.clone(),
+        12,
+        Duration::from_secs(3600),
+        data::Distribution::Even,
+        began + Duration::from_secs(3600),
+        5,
+    )
+    .unwrap();
+    let json = |value: &Option<data::Value>| value.as_ref().map_or(Value::Null, |value| value.project(&()).unwrap());
+    let took = |event: &data::Event| event.end.duration_since(event.start).unwrap().as_secs_f64();
+    let mut finds: Vec<&data::Event> = batch
+        .events
+        .iter()
+        .filter(|event| event.name == "find_prescription")
+        .collect();
+    finds.sort_by_key(|event| event.start);
+    assert_eq!(finds.len(), 12);
+    // the answer is the record as it stood before the call marked it
+    assert_eq!(json(&finds[0].output), json!({"drug": "lisinopril", "refills": 3}));
+    assert_eq!(json(&finds[1].output)["asked"], true);
+    let mut slowed = 0;
+    for find in &finds {
+        let at = find.start.duration_since(began).unwrap().as_secs_f64();
+        let slow = (1200.0..1800.0).contains(&at);
+        slowed += usize::from(slow);
+        assert!(
+            (took(find) - if slow { 3.0 } else { 0.2 }).abs() < 1e-6,
+            "{at} {}",
+            took(find)
+        );
+    }
+    assert!(slowed > 0 && slowed < 12, "{slowed}");
+    // a fill and a refused fill both take what the edge says, whatever the system says
+    let fills: Vec<&data::Event> = batch.events.iter().filter(|event| event.name == "request_fill").collect();
+    assert_eq!(fills.len(), 12);
+    let refused = fills.iter().filter(|fill| json(&fill.error) != Value::Null).count();
+    assert_eq!(refused, 9);
+    for fill in &fills {
+        assert!((took(fill) - 7.0).abs() < 1e-6, "{}", took(fill));
+    }
+    // every model step of the thread lists both tools, each with what it is asked with
+    let rx = json!({"type": "object", "properties": {"rx": {"type": "string"}}, "required": ["rx"]});
+    let listed = json!([
+        {"type": "function", "function": {"name": "find_prescription", "description": "Look up a prescription.", "parameters": rx}},
+        {"type": "function", "function": {"name": "request_fill", "parameters": rx}},
+    ]);
+    for name in ["plan", "next", "answer"] {
+        let step = batch.events.iter().find(|event| event.name == name).unwrap();
+        let tools = step.metadata.as_ref().unwrap()["tools"].project(&()).unwrap();
+        assert_eq!(tools, listed, "{name}");
+    }
+
+    // a built agent waits inside the system's own function, so its spans take the same time
+    let times = ["08:00:00", "08:01:00", "08:25:00"];
+    let python = format!(
+        "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(now='2026-03-02T' + at + 'Z') for at in {times:?}]))"
+    );
+    let typescript = format!(
+        "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify({times:?}.map((at) => runDetails(undefined, Math.random, '2026-03-02T' + at + 'Z'))));"
+    );
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", &python),
+        (ScorerLang::Typescript, "node", "check.mts", &typescript),
+    ] {
+        let runs = execute_generated(&model, lang, program, file, runner);
+        let runs = runs.as_array().unwrap();
+        assert_eq!(runs.len(), 3);
+        for (index, run) in runs.iter().enumerate() {
+            let spans = run["spans"].as_array().unwrap();
+            let span = |name: &str| spans.iter().find(|span| span["name"] == name).unwrap();
+            let find = span("find_prescription");
+            assert_eq!(find["output"]["refills"], 3 - index as i64);
+            assert_eq!(find["output"].get("asked").is_some(), index > 0, "{find}");
+            let wanted = if index == 2 { 3.0 } else { 0.2 };
+            assert!((find["duration"].as_f64().unwrap() - wanted).abs() < 1e-6, "{find}");
+            assert!((span("request_fill")["duration"].as_f64().unwrap() - 7.0).abs() < 1e-6);
+            assert_eq!(span("plan")["metadata"]["tools"], listed);
+        }
+    }
+    let system = |lang: ScorerLang| {
+        let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
+        (assembly.files.iter())
+            .find(|file| {
+                std::path::Path::new(&file.name)
+                    .file_stem()
+                    .is_some_and(|name| name == "dispensary")
+            })
+            .map(|file| file.contents.clone())
+            .unwrap()
+    };
+    let python = system(ScorerLang::Python);
+    for line in [
+        "context.wait(item_at(health(context), \"latency\"))",
+        "result = copy_of(PRESCRIPTIONS[item_at(request, \"rx\")])",
+        "        context.wait(7)\n",
+        "    context.wait(7)\n    return {\"output\": None, \"error\": \"no refills remain\"}",
+    ] {
+        assert!(python.contains(line), "{line}\n{python}");
+    }
+    let typescript = system(ScorerLang::Typescript);
+    for line in ["context.wait(7);", "const result = copyOf("] {
+        assert!(typescript.contains(line), "{line}\n{typescript}");
+    }
+}
+
+#[test]
+fn a_system_holds_a_field_of_any_name_and_a_read_inside_a_refused_answer_says_so() {
+    // what a system holds is named freely, a name the context has a key for included
+    let source = OUTSIDE.replace("filled", "history");
+    assert!(source.contains("history: history + 1,") && source.contains("history: 0,"));
+    let model = lower(&source).unwrap();
+    let began = UNIX_EPOCH + Duration::from_secs(3600);
+    let run = |source: &str| {
+        data::generate(
+            lower(source).unwrap(),
+            6,
+            Duration::from_secs(3600),
+            data::Distribution::Even,
+            began + Duration::from_secs(3600),
+            5,
+        )
+    };
+    assert_eq!(run(&source).unwrap().events.len(), 36);
+    for lang in [ScorerLang::Python, ScorerLang::Typescript] {
+        let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
+        let held = match lang {
+            ScorerLang::Python => "HELD[\"history\"] = new_history",
+            ScorerLang::Typescript => "HELD.history = newHistory;",
+        };
+        assert!(assembly.files.iter().any(|file| file.contents.contains(held)), "{held}");
+    }
+    // a refused fill has no output, and a step that reads inside it anyway is told what to write
+    let source = OUTSIDE.replace(
+        "fill.error == null ? \"Ready soon.\" : \"No refills left.\"",
+        "fill.output.drug",
+    );
+    assert!(source.contains("content: fill.output.drug"));
+    let failed = run(&source).unwrap_err().to_string();
+    assert!(failed.contains("reads inside a value that is null here"), "{failed}");
+    assert!(failed.contains("`step.error == null ? step.output.field : ...`"), "{failed}");
+}
+
+#[test]
 fn a_system_moves_between_states_and_says_what_it_cannot_take() {
     // a graph with more than one state takes a call only where an edge for it leaves the state it is in
     let source = r#"

@@ -254,8 +254,18 @@ impl Kept {
         let system =
             (self.systems.iter().position(|held| held.vertex == vertex)).ok_or("the system of this step is not known")?;
         let held = &mut self.systems[system];
-        let answer =
-            |output: Datum, error: Datum| Datum::Object(vec![("output".to_owned(), output), ("error".to_owned(), error)]);
+        // an answer nothing times takes the tenth of a second a step takes when it says nothing
+        let answer = |output: Datum, error: Datum, lasts: Option<&Datum>| {
+            let lasts = match lasts {
+                Some(Datum::Null) | None => Datum::Float(0.1),
+                Some(lasts) => lasts.clone(),
+            };
+            Datum::Object(vec![
+                ("output".to_owned(), output),
+                ("error".to_owned(), error),
+                ("duration".to_owned(), lasts),
+            ])
+        };
         let Datum::Array(offers) = offers else {
             return Err("what a system offers a step is a list".to_owned());
         };
@@ -276,7 +286,7 @@ impl Kept {
             if entry("taken") != Some(&Datum::Bool(true)) {
                 match failed {
                     Datum::Null => continue,
-                    failed => return Ok(answer(Datum::Null, failed)),
+                    failed => return Ok(answer(Datum::Null, failed, entry("duration"))),
                 }
             }
             let to = (held.members[member].moves.iter())
@@ -293,7 +303,7 @@ impl Kept {
                 held.members[member].state = to;
             }
             if entry("refuses") == Some(&Datum::Bool(true)) {
-                return Ok(answer(Datum::Null, failed));
+                return Ok(answer(Datum::Null, failed, entry("duration")));
             }
             if let Some(Datum::Array(writes)) = entry("writes") {
                 for write in writes {
@@ -304,11 +314,16 @@ impl Kept {
                     assign(&mut held.fields, path, value.clone())?;
                 }
             }
-            return Ok(answer(entry("reply").cloned().unwrap_or(Datum::Null), Datum::Null));
+            return Ok(answer(
+                entry("reply").cloned().unwrap_or(Datum::Null),
+                Datum::Null,
+                entry("duration"),
+            ));
         }
         Ok(answer(
             Datum::Null,
             Datum::Str(format!("{} cannot take this call now", held.name)),
+            None,
         ))
     }
 }

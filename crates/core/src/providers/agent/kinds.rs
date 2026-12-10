@@ -108,6 +108,7 @@ const SERVING: ext::Serving = ext::Serving {
     told: SERVED,
     reply: "reply",
     error: "error",
+    lasts: "duration",
 };
 
 /// What marks the kind of a system an agent works against.
@@ -136,11 +137,12 @@ impl bts_lang::traits::Container for System {
 static SYSTEM: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("system")
         .extends(kinds::Composition)
-        .summary("A system the agent works against, mocked. Its body holds what the system knows when a run starts, and it is made of graphs the way a composition is. A graph that accepts an action answers the tool that calls with it: an edge may `guard` on what the system holds, change it with entries such as `stock[item].count: 3`, and state the `reply`, or the `error` when it refuses. A graph of timers, held with a `clock`, says what state the system is in as its clock runs, and `system.graph.field` reads a field of that state. What a tool changes lasts for the rest of the run. A built agent gets the system as a module of its own.")
+        .summary("A system the agent works against, mocked. Its body holds what the system knows when a run starts, and it is made of graphs the way a composition is. A graph that accepts an action answers the tool that calls with it: an edge may `guard` on what the system holds, change it with entries such as `stock[item].count: 3`, and state the `reply`, or the `error` when it refuses. A graph of timers, held with a `clock`, says what state the system is in as its clock runs, and `system.graph.field` reads a field of that state. `duration` says how long an answer takes, on the edge that gives it or as a property of the system for every answer. What a tool changes lasts for the rest of the run. A built agent gets the system as a module of its own.")
         .describes(System)
         .container(System)
         .open()
         .property("name", T::String)
+        .property("duration", T::Number)
         .build()
 });
 static TASK: LazyLock<VertexKind> =
@@ -283,6 +285,35 @@ static TOOL_CALL: LazyLock<EdgeKind> = LazyLock::new(|| {
                 ];
                 object(entries, range)
             },
+            // the model is told which tools it may call, as a chat API is handed them
+            lists: Some(ext::Listing {
+                field: "metadata",
+                key: "tools",
+                entry: |offered| {
+                    let range = offered.range;
+                    let properties = (offered.parameters.iter())
+                        .map(|(name, ty, _)| {
+                            let schema = ty.map(|ty| vec![("type", text(ty, range))]).unwrap_or_default();
+                            (name.as_str(), object(schema, range))
+                        })
+                        .collect();
+                    let required = (offered.parameters.iter())
+                        .filter(|(_, _, given)| *given)
+                        .map(|(name, _, _)| text(name, range))
+                        .collect();
+                    let parameters = vec![
+                        ("type", text("object", range)),
+                        ("properties", object(properties, range)),
+                        ("required", Expr::new(ExprKind::Array(required), range)),
+                    ];
+                    let mut function = vec![("name", offered.of_target(&["props", "name"]))];
+                    if offered.stated.iter().any(|stated| stated == "description") {
+                        function.push(("description", offered.of_target(&["props", "description"])));
+                    }
+                    function.push(("parameters", object(parameters, range)));
+                    object(vec![("type", text("function", range)), ("function", object(function, range))], range)
+                },
+            }),
         })
         .build()
 });

@@ -1839,7 +1839,10 @@ impl Emitter<'_> {
             let vertex = if index == 0 { self.agent } else { frame.vertex };
             for id in (self.graph.vertices[frame.vertex.0].fields.iter()).chain(&self.graph.vertices[vertex.0].fields) {
                 let binding = &self.graph.bindings[id.0];
-                if matches!(binding.path[0].as_str(), "duration") && binding.owner == ElementId::Vertex(frame.vertex) {
+                if matches!(binding.path[0].as_str(), "duration")
+                    && binding.owner == ElementId::Vertex(frame.vertex)
+                    && !self.told_length(*id)
+                {
                     parts.push((self.stands_for(Held::Value(*id)), frame.address.clone()));
                 } else if !self.own(*id) || vertex == self.agent {
                     parts.extend(read(*id).into_iter().map(|read| (read, frame.address.clone())));
@@ -2829,6 +2832,8 @@ impl Emitter<'_> {
                     self.binding(input, at, &mut Vec::new())?
                 }
                 (_, None) => continue,
+                // the time a system's answer took has passed inside the system's own function
+                ("duration", Some(id)) if self.told_length(id) => continue,
                 ("tags", Some(id)) => self.tags(id, at)?,
                 ("duration", Some(id)) => Expr::op(Op::Duration, vec![self.held(id, at)?]),
                 (_, Some(id)) if self.forward.iter().any(|r| r.binding == id) => self.held(id, at)?,
@@ -2844,6 +2849,13 @@ impl Emitter<'_> {
             fields.push((key.to_owned(), value));
         }
         Ok(fields)
+    }
+
+    // whether a step's length is the one its system's answer came with, which the step did not write
+    fn told_length(&self, id: BindingId) -> bool {
+        let served = crate::providers::agent::kinds::SERVED;
+        matches!(resolved(self.graph, &self.graph.bindings[id.0].value),
+            Value::Context { path, .. } if path.len() == 2 && path[0] == served && path[1] == "duration")
     }
 
     // the tags of a step, each one text that is written or computed
@@ -3260,11 +3272,12 @@ impl Emitter<'_> {
         };
         // what every call changes is known before any call is written, since one reads what another changes
         let mut changes: Vec<(graph::VertexId, Vec<String>, Vec<String>)> = Vec::new();
-        for frame in &self.frames {
-            let Some(system) = crate::providers::agent::lowering::system(graph, frame.vertex) else {
+        // every tool of the system counts, since another agent's tools change the same module
+        for tool in (0..graph.vertices.len()).map(graph::VertexId) {
+            let Some(system) = crate::providers::agent::lowering::system(graph, tool) else {
                 continue;
             };
-            let Some(offers) = offered(frame.vertex) else { continue };
+            let Some(offers) = offered(tool) else { continue };
             if !changes.iter().any(|(known, ..)| *known == system) {
                 changes.push((system, Vec::new(), Vec::new()));
             }
@@ -3532,7 +3545,18 @@ impl Emitter<'_> {
                 Expr::op(Op::Equal, vec![state, Expr::string(&from)])
             });
             let guard = guard.map(lower).transpose()?;
+            // an answer that takes a stated time moves the run's clock on before it is given
+            let waits = |offer: &graph::Object| -> Result<Option<Statement>, String> {
+                match entry(graph, offer, "duration") {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(length) => {
+                        let wait = Expr::call(Expr::from("context").member("wait"), vec![lower(length)?]);
+                        Ok(Some(Statement::Evaluate(wait)))
+                    }
+                }
+            };
             let mut then = Vec::new();
+            then.extend(waits(taken)?);
             if matches!(entry(graph, taken, "refuses"), Some(Value::Bool(true))) {
                 let error = lower(entry(graph, taken, "error").unwrap_or(&Value::Null))?;
                 then.push(Statement::Return(answer(Expr::Null, error)));
@@ -3578,7 +3602,29 @@ impl Emitter<'_> {
                 if changes.is_empty() && !moves {
                     then.push(Statement::Return(answer(reply, Expr::Null)));
                 } else {
-                    // what is answered and what is changed are worked out from what the system held before
+                    // what is answered and what is changed are worked out from what the system held before,
+                    // so an answer that is something the system holds is taken as it stands
+                    let mut read = &reply;
+                    let kept = loop {
+                        match read {
+                            Expr::Index(inner, _) => read = inner,
+                            Expr::Call { function, args, .. } if matches!(&**function, Expr::Op(Op::Index)) => {
+                                match args.first() {
+                                    Some(inner) => read = inner,
+                                    None => break false,
+                                }
+                            }
+                            Expr::Name(name) => {
+                                break name.chars().any(|c| c.is_ascii_uppercase())
+                                    && !name.chars().any(|c| c.is_ascii_lowercase());
+                            }
+                            _ => break false,
+                        }
+                    };
+                    let reply = match kept && !changes.is_empty() {
+                        true => Expr::call("_snapshot", vec![reply]),
+                        false => reply,
+                    };
                     then.push(Statement::Variable(Variable::constant("result", reply)));
                     if let [(head, keys, value, _)] = &changes[..] {
                         then.push(Statement::Variable(Variable::Assign {
@@ -3657,6 +3703,10 @@ impl Emitter<'_> {
                 Some(Value::Object(passed)) => entry(graph, passed, "error").filter(|error| !matches!(error, Value::Null)),
                 _ => None,
             };
+            let slow = match (refusal, passed) {
+                (Some(_), Some(Value::Object(passed))) => waits(passed)?,
+                _ => None,
+            };
             let condition = match (stands.clone(), guard) {
                 (None, None) => {
                     body.extend(then);
@@ -3676,10 +3726,11 @@ impl Emitter<'_> {
                 match stands {
                     Some(stands) => body.push(Statement::If {
                         condition: stands,
-                        then_body: vec![refused],
+                        then_body: slow.into_iter().chain([refused]).collect(),
                         else_body: Vec::new(),
                     }),
                     None => {
+                        body.extend(slow);
                         body.push(refused);
                         closed = true;
                         break;

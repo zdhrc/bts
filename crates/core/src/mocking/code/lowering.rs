@@ -797,7 +797,7 @@ fn random_name(lang: ScorerLang) -> &'static str {
 
 // the names an agent's own values and functions may not take
 fn reserved() -> HashSet<String> {
-    "context ExecutionContext input random run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals join_firings joinFirings select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf"
+    "context ExecutionContext input random run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals join_firings joinFirings select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf standing copy_of copyOf"
         .split_whitespace()
         .map(str::to_owned)
         .collect()
@@ -2362,14 +2362,28 @@ fn outside(
         }
         for (span, mut asked) in system.tools {
             // the step that is this tool, which says what the function is called and what it is handed
-            let step = functions.iter_mut().find(|function| {
-                matches!(&function.body[..], [
-                    Statement::Variable(Variable::Declare { value: Expr::Call { function: traced, args, .. }, .. }),
-                    Statement::TraceScope { .. },
-                ] if matches!(&**traced, Expr::Member(_, method) if method == "trace")
-                    && matches!(&args[..], [Expr::String(found), Expr::String(kind)] if *found == span && kind == "tool"))
+            // two steps can share a span name, so the one taken is the first still waiting on its system
+            let step = functions.iter_mut().position(|function| {
+                let [
+                    Statement::Variable(Variable::Declare {
+                        value: Expr::Call { function: traced, args, .. },
+                        ..
+                    }),
+                    Statement::TraceScope { body, .. },
+                ] = &mut function.body[..]
+                else {
+                    return false;
+                };
+                let mut waiting = false;
+                code::rewrite(body, &mut |value| {
+                    waiting |= matches!(value, Expr::Call { function, .. } if matches!(&**function, Expr::Name(name) if name == SERVED_CALL));
+                });
+                waiting
+                    && matches!(&**traced, Expr::Member(_, method) if method == "trace")
+                    && matches!(&args[..], [Expr::String(found), Expr::String(kind), ..] if *found == span && kind == "tool")
             });
             let Some(step) = step else { continue };
+            let step = &mut functions[step];
             asked.name = step.name.clone();
             let [_, Statement::TraceScope { body, .. }] = &mut step.body[..] else {
                 unreachable!("the step was matched above")
@@ -2396,6 +2410,20 @@ fn outside(
                 ScorerLang::Typescript => annotation.or_else(|| Some("Record<string, unknown>".into())),
                 ScorerLang::Python => annotation,
             };
+            // the system's function takes the tool's own name where that reads as one, and two steps
+            // that ask the same thing of the system share the function
+            native(&mut asked.body);
+            let stated = cased(&span, lang);
+            let plain = span.starts_with(|first: char| first.is_ascii_lowercase())
+                && span
+                    .chars()
+                    .all(|part| part.is_ascii_lowercase() || part.is_ascii_digit() || part == '_')
+                && !reserved().contains(&stated);
+            let same = |function: &code::Function| function.body == asked.body && function.parameters == asked.parameters;
+            let shared = (known.functions.iter()).any(|function| function.name == stated && same(function));
+            if plain && (shared || !known.functions.iter().any(|function| function.name == stated)) {
+                asked.name = stated;
+            }
             let calls = Expr::call(
                 Expr::from(name.as_str()).member(asked.name.as_str()),
                 vec!["request".into(), "context".into()],
@@ -2410,7 +2438,6 @@ fn outside(
             if known.functions.iter().any(|function| function.name == asked.name) {
                 continue;
             }
-            native(&mut asked.body);
             known.functions.push(asked);
         }
         modules.push(known);
@@ -3069,6 +3096,7 @@ mod typing {
         silent_steps(functions, lang);
         whole_objects(functions, &counts.helpers);
         read_from_results(functions, lang);
+        apart_from_steps(functions, lang);
         // A step reached along more than one path is one function, however many places call it.
         loop {
             let same = |a: &code::Function, b: &code::Function| {
@@ -6073,6 +6101,83 @@ mod typing {
                     ..Environment::default()
                 },
             );
+        }
+    }
+
+    // A value a function keeps under the name of a step it calls would hide the step, so the value
+    // says what it is instead.
+    fn apart_from_steps(functions: &mut [code::Function], lang: ScorerLang) {
+        let defined: HashSet<String> = functions.iter().map(|function| function.name.clone()).collect();
+        fn declared(body: &mut [Statement], each: &mut dyn FnMut(&mut String)) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, .. }) => each(name),
+                    Statement::Repeat { body, .. } | Statement::TraceScope { body, .. } | Statement::ForRange { body, .. } => {
+                        declared(body, each)
+                    }
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        declared(then_body, each);
+                        declared(else_body, each);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for function in functions {
+            let mut hidden = Vec::new();
+            declared(&mut function.body, &mut |name| {
+                if defined.contains(name) && !hidden.contains(name) {
+                    hidden.push(name.clone());
+                }
+            });
+            if hidden.is_empty() {
+                continue;
+            }
+            let mut used = defined.clone();
+            code::rewrite(&mut function.body, &mut |value| {
+                if let Expr::Name(name) = value {
+                    used.insert(name.clone());
+                }
+            });
+            used.extend(function.parameters.iter().map(|parameter| parameter.name.clone()));
+            for old in hidden {
+                let stem = match lang {
+                    ScorerLang::Python => format!("{old}_value"),
+                    ScorerLang::Typescript => format!("{old}Value"),
+                };
+                let mut new = stem.clone();
+                let mut suffix = 2;
+                while !used.insert(new.clone()) {
+                    new = format!("{stem}{suffix}");
+                    suffix += 1;
+                }
+                // a call keeps the name of the step, and every other read is of the value
+                let called = format!("{old} called");
+                code::rewrite(&mut function.body, &mut |value| {
+                    if let Expr::Call { function, .. } = value
+                        && let Expr::Name(name) = &mut **function
+                        && *name == old
+                    {
+                        *name = called.clone();
+                    }
+                });
+                code::rewrite(&mut function.body, &mut |value| {
+                    if let Expr::Name(name) = value {
+                        if *name == old {
+                            *name = new.clone();
+                        } else if *name == called {
+                            *name = old.clone();
+                        }
+                    }
+                });
+                declared(&mut function.body, &mut |name| {
+                    if *name == old {
+                        *name = new.clone();
+                    }
+                });
+            }
         }
     }
 

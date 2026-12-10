@@ -816,6 +816,13 @@ def _instant(now):
     return _num(now)
 
 
+# a value as it stands now, which later changes to where it was read from do not reach
+def _snapshot(value):
+    if isinstance(value, dict): return {key: _snapshot(item) for key, item in value.items()}
+    if isinstance(value, list): return [_snapshot(item) for item in value]
+    return value
+
+
 # the state a graph of timers stands in once its clock has run this many seconds
 def _standing(table, start, elapsed, name):
     state, entered = start, 0.0
@@ -1304,6 +1311,11 @@ function _drawn(text: string): () => number {
         mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
         return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
     };
+}
+
+// a value as it stands now, which later changes to where it was read from do not reach
+function _snapshot<T>(value: T): T {
+    return structuredClone(value);
 }
 
 // the state a graph of timers stands in once its clock has run this many seconds
@@ -2498,6 +2510,7 @@ fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'s
             ("_abs", "absolute"),
             ("_clamp", "clamp"),
             ("_standing", "standing"),
+            ("_snapshot", "copy_of"),
         ]
     } else {
         [
@@ -2533,6 +2546,7 @@ fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'s
             ("_abs", "absolute"),
             ("_clamp", "clamp"),
             ("_standing", "standing"),
+            ("_snapshot", "copyOf"),
         ]
     };
     let mut names = names.to_vec();

@@ -2929,7 +2929,9 @@ impl<'a> AgentCheck<'a> {
             G::Context {
                 owner: graph::ElementId::Vertex(vertex),
                 path,
-            } if path.first().is_some_and(|key| key == "history") => {
+            } if path.first().is_some_and(|key| key == "history")
+                && self.graph.vertices[vertex.0].def.detail::<super::kinds::System>().is_none() =>
+            {
                 let name = path.get(1).ok_or("history needs a vertex name")?;
                 // a state of a member of a composition has a record for each earlier time it was reached
                 let composed = |mut at: graph::VertexId| loop {
