@@ -1004,6 +1004,8 @@ Give each message action `role` and `content` fields. `context.actions` is then 
 
 `context.history.name` lists a record with `input` and `output` for each earlier time a state ran, and is empty before it has run. Use it for anything that depends on how often something has already happened.
 
+`context.trace_index` is the place of the trace in the run, counted from zero, and any step can read it. Traces are numbered in the order they start, so a change part way through a run, such as a release that switches a model, is a guard on it, as `context.trace_index >= 600` in a run of a thousand.
+
 ## Fan out and fold
 
 A batch is an `each` split whose branch `calls` one unit of work for every item, and a `reduce` join attached to the split that folds the results into the step that follows. Name the branch edge and give that name to the join. `observe: "result"` makes each arrival's `value` the output of the unit. The step after the join reads `context.accumulator`.
