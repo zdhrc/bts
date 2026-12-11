@@ -559,7 +559,7 @@ fn write_filter_omits_synthetic_scorers_without_changing_application_values() {
         assert_eq!(full[1]["output"], filtered[1]["output"]);
         assert_eq!(full[0]["metrics"], filtered[0]["metrics"]);
         assert_eq!(full[1]["metrics"], filtered[1]["metrics"]);
-        assert_eq!(full[2]["span_attributes"]["type"], "scorer");
+        assert_eq!(full[2]["span_attributes"]["type"], "score");
         assert_eq!(full[2]["span_attributes"]["purpose"], "scorer");
         assert_eq!(full[2]["span_attributes"]["name"], "answer-quality");
         assert_eq!(full[2]["span_parents"][0], full[1]["span_id"]);

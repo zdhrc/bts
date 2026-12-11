@@ -258,9 +258,9 @@ fn span_path(model: &Model, step: bts_lang::VertexId) -> Result<Vec<(String, Str
     let (_, path) = located(model, step).ok_or_else(|| invalid("span source requires a static span path"))?;
     (path.into_iter())
         .map(|vertex| {
-            let kind = mocking::data::span_kind(graph, vertex)
-                .unwrap_or(mocking::data::EventKind::Task)
-                .as_str();
+            let kind = crate::providers::braintrust::mocking::data::span_type(
+                mocking::data::span_kind(graph, vertex).unwrap_or(mocking::data::EventKind::Task),
+            );
             let name = mocking::data::span_name(graph, vertex)
                 .ok()
                 .ok_or_else(|| invalid("span source requires a static span path"))?;

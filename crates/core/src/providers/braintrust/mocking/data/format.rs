@@ -46,7 +46,7 @@ impl data::Format for Format {
                     created: timestamp(event.start)?,
                     span_attributes: SpanAttributes {
                         name: event.name.clone(),
-                        kind: event.kind.as_str().to_owned(),
+                        kind: span_type(event.kind).to_owned(),
                         purpose: (event.kind == EventKind::Scorer).then_some("scorer"),
                     },
                     input: event.input.as_ref().map(project).transpose()?,
@@ -103,6 +103,14 @@ impl Batch {
     }
     pub fn trace_count(&self) -> usize {
         self.trace_count
+    }
+}
+
+// braintrust names the span of a scorer `score`, and marks it with the purpose `scorer`
+pub(crate) fn span_type(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::Scorer => "score",
+        kind => kind.as_str(),
     }
 }
 
