@@ -607,7 +607,7 @@ fn score(client: &Client, plans: &mut [Plan<'_>], functions: &HashMap<String, Fu
                     .fold(f64::NEG_INFINITY, f64::max);
                 result.events.push(json!({
                     "id":Uuid::new_v4().to_string(), "span_id":Uuid::new_v4().to_string(), "root_span_id":root["root_span_id"], "span_parents":[root["span_id"]],
-                    "span_attributes":{"name":name,"type":"scorer","purpose":"scorer"},
+                    "span_attributes":{"name":name,"type":"score","purpose":"scorer"},
                     "input":input, "output":response, "scores":returned,
                     "metadata":{"function_id":function.id,"function_version":function.version},
                     "metrics":{"start":start,"end":start + started.elapsed().as_secs_f64()},
@@ -917,6 +917,7 @@ mod tests {
         assert_eq!(results["events"][0]["scores"]["quality"], 1);
         assert_eq!(results["events"][0]["origin"]["id"], "reviewed");
         assert_eq!(results["events"][0]["origin"]["_xact_id"], "10");
+        assert_eq!(results["events"][1]["span_attributes"]["type"], "score");
         assert_eq!(results["events"][1]["span_attributes"]["purpose"], "scorer");
         assert_eq!(results["events"][1]["output"]["metadata"]["reason"], "matched");
         assert_eq!(results["events"][1]["span_parents"], json!([results["events"][0]["span_id"]]));
