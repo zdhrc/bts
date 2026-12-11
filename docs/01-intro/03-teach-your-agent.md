@@ -8,7 +8,7 @@ bts setup skill codex --scope local
 bts setup skill claude --scope local
 ```
 
-The skill combines the language reference, Braintrust kind definitions, authoring guidance, and CLI usage. It gives your coding agent the syntax and rules for the installed version, instead of relying on guesses from similar languages. Regenerate it after updating `bts`.
+The skill is a folder. Its entry file maps each construct of the language to the graph theory it comes from and says what a good shape looks like. Beside it are references the agent reads as it needs them, one for the language and one for each provider, each teaching by examples that compile, and a small script for reading a dry run one trace at a time. Regenerate it after updating `bts`.
 
 Start with a concrete request, for example:
 
