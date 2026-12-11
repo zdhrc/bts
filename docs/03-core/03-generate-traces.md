@@ -50,6 +50,6 @@ bts write traces --from support.bt --over 7d
 
 `--count` or `--rate` on the command line is used for every agent in place of what the shape states, and `--dist` replaces each `dist`.
 
-Row and span ids follow from the seed, so writing a shape again with the same `--seed` replaces the rows of the earlier run and adds none. A write that fails part way says how many rows were written, and running it again with the same seed completes it.
+Row and span ids follow from the seed, so writing a shape again with the same `--seed` replaces the rows of the earlier run and adds none. Give the window as `--start` and `--end` as well and the timestamps are the same too, so the two runs are identical. A window given with `--over` ends now, so it moves with the clock. A write that fails part way says how many rows were written, and running it again with the same seed completes it.
 
 Next: [Build a mock agent](04-build-a-mock-agent.md)
