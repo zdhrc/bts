@@ -4538,6 +4538,52 @@ fn shapes_on(page: &str) -> Vec<&str> {
 }
 
 #[test]
+fn every_example_in_the_skill_compiles_and_its_agents_generate() {
+    let home = std::env::temp_dir().join(format!("bts-skill-examples-{}", Uuid::new_v4()));
+    fs::create_dir_all(&home).unwrap();
+    let installed = bts().args(["setup", "skill", "claude"]).current_dir(&home).output().unwrap();
+    assert!(installed.status.success(), "{}", String::from_utf8_lossy(&installed.stderr));
+    let skill = home.join(".claude/skills/bts");
+    let pages: Vec<_> = [
+        "SKILL.md",
+        "references/language.md",
+        "references/agent.md",
+        "references/world.md",
+    ]
+    .into_iter()
+    .chain(["references/time.md", "references/braintrust.md", "references/craft.md"])
+    .map(|page| fs::read_to_string(skill.join(page)).unwrap())
+    .collect();
+    fs::remove_dir_all(home).unwrap();
+    let blocks: Vec<_> = pages.iter().flat_map(|page| shapes_on(page)).collect();
+    assert_eq!(blocks.len(), 28);
+    for source in blocks {
+        let shape = write_shape(source);
+        let checked = bts().args(["check", "syntax"]).arg(&shape).output().unwrap();
+        assert!(
+            checked.status.success(),
+            "{source}\n{}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        if source.contains("(agent:provider)") && source.contains(":agent") {
+            let generated = bts()
+                .args(["write", "traces", "--from"])
+                .arg(&shape)
+                .args(["--count", "4", "--over", "1h", "--seed", "7", "--dry-run"])
+                .env_remove("BRAINTRUST_API_KEY")
+                .output()
+                .unwrap();
+            assert!(
+                generated.status.success(),
+                "{source}\n{}",
+                String::from_utf8_lossy(&generated.stderr)
+            );
+        }
+        fs::remove_file(shape).unwrap();
+    }
+}
+
+#[test]
 fn documented_graph_examples_compile_with_their_documented_additions() {
     let readme = shapes_on(include_str!("../../../README.md"));
     assert_eq!(readme.len(), 2);
