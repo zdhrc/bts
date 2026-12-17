@@ -310,13 +310,20 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
         .find(|file| file["path"] == "src/lib/agent_runtime.py")
         .unwrap()
         .clone();
-    for (lang, extension, eval_path, definition_path) in [
-        ("python", "py", "src/evals/first_eval.py", "src/evals/first_definition.py"),
+    for (lang, extension, eval_path, definition_path, dataset_path) in [
+        (
+            "python",
+            "py",
+            "src/evals/first_eval.py",
+            "src/evals/first_definition.py",
+            "src/evals/datasets/first_cases.py",
+        ),
         (
             "typescript",
             "mts",
             "src/evals/first.eval.ts",
             "src/evals/first.definition.ts",
+            "src/evals/datasets/first.cases.ts",
         ),
     ] {
         let options = serde_json::json!({ "target": "agent", "project": "Browser Project", "lang": lang, "select": ["experiment.first"], "files": helper_files });
@@ -346,6 +353,7 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
         assert!(entrypoint["contents"].as_str().unwrap().contains("evaluate()"));
         let evaluation = files.iter().find(|file| file["path"] == definition_path).unwrap();
         assert!(evaluation["contents"].as_str().unwrap().contains("Eval("));
+        let dataset = files.iter().find(|file| file["path"] == dataset_path).unwrap();
         seeded["seed"] = "43".into();
         let different = build_result(AGENT_EVALS, &seeded);
         assert_eq!(different["ok"], true, "{different}");
@@ -353,9 +361,9 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|file| file["path"] == definition_path)
+            .find(|file| file["path"] == dataset_path)
             .unwrap();
-        assert_ne!(evaluation["contents"], changed["contents"]);
+        assert_ne!(dataset["contents"], changed["contents"]);
         seeded["seed"] = u64::MAX.to_string().into();
         assert_eq!(build_result(AGENT_EVALS, &seeded)["ok"], true);
     }
