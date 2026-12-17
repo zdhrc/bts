@@ -3401,7 +3401,7 @@ impl Emitter<'_> {
                 made.body.insert(
                     0,
                     Statement::If {
-                        condition: Expr::op(Op::Equal, vec![prepared.clone(), Expr::Bool(false)]),
+                        condition: prepared.clone().not(),
                         then_body: vec![Statement::Evaluate(Expr::call(name.clone(), vec!["context".into()]))],
                         else_body: Vec::new(),
                     },
@@ -3590,16 +3590,22 @@ impl Emitter<'_> {
                 ],
             );
             function.body.push(Statement::Variable(Variable::constant("state", stands)));
+            let default = held(member.start)?;
             for state in member.states.iter().filter(|state| **state != member.start) {
+                let fields = held(*state)?;
+                if fields == default {
+                    continue;
+                }
                 function.body.push(Statement::If {
-                    condition: Expr::op(Op::Equal, vec!["state".into(), Expr::string(label(*state))]),
-                    then_body: vec![Statement::Return(held(*state)?)],
+                    condition: Expr::from("state").binary(BinOp::Eq, Expr::string(label(*state))),
+                    then_body: vec![Statement::Return(fields)],
                     else_body: Vec::new(),
                 });
             }
-            function.body.push(Statement::Return(held(member.start)?));
+            function.body.push(Statement::Return(default));
             function.doc = Some(format!(
-                "What holds of {} in the state its clock puts {name} in.",
+                "Return the current {} for {}.",
+                name.replace('_', " "),
                 mocked.system
             ));
             mocked.members.push(function);
@@ -3627,6 +3633,12 @@ impl Emitter<'_> {
         let graph = self.graph;
         let Value::Array(offers) = resolved(graph, offers) else {
             return Err("what a system offers a tool is a list".into());
+        };
+        // snapshot before later edits can leak through
+        let snapshot = |value: Expr| match value {
+            Expr::String(_) | Expr::Number(_) | Expr::Bool(_) | Expr::Null => value,
+            Expr::Call { ref function, .. } if matches!(**function, Expr::Op(Op::Arithmetic | Op::Num | Op::Equal)) => value,
+            _ => Expr::call("_snapshot", vec![value]),
         };
         let fails = self.field(tool, "error").is_some();
         let answer = |output: Expr, error: Expr| match fails {
@@ -3715,9 +3727,9 @@ impl Emitter<'_> {
             then.extend(waits(taken)?);
             if matches!(entry(graph, taken, "refuses"), Some(Value::Bool(true))) {
                 let error = lower(entry(graph, taken, "error").unwrap_or(&Value::Null))?;
-                then.push(Statement::Return(answer(Expr::Null, error)));
+                then.push(Statement::Return(answer(Expr::Null, snapshot(error))));
             } else {
-                let reply = lower(entry(graph, taken, "reply").unwrap_or(&Value::Null))?;
+                let reply = snapshot(lower(entry(graph, taken, "reply").unwrap_or(&Value::Null))?);
                 let mut changes = Vec::new();
                 if let Some(Value::Array(writes)) = entry(graph, taken, "writes") {
                     for write in &writes.elem {
@@ -3746,7 +3758,7 @@ impl Emitter<'_> {
                             }
                         }
                         let head = head.ok_or("a change names what the system holds")?;
-                        changes.push((head, keys, lower(value)?, known));
+                        changes.push((head, keys, snapshot(lower(value)?), known));
                     }
                 }
                 // a key that is worked out is text in TypeScript, where a table is read by text
@@ -3758,29 +3770,28 @@ impl Emitter<'_> {
                 if changes.is_empty() && !moves {
                     then.push(Statement::Return(answer(reply, Expr::Null)));
                 } else {
-                    // what is answered and what is changed are worked out from what the system held before,
-                    // so an answer that is something the system holds is taken as it stands
-                    let mut read = &reply;
-                    let kept = loop {
-                        match read {
-                            Expr::Index(inner, _) => read = inner,
-                            Expr::Call { function, args, .. } if matches!(&**function, Expr::Op(Op::Index)) => {
-                                match args.first() {
-                                    Some(inner) => read = inner,
-                                    None => break false,
-                                }
+                    // reuse the count but keep independent draws separate
+                    fn fixed(value: &Expr) -> bool {
+                        match value {
+                            Expr::Name(_) | Expr::String(_) | Expr::Number(_) => true,
+                            _ => {
+                                matches!(value.operation(), Some((Op::Index | Op::Arithmetic, args)) if args.iter().all(fixed))
                             }
-                            Expr::Name(name) => {
-                                break name.chars().any(|c| c.is_ascii_uppercase())
-                                    && !name.chars().any(|c| c.is_ascii_lowercase());
-                            }
-                            _ => break false,
                         }
-                    };
-                    let reply = match kept && !changes.is_empty() {
-                        true => Expr::call("_snapshot", vec![reply]),
-                        false => reply,
-                    };
+                    }
+                    if let Expr::Call { function, args, .. } = &reply
+                        && matches!(&**function, Expr::Name(name) if name == "_snapshot")
+                        && let [Expr::Object(fields)] = args.as_slice()
+                    {
+                        for (_, _, value, _) in &mut changes {
+                            if matches!(value.operation(), Some((Op::Arithmetic, _)))
+                                && fixed(value)
+                                && let Some((key, _)) = fields.iter().find(|(_, output)| output == value)
+                            {
+                                *value = Expr::from("result").index(Expr::string(key));
+                            }
+                        }
+                    }
                     then.push(Statement::Variable(Variable::constant("result", reply)));
                     if let [(head, keys, value, _)] = &changes[..] {
                         then.push(Statement::Variable(Variable::Assign {
@@ -3878,7 +3889,7 @@ impl Emitter<'_> {
                 else_body: Vec::new(),
             });
             if let Some(refusal) = refusal {
-                let refused = Statement::Return(answer(Expr::Null, lower(refusal)?));
+                let refused = Statement::Return(answer(Expr::Null, snapshot(lower(refusal)?)));
                 match stands {
                     Some(stands) => body.push(Statement::If {
                         condition: stands,

@@ -6086,6 +6086,102 @@ fn record_membership_checks_keys_even_when_the_value_is_null() {
 }
 
 #[test]
+fn callers_can_share_or_isolate_live_systems() {
+    let model = lower(OUTSIDE).unwrap();
+    let python = r#"from desk_agent import run
+from dispensary import System
+import json
+a, b = System(), System()
+print(json.dumps([run(now=0, systems={"dispensary": s})["content"] for s in [a,a,a,a,b]]))"#;
+    let typescript = r#"import {run} from './desk_agent.mts';
+import {System} from './dispensary.mts';
+const a = new System(), b = new System();
+console.log(JSON.stringify([a,a,a,a,b].map(dispensary => run(undefined, Math.random, 0, {dispensary}).content)));"#;
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", python),
+        (ScorerLang::Typescript, "node", "check.mts", typescript),
+    ] {
+        assert_eq!(
+            execute_generated(&model, lang, program, file, runner),
+            json!(["Ready soon.", "Ready soon.", "Ready soon.", "No refills left.", "Ready soon."])
+        );
+    }
+}
+
+#[test]
+fn a_live_clock_rejects_earlier_starts_without_filling() {
+    let model = lower(OUTSIDE).unwrap();
+    let python = r#"from dispensary import System
+from agent_runtime import ExecutionContext
+import json
+s = System()
+def fill(at):
+    try:
+        return s.request_fill({"rx":"RX58120"}, ExecutionContext(None, lambda: 0.5, at))["output"]["left"]
+    except ValueError as error:
+        assert "now precedes" in str(error)
+        return "earlier"
+print(json.dumps([fill(t) for t in [0, 2, 1, 2]]))"#;
+    let typescript = r#"import {System} from './dispensary.mts';
+import {ExecutionContext} from './agent_runtime.mts';
+const s = new System();
+function fill(at) {
+    try { return s.requestFill({rx:"RX58120"}, new ExecutionContext(null, () => 0.5, at)).output.left; }
+    catch (e) { if (!String(e).includes("now precedes")) throw e; return "earlier"; }
+}
+console.log(JSON.stringify([0, 2000, 1000, 2000].map(fill)));"#;
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", python),
+        (ScorerLang::Typescript, "node", "check.mts", typescript),
+    ] {
+        assert_eq!(
+            execute_generated(&model, lang, program, file, runner),
+            json!([2, 1, "earlier", 0])
+        );
+    }
+}
+
+#[test]
+fn direct_tool_replies_are_independent_of_system_records() {
+    // stash a copy before using up a refill
+    let source = OUTSIDE.replace(
+        "filled: filled + 1,",
+        r#"filled: filled + 1,
+        prescriptions["RX40377"]: prescriptions[request_fill.rx],"#,
+    );
+    let model = lower(&source).unwrap();
+    let python = r#"from dispensary import System
+from agent_runtime import ExecutionContext
+import json
+s = System()
+c = ExecutionContext(None, lambda: 0.5, 0)
+request = {"rx": "RX58120"}
+first = s.find_prescription(request, c)
+s.request_fill(request, c)
+before = first["refills"]
+first["refills"] = 99
+saved = s.find_prescription({"rx": "RX40377"}, c)
+print(json.dumps([before, s.find_prescription(request, c)["refills"], saved["refills"]]))"#;
+    let typescript = r#"import {System} from './dispensary.mts';
+import {ExecutionContext} from './agent_runtime.mts';
+const s = new System();
+const c = new ExecutionContext(null, () => 0.5, 0);
+const request = {rx: "RX58120"};
+const first = s.findPrescription(request, c);
+s.requestFill(request, c);
+const before = first.refills;
+first.refills = 99;
+const saved = s.findPrescription({rx:"RX40377"}, c);
+console.log(JSON.stringify([before, s.findPrescription(request, c).refills, saved.refills]));"#;
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", python),
+        (ScorerLang::Typescript, "node", "check.mts", typescript),
+    ] {
+        assert_eq!(execute_generated(&model, lang, program, file, runner), json!([3, 2, 3]));
+    }
+}
+
+#[test]
 fn built_systems_keep_their_own_draws_and_records() {
     let source = guarded_desk()
         .replace("latency: 0.2", "latency: 1")

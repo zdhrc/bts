@@ -796,8 +796,8 @@ fn random_name(lang: ScorerLang) -> &'static str {
 }
 
 // the names an agent's own values and functions may not take
-fn reserved() -> HashSet<String> {
-    "context ExecutionContext input random run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals join_firings joinFirings select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf standing copy_of copyOf"
+pub(super) fn reserved() -> HashSet<String> {
+    "context ExecutionContext systems input random run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals join_firings joinFirings select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf standing copy_of copyOf round_currency roundCurrency"
         .split_whitespace()
         .map(str::to_owned)
         .collect()
@@ -819,7 +819,97 @@ pub(crate) fn agent(
     if !traced {
         untraced(&mut agent.functions);
     }
+    if !agent.systems.is_empty() {
+        inject_systems(&mut agent, lang)?;
+    }
     Ok(agent)
+}
+
+// overrides last so positional calls still work
+fn inject_systems(agent: &mut Agent, lang: ScorerLang) -> Result<(), String> {
+    use code::{Parameter, Variable};
+    let python = lang == ScorerLang::Python;
+    let parameter = if python {
+        Parameter::new("systems").keyword().with_default(Expr::Null)
+    } else {
+        let fields = agent
+            .systems
+            .iter()
+            .map(|s| {
+                let methods = s
+                    .functions
+                    .iter()
+                    .map(|f| format!("{:?}", f.name))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                format!("{}?: Pick<{}.System, {}>", s.name, s.name, methods)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Parameter::new("systems")
+            .typed(format!("{{ {fields} }}"))
+            .with_default(Expr::Object(vec![]))
+    };
+    let details_parameters = agent
+        .functions
+        .iter()
+        .find(|f| f.name == details_name(lang))
+        .ok_or("missing agent entry point")?
+        .parameters
+        .len();
+    for function in &mut agent.functions {
+        code::rewrite(&mut function.body, &mut |expr| {
+            if let Expr::Member(base, _) = expr
+                && let Expr::Name(name) = &**base
+                && agent.systems.iter().any(|system| system.name == *name)
+            {
+                **base = Expr::call(
+                    Expr::from("context").member("system"),
+                    vec![Expr::string(name), Expr::from(name.as_str())],
+                );
+            }
+        });
+        if function.name == details_name(lang) {
+            function.parameters.push(parameter.clone());
+            let at = function
+                .body
+                .iter()
+                .position(|statement| {
+                    matches!(statement, Statement::Variable(Variable::Declare {
+                        value: Expr::New { class, .. }, ..
+                    }) if class == "ExecutionContext")
+                })
+                .ok_or("a system needs a run context")?;
+            function.body.insert(
+                at + 1,
+                Statement::Variable(Variable::Assign {
+                    name: Expr::from("context").member("systems"),
+                    value: "systems".into(),
+                }),
+            );
+        } else if matches!(function.name.as_str(), "run" | "run_traced" | "runTraced") {
+            function.parameters.push(parameter.clone());
+            code::rewrite(&mut function.body, &mut |expr| {
+                if let Expr::Call {
+                    function,
+                    args,
+                    keywords,
+                } = expr
+                    && matches!(&**function,Expr::Name(name) if name==details_name(lang))
+                {
+                    if python {
+                        keywords.push(("systems".into(), "systems".into()));
+                    } else {
+                        if args.len() < details_parameters {
+                            args.push(Expr::Null);
+                        }
+                        args.push("systems".into());
+                    }
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Takes the logger out of an agent's functions, for a target that keeps no trace.

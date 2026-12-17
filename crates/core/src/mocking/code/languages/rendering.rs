@@ -804,6 +804,7 @@ class Clock:
     """The clock a system keeps. It starts the first time a run reads it and runs on from there."""
     def __init__(self):
         self.started = None
+        self.latest = None
         self.members = None
         self.origins = {}
         self.at = 0
@@ -958,11 +959,14 @@ class ExecutionContext:
         self.current = None
         self.records = []
         self.prepared = False
+        self.systems = None
         # seconds into the run, as the spans report it
         self.clock = 0.0
         # when the run began
+        self.explicit = now is not None
         self.began = _instant(now)
 
+    def system(self, name, default): return default if self.systems is None else self.systems.get(name, default)
     def parallel(self, lanes=None): return Parallel(self, lanes)
     # the time of day where the run has got to, in UTC
     def now(self):
@@ -974,7 +978,10 @@ class ExecutionContext:
     def elapsed(self, since): return round(self.clock - since, 3)
     # the seconds a system's clock has run, which starts when the first run reads it
     def since(self, clock):
+        if self.explicit and clock.latest is not None and self.began < clock.latest:
+            raise ValueError("now precedes the last run on this system. Use a fresh System() to replay.")
         if clock.started is None: clock.started = self.began
+        clock.latest = max(self.began, clock.latest if clock.latest is not None else self.began)
         return (self.began - clock.started) + self.clock
     # the time a timer takes, drawn around a mean number of seconds
     def pause(self, mean): self.clock += _sample("exponential", [mean], self.random)
@@ -1409,6 +1416,7 @@ function divide(left: unknown, right: unknown): number { return _arithmetic("/",
 // The clock a system keeps. It starts the first time a run reads it and runs on from there.
 class Clock {
     started: number | null = null;
+    latest = -Infinity;
     members?: TimingMember[];
     origins = new Map<string, number>();
     at = 0;
@@ -1432,7 +1440,12 @@ function _instant(now: Date | string | number | null): number {
 
 // a value as it stands now, which later changes to where it was read from do not reach
 function _snapshot<T>(value: T): T {
-    return structuredClone(value);
+    if (value instanceof _Float) return new _Float(value.value) as T;
+    if (Array.isArray(value)) return value.map(_snapshot) as T;
+    if (value !== null && typeof value === "object") {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, _snapshot(item)])) as T;
+    }
+    return value;
 }
 
 type ClockCondition = {
@@ -1577,6 +1590,9 @@ function _standing(graphs: TimingGraph[], clock: Clock, context: ExecutionContex
 }
 
 class ExecutionContext {
+    systems: Record<string, unknown> = {};
+    system<T>(name: string, fallback: T): T { return Object.hasOwn(this.systems, name) ? this.systems[name] as T : fallback; }
+    explicit: boolean;
     available: boolean[] = [];
     prepared = false;
     current: Span | null = null;
@@ -1592,6 +1608,10 @@ class ExecutionContext {
     elapsed(since: number): number { return _float(Math.round((this.clock - since) * 1000) / 1000); }
     // the seconds a system's clock has run, which starts when the first run reads it
     since(clock: Clock): number {
+        if (this.explicit && this.began < clock.latest) {
+            throw new RangeError("now precedes the last run on this system. Use a fresh System() to replay.");
+        }
+        clock.latest = Math.max(this.began, clock.latest);
         clock.started ??= this.began;
         return (this.began - clock.started) / 1000 + this.clock;
     }
@@ -1617,15 +1637,16 @@ class ExecutionContext {
 %traced
     logger: any;
     random: () => number;
-    constructor(logger: any, random: () => number, now: Date | string | number | null = null) { this.logger = logger; this.random = random; this.began = _instant(now); }
+    constructor(logger: any, random: () => number, now: Date | string | number | null = null) { this.logger = logger; this.random = random; this.explicit = now !== null; this.began = _instant(now); }
 %plain
     random: () => number;
-    constructor(random: () => number, now: Date | string | number | null = null) { this.random = random; this.began = _instant(now); }
+    constructor(random: () => number, now: Date | string | number | null = null) { this.random = random; this.explicit = now !== null; this.began = _instant(now); }
 %end
     choose<T>(options: T[]): T { return options[_pick(options.length, this.random)]; }
     weightedChoice<T>(options: T[], weights: number[]): T { return _weighted(weights, options.map(value => () => value), this.random) as T; }
     pick(count: number): number { return _pick(count, this.random); }
     chance(probability: number): boolean { return _chance(probability, this.random); }
+    alphanumeric(length: number): string { return this.randomText("%alphabet", length); }
     randomText(alphabet: string, length: number): string { return _random_text(alphabet, length, this.random); }
     sample(distribution: string, parameters: number[]): number { return _sample(distribution, parameters, this.random); }
     trace(name: string, kind: string, key: string | null = null): Span {
