@@ -16,7 +16,9 @@ use bts_lang::{
     Diag, DiagPhase, Diags, EdgeId, ElementId, FieldType as T, KindDef, Model, SrcRange, Value, VertexId, VertexKind, ext,
     kinds,
 };
+use std::ops::{Bound, RangeBounds, RangeInclusive};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 /// The time provider: its kinds and its guidance.
 #[derive(Clone, Copy, Debug, Default)]
@@ -66,6 +68,8 @@ static TIMER: LazyLock<VertexKind> = LazyLock::new(|| {
         .property("rate", T::String)
         .property("duration", T::Object)
         .property("after", T::Object)
+        .property("invariant", T::Boolean)
+        .property("urgent", T::Boolean)
         .property("dist", T::String)
         .build()
 });
@@ -83,8 +87,9 @@ static CLOCK: LazyLock<VertexKind> = LazyLock::new(|| {
     ext::vertex("clock")
         .extends(kinds::Vertex)
         .describes(Ticking)
+        .describes(bts_lang::ObjectComparison(ELAPSED))
         .closed()
-        .summary("The clock of the composition it is written in, and of the compositions inside that one. Every timer in the composition measures against it. Read `now` for the time of day in UTC, as text such as \"2026-03-04T09:15:02.118Z\", and `elapsed` for the seconds since the composition started. Each tells the time where the span that holds the value has got to. A read stands by itself as a field or as an entry of one, and is written inside the composition.")
+        .summary("The clock of the composition it is written in, and of the compositions inside that one. Every timer in the composition measures against it. Read `now` for the time of day in UTC, as text such as \"2026-03-04T09:15:02.118Z\", and `elapsed` for the seconds since the composition started. Each tells the time where the span that holds the value has got to. Read the clock inside its composition. In a system timing graph, compare `elapsed` or a difference such as `clock.elapsed - recovery.elapsed` with a fixed duration in a control edge guard or a state invariant. A control edge can reset named clocks together with `reset: [(recovery), (retry)]`. Other reads stand alone as fields or entries.")
         .field("now", T::String)
         .value("context.now")
         .field("elapsed", T::Number)
@@ -177,10 +182,16 @@ fn stands(model: &Model, diags: &mut Diags) {
     }
     // A clock is read inside its composition, which is where its time passes. The composition reads
     // it in its own body, and hands on what it read to whatever is outside.
-    let inside = |reader: ElementId, clock: VertexId| {
+    let inside = |reader: ElementId, clock: VertexId, guard: bool| {
         let Some(holder) = model.containers.get(&ElementId::Vertex(clock)) else {
             return true;
         };
+        if guard
+            && let Some(tool) = reader.vertex()
+            && let Some(system) = crate::providers::agent::lowering::system(model, tool)
+        {
+            return system == *holder;
+        }
         let mut at = match reader {
             ElementId::Vertex(vertex) => Some(vertex),
             ElementId::Edge(edge) | ElementId::Connection(edge, _) => model.edges[edge.0].source.vertex(),
@@ -215,7 +226,7 @@ fn stands(model: &Model, diags: &mut Diags) {
         reads(&binding.value, &mut found);
         for (id, range) in found {
             if let Some(clock) = model.bindings[id.0].owner.vertex().filter(|_| of_clock(id))
-                && !inside(binding.owner, clock)
+                && !inside(binding.owner, clock, binding.property && binding.path == ["guard"])
             {
                 diags.push(fail(
                     range.unwrap_or(binding.range),
@@ -225,7 +236,89 @@ fn stands(model: &Model, diags: &mut Diags) {
         }
     }
     let timed = |id: bts_lang::BindingId| of_clock(id) || carry[id.0];
-    for binding in &model.bindings {
+    let mut conditions = std::collections::HashSet::new();
+    for (index, vertex) in model.vertices.iter().enumerate() {
+        if vertex.def.detail::<bts_lang::ext::Serving>().is_some() {
+            for id in vertex.props.iter().filter(|id| model.bindings[id.0].path == ["guard"]) {
+                let binding = &model.bindings[id.0];
+                conditions.insert(id.0);
+                if crate::providers::agent::lowering::system(model, VertexId(index)).is_none()
+                    || !reads_clock(model, &binding.value)
+                {
+                    diags.push(fail(
+                        binding.range,
+                        "a tool guard compares a clock of the system that answers it",
+                    ));
+                } else if let Err(what) = predicate(model, &binding.value) {
+                    diags.push(fail(binding.range, what));
+                }
+            }
+        }
+        let system = vertex.def.detail::<crate::providers::agent::kinds::System>().is_some();
+        if !system && !model.composes(VertexId(index)) {
+            continue;
+        }
+        let Ok(layout) = model.composition(VertexId(index)) else {
+            continue;
+        };
+        for member in layout.members {
+            let autonomous = system && member.accepts.is_empty();
+            let mut check_condition = |props: &[bts_lang::BindingId], name: &str| {
+                for id in props.iter().filter(|id| model.bindings[id.0].path == [name]) {
+                    if name == "guard" && !autonomous && !reads_clock(model, &model.bindings[id.0].value) {
+                        continue;
+                    }
+                    conditions.insert(id.0);
+                    let binding = &model.bindings[id.0];
+                    let checked = match binding.owner {
+                        ElementId::Edge(edge) if name == "reset" => resets(model, VertexId(index), edge).map(|_| ()),
+                        _ if name == "urgent" => match binding.value {
+                            Value::Bool(_) => Ok(()),
+                            _ => Err("an urgent state takes a constant true or false".into()),
+                        },
+                        _ => predicate(model, &binding.value).map(|_| ()),
+                    };
+                    if let Err(what) = checked {
+                        diags.push(fail(binding.range, what));
+                    }
+                }
+            };
+            for state in member.states {
+                check_condition(&model.vertices[state.0].props, "invariant");
+                check_condition(&model.vertices[state.0].props, "urgent");
+            }
+            for step in member
+                .moves
+                .values()
+                .flatten()
+                .filter(|step| autonomous || step.role != bts_lang::Role::Internal)
+            {
+                check_condition(&model.edges[step.edge.0].props, "guard");
+                if autonomous {
+                    check_condition(&model.edges[step.edge.0].props, "reset");
+                }
+            }
+        }
+    }
+    for (index, binding) in model.bindings.iter().enumerate() {
+        if conditions.contains(&index) {
+            continue;
+        }
+        if binding.property && binding.path == ["reset"] && matches!(binding.owner, ElementId::Edge(_)) {
+            diags.push(fail(
+                binding.range,
+                "`reset` belongs on a control edge of a system timing graph",
+            ));
+        }
+        if binding.property && binding.path == ["urgent"] && binding.owner.vertex().is_some_and(|v| timer(model, v)) {
+            diags.push(fail(binding.range, "urgency belongs on a state of a component"));
+        }
+        if binding.property && binding.path == ["invariant"] && binding.owner.vertex().is_some_and(|v| timer(model, v)) {
+            diags.push(fail(
+                binding.range,
+                "a timer invariant belongs on a state of a system timing graph",
+            ));
+        }
         // what a clock reads is its own to say
         if binding.owner.vertex().is_some_and(|vertex| clock(model, vertex)) {
             continue;
@@ -240,6 +333,337 @@ pub const KINDS: &[fn() -> KindDef] = &[|| TIMER.clone().into(), || CLOCK.clone(
 /// Whether a vertex is a timer.
 pub fn timer(model: &Model, vertex: VertexId) -> bool {
     model.vertices[vertex.0].def.detail::<Timing>().is_some()
+}
+
+// round strict bounds inward by a nanosecond to keep single instants
+fn window(bounds: impl RangeBounds<Duration>) -> Option<RangeInclusive<Duration>> {
+    let tick = Duration::from_nanos(1);
+    let first = match bounds.start_bound() {
+        Bound::Included(at) => *at,
+        Bound::Excluded(at) => at.checked_add(tick)?,
+        Bound::Unbounded => Duration::ZERO,
+    };
+    let last = match bounds.end_bound() {
+        Bound::Included(at) => *at,
+        Bound::Excluded(at) => at.checked_sub(tick)?,
+        Bound::Unbounded => Duration::MAX,
+    };
+    (first <= last).then_some(first..=last)
+}
+
+// the guard can open late, the source invariant can't
+pub(crate) fn transition(
+    entered: Duration,
+    invariant: impl RangeBounds<Duration>,
+    guard: impl RangeBounds<Duration>,
+) -> Option<RangeInclusive<Duration>> {
+    let state = window(invariant)?;
+    if !state.contains(&entered) {
+        return None;
+    }
+    let edge = window(guard)?;
+    let first = entered.max(*edge.start());
+    let last = (*state.end()).min(*edge.end());
+    (first <= last).then_some(first..=last)
+}
+
+pub(crate) use bts_lang::walking::{Windows, intersect, union};
+
+pub(crate) fn clock_test(model: &Model, id: bts_lang::BindingId) -> Option<Condition> {
+    let binding = &model.bindings[id.0];
+    if binding.path == ["guard"] && !reads_clock(model, &binding.value) {
+        return None;
+    }
+    predicate(model, &binding.value).ok()
+}
+
+pub(crate) fn reads_clock(model: &Model, value: &Value) -> bool {
+    match value {
+        Value::BindingRef(id, _) => model.bindings[id.0].owner.vertex().is_some_and(|v| clock(model, v)),
+        _ => value.operands().into_iter().any(|v| reads_clock(model, v)),
+    }
+}
+
+fn complement(ranges: Windows) -> Windows {
+    let tick = Duration::from_nanos(1);
+    let mut result = Vec::new();
+    let mut start = Duration::ZERO;
+    for range in ranges {
+        if start < *range.start() {
+            result.push(start..=*range.start() - tick);
+        }
+        let Some(next) = range.end().checked_add(tick) else {
+            return result;
+        };
+        start = next;
+    }
+    result.push(start..=Duration::MAX);
+    result
+}
+
+// keep each bound's clock until we know what resets it
+#[derive(Debug, Clone)]
+pub(crate) enum Condition {
+    Clock(VertexId, Windows),
+    Difference(VertexId, VertexId, Windows),
+    Constant(bool),
+    Not(Box<Condition>),
+    Either(Box<Condition>, Box<Condition>),
+}
+
+impl Condition {
+    fn negate(self) -> Self {
+        match self {
+            Self::Not(inner) => *inner,
+            Self::Constant(value) => Self::Constant(!value),
+            other => Self::Not(Box::new(other)),
+        }
+    }
+
+    pub(crate) fn windows(&self, origins: &std::collections::HashMap<VertexId, Duration>, reset: &[VertexId]) -> Windows {
+        let truth = |holds: bool| {
+            if holds {
+                vec![Duration::ZERO..=Duration::MAX]
+            } else {
+                Vec::new()
+            }
+        };
+        match self {
+            Self::Constant(value) => truth(*value),
+            Self::Difference(left, right, ranges) if !reset.contains(right) => {
+                let right_origin = origins.get(right).copied().unwrap_or_default();
+                // with the left clock reset, the right must be zero too for a nonnegative gap
+                if reset.contains(left) {
+                    return if ranges.iter().any(|r| r.contains(&Duration::ZERO)) {
+                        vec![right_origin..=right_origin]
+                    } else {
+                        Vec::new()
+                    };
+                }
+                // same rate, constant gap
+                let left_origin = origins.get(left).copied().unwrap_or_default();
+                truth(
+                    right_origin
+                        .checked_sub(left_origin)
+                        .is_some_and(|delta| ranges.iter().any(|r| r.contains(&delta))),
+                )
+            }
+            // subtracting a reset clock leaves the other clock alone
+            Self::Clock(id, ranges) | Self::Difference(id, _, ranges) => {
+                if reset.contains(id) {
+                    return truth(ranges.iter().any(|r| r.contains(&Duration::ZERO)));
+                }
+                let origin = origins.get(id).copied().unwrap_or_default();
+                ranges
+                    .iter()
+                    .filter_map(|range| Some(origin.checked_add(*range.start())?..=origin.saturating_add(*range.end())))
+                    .collect()
+            }
+            Self::Not(inner) => complement(inner.windows(origins, reset)),
+            Self::Either(left, right) => {
+                let mut ranges = left.windows(origins, reset);
+                ranges.extend(right.windows(origins, reset));
+                union(ranges)
+            }
+        }
+    }
+}
+
+fn predicate(model: &Model, value: &Value) -> Result<Condition, String> {
+    use bts_lang::{BinOp as Op, UnaryOp};
+    const EXPECTED: &str = "compare elapsed time or a difference of two clocks with a fixed duration, as in `clock.elapsed >= {amount: 10, unit: \"m\"}`";
+    match value {
+        Value::Bool(value) => return Ok(Condition::Constant(*value)),
+        Value::Unary {
+            op: UnaryOp::Not,
+            operand,
+            ..
+        } => return Ok(predicate(model, operand)?.negate()),
+        Value::Binary {
+            op: Op::And | Op::Or,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let left = predicate(model, lhs)?;
+            let right = predicate(model, rhs)?;
+            if matches!(value, Value::Binary { op: Op::And, .. }) {
+                return Ok(Condition::Either(Box::new(left.negate()), Box::new(right.negate())).negate());
+            }
+            return Ok(Condition::Either(Box::new(left), Box::new(right)));
+        }
+        _ => {}
+    }
+    let Value::Binary { op, lhs, rhs, .. } = value else {
+        return Err(EXPECTED.into());
+    };
+    let elapsed = |value: &Value| {
+        let Value::BindingRef(id, _) = value else {
+            return Err(EXPECTED);
+        };
+        let binding = &model.bindings[id.0];
+        binding
+            .owner
+            .vertex()
+            .filter(|v| binding.path == [ELAPSED] && clock(model, *v))
+            .ok_or(EXPECTED)
+    };
+    let (id, minus) = match lhs.as_ref() {
+        Value::Binary {
+            op: Op::Sub, lhs, rhs, ..
+        } => (elapsed(lhs)?, Some(elapsed(rhs)?)),
+        value => (elapsed(value)?, None),
+    };
+    let Stated::Length(seconds) = plain(model, rhs) else {
+        return Err(EXPECTED.into());
+    };
+    let at = Duration::try_from_secs_f64(seconds?).map_err(|_| "clock bound is out of range")?;
+    // flip the test to keep negative gaps out of durations
+    let range = match op {
+        Op::Ge | Op::Lt => window(at..),
+        Op::Gt | Op::Le => window((Bound::Excluded(at), Bound::Unbounded)),
+        Op::Eq | Op::Ne => Some(at..=at),
+        _ => return Err(EXPECTED.into()),
+    };
+    let ranges = range.into_iter().collect();
+    let test = match minus {
+        Some(right) => Condition::Difference(id, right, ranges),
+        None => Condition::Clock(id, ranges),
+    };
+    Ok(if matches!(op, Op::Lt | Op::Le | Op::Ne) {
+        test.negate()
+    } else {
+        test
+    })
+}
+
+pub(crate) fn resets(model: &Model, system: VertexId, edge: EdgeId) -> Result<Vec<VertexId>, String> {
+    use crate::providers::agent::lowering::{vertex_ref, vertex_refs};
+    let Some(binding) = model.edges[edge.0]
+        .props
+        .iter()
+        .map(|id| &model.bindings[id.0])
+        .find(|binding| binding.path == ["reset"])
+    else {
+        return Ok(Vec::new());
+    };
+    let ids = vertex_refs(model, &binding.value, |value| vertex_ref(model, value))
+        .map_err(|_| "`reset` takes clock references, as in `reset: [(recovery)]`")?;
+    if ids.is_empty() {
+        return Err("`reset` needs at least one clock".into());
+    }
+    for (index, &id) in ids.iter().enumerate() {
+        if !clock(model, id) || model.containers.get(&ElementId::Vertex(id)) != Some(&system) {
+            return Err(format!(
+                "`{}` must be a clock of `{}` to reset it here",
+                model.label(id),
+                model.label(system)
+            ));
+        }
+        if ids[..index].contains(&id) {
+            return Err(format!("list `{}` only once in `reset`", model.label(id)));
+        }
+    }
+    Ok(ids)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Offer {
+    pub member: VertexId,
+    pub from: VertexId,
+    pub edge: bts_lang::EdgeId,
+    pub tests: Vec<Condition>,
+    pub invariant: Option<Condition>,
+}
+
+// try edges in order, skipping closed ones
+pub(crate) fn appointments(model: &Model, layout: &bts_lang::Layout, tool: VertexId) -> Result<Vec<Offer>, String> {
+    let name = crate::mocking::data::span_name(model, tool).map_err(|_| "a tool needs a fixed name")?;
+    let mut offers = Vec::new();
+    for member in &layout.members {
+        for (&from, moves) in &member.moves {
+            for step in moves {
+                let edge = &model.edges[step.edge.0];
+                if step.role != bts_lang::Role::Accept || edge.kind != name {
+                    continue;
+                }
+                let tests = [
+                    condition(model, &model.vertices[tool.0].props, "guard")?,
+                    condition(model, &edge.props, "guard")?,
+                    condition(model, &model.vertices[step.to.0].props, "invariant")?,
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                offers.push(Offer {
+                    member: member.graph,
+                    from,
+                    edge: step.edge,
+                    tests,
+                    invariant: condition(model, &model.vertices[from.0].props, "invariant")?,
+                });
+            }
+        }
+    }
+    if offers.iter().all(|offer| offer.tests.is_empty() && offer.invariant.is_none()) {
+        return Ok(Vec::new());
+    }
+    offers.sort_by_key(|offer| offer.edge);
+    Ok(offers)
+}
+
+pub(crate) fn urgent(model: &Model, state: VertexId) -> bool {
+    model.vertices[state.0].props.iter().any(|id| {
+        let binding = &model.bindings[id.0];
+        binding.path == ["urgent"] && matches!(binding.value, Value::Bool(true))
+    })
+}
+
+pub(crate) fn condition(model: &Model, props: &[bts_lang::BindingId], key: &str) -> Result<Option<Condition>, String> {
+    props
+        .iter()
+        .map(|id| &model.bindings[id.0])
+        .find(|binding| binding.path == [key])
+        .map(|binding| predicate(model, &binding.value))
+        .transpose()
+}
+
+#[test]
+fn a_reset_changes_only_the_named_clocks_and_only_on_entry() {
+    let (run, recovery, retry) = (VertexId(1), VertexId(2), VertexId(3));
+    let seconds = Duration::from_secs;
+    let origins = std::collections::HashMap::from([(recovery, seconds(10)), (retry, seconds(12))]);
+    let before = Condition::Clock(recovery, vec![seconds(3)..=Duration::MAX]);
+    let within = Condition::Clock(run, vec![Duration::ZERO..=seconds(20)]);
+    let both = Condition::Either(Box::new(before.negate()), Box::new(within.negate())).negate();
+    assert_eq!(both.windows(&origins, &[]), vec![seconds(13)..=seconds(20)]);
+    assert!(both.windows(&origins, &[recovery]).is_empty());
+    let fresh = Condition::Clock(retry, vec![Duration::ZERO..=seconds(1)]);
+    assert_eq!(fresh.windows(&origins, &[]), vec![seconds(12)..=seconds(13)]);
+    assert_eq!(
+        fresh.windows(&origins, &[recovery, retry]),
+        vec![Duration::ZERO..=Duration::MAX]
+    );
+    assert_eq!(both.windows(&origins, &[retry]), vec![seconds(13)..=seconds(20)]);
+}
+
+#[test]
+fn a_transition_requires_continuous_permission_to_wait() {
+    let start = Duration::from_secs(1);
+    let end = Duration::from_secs(2);
+    let tick = Duration::from_nanos(1);
+    assert_eq!(transition(start, ..=end, end..), Some(end..=end));
+    assert_eq!(transition(start, ..end, end..), None);
+    assert_eq!(transition(start, end.., end..), None);
+    assert_eq!(transition(start, .., ..start), None);
+    assert_eq!(transition(start, .., ..), Some(start..=Duration::MAX));
+    let open = (Bound::Excluded(start), Bound::Excluded(end));
+    assert_eq!(transition(start, .., open), Some(start + tick..=end - tick));
+    assert_eq!(transition(start, .., ..Duration::ZERO), None);
+    assert_eq!(
+        transition(start, .., (Bound::Excluded(Duration::MAX), Bound::Unbounded)),
+        None
+    );
 }
 
 /// How long one visit to a timer takes.
@@ -528,7 +952,7 @@ impl super::Contributor for Bundle {
 
     /// Each timer states how long it takes, a timer in a composition has a clock in reach, each graph
     /// that starts an agent leads to one, an agent is started by one of them at most, and a read of a
-    /// clock stands by itself.
+    /// clock outside a timing condition stands by itself.
     fn walked(&self, model: &Model) -> Diags {
         let mut diags = model.unsupported(&SCHEMA, &self.elements(model));
         let mut started = Vec::new();

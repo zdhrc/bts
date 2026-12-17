@@ -86,6 +86,7 @@ static TOOL: LazyLock<VertexKind> = LazyLock::new(|| {
         .describes(EventKind::Tool)
         .property("description", T::String)
         .property("system", T::Any)
+        .property("guard", T::Boolean)
         .describes(SERVING)
         .requires(SERVED, T::Object)
         .build()
