@@ -5160,11 +5160,967 @@ const OUTSIDE: &str = r#"
                     });
 "#;
 
+fn shared_call() -> String {
+    OUTSIDE
+        .replace("input: [{role:", "duration: 0.1, input: [{role:")
+        .replace(
+            "system: dispensary, description:",
+            "system: dispensary, guard: clock.elapsed >= {amount: 5} && clock.elapsed <= {amount: 9}, description:",
+        )
+        .replace(
+            ":find_prescription {reply:",
+            ":find_prescription{guard: clock.elapsed >= {amount: 8}} {reply:",
+        )
+}
+
+#[test]
+fn a_tool_waits_for_both_sides() {
+    let source = shared_call();
+    let call = prescription_timing(&source);
+    assert_eq!(call(Duration::from_secs(1)).0, Duration::from_secs(7));
+    for details in generated_runs(&lower(&source).unwrap(), "desk") {
+        let span = details["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "find_prescription")
+            .unwrap();
+        assert_eq!(span["start"].as_f64(), Some(8.0), "{details}");
+    }
+}
+
+#[test]
+fn a_call_skips_closed_offers_even_without_a_timing_graph() {
+    let source = shared_call()
+        .replace("(health:load),", "")
+        .replace("dispensary.health.latency", "0.2")
+        .replace(
+            "-|:find_prescription{guard:",
+            r#"-|:find_prescription{guard: clock.elapsed < {amount: 2}} {error: "offline"}|->(open),
+    (open)-|:find_prescription{guard:"#,
+        );
+    let call = prescription_timing(&source);
+    assert_eq!(call(Duration::from_secs(1)).0, Duration::from_secs(7));
+    for details in generated_runs(&lower(&source).unwrap(), "desk") {
+        let span = details["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "find_prescription")
+            .unwrap();
+        assert_eq!(span["start"].as_f64(), Some(8.0));
+        assert_eq!(span["output"]["drug"], "lisinopril");
+    }
+}
+
+#[test]
+fn a_reset_during_a_call_wait_changes_the_shared_instant() {
+    let source = shared_call()
+        .replace("(clock:clock),", "(clock:clock), (retry:clock),")
+        .replace("clock.elapsed >= {amount: 8}", "retry.elapsed >= {amount: 8}")
+        .replace("<= {amount: 9}", "<= {amount: 15}")
+        .replace(":control|->(backlog", ":control{reset: [(retry)]}|->(backlog")
+        .replace(r#"20, unit: "m""#, r#"4, unit: "s""#);
+    let call = prescription_timing(&source);
+    assert_eq!(
+        call(Duration::from_secs(1)),
+        (Duration::from_secs(11), Duration::from_secs(3))
+    );
+    for details in generated_runs(&lower(&source).unwrap(), "desk") {
+        let span = details["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "find_prescription")
+            .unwrap();
+        assert_eq!(span["start"].as_f64(), Some(12.0));
+        assert_eq!(span["duration"].as_f64(), Some(3.0));
+    }
+}
+
+#[test]
+fn a_shared_action_needs_an_instant_in_common() {
+    for source in [
+        shared_call().replace("<= {amount: 9}", "< {amount: 8}"),
+        shared_conversation().replace("<= {amount: 8}", "< {amount: 8}"),
+    ] {
+        let result = data::generate(
+            lower(&source).unwrap(),
+            1,
+            Duration::from_secs(1),
+            data::Distribution::Even,
+            UNIX_EPOCH + Duration::from_secs(7200),
+            42,
+        );
+        let error = result.expect_err("the windows do not overlap").to_string();
+        assert!(error.contains("no shared") || error.contains("no member can move"), "{error}");
+    }
+}
+
+#[test]
+fn a_later_action_counts_time_spent_answering() {
+    let source = shared_conversation()
+        .replace("rate: \"2/m\"", "duration: {amount: 1}")
+        .replace("output: {open: true", "duration: 2, output: {open: true")
+        .replace(
+            ":caller_says|->(second",
+            ":caller_says{guard: clock.elapsed >= {amount: 20}}|->(second",
+        );
+    let batch = one_trace(&source);
+    let second = batch.events[3]
+        .start
+        .duration_since(batch.events[0].start)
+        .unwrap()
+        .as_secs_f64();
+    assert!((20.0..20.1).contains(&second), "{second}");
+    for details in generated_runs(&lower(&source).unwrap(), "shop") {
+        assert_eq!(details["spans"][3]["start"].as_f64(), Some(20.0), "{details}");
+    }
+}
+
+fn shared_conversation() -> String {
+    paced(COMPOSED)
+        .replace(
+            "(opening:vertex)",
+            "(opening:vertex{invariant: clock.elapsed <= {amount: 8}})",
+        )
+        .replace(
+            ":caller_says {content:",
+            ":caller_says{guard: clock.elapsed >= {amount: 5}} {content:",
+        )
+        .replace(
+            ":caller_says|->(hours",
+            ":caller_says{guard: clock.elapsed >= {amount: 8}}|->(hours",
+        )
+        .replace(
+            ":caller_says|->(composing:timer",
+            ":caller_says{guard: clock.elapsed >= {amount: 7}}|->(composing:timer",
+        )
+}
+
+#[test]
+fn a_message_waits_for_both_sides_and_its_timing_graph() {
+    let batch = one_trace(&shared_conversation());
+    let opening = batch.events[1]
+        .start
+        .duration_since(batch.events[0].start)
+        .unwrap()
+        .as_secs_f64();
+    assert!((8.0..8.1).contains(&opening), "{opening}");
+    for details in generated_runs(&lower(&shared_conversation()).unwrap(), "shop") {
+        assert_eq!(details["spans"][1]["start"].as_f64(), Some(8.0), "{details}");
+    }
+}
+
+#[test]
+fn a_system_reads_the_clock_at_each_call() {
+    let source = OUTSIDE
+        .replace("input: [{role:", "duration: 0.1, input: [{role:")
+        .replace(
+            "duration: dispensary.health.latency,",
+            "duration: dispensary.health.latency, metadata: {latency: dispensary.health.latency},",
+        )
+        .replace("20, unit: \"m\"", "3601, unit: \"s\"")
+        .replace("output: \"Filling it.\"", "duration: 2, output: \"Filling it.\"");
+    let batch = one_trace(&source);
+    let start = UNIX_EPOCH + Duration::from_secs(7200);
+    assert_eq!(batch.events[0].start, start);
+    for (name, millis) in [("find_prescription", 200), ("request_fill", 3000)] {
+        let call = batch.events.iter().find(|event| event.name == name).unwrap();
+        assert_eq!(call.start >= start + Duration::from_secs(1), millis == 3000);
+        let latency = call.metadata.as_ref().unwrap()["latency"].project(&()).unwrap();
+        assert_eq!(latency.as_f64().unwrap(), millis as f64 / 1000.0);
+        assert_eq!(call.end.duration_since(call.start).unwrap(), Duration::from_millis(millis));
+    }
+}
+
+fn prescription_timing(source: &str) -> impl Fn(Duration) -> (Duration, Duration) {
+    let model = lower(source).unwrap();
+    let end = UNIX_EPOCH + Duration::from_secs(7200);
+    move |window| {
+        let batch = data::generate(model.clone(), 1, window, data::Distribution::Even, end, 42).unwrap();
+        let find = batch.events.iter().find(|event| event.name == "find_prescription").unwrap();
+        (
+            find.start.duration_since(end).unwrap(),
+            find.end.duration_since(find.start).unwrap(),
+        )
+    }
+}
+
+#[test]
+fn a_system_uses_the_state_at_entry_throughout_a_call() {
+    let call = prescription_timing(OUTSIDE);
+    let offset = call(Duration::from_secs(3600)).0;
+    for (at, millis) in [(1199900, 200), (1200000, 3000), (1799900, 3000), (1800000, 200)] {
+        let window = Duration::from_millis(at) - offset;
+        assert_eq!(call(window), (offset, Duration::from_millis(millis)));
+    }
+}
+
+fn guarded_desk() -> String {
+    let start = OUTSIDE.find("+(load:graph").unwrap();
+    let end = OUTSIDE.find("+(dispensing:graph").unwrap();
+    let mut source = OUTSIDE.to_owned();
+    source.replace_range(
+        start..end,
+        r#"+(load:graph
+    -|:entry|->(healthy:vertex{
+        invariant: clock.elapsed <= {amount: 10, unit: "m"},
+    } {latency: 0.2})
+        -|:control{guard: clock.elapsed >= {amount: 10, unit: "m"}}|->(degraded:vertex{
+            invariant: clock.elapsed <= {amount: 15, unit: "m"},
+        } {latency: 3})
+            -|:control{guard: clock.elapsed >= {amount: 15, unit: "m"}}|->(recovered:vertex {latency: 0.2}),
+);
+"#,
+    );
+    source
+}
+
+#[test]
+fn a_clock_guard_and_invariant_bound_the_same_transition() {
+    let source = guarded_desk();
+    let graph = compile_module_with_provider(
+        Source {
+            name: "agent.bt",
+            text: &source,
+        },
+        &SELECTED.schema(),
+        false,
+    )
+    .unwrap();
+    let errors = SELECTED.walked(&graph);
+    assert!(errors.is_empty(), "{errors:?}");
+    let call = prescription_timing(&source);
+    let offset = call(Duration::from_secs(1)).0;
+    for (at, millis) in [(599999, 200), (600000, 3000), (899999, 3000), (900000, 200)] {
+        assert_eq!(call(Duration::from_millis(at) - offset).1, Duration::from_millis(millis));
+    }
+}
+
+#[test]
+fn a_clock_window_can_open_before_the_invariant_expires() {
+    let source = guarded_desk().replace(
+        "invariant: clock.elapsed <= {amount: 10",
+        "invariant: clock.elapsed <= {amount: 12",
+    );
+    let call = prescription_timing(&source);
+    let offset = call(Duration::from_secs(1)).0;
+    let at = |seconds| call(Duration::from_secs(seconds) - offset).1;
+    assert_eq!(at(599), Duration::from_millis(200));
+    assert_eq!(at(720), Duration::from_secs(3));
+    assert_eq!(at(660), at(660));
+}
+
+#[test]
+fn clock_conditions_keep_gaps_and_single_instants() {
+    let source = guarded_desk()
+        .replace(
+            "clock.elapsed >= {amount: 10, unit: \"m\"}",
+            "clock.elapsed == {amount: 10, unit: \"m\"} || clock.elapsed > {amount: 20, unit: \"m\"}",
+        )
+        .replace(
+            "clock.elapsed <= {amount: 10, unit: \"m\"}",
+            "clock.elapsed < {amount: 10, unit: \"m\"} || clock.elapsed == {amount: 10, unit: \"m\"}",
+        )
+        .replace(
+            "clock.elapsed >= {amount: 15, unit: \"m\"}",
+            "clock.elapsed != {amount: 10, unit: \"m\"} && clock.elapsed >= {amount: 15, unit: \"m\"}",
+        );
+    let call = prescription_timing(&source);
+    assert_eq!(call(Duration::from_secs(700)).1, Duration::from_secs(3));
+    assert_eq!(call(Duration::from_secs(901)).1, Duration::from_millis(200));
+}
+
+#[test]
+fn deadlocks_name_the_blocked_state() {
+    for (agent, source, state) in [
+        (
+            "desk",
+            guarded_desk().replace("(healthy:vertex{", "(healthy:vertex{urgent: true,"),
+            "healthy",
+        ),
+        ("desk", shared_call().replace("<= {amount: 9}", "< {amount: 8}"), "open"),
+        (
+            "desk",
+            shared_call().replace("(open:vertex)", "(open:vertex{urgent: true})"),
+            "open",
+        ),
+        (
+            "shop",
+            shared_conversation().replace("(opening:vertex{", "(opening:vertex{urgent: true,"),
+            "opening",
+        ),
+    ] {
+        let model = lower(&source).unwrap();
+        let error = data::generate(
+            lower(&source).unwrap(),
+            1,
+            Duration::from_secs(1),
+            data::Distribution::Even,
+            UNIX_EPOCH + Duration::from_secs(7200),
+            42,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(state), "{error}");
+        generated_failure(&model, agent, state);
+    }
+}
+
+#[test]
+fn an_urgent_state_leaves_immediately_even_with_a_wide_window() {
+    let source = guarded_desk()
+        .replace("(healthy:vertex{", "(healthy:vertex{urgent: true,")
+        .replace("clock.elapsed >= {amount: 10", "clock.elapsed >= {amount: 0");
+    assert_eq!(prescription_timing(&source)(Duration::from_secs(1)).1, Duration::from_secs(3));
+    check_generated_latencies(&source, [3.0, 3.0, 3.0, 0.2]);
+}
+
+#[test]
+fn a_single_instant_is_taken_even_between_observations() {
+    let source = guarded_desk()
+        .replace("clock.elapsed <= {amount: 10", "clock.elapsed <= {amount: 12")
+        .replace("clock.elapsed >= {amount: 10", "clock.elapsed == {amount: 10");
+    let call = prescription_timing(&source);
+    let instant = Duration::from_secs(600) - call(Duration::from_secs(1)).0;
+    assert_eq!(call(instant - Duration::from_nanos(1)).1, Duration::from_millis(200));
+    assert_eq!(call(instant).1, Duration::from_secs(3));
+    assert_eq!(call(instant + Duration::from_nanos(1)).1, Duration::from_secs(3));
+    check_generated_clock(&source);
+}
+
+#[test]
+fn a_clock_guard_cannot_wait_past_the_invariant() {
+    let source = guarded_desk().replace("guard: clock.elapsed >= {amount: 10", "guard: clock.elapsed >= {amount: 11");
+    let error = data::generate(
+        lower(&source).unwrap(),
+        1,
+        Duration::from_secs(601),
+        data::Distribution::Even,
+        UNIX_EPOCH + Duration::from_secs(7200),
+        42,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("healthy") && error.to_string().contains("invariant"),
+        "{error}"
+    );
+}
+
+#[test]
+fn clock_conditions_require_elapsed_and_a_fixed_duration() {
+    let invalid = |source: String, expected: &str| {
+        let errors = compile_module_with_provider(
+            Source {
+                name: "agent.bt",
+                text: &source,
+            },
+            &SELECTED.schema(),
+            false,
+        )
+        .map(|graph| SELECTED.walked(&graph))
+        .unwrap_or_else(|errors| errors);
+        assert!(errors.iter().any(|error| error.what.contains(expected)), "{errors:?}");
+    };
+    invalid(
+        guarded_desk().replace("clock.elapsed >= {amount: 10, unit: \"m\"}", "clock.elapsed >= 600"),
+        "fixed duration",
+    );
+    invalid(guarded_desk().replace("clock.elapsed >=", "1 >="), "number operands");
+    invalid(guarded_desk().replace("clock.elapsed >=", "clock.now >="), "number operands");
+    invalid(
+        guarded_desk().replace("clock.elapsed >=", "clock.elapsed + 1 >="),
+        "number operands",
+    );
+    for unsupported in [
+        "clock.elapsed - 1",
+        "clock.elapsed + clock.elapsed",
+        "clock.elapsed - clock.elapsed - clock.elapsed",
+    ] {
+        invalid(
+            guarded_desk().replace("clock.elapsed >=", &format!("{unsupported} >=")),
+            "number operands",
+        );
+    }
+    invalid(guarded_desk().replace("unit: \"m\"", "unit: \"fortnight\""), "unit");
+}
+
+#[test]
+fn generated_agents_observe_both_clock_boundaries() {
+    check_generated_clock(&guarded_desk());
+}
+
+#[test]
+fn a_guard_can_read_two_named_clocks() {
+    let source = guarded_desk()
+        .replace("(clock:clock),", "(clock:clock), (recovery:clock),")
+        .replace(
+            "guard: clock.elapsed >= {amount: 15",
+            "guard: clock.elapsed > {amount: 10, unit: \"m\"} && recovery.elapsed >= {amount: 15",
+        );
+    let call = prescription_timing(&source);
+    let offset = call(Duration::from_secs(1)).0;
+    assert_eq!(
+        call(Duration::from_secs(900) - offset - Duration::from_nanos(1)).1,
+        Duration::from_secs(3)
+    );
+    assert_eq!(call(Duration::from_secs(900) - offset).1, Duration::from_millis(200));
+    check_generated_clock(&source);
+}
+
+fn resetting_desk() -> String {
+    guarded_desk()
+        .replace("(clock:clock),", "(clock:clock), (recovery:clock), (retry:clock),")
+        .replace(
+            "guard: clock.elapsed >= {amount: 10, unit: \"m\"}",
+            "guard: retry.elapsed >= {amount: 10, unit: \"m\"}, reset: [(recovery), (retry)]",
+        )
+        .replace(
+            "invariant: clock.elapsed <= {amount: 15, unit: \"m\"}",
+            "invariant: recovery.elapsed <= {amount: 5, unit: \"m\"} && retry.elapsed <= {amount: 5, unit: \"m\"}",
+        )
+        .replace(
+            "guard: clock.elapsed >= {amount: 15, unit: \"m\"}",
+            "guard: clock.elapsed >= {amount: 15, unit: \"m\"} && recovery.elapsed >= {amount: 5, unit: \"m\"}",
+        )
+}
+
+#[test]
+fn reset_uses_the_old_guard_and_the_new_invariant() {
+    let source = resetting_desk();
+    let graph = compile_module_with_provider(
+        Source {
+            name: "agent.bt",
+            text: &source,
+        },
+        &SELECTED.schema(),
+        false,
+    )
+    .unwrap();
+    let errors = SELECTED.walked(&graph);
+    assert!(errors.is_empty(), "{errors:?}");
+    let call = prescription_timing(&source);
+    let offset = call(Duration::from_secs(1)).0;
+    for (at, millis) in [(599999, 200), (600000, 3000), (899999, 3000), (900000, 200)] {
+        assert_eq!(call(Duration::from_millis(at) - offset).1, Duration::from_millis(millis));
+    }
+    check_generated_clock(&source);
+}
+
+#[test]
+fn clock_differences_use_the_reset_instant() {
+    // edge opens at minute 8, destination at 10
+    let source = resetting_desk()
+        .replace("retry.elapsed >= {amount: 10", "retry.elapsed >= {amount: 8")
+        .replace(
+            "invariant: recovery.elapsed <=",
+            r#"invariant: clock.elapsed - recovery.elapsed == {amount: 10, unit: "m"}
+            && recovery.elapsed - retry.elapsed == {amount: 0, unit: "s"}
+            && retry.elapsed - clock.elapsed < {amount: 0, unit: "s"}
+            && recovery.elapsed <="#,
+        )
+        .replace(
+            "guard: clock.elapsed >= {amount: 15, unit: \"m\"}",
+            r#"guard: clock.elapsed - recovery.elapsed >= {amount: 10, unit: "m"}
+            && recovery.elapsed - clock.elapsed != {amount: 0, unit: "s"}
+            && clock.elapsed - recovery.elapsed > {amount: 9, unit: "m"}
+            && clock.elapsed - recovery.elapsed <= {amount: 10, unit: "m"}"#,
+        );
+    let graph = compile_module_with_provider(
+        Source {
+            name: "agent.bt",
+            text: &source,
+        },
+        &SELECTED.schema(),
+        false,
+    )
+    .unwrap();
+    let errors = SELECTED.walked(&graph);
+    assert!(errors.is_empty(), "{errors:?}");
+    let call = prescription_timing(&source);
+    let offset = call(Duration::from_secs(1)).0;
+    for (minute, before, after) in [(10, 200, 3000), (15, 3000, 200)] {
+        let at = Duration::from_secs(minute * 60) - offset;
+        assert_eq!(call(at - Duration::from_nanos(1)).1, Duration::from_millis(before));
+        assert_eq!(call(at).1, Duration::from_millis(after));
+    }
+    check_generated_clock(&source);
+}
+
+#[test]
+fn reset_requires_distinct_clocks_of_the_system() {
+    let source = resetting_desk();
+    for (replacement, expected) in [
+        ("[]", "at least one clock"),
+        ("[(recovery), (recovery)]", "only once"),
+        ("[\"recovery\"]", "clock references"),
+        ("[(healthy)]", "must be a clock"),
+    ] {
+        let text = source.replace("[(recovery), (retry)]", replacement);
+        let errors = compile_module_with_provider(
+            Source {
+                name: "agent.bt",
+                text: &text,
+            },
+            &SELECTED.schema(),
+            false,
+        )
+        .map(|graph| SELECTED.walked(&graph))
+        .unwrap_or_else(|errors| errors);
+        assert!(
+            errors.iter().any(|error| error.what.contains(expected)),
+            "{replacement} {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn a_clock_can_reset_on_every_visit() {
+    let source = resetting_desk()
+        .replace(
+            "invariant: clock.elapsed <= {amount: 10",
+            "invariant: retry.elapsed <= {amount: 10",
+        )
+        .replace("clock.elapsed >= {amount: 15, unit: \"m\"} && ", "")
+        .replace(
+            "unit: \"m\"}}|->(recovered:vertex {latency: 0.2})",
+            "unit: \"m\"}, reset: [(retry)]}|->(healthy)",
+        );
+    let call = prescription_timing(&source);
+    let offset = call(Duration::from_secs(1)).0;
+    for (minute, millis) in [(9, 200), (10, 3000), (15, 200), (24, 200), (25, 3000), (30, 200)] {
+        assert_eq!(
+            call(Duration::from_secs(minute * 60) - offset).1,
+            Duration::from_millis(millis),
+            "minute {minute}"
+        );
+    }
+}
+
+fn racing_desk() -> String {
+    // flush at minute 4 pushes the slowdown from 6 to 10
+    guarded_desk()
+        .replace(
+            "+(load:graph",
+            r#"+(flush:graph
+    -|:entry|->(waiting:timer{duration: {amount: 4, unit: "m"}})
+        -|:control{reset: [(queue)]}|->(done:vertex),
+);
++(load:graph"#,
+        )
+        .replace("clock.elapsed <= {amount: 10", "queue.elapsed <= {amount: 6")
+        .replace("clock.elapsed >= {amount: 10", "queue.elapsed >= {amount: 6")
+        .replace("(health:load),", "(queue:clock), (health:load), (maintenance:flush),")
+}
+
+#[test]
+fn the_earliest_component_can_change_another_components_deadline() {
+    let source = racing_desk();
+    let graph = compile_module_with_provider(
+        Source {
+            name: "agent.bt",
+            text: &source,
+        },
+        &SELECTED.schema(),
+        false,
+    )
+    .unwrap();
+    let errors = SELECTED.walked(&graph);
+    assert!(errors.is_empty(), "{errors:?}");
+    for order in [
+        source.clone(),
+        source.replace("(health:load), (maintenance:flush)", "(maintenance:flush), (health:load)"),
+    ] {
+        let call = prescription_timing(&order);
+        let offset = call(Duration::from_secs(1)).0;
+        let at = Duration::from_secs(600) - offset;
+        assert_eq!(call(at - Duration::from_nanos(1)).1, Duration::from_millis(200));
+        assert_eq!(call(at).1, Duration::from_secs(3));
+        check_generated_clock(&order);
+    }
+}
+
+#[test]
+fn simultaneous_components_break_ties_in_declaration_order() {
+    let source = racing_desk().replace("amount: 4,", "amount: 6,");
+    let reversed = source.replace("(health:load), (maintenance:flush)", "(maintenance:flush), (health:load)");
+    for (shape, expected) in [(&source, 3000), (&reversed, 200)] {
+        let call = prescription_timing(shape);
+        let offset = call(Duration::from_secs(1)).0;
+        assert_eq!(call(Duration::from_secs(360) - offset).1, Duration::from_millis(expected));
+        assert_eq!(call(Duration::from_secs(720) - offset).1, Duration::from_secs(3));
+        check_generated_latencies(
+            shape,
+            if expected == 3000 {
+                [0.2, 3.0, 3.0, 0.2]
+            } else {
+                [0.2, 0.2, 0.2, 0.2]
+            },
+        );
+    }
+}
+
+#[test]
+fn a_reset_cannot_break_another_components_invariant() {
+    let source = racing_desk().replace(
+        "invariant: queue.elapsed",
+        r#"invariant: clock.elapsed - queue.elapsed == {amount: 0, unit: "m"} && queue.elapsed"#,
+    );
+    let call = prescription_timing(&source);
+    assert_eq!(call(Duration::from_secs(420)).1, Duration::from_secs(3));
+    check_generated_latencies(&source, [0.2, 3.0, 3.0, 0.2]);
+}
+
+#[test]
+fn an_unrelated_move_preserves_the_sampled_deadline() {
+    let source = racing_desk()
+        .replace("queue.elapsed", "clock.elapsed")
+        .replace("clock.elapsed <= {amount: 6", "clock.elapsed <= {amount: 12");
+    let later = source.replace("amount: 4,", "amount: 14,");
+    let before = prescription_timing(&later);
+    let earlier = source.replace("amount: 4,", "amount: 7,");
+    let after = prescription_timing(&earlier);
+    for seconds in (360..=720).step_by(10) {
+        let window = Duration::from_secs(seconds);
+        assert_eq!(before(window), after(window));
+    }
+}
+
+fn check_generated_clock(source: &str) {
+    check_generated_latencies(source, [0.2, 0.2, 3.0, 0.2]);
+}
+
+fn check_generated_latencies(source: &str, expected: [f64; 4]) {
+    let model = lower(source).unwrap();
+    let python = r#"from desk_agent import run_details
+import json
+print(json.dumps([run_details(now="2026-03-02T08:" + at + ":00Z") for at in ["00", "07", "11", "16"]]))"#;
+    let typescript = r#"import {runDetails} from './desk_agent.mts';
+console.log(JSON.stringify(["00", "07", "11", "16"].map(at => runDetails(undefined, Math.random, "2026-03-02T08:" + at + ":00Z"))));"#;
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", python),
+        (ScorerLang::Typescript, "node", "check.mts", typescript),
+    ] {
+        let runs = execute_generated(&model, lang, program, file, runner);
+        for (index, expected) in expected.into_iter().enumerate() {
+            let find = runs[index]["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|span| span["name"] == "find_prescription")
+                .unwrap();
+            assert!((find["duration"].as_f64().unwrap() - expected).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn a_clock_guard_opens_an_incident() {
+    let source = OUTSIDE
+        .replace(
+            "-|:control|->(backlog:timer{",
+            "-|:control{guard: clock.elapsed >= {amount: 20, unit: \"m\"}}|->(backlog:timer{",
+        )
+        .replace("after: {amount: 20, unit: \"m\"},", "");
+    let graph = compile_module_with_provider(
+        Source {
+            name: "agent.bt",
+            text: &source,
+        },
+        &SELECTED.schema(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(SELECTED.walked(&graph), vec![]);
+    let call = prescription_timing(&source);
+    let boundary = Duration::from_secs(1200) - call(Duration::from_secs(1)).0;
+    assert_eq!(call(boundary - Duration::from_nanos(1)).1, Duration::from_millis(200));
+    assert_eq!(call(boundary).1, Duration::from_secs(3));
+}
+
+#[test]
+fn adjacent_incidents_share_an_exact_boundary() {
+    let source = OUTSIDE
+        .replace("input: [{role:", "duration: 0.01, input: [{role:")
+        .replace("20, unit: \"m\"", "100, unit: \"ms\"")
+        .replace("10, unit: \"m\"", "200, unit: \"ms\"")
+        .replace(
+            "-|:control|->(steady),",
+            r#"-|:control|->(recovering:timer{
+            after: {amount: 300, unit: "ms"},
+            duration: {amount: 1, unit: "s"},
+        } {latency: 1}),
+    (recovering)-|:control|->(steady),"#,
+        );
+    let call = prescription_timing(&source);
+    let boundary = Duration::from_millis(300) - call(Duration::from_secs(1)).0;
+    assert_eq!(call(boundary - Duration::from_nanos(1)).1, Duration::from_secs(3));
+    assert_eq!(call(boundary).1, Duration::from_secs(1));
+}
+
+#[test]
+fn a_system_call_after_a_partial_join_uses_the_first_arrival() {
+    let system = OUTSIDE.split_once("(desk:agent").unwrap().0;
+    let source = format!("{system}{}", r#"
+(desk:agent {input: true, output: "done"});
+(desk)-|:control|->(root:task {input: desk.input})
+    =|:parallel|=>[
+        -|slow_done:calls|->(slow:tool {output: "slow", duration: 5}),
+        -|fast_done:calls|->(fast:tool {output: "fast", duration: 2}),
+    ]
+        [|slow_done|, |fast_done|]=|:discriminator{observe: "result"}|=>(find:tool{name: "find_prescription", system: dispensary} {
+            input: {rx: "RX58120"},
+            duration: dispensary.health.latency,
+        });
+"#).replace("20, unit: \"m\"", "3603, unit: \"s\"");
+    for (join, seconds, millis) in [("discriminator", 2, 200), ("synchronize", 5, 3000)] {
+        let batch = one_trace(&source.replace("discriminator", join));
+        let call = batch.events.iter().find(|event| event.name == "find_prescription").unwrap();
+        assert_eq!(call.start.duration_since(batch.events[0].start).unwrap().as_secs(), seconds);
+        assert_eq!(call.end.duration_since(call.start).unwrap(), Duration::from_millis(millis));
+    }
+}
+
+#[test]
+fn a_later_branch_can_reach_the_system_first() {
+    let system = OUTSIDE.split_once("(desk:agent").unwrap().0;
+    let source = format!(
+        "{system}{}",
+        r#"
+(desk:agent {input: true, output: "done"});
+(desk)-|:control|->(root:task {input: desk.input})
+    =|:parallel|=>[
+        -|:calls|->(slow:tool {output: "slow", duration: 5}),
+        -|:calls|->(find:tool{name: "find_prescription", system: dispensary} {
+            input: {rx: "RX58120"},
+        }),
+    ];
+(slow)-|:control|->(fill:tool{name: "request_fill", system: dispensary} {
+                input: {rx: "RX58120"},
+            });
+"#
+    )
+    .replace("20, unit: \"m\"", "3603, unit: \"s\"")
+    .replace(
+        "system{name: \"dispensary\"}",
+        "system{name: \"dispensary\", duration: health.latency}",
+    )
+    .replace("guard: prescriptions", "guard: health.latency < 1 && prescriptions");
+    let batch = one_trace(&source);
+    let call = |name| batch.events.iter().find(|event| event.name == name).unwrap();
+    let fill = call("request_fill");
+    let find = call("find_prescription");
+    assert!(fill.start > find.end);
+    assert!(fill.error.is_some());
+    assert_eq!(fill.end.duration_since(fill.start).unwrap(), Duration::from_secs(3));
+    assert_eq!(find.end.duration_since(find.start).unwrap(), Duration::from_millis(200));
+}
+
+#[test]
+fn a_system_clock_agrees_with_rate_arrivals_and_ignores_scorers() {
+    let model = lower(&format!("{OUTSIDE}\n(run)-|:calls|->(quality:scorer {{score: 1}});")).unwrap();
+    let start = UNIX_EPOCH + Duration::from_secs(3600);
+    let run = |filter| {
+        data::generate_filtered(
+            model.clone(),
+            24,
+            Duration::from_secs(3600),
+            "1".parse().unwrap(),
+            start + Duration::from_secs(3600),
+            5,
+            &filter,
+        )
+        .unwrap()
+    };
+    let first = run(Default::default());
+    assert_eq!(first, run(Default::default()));
+    let calls = |batch: &data::EventBatch| {
+        batch
+            .events
+            .iter()
+            .filter(|event| event.name == "find_prescription")
+            .map(|event| {
+                (
+                    event.start.duration_since(start).unwrap(),
+                    event.end.duration_since(event.start).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let times = calls(&first);
+    assert_eq!(times.len(), 24);
+    assert_eq!(times, calls(&run("part.kind != \"scorer\"".parse().unwrap())));
+    assert!(times.iter().any(|(_, took)| took.as_secs() == 3));
+    for (at, took) in times {
+        let slow = (1200..1800).contains(&at.as_secs());
+        assert_eq!(took.as_millis(), if slow { 3000 } else { 200 });
+    }
+}
+
+fn overlapping_refills(source: &str) -> data::EventBatch {
+    let source = source.replace("input: [{role:", "duration: 0.1, input: [{role:").replace(
+        "output: \"Filling it.\"",
+        "duration: context.trace_index == 0 ? 20 : 0.1, output: \"Filling it.\"",
+    );
+    data::generate(
+        lower(&source).unwrap(),
+        2,
+        Duration::from_secs(2),
+        data::Distribution::Even,
+        UNIX_EPOCH + Duration::from_secs(7200),
+        42,
+    )
+    .unwrap()
+}
+
+#[test]
+fn overlapping_traces_share_records_in_call_order() {
+    let plain = OUTSIDE
+        .replace("(health:load),", "")
+        .replace("dispensary.health.latency", "0.2");
+    for source in [OUTSIDE, plain.as_str()] {
+        let batch = overlapping_refills(source);
+        let spans = |name: &str| batch.events.iter().filter(|e| e.name == name).collect::<Vec<_>>();
+        let roots = spans("run");
+        let finds = spans("find_prescription");
+        let fills = spans("request_fill");
+        assert_eq!(roots[1].start.duration_since(roots[0].start).unwrap(), Duration::from_secs(2));
+        assert_eq!(roots[1].start, UNIX_EPOCH + Duration::from_secs(7200));
+        assert!(finds[0].start < finds[1].start && finds[1].start < fills[1].start && fills[1].start < fills[0].start);
+        for find in finds {
+            assert_eq!(find.output.as_ref().unwrap().project(&()).unwrap()["refills"], 3);
+        }
+        for (fill, left) in fills.iter().zip([1, 2]) {
+            assert_eq!(fill.output.as_ref().unwrap().project(&()).unwrap()["left"], left);
+        }
+    }
+}
+
+#[test]
+fn streams_share_one_queue_and_keep_their_output_order() {
+    let source = format!(
+        r#"{OUTSIDE}
+(kiosk:agent {{input: true, output: visit.output}});
+(kiosk)-|:control|->(visit:task{{name: "visit"}} {{input: kiosk.input, output: purchase.output}})
+    -|:calls|->(purchase:tool{{name: "request_fill", system: dispensary}} {{input: {{rx: "RX58120"}}, duration: 0.1}});
+"#
+    )
+    .replace("input: [{role:", "duration: 5, input: [{role:");
+    let model = lower(&source).unwrap();
+    let streams = model
+        .walked
+        .agents
+        .iter()
+        .map(|a| data::Stream {
+            agent: a.vertex,
+            count: 1,
+            distribution: data::Distribution::Even,
+        })
+        .collect::<Vec<_>>();
+    let run = || {
+        data::generate_streams(
+            model.clone(),
+            &streams,
+            Duration::from_secs(60),
+            UNIX_EPOCH + Duration::from_secs(7200),
+            42,
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    let batch = run();
+    assert_eq!(batch, run());
+    let fills = batch.events.iter().filter(|e| e.name == "request_fill").collect::<Vec<_>>();
+    assert_eq!(fills.len(), 2);
+    assert!(fills[1].start < fills[0].start);
+    assert_eq!(fills[1].output.as_ref().unwrap().project(&()).unwrap()["left"], 2);
+    assert_eq!(fills[0].output.as_ref().unwrap().project(&()).unwrap()["left"], 1);
+}
+
+#[test]
+fn another_trace_can_open_a_waiting_calls_window() {
+    let source = OUTSIDE
+        .replace(r#"output: "Filling it.""#, r#"duration: 0.1, output: "Ready.""#)
+        .replace(
+            "prescriptions[find_prescription.rx]}|->(open),",
+            r#"prescriptions[find_prescription.rx]}|->(checked:vertex),
+    (checked)-|:find_prescription {reply: prescriptions[find_prescription.rx]}|->(open),
+    (checked)-|:request_fill{guard: clock.elapsed >= {amount: 30}} {error: "expired"}|->(checked),"#,
+        );
+    let batch = overlapping_refills(&source);
+    let second_lookup = batch.events.iter().filter(|e| e.name == "find_prescription").nth(1).unwrap();
+    let first_fill = batch.events.iter().find(|e| e.name == "request_fill").unwrap();
+    assert_eq!(first_fill.start, second_lookup.start);
+    assert_eq!(first_fill.output.as_ref().unwrap().project(&()).unwrap()["left"], 2);
+}
+
+#[test]
+fn simultaneous_calls_use_trace_index_after_waiting() {
+    let source = OUTSIDE.replace(
+        "system: dispensary}",
+        "system: dispensary, guard: clock.elapsed >= {amount: 30}}",
+    );
+    let batch = overlapping_refills(&source);
+    let fills = batch.events.iter().filter(|e| e.name == "request_fill").collect::<Vec<_>>();
+    assert_eq!(fills.len(), 2);
+    for (fill, left) in fills.iter().zip([2, 1]) {
+        assert_eq!(fill.start, UNIX_EPOCH + Duration::from_secs(7228));
+        assert_eq!(fill.output.as_ref().unwrap().project(&()).unwrap()["left"], left);
+    }
+}
+
+#[test]
+fn built_systems_keep_their_own_draws_and_records() {
+    let source = guarded_desk()
+        .replace("latency: 0.2", "latency: 1")
+        .replace("clock.elapsed <= {amount: 10", "clock.elapsed <= {amount: 12");
+    let rate = OUTSIDE
+        .replace("steady:vertex {latency: 0.2}", r#"steady:timer{rate: "1/m"} {latency: 1}"#)
+        .replace(r#"after: {amount: 20, unit: "m"},"#, "");
+    let python = r#"from dispensary import System
+from agent_runtime import ExecutionContext
+import json
+a, b = System(), System()
+draws = []
+context = ExecutionContext(None, lambda: draws.append(1) or 0.5, 0)
+def fill(system):
+    return system.request_fill({"rx": "RX58120"}, context)["output"]["left"]
+first = fill(a)
+count = len(draws)
+context.wait(659)
+before = a.health(context)["latency"]
+context.wait(1)
+after = a.health(context)["latency"]
+print(json.dumps([first, count, before, after, fill(a), fill(b), len(draws)]))"#;
+    let typescript = r#"import {System} from './dispensary.mts';
+import {ExecutionContext} from './agent_runtime.mts';
+const a = new System(), b = new System();
+let draws = 0;
+const context = new ExecutionContext(null, () => { draws++; return 0.5; }, 0);
+const fill = system => system.requestFill({rx: "RX58120"}, context).output.left;
+const first = fill(a), count = draws;
+context.wait(659);
+const before = a.health(context).latency;
+context.wait(1);
+const after = a.health(context).latency;
+console.log(JSON.stringify([first, count, before, after, fill(a), fill(b), draws]));"#;
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", python),
+        (ScorerLang::Typescript, "node", "check.mts", typescript),
+    ] {
+        // 0.5 lands at minute 11 or just past second 41
+        for (source, before) in [(&source, "659"), (&rate, "41")] {
+            let model = lower(source).unwrap();
+            let results = execute_generated(&model, lang, program, file, &runner.replace("659", before));
+            assert_eq!(results, json!([2, 1, 1, 3, 1, 2, 2]));
+        }
+    }
+}
+
 #[test]
 fn a_system_keeps_what_its_calls_change_in_data_and_code() {
     let model = lower(OUTSIDE).unwrap();
-    // twelve traces an hour apart share the one system: its clock starts with the run, and what a call
-    // changes is what the next trace finds
+    // twelve hourly traces share one clock and the same records
     let began = UNIX_EPOCH + Duration::from_secs(3600);
     let batch = data::generate(
         model.clone(),
@@ -5195,8 +6151,7 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
     }
     traces.sort_by(|left, right| left[0][4].as_f64().unwrap().total_cmp(&right[0][4].as_f64().unwrap()));
     assert_eq!(traces.len(), 12);
-    // one trace of a run: what the prescription held when it was looked up, whether it was filled, and
-    // how long the system took to answer
+    // lookup, fill outcome and latency for one trace
     let checked = |trace: &[Value], refills: i64, slow: bool| {
         let span = |name: &str| trace.iter().find(|span| span[0] == name).unwrap();
         let find = span("find_prescription");
@@ -5218,7 +6173,7 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
             assert_eq!(told["content"], "no refills remain");
             assert_eq!(span("answer")[2]["content"], "No refills left.");
         }
-        // the backlog is a state of the system's timing graph, so both calls take what that state says
+        // both calls use the backlog latency
         for call in [find, fill] {
             let took = call[5].as_f64().unwrap();
             assert!((took - if slow { 3.0 } else { 0.2 }).abs() < 1e-6, "{slow} {call:?}");
@@ -5226,14 +6181,14 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
     };
     let mut slowed = 0;
     for (index, trace) in traces.iter().enumerate() {
-        // the backlog stands from twenty minutes in to thirty
+        // backlog from minute 20 to 30
         let at = trace[0][4].as_f64().unwrap();
         let slow = (1200.0..1800.0).contains(&at);
         slowed += usize::from(slow);
         checked(trace, (3 - index as i64).max(0), slow);
     }
     assert!(slowed > 0 && slowed < 12, "{slowed}");
-    // every run of the data starts from what the shape states
+    // fresh records on each run
     let again = data::generate(
         model.clone(),
         1,
@@ -5246,7 +6201,7 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
     let found = again.events.iter().find(|event| event.name == "find_prescription").unwrap();
     assert_eq!(json(&found.output), json!({"drug": "lisinopril", "refills": 3}));
 
-    // a built agent keeps the system for as long as it is loaded, and its caller says when each run begins
+    // same live system across calls, caller sets the start time
     let times = ["08:00:00", "08:01:00", "08:25:00", "08:26:00", "08:40:00"];
     let python = format!(
         "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(now='2026-03-02T' + at + 'Z') for at in {times:?}]))"
@@ -5277,7 +6232,7 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
             checked(&spans, (3 - index as i64).max(0), index == 2 || index == 3);
         }
     }
-    // the system is a module of its own that holds its records, and the agent only asks it
+    // records stay in the system module
     let files = |lang: ScorerLang| {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         let read = |stem: &str| {
@@ -5305,9 +6260,9 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
         "PRESCRIPTIONS = {",
         "HELD = {\"filled\": 0}",
         "CLOCK = Clock()",
-        "def health(context: ExecutionContext):",
-        "state = standing(HEALTH, \"steady\", context.since(CLOCK), \"dispensary.health\")",
-        "    \"\"\"Look up a prescription.\"\"\"\n    return PRESCRIPTIONS[",
+        "def health(self, context: ExecutionContext):",
+        "state = standing(self.TIMING, self.CLOCK, context, \"dispensary.health\")",
+        "    \"\"\"Look up a prescription.\"\"\"\n        standing(self.TIMING, self.CLOCK, context, \"\")\n        return self.PRESCRIPTIONS[",
         "HELD[\"filled\"] = new_filled",
         "return {\"output\": None, \"error\": \"no refills remain\"}",
     ] {
@@ -5324,10 +6279,10 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
     }
     assert!(!agent.contains("lisinopril"), "{agent}");
     for line in [
-        "export const PRESCRIPTIONS: Record<string, any> = {",
-        "export const HELD: Record<string, any> = { filled: 0 };",
-        "export const CLOCK = new Clock();",
-        "/** Look up a prescription. */\nexport function findPrescription(",
+        "PRESCRIPTIONS: Record<string, any> = {",
+        "HELD: Record<string, any> = { filled: 0 };",
+        "CLOCK = new Clock();",
+        "/** Look up a prescription. */\n    findPrescription(",
         "HELD.filled = newFilled;",
     ] {
         assert!(system.contains(line), "{line}\n{system}");
@@ -5336,8 +6291,7 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
 
 #[test]
 fn a_call_takes_as_long_as_its_edge_or_its_system_says_and_a_model_lists_its_tools() {
-    // the same desk, with the time a call takes moved off the tools: the system says it once, and the
-    // edge that fills says its own
+    // default latency on the system, override on the fill edge
     let lines: Vec<&str> = (OUTSIDE.lines())
         .filter(|line| line.trim() != "duration: dispensary.health.latency,")
         .collect();
@@ -5375,7 +6329,7 @@ fn a_call_takes_as_long_as_its_edge_or_its_system_says_and_a_model_lists_its_too
         .collect();
     finds.sort_by_key(|event| event.start);
     assert_eq!(finds.len(), 12);
-    // the answer is the record as it stood before the call marked it
+    // reply before the update
     assert_eq!(json(&finds[0].output), json!({"drug": "lisinopril", "refills": 3}));
     assert_eq!(json(&finds[1].output)["asked"], true);
     let mut slowed = 0;
@@ -5390,7 +6344,7 @@ fn a_call_takes_as_long_as_its_edge_or_its_system_says_and_a_model_lists_its_too
         );
     }
     assert!(slowed > 0 && slowed < 12, "{slowed}");
-    // a fill and a refused fill both take what the edge says, whatever the system says
+    // same edge latency even on refusal
     let fills: Vec<&data::Event> = batch.events.iter().filter(|event| event.name == "request_fill").collect();
     assert_eq!(fills.len(), 12);
     let refused = fills.iter().filter(|fill| json(&fill.error) != Value::Null).count();
@@ -5450,10 +6404,10 @@ fn a_call_takes_as_long_as_its_edge_or_its_system_says_and_a_model_lists_its_too
     };
     let python = system(ScorerLang::Python);
     for line in [
-        "context.wait(item_at(health(context), \"latency\"))",
-        "result = copy_of(PRESCRIPTIONS[item_at(request, \"rx\")])",
+        "context.wait(item_at(self.health(context), \"latency\"))",
+        "result = copy_of(self.PRESCRIPTIONS[item_at(request, \"rx\")])",
         "        context.wait(7)\n",
-        "    context.wait(7)\n    return {\"output\": None, \"error\": \"no refills remain\"}",
+        "        context.wait(7)\n        return {\"output\": None, \"error\": \"no refills remain\"}",
     ] {
         assert!(python.contains(line), "{line}\n{python}");
     }
