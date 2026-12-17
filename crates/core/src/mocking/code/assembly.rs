@@ -339,6 +339,8 @@ pub fn assemble_agents(
     struct Reached {
         module: String,
         defined: Vec<String>,
+        fields: String,
+        methods: Vec<String>,
         // what each agent's tools ask of it, with the types module they are declared in
         parts: Vec<(String, Vec<String>, String)>,
     }
@@ -379,6 +381,8 @@ pub fn assemble_agents(
                     reached.push(Reached {
                         module: system.module.clone(),
                         defined: Vec::new(),
+                        fields: String::new(),
+                        methods: Vec::new(),
                         parts: Vec::new(),
                     });
                     reached.len() - 1
@@ -393,7 +397,9 @@ pub fn assemble_agents(
                 .extend(asked.functions.iter().map(|function| function.name.clone()));
             known.defined.extend(asked.constants.iter().map(|(name, _)| name.clone()));
             if !asked.functions.is_empty() {
-                let (text, named) = super::languages::rendering::outside(&asked, &function, lang);
+                known.methods.extend(asked.functions.iter().map(|f| f.name.clone()));
+                let (text, named) =
+                    super::languages::rendering::outside(&asked, &function, lang, &known.defined, &mut known.fields);
                 known.parts.push((module.clone(), named, text));
             }
         }
@@ -462,6 +468,7 @@ pub fn assemble_agents(
                 .map(|(.., text)| text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
+            let text = super::languages::rendering::system_class(lang, &system.fields, &text, &system.methods);
             let mut brought = vec![(RUNTIME.to_string(), read(&shared, &text), false)];
             for (types, named, _) in &system.parts {
                 match brought.iter_mut().find(|(module, ..)| module == types) {

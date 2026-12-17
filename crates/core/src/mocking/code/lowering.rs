@@ -2245,7 +2245,7 @@ pub(super) struct Mocked {
     // the name the system states
     pub system: String,
     // each tool by the name of its span
-    pub tools: Vec<(String, code::Function)>,
+    pub tools: Vec<(String, code::Function, Option<String>)>,
     pub members: Vec<code::Function>,
     pub tables: Vec<(String, Expr)>,
     // whether a graph of timers reads the system's clock
@@ -2360,7 +2360,7 @@ fn outside(
             native(&mut member.body);
             known.functions.push(member);
         }
-        for (span, mut asked) in system.tools {
+        for (span, mut asked, prepare) in system.tools {
             // the step that is this tool, which says what the function is called and what it is handed
             // two steps can share a span name, so the one taken is the first still waiting on its system
             let step = functions.iter_mut().position(|function| {
@@ -2434,6 +2434,10 @@ fn outside(
                     *value = calls.clone();
                 }
             });
+            if let Some(prepare) = prepare {
+                let wait = Expr::call(Expr::from(name.as_str()).member(prepare), vec!["context".into()]);
+                step.body.insert(0, Statement::Evaluate(wait));
+            }
             // a tool written once in a graph that is used several times is one function of the system
             if known.functions.iter().any(|function| function.name == asked.name) {
                 continue;
