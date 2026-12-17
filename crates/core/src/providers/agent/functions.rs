@@ -639,6 +639,8 @@ function _json_text(value: unknown): string {
 "#;
 
 const PY_DECIMAL: &str = r#"
+def round_currency(value): return _decimal(value, 2)
+
 def _decimal(value, places):
     import math
     value, places = _num(value), _count(places)
@@ -648,6 +650,7 @@ def _decimal(value, places):
 "#;
 
 const TS_DECIMAL: &str = r#"
+function roundCurrency(value: number): number { return _decimal(value, 2); }
 function _decimal(value: unknown, places: unknown): number {
     const kept = _count(places);
     if (kept > 9) throw new RangeError("decimal takes a number and a whole number of places from 0 to 9");

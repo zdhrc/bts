@@ -101,6 +101,8 @@ fn expression_at(value: &Expr, lang: ScorerLang, context: u8) -> String {
                     format!("{} {} {}", at(left, 6), if python { "is not" } else { "!==" }, at(right, 6)),
                     5,
                 )
+            } else if python && let (UnaryOp::Not, Expr::Contains(needle, target)) = (op, &**value) {
+                (format!("{} not in {}", at(needle, 6), at(target, 6)), 5)
             } else {
                 (format!("{operator}{}", at(value, prec + 1)), prec)
             }
@@ -369,7 +371,32 @@ pub(in crate::mocking::code) fn function(function: &Function, lang: ScorerLang, 
             function.name
         ),
     };
-    source.push_str(&statements(&function.body, lang, width, width));
+    // bind here since the root span can outlive this scope
+    if let [
+        before @ ..,
+        Statement::Variable(Variable::Declare { name, value, .. }),
+        Statement::TraceScope { scope, body },
+    ] = function.body.as_slice()
+        && name == "span"
+        && matches!(scope, Expr::Name(n) if n == name)
+        && matches!(value, Expr::Call {function,..} if matches!(&**function, Expr::Member(_,method) if method == "trace"))
+    {
+        source.push_str(&statements(before, lang, width, width));
+        let trace = expression(value, lang);
+        let indent = " ".repeat(width);
+        if lang == ScorerLang::Python {
+            source.push_str(&format!("{indent}with {trace} as span:\n"));
+        } else {
+            let returned = if self::returns(body) { "return " } else { "" };
+            source.push_str(&format!("{indent}{returned}{trace}.run((span) => {{\n"));
+        }
+        source.push_str(&block(body, lang, width, width * 2));
+        if lang == ScorerLang::Typescript {
+            source.push_str(&format!("{indent}}});\n"));
+        }
+    } else {
+        source.push_str(&statements(&function.body, lang, width, width));
+    }
     if lang == ScorerLang::Python && function.body.is_empty() {
         source.push_str(&format!("{}pass\n", " ".repeat(width)));
     }
@@ -696,6 +723,7 @@ function _len(value: unknown): number {
     throw new TypeError("len requires a list or string");
 }
 
+function _index<T extends Record<string, unknown>, K extends keyof T>(value: T, key: K): T[K];
 function _index<T>(value: T[], key: unknown): T;
 function _index<T>(value: Record<string, T>, key: unknown): T;
 function _index(value: unknown, key: unknown): unknown;
@@ -1003,6 +1031,7 @@ class ExecutionContext:
     def weighted_choice(self, options, weights): return _weighted(weights, [lambda value=value: value for value in options], self.random)
     def pick(self, count): return _pick(count, self.random)
     def chance(self, probability): return _chance(probability, self.random)
+    def alphanumeric(self, length): return self.random_text("%alphabet", length)
     def random_text(self, alphabet, length): return _random_text(alphabet, length, self.random)
     def sample(self, distribution, parameters): return _sample(distribution, parameters, self.random)
 
@@ -1106,6 +1135,23 @@ class Span:
         if key in ("input", "output", "expected", "error", "metadata", "metrics", "tags"):
             return _read(self, key)
         raise AttributeError(key)
+
+    def invoke_result(self, request, call):
+        self.log(input=request)
+        reply = call()
+        result = _value(_index(reply, "output"))
+        self.log(output=result)
+        error = _value(_index(reply, "error"))
+        self.log(error=error)
+        return {"error": error, "result": result}
+
+    def invoke(self, request, call, **fields):
+        self.log(input=request)
+        result = _value(call())
+        self.log(output=result)
+        if "metadata" in fields: self.log(metadata=fields["metadata"])
+        if "duration" in fields: self.log(duration=_duration(fields["duration"]))
+        return result
 
     def log(self, **fields):
         fields = {key: _value(value) for key, value in fields.items()}
@@ -1739,9 +1785,9 @@ class Span {
             this.opened.push(this);
         }
     }
-    run<T>(work: () => T): T {
+    run<T>(work: (span: Span) => T): T {
         this.enter();
-        try {return work();} catch(error) {this.fail(error);throw error;} finally {
+        try {return work(this);} catch(error) {this.fail(error);throw error;} finally {
             this.close(); this.leave();
         }
     }
@@ -1750,9 +1796,9 @@ class Span {
         this.name = name; this.kind = kind; this.parent = parent; this.key = key;
         if (parent !== null && key !== null) parent.children[key] = this;
     }
-    run<T>(work: () => T): T {
+    run<T>(work: (span: Span) => T): T {
         this.enter();
-        try {return work();} finally {
+        try {return work(this);} finally {
             this.leave();
         }
     }
@@ -1764,6 +1810,23 @@ class Span {
     get metadata(): any {return _read(this,"metadata");}
     get metrics(): any {return _read(this,"metrics");}
     get tags(): any {return _read(this,"tags");}
+    invokeResult<T, E>(request: unknown, call: () => {output: T, error: E}): {error: E, result: T} {
+        this.log({input: request});
+        const reply = call();
+        const result = _value(_index(reply, "output"));
+        this.log({output: result});
+        const error = _value(_index(reply, "error"));
+        this.log({error});
+        return {error, result};
+    }
+    invoke<T>(request: unknown, call: () => T, fields: {metadata?: Record<string, unknown>, duration?: unknown} = {}): T {
+        this.log({input: request});
+        const result = _value(call());
+        this.log({output: result});
+        if ("metadata" in fields) this.log({metadata: fields.metadata});
+        if ("duration" in fields) this.log({duration: _duration(fields.duration)});
+        return result;
+    }
     log(fields: Record<string, any>): void {
         fields = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, _value(value)]));
         Object.assign(this.fields, fields);
@@ -2886,7 +2949,7 @@ pub(in crate::mocking::code) fn runtime(lang: ScorerLang, tracing: Option<&str>,
                 _ => {}
             }
         }
-        text
+        text.replace("%alphabet", super::super::lowering::ALPHANUMERIC)
     };
     let tracing = tracing.unwrap_or_default();
     let base = match lang {

@@ -2805,7 +2805,7 @@ impl Emitter<'_> {
                     Expr::string(if matches!(func, Func::Hex { .. }) {
                         "0123456789abcdef"
                     } else {
-                        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                        super::ALPHANUMERIC
                     }),
                     Expr::number(length),
                     random(),
