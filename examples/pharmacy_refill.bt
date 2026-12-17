@@ -1,10 +1,5 @@
-# A pharmacy refill desk answers a patient who asks for more of a medicine.
-# The dispensing system stands outside the agent and is mocked whole. A `system` vertex holds its
-# records, a clock, and the graphs that say how it behaves. Each call a tool makes is an action one
-# of those graphs accepts, and the edge that accepts it says what the call changes and what it answers.
-# So a fill uses up a refill, the next patient with that prescription sees one fewer, and a backlog
-# two hours in makes every call slow and some of them time out.
-# A built agent gets the system as a module of its own, and its tool steps call that module.
+# each fill leaves one fewer refill for the next call
+# two hours in, a quick lookup can still lead to a slow fill
 
 # the providers this shape is written with
 (agent:provider);
@@ -27,19 +22,31 @@
     -|:extends|->(action);
 
 # how the system keeps up: steady, then a backlog two hours in that lasts half an hour
+# recovery starts at the backlog, run time keeps ticking
 +(load:graph
-    -|:entry|->(steady:vertex {latency: range(0.1, 0.3), times_out: false})
-        -|:control|->(backlog:timer{
-            after: {amount: 2, unit: "h"},
-            duration: {amount: 30, unit: "m"},
-        } {latency: lognormal(1.2, 0.4), times_out: chance(0.3)})
-            -|:control|->(steady),
+    -|:entry|->(steady:vertex{
+        invariant: clock.elapsed <= {amount: 2, unit: "h"},
+    } {latency: range(0.1, 0.3), times_out: false})
+        -|:control{
+            guard: clock.elapsed == {amount: 2, unit: "h"},
+            reset: [(recovery)],
+        }|->(dispatch:vertex{urgent: true} {latency: 0.2, times_out: false})
+            -|:control|->(backlog:vertex{
+                # the gap stays fixed at the backlog start time
+                invariant: clock.elapsed - recovery.elapsed == {amount: 2, unit: "h"}
+                    && recovery.elapsed <= {amount: 30, unit: "m"},
+            } {latency: lognormal(1.2, 0.4), times_out: chance(0.3)})
+                -|:control{guard: recovery.elapsed >= {amount: 30, unit: "m"}}|->(recovered:vertex {
+                    latency: range(0.1, 0.3),
+                    times_out: false,
+                }),
 );
 
 # what the system does with a call: the first edge that can take it answers
 +(dispensing:graph
     -|:entry|->(open:vertex)
-        -|:find_prescription {reply: prescriptions[find_prescription.rx]}|->(open),
+        # eight seconds to warm up the index
+        -|:find_prescription{guard: clock.elapsed >= {amount: 8}} {reply: prescriptions[find_prescription.rx]}|->(open),
     # a call that times out takes the whole wait, which this edge says for itself
     (open)-|:request_fill{guard: health.times_out} {
         error: "the dispensary did not answer in time",
@@ -75,6 +82,7 @@
     },
 }
     (clock:clock),
+    (recovery:clock),
     (health:load),
     (counter:dispensing),
 );
@@ -106,6 +114,8 @@
         -|:tool_call|->(find:tool{
             name: "find_prescription",
             system: dispensary,
+            # connect after five seconds, then wait for the index
+            guard: clock.elapsed >= {amount: 5},
             description: "Look up a prescription on file by its number.",
         } {
             input: {rx: handle.input.rx},

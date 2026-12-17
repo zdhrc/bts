@@ -14,6 +14,8 @@ bts write traces --from support.bt --count 200 --over 24h
 
 Use `--rate 20/h` instead of `--count` for a traffic rate, or `--offset 1d` to move the window into the past. `--seed` reproduces sampled values, and `--json` makes the run summary machine-readable.
 
+When a shape has a system, the window controls when traces start, even if the system has no timing graph. Calls from overlapping traces share the same records and clocks. Each tool reads the system at the start of its own span. A lookup can finish before a slowdown and a later call in the same trace can hit it. With even spacing the last trace starts at the window end, including when you request one trace. Its spans can extend into the future if the window ends now. Use `--offset` to leave room for them.
+
 With `--count` alone, traces are evenly spaced across the window. `--dist` makes them arrive at irregular moments, the way requests do, and says how busy each moment of the window is. It takes `uniform`, `daily`, `weekly`, `business`, or an expression over the clock:
 
 ```sh
