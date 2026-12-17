@@ -1625,7 +1625,7 @@ impl<'a> ExpressionModeler<'a> {
             "contains" => {
                 let [target, needle] = self.func_args(func, args, "exactly two arguments (target, needle)", range)?;
                 match self.static_type(&target) {
-                    Some(StaticType::String) => {
+                    Some(StaticType::String | StaticType::Object) => {
                         let needle = self.model_typed_arg(needle, func, StaticType::String);
                         Some(Func::Contains {
                             target: Box::new(target.into_value()),
@@ -1639,7 +1639,7 @@ impl<'a> ExpressionModeler<'a> {
                             needle: Box::new(needle?),
                         })
                     }
-                    // a reference-fed target settles string-vs-array when it evaluates
+                    // check the target type once the reference resolves
                     _ if self.defers_to_evaluation(&target) => {
                         let needle = self.model_scalar_arg(needle, func);
                         Some(Func::Contains {
@@ -1648,7 +1648,7 @@ impl<'a> ExpressionModeler<'a> {
                         })
                     }
                     _ => {
-                        self.push_func_arg_type(&target, func, "string or array");
+                        self.push_func_arg_type(&target, func, "string, array, or object");
                         None
                     }
                 }

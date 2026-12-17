@@ -5997,6 +5997,10 @@ impl<'a> Runner<'a> {
             }
             Func::Contains { target, needle } => match self.eval(target)? {
                 Datum::Str(text) => Datum::Bool(text.contains(&self.text(needle)?)),
+                Datum::Object(fields) => {
+                    let key = self.text(needle)?;
+                    Datum::Bool(fields.iter().any(|(name, _)| name == &key))
+                }
                 Datum::Array(items) => {
                     let needle = self.eval(needle)?;
                     // an integer and a float that are the same number match

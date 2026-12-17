@@ -621,8 +621,12 @@ const FUNCS: &[FuncDesc] = &[
         id: ids::FUNC_CONTAINS,
         name: "contains",
         syntax: "contains(target, needle)",
-        summary: "True when a string target contains needle as a substring, or an array target contains needle as an element, on evaluation.",
-        examples: &["contains(settings.model, \"mini\")", "contains(settings.tags, \"prod\")"],
+        summary: "Checks for a substring in text, a scalar element in an array, or a string key in an object. A key with a null value still exists.",
+        examples: &[
+            "contains(settings.model, \"mini\")",
+            "contains(settings.tags, \"prod\")",
+            "contains({status: null}, \"status\")",
+        ],
         rules: TEXT_FUNC_RULES,
     },
     FuncDesc {

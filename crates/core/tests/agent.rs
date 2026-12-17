@@ -6070,6 +6070,22 @@ fn simultaneous_calls_use_trace_index_after_waiting() {
 }
 
 #[test]
+fn record_membership_checks_keys_even_when_the_value_is_null() {
+    let source = r#"(desk:agent {input: {known: "empty", unknown: "constructor"}, output: check.output});
+(desk)-|:control|->(check:task {input: desk.input, output: [
+    contains({empty: null}, check.input.known),
+    contains({empty: null}, check.input.unknown),
+    contains({empty: "word"}, "word"),
+]});"#;
+    let batch = one_trace(source);
+    let expected = json!([true, false, false]);
+    assert_eq!(batch.events[0].output.as_ref().unwrap().project(&()).unwrap(), expected);
+    for run in generated_runs(&lower(source).unwrap(), "desk") {
+        assert_eq!(run["output"], expected);
+    }
+}
+
+#[test]
 fn built_systems_keep_their_own_draws_and_records() {
     let source = guarded_desk()
         .replace("latency: 0.2", "latency: 1")

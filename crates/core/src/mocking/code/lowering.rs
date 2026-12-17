@@ -9493,6 +9493,10 @@ pub(crate) mod scoring {
                         vec![self.language_value(start)?, self.language_value(end)?],
                     )
                 }
+                Func::Contains { target, needle } if !python => {
+                    self.need(Helper::Contains);
+                    Expr::call("_contains", vec![self.lower(target)?, self.lower(needle)?])
+                }
                 Func::Contains { target, needle } => {
                     Expr::Contains(Box::new(self.lower(needle)?), Box::new(self.lower(target)?))
                 }
@@ -9637,6 +9641,7 @@ pub(crate) mod scoring {
     #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
     pub(in crate::mocking::code) enum Helper {
         Language,
+        Contains,
         // the text a provider's functions are defined in
         Runtime(crate::mocking::Runtime),
         Normal,

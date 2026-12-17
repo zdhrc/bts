@@ -2099,10 +2099,11 @@ def _compose(parts, separator): return _language_compose(_value(parts), _string(
 def _sample_items(items, count, random_source):
     return _language_sample(_value(items), _force(count), lambda: _draw(random_source))
 def _contains(target, needle):
-    target, needle = _value(target), _force(needle)
+    target, needle = _force(target), _force(needle)
+    if isinstance(target, dict): return _string(needle) in target
     if type(target) is str: return _string(needle) in target
     if needle is not None and type(needle) not in (str, bool, int, float): raise TypeError("contains requires a scalar needle")
-    return any(_compatible_equal(_force(value), needle) for value in _array(target))
+    return any(_compatible_equal(_force(value), needle) for value in _array(_value(target)))
 def _compatible_equal(a, b):
     if type(a) in (int, float) and type(b) in (int, float): return a == b
     return type(a) is type(b) and type(a) in (str, bool, type(None)) and a == b
@@ -2270,11 +2271,14 @@ function _render(template: unknown, values: unknown): string { return _language_
 function _compose(parts: unknown, separator: unknown): string { return _language_compose(_value(parts), _string(separator)); }
 function _sample_items(items: unknown, count: unknown, randomSource: () => number): unknown[] { const value = _force(count); return _language_sample(_value(items), value instanceof _Float ? NaN : value, () => _draw(randomSource)); }
 function _contains(target: unknown, needle: unknown): boolean {
-    target = _value(target); needle = _force(needle);
+    target = _force(target); needle = _force(needle);
+    if (target !== null && typeof target === "object" && !Array.isArray(target) && !(target instanceof _Float)) {
+        return Object.hasOwn(target, _string(needle));
+    }
     if (needle instanceof _Float) needle = needle.value;
     if (typeof target === "string") return target.includes(_string(needle));
     if (needle !== null && !["string", "boolean", "number"].includes(typeof needle)) throw new TypeError("contains requires a scalar needle");
-    return _array(target).some(value => { value = _force(value); return (value instanceof _Float ? value.value : value) === needle; });
+    return _array(_value(target)).some(value => { value = _force(value); return (value instanceof _Float ? value.value : value) === needle; });
 }
 function _starts_with(text: unknown, prefix: unknown): boolean { return _string(text).startsWith(_string(prefix)); }
 function _ends_with(text: unknown, suffix: unknown): boolean { return _string(text).endsWith(_string(suffix)); }
