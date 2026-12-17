@@ -953,6 +953,10 @@ A tool that stands in front of something the agent does not own names it with th
         });
 ```
 
+When callers can supply unknown IDs, check `contains(records, request.id)` before indexing. A key with a null value still exists. Model a missing record as a separate outcome.
+
+Draw a default request from the world, then take IDs from the actual input and business facts from tool replies. Try overriding the input and repeating a call. Check what changed, what was refused and whether the final message agrees with the tools.
+
 A system can also hold a timing graph that says how it keeps up over a run. See `time.md`.
 
 ## A conversation is a composition

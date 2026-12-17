@@ -38,7 +38,7 @@ This graph models a support agent that looks up an article and uses it in a resp
 | `calls` | Advances like `control` and goes down a level, so the target is a child span of its source |
 | `data` | Connects the giving field `search.output` to the receiving field `reply.input` |
 
-`search.output` gives an object through an anonymous `data` wire. The braces after the space are the wire's body, the object it gives. Wire properties would hug the kind, as in `data{key: value}`. On `reply.input`, the header `handoff:data` names the wire and `(search).output` selects the giving field. A take ends in `|~`. A relay, such as `input: <~|output|~>`, takes the upstream field and gives its value onward. See [warehouse returns](../../examples/warehouse_returns.bt), where a lookup gives an authorization number that later tools take and relay.
+`search.output` gives an object through an anonymous `data` wire. The braces after the space are the wire's body, the object it gives. Wire properties would hug the kind, as in `data{key: value}`. On `reply.input`, the header `handoff:data` names the wire and `(search).output` selects the giving field. A take ends in `|~`. A relay, such as `input: <~|output|~>`, takes the upstream field and gives its value onward. See [warehouse returns](../../examples/warehouse_returns.bt), where the tools pass the receiving dock from the original scan through the inspection to the refund.
 
 The first two statements declare the providers the shape is written with. Declaring Braintrust brings the agent provider with it, and writing both says what the shape depends on. A shape with no declaration is checked against the language alone.
 

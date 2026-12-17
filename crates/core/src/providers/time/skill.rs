@@ -109,7 +109,7 @@ A tool that names a system can set a clock `guard` on the tool itself. Its clock
 
 The clock of a system starts where the window of a run starts. Generated data takes that from `--start` or from the end of the window less `--over`. For every system, including one without a timing graph, the window limits trace starts. Overlapping traces share the system's records and clocks. Their calls take effect in order of call start time, with ties in trace index order. An evenly spaced run starts its last trace at the end of the window, even for one trace. Spans can finish later. Each tool reads the system at the start of its own span. A call that starts exactly when a backlog begins sees the backlog. A call that starts exactly when it ends sees recovery. A change during a call leaves its answer and duration alone.
 
-A generated agent starts the clock with its first run and takes when each run begins from `now`. Each system module shares one `System` instance across runs. It keeps records, clock resets and pending draws. Create a new instance for an independent simulation.
+A generated agent starts the clock with its first run and takes when each run begins from `now`. Each system module shares one `System` instance across runs. It keeps records, clock resets and pending draws. Explicit run starts on one live clock can coincide or increase. An earlier start raises an error. Use a fresh instance to replay earlier times.
 
 ## Layering
 

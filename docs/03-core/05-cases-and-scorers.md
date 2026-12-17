@@ -37,6 +37,6 @@ Agent builds also emit local eval entrypoints when experiments are present. Sele
 uv run bt eval --runner python src/evals/support_check_eval.py --no-send-logs
 ```
 
-`--no-send-logs` prevents uploading results. Code scorers run locally, while judge scorers still call models and incur inference costs. Eval datasets are sampled at build time with `--seed` (default `42`). Rebuild after changing cases or scorers. The [password recovery example](../../examples/password_recovery.bt) shows two agents with datasets, several scorers and both automations.
+`--no-send-logs` prevents uploading results. Code scorers run locally, while judge scorers still call models and incur inference costs. Eval definitions import snapshots from `src/evals/datasets/` and scoring functions from `src/evals/scorers/`. Eval datasets are sampled at build time with `--seed` (default `42`). Rebuild after changing cases or scorers. The [password recovery example](../../examples/password_recovery.bt) shows two agents with datasets, several scorers and both automations.
 
 Next: [Apply automations](06-automations.md)
