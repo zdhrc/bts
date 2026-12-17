@@ -253,6 +253,95 @@ impl std::error::Error for Error {}
 
 use super::{lowering, planning};
 
+// keep tools that need private steps or constants in the workflow
+fn separate_tools(agent: &mut lowering::Agent) -> Vec<(String, lowering::code::Function)> {
+    use lowering::code::{Expr, Statement, Variable};
+    let mut local: HashSet<_> = agent.functions.iter().map(|f| f.name.clone()).collect();
+    local.extend(agent.constants.iter().map(|(n, _)| n.clone()));
+    let mut tools = Vec::new();
+    let mut paths = HashSet::new();
+    let mut kept = Vec::new();
+    for mut step in std::mem::take(&mut agent.functions) {
+        let tool = step.body.iter().find_map(|stmt| {
+            if let Statement::Variable(Variable::Declare {
+                value: Expr::Call { function, args, .. },
+                ..
+            }) = stmt
+                && matches!(&**function, Expr::Member(_, name) if name == "trace")
+                && let [Expr::String(label), Expr::String(kind), ..] = args.as_slice()
+                && kind == "tool"
+            {
+                return planning::module_stem(label).ok();
+            }
+            None
+        });
+        if let Some(mut stem) = tool
+            && !step.exported
+            && !lowering::code::references(&step.body)
+                .iter()
+                .any(|r| matches!(r, lowering::code::Dependency::Variable(n) if local.contains(n)))
+        {
+            if lowering::reserved().contains(&stem) {
+                stem.push_str("_tool");
+            }
+            let base = stem.clone();
+            let mut suffix = 2;
+            while !paths.insert(stem.clone()) {
+                stem = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            step.exported = true;
+            tools.push((stem, step));
+        } else {
+            kept.push(step);
+        }
+    }
+    agent.functions = kept;
+    tools
+}
+
+fn prompts(agent: &mut lowering::Agent, lang: ScorerLang) -> (String, Vec<String>) {
+    use lowering::code::Expr;
+    let mut text = String::new();
+    let mut names = Vec::new();
+    let mut used: HashSet<_> = agent.constants.iter().map(|(n, _)| n.clone()).collect();
+    for step in &mut agent.functions {
+        let mut base = String::new();
+        for ch in step.name.chars() {
+            if ch.is_ascii_uppercase() && !base.is_empty() {
+                base.push('_');
+            }
+            base.push(ch.to_ascii_uppercase());
+        }
+        base.push_str("_PROMPT");
+        lowering::code::rewrite(&mut step.body, &mut |expr| {
+            let Expr::Object(fields) = expr else { return };
+            if !fields
+                .iter()
+                .any(|(k, v)| k == "role" && matches!(v, Expr::String(role) if role=="system"))
+            {
+                return;
+            }
+            if let Some((_, value @ Expr::String(_))) = fields.iter_mut().find(|(k, _)| k == "content") {
+                let mut name = base.clone();
+                let mut i = 2;
+                while !used.insert(name.clone()) {
+                    name = format!("{base}_{i}");
+                    i += 1;
+                }
+                let literal = super::languages::rendering::expression(value, lang);
+                match lang {
+                    ScorerLang::Python => text.push_str(&format!("{name} = {literal}\n\n")),
+                    ScorerLang::Typescript => text.push_str(&format!("export const {name} = {literal};\n\n")),
+                }
+                *value = Expr::Name(name.clone());
+                names.push(name);
+            }
+        });
+    }
+    (text, names)
+}
+
 pub fn assemble_agents(
     model: &crate::mocking::Model,
     lang: ScorerLang,
@@ -347,32 +436,31 @@ pub fn assemble_agents(
     let mut reached: Vec<Reached> = Vec::new();
     let mut beside = None;
     for (function, file) in lowered {
-        let function = function?;
+        let mut function = function?;
         let path = std::path::Path::new(&file);
         let extension = path.extension().unwrap().to_string_lossy().into_owned();
-        let module = format!("{}_types", path.file_stem().unwrap().to_string_lossy());
-        let (body, definitions, named) = super::languages::rendering::agent(&function, lang);
-        if let Some(contents) = definitions {
-            let name = path.with_file_name(format!("{module}.{extension}"));
-            types.push(super::SourceFile {
-                slugs: Vec::new(),
+        let dir = path.parent().unwrap();
+        let package = dir.file_name().unwrap().to_str().unwrap();
+        let module = format!("agents/{package}/contracts");
+        let orders = super::languages::rendering::written_orders(&function);
+        let tools = separate_tools(&mut function);
+        let (prompt_text, prompt_names) = prompts(&mut function, lang);
+        if !prompt_names.is_empty() {
+            sources.push(super::SourceFile {
+                slugs: vec![],
                 lang,
-                name: name.to_string_lossy().into_owned(),
-                contents,
+                name: format!("src/agents/{package}/prompts.{extension}"),
+                contents: format!("{header}{prompt_text}"),
             });
         }
-        // one block brings in everything the module reads: the runtime, a helper's own module, its types
-        let mut brought = vec![(RUNTIME.to_string(), read(&shared, &body))];
-        for (module, text, used) in &mut modules {
-            let public: Vec<&str> = (defined(text).into_iter()).filter(|name| !name.starts_with('_')).collect();
-            let names = read(&public, &body);
-            if !names.is_empty() {
-                brought.push((module.to_string(), names));
-                *used = true;
-            }
-        }
-        if !named.is_empty() {
-            brought.push((module.clone(), named));
+        let (body, definitions, named) = super::languages::rendering::agent(&function, lang, &orders);
+        if let Some(contents) = definitions {
+            types.push(super::SourceFile {
+                slugs: vec![],
+                lang,
+                name: format!("src/{module}.{extension}"),
+                contents,
+            });
         }
         for system in &function.systems {
             let position = match reached.iter().position(|known| known.module == system.module) {
@@ -403,66 +491,108 @@ pub fn assemble_agents(
                 known.parts.push((module.clone(), named, text));
             }
         }
-        let systems = |dot: Option<&str>| -> String {
-            (function.systems.iter())
-                .map(|system| match dot {
-                    Some(".") => format!("    from . import {}\n", system.module),
-                    Some(_) if system.name == system.module => format!("    import {}\n", system.module),
-                    Some(_) => format!("    import {} as {}\n", system.module, system.name),
-                    None => format!("import * as {} from \"./{}.mts\";\n", system.name, system.module),
-                })
-                .collect()
-        };
-        let imports = match lang {
-            ScorerLang::Python => {
-                let lines = |dot: &str| -> String {
-                    (brought.iter())
-                        .map(|(module, names)| format!("    from {dot}{module} import {}\n", names.join(", ")))
-                        .chain([systems(Some(dot))])
-                        .collect()
-                };
-                let standard = if planning::mentions(&body, "Any") {
-                    "import random\nfrom typing import Any\n"
+        let mut local = Vec::new();
+        if !prompt_names.is_empty() {
+            local.push(("prompts".to_string(), prompt_names));
+        }
+        let mut parts = Vec::new();
+        for (stem, tool) in tools {
+            local.push((format!("tools/{stem}"), vec![tool.name.clone()]));
+            let part = lowering::Agent {
+                functions: vec![tool],
+                constants: vec![],
+                helpers: function.helpers.clone(),
+                contracts: function.contracts.clone(),
+                systems: vec![],
+            };
+            let (text, _, names) = super::languages::rendering::written(&part, lang, &orders);
+            parts.push((format!("tools/{stem}"), text, names));
+        }
+        parts.push(("agent".into(), body, named));
+        for (part, body, named) in parts {
+            let entry = part == "agent";
+            let up = if entry { "../.." } else { "../../.." };
+            let sibling = if entry { "." } else { ".." };
+            let mut imports = header.to_owned();
+            if lang == ScorerLang::Python {
+                if entry {
+                    imports.push_str("import random\n\nif __name__ == \"__main__\" and not __package__:\n    import sys\n    from pathlib import Path\n    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))\n");
+                }
+                if planning::mentions(&body, "Any") {
+                    imports.push_str("from typing import Any\n");
+                }
+            }
+            let mut imported = |name: &str, names: Vec<String>, types: bool, shared: bool| {
+                if names.is_empty() {
+                    return;
+                }
+                let names = names.join(", ");
+                match lang {
+                    ScorerLang::Python => {
+                        let prefix = if shared { String::new() } else { format!("agents.{package}.") };
+                        let name = name.replace('/', ".");
+                        imports.push_str(&format!("from {prefix}{name} import {names}\n"));
+                    }
+                    ScorerLang::Typescript => {
+                        let prefix = if shared { up } else { sibling };
+                        let kind = if types { "import type" } else { "import" };
+                        imports.push_str(&format!("{kind} {{{names}}} from \"{prefix}/{name}.mts\";\n"));
+                    }
+                }
+            };
+            imported("lib/agent_runtime", read(&shared, &body), false, true);
+            for (name, text, used) in &mut modules {
+                let public: Vec<_> = defined(text).into_iter().filter(|n| !n.starts_with('_')).collect();
+                let names = read(&public, &body);
+                *used |= !names.is_empty();
+                imported(&format!("lib/{name}"), names, false, true);
+            }
+            imported("contracts", named, true, false);
+            if entry {
+                for (name, names) in &local {
+                    imported(name, names.clone(), false, false);
+                }
+            }
+            for system in &function.systems {
+                if !planning::mentions(&body, &system.name) {
+                    continue;
+                }
+                let name = &system.name;
+                let service = &system.module;
+                match lang {
+                    ScorerLang::Python => imports.push_str(&format!("from services import {service}\n")),
+                    ScorerLang::Typescript => {
+                        imports.push_str(&format!("import * as {name} from \"{up}/services/{service}.mts\";\n"))
+                    }
+                }
+            }
+            if entry {
+                imports.push_str(match lang {
+                    ScorerLang::Python => "\n_MISSING = object()\n",
+                    ScorerLang::Typescript => "\nconst _MISSING = Symbol(\"omitted input\");\n",
+                });
+            }
+            sources.push(super::SourceFile {
+                slugs: vec![],
+                lang,
+                name: if entry {
+                    file.clone()
                 } else {
-                    "import random\n"
-                };
-                format!(
-                    "{standard}\nif __package__:\n{}else:\n{}\n_MISSING = object()\n",
-                    lines("."),
-                    lines("")
-                )
-            }
-            ScorerLang::Typescript => {
-                let lines: String = (brought.iter())
-                    .map(|(name, names)| {
-                        let kind = if *name == module { "import type" } else { "import" };
-                        format!("{kind} {{{}}} from \"./{name}.mts\";\n", names.join(", "))
-                    })
-                    .collect();
-                format!("{lines}{}\nconst _MISSING = Symbol(\"omitted input\");\n", systems(None))
-            }
-        };
-        let imports = format!("{header}{imports}\n");
-        beside.get_or_insert_with(|| (path.to_path_buf(), extension));
-        sources.push(super::SourceFile {
-            slugs: Vec::new(),
-            lang,
-            name: file,
-            contents: format!("{imports}\n{body}"),
-        });
+                    format!("src/agents/{package}/{part}.{extension}")
+                },
+                contents: format!("{imports}\n{body}"),
+            });
+        }
+        beside.get_or_insert(extension);
     }
     // one runtime stands beside the agents, the same whichever of them are built
-    if let Some((path, extension)) = beside {
+    if let Some(extension) = beside {
         let file = |module: &str, contents: String| super::SourceFile {
             slugs: Vec::new(),
             lang,
-            name: (path.with_file_name(format!("{module}.{extension}")).to_string_lossy()).into_owned(),
+            name: format!("src/lib/{module}.{extension}"),
             contents,
         };
-        for (module, text, _) in modules.iter().filter(|(.., used)| *used) {
-            let needed = read(&shared, text);
-            sources.push(file(module, format!("{header}{}{}", bring(RUNTIME, &needed), exported(text))));
-        }
         for system in &reached {
             let text: String = (system.parts.iter())
                 .map(|(.., text)| text.as_str())
@@ -470,6 +600,14 @@ pub fn assemble_agents(
                 .join("\n");
             let text = super::languages::rendering::system_class(lang, &system.fields, &text, &system.methods);
             let mut brought = vec![(RUNTIME.to_string(), read(&shared, &text), false)];
+            for (module, library, used) in &mut modules {
+                let public: Vec<_> = defined(library).into_iter().filter(|name| !name.starts_with('_')).collect();
+                let names = read(&public, &text);
+                if !names.is_empty() {
+                    brought.push((module.to_string(), names, false));
+                    *used = true;
+                }
+            }
             for (types, named, _) in &system.parts {
                 match brought.iter_mut().find(|(module, ..)| module == types) {
                     Some((_, names, _)) => {
@@ -480,46 +618,69 @@ pub fn assemble_agents(
             }
             brought.retain(|(_, names, _)| !names.is_empty());
             let imports: String = match lang {
-                ScorerLang::Python if brought.is_empty() => String::new(),
                 ScorerLang::Python => {
-                    let lines = |dot: &str| -> String {
-                        (brought.iter())
-                            .map(|(module, names, _)| format!("    from {dot}{module} import {}\n", names.join(", ")))
-                            .collect()
-                    };
-                    let standard = if planning::mentions(&text, "Any") {
-                        "from typing import Any\n\n"
-                    } else {
-                        ""
-                    };
-                    format!("{standard}if __package__:\n{}else:\n{}\n\n", lines("."), lines(""))
+                    let mut imports = String::from("from __future__ import annotations\n");
+                    if planning::mentions(&text, "Any") {
+                        imports.push_str("from typing import Any\n");
+                    }
+                    for (module, names, _) in brought.iter().filter(|(_, _, ty)| !ty) {
+                        imports.push_str(&format!("from lib.{module} import {}\n", names.join(", ")));
+                    }
+                    if brought.iter().any(|(_, _, ty)| *ty) {
+                        imports.push_str("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n");
+                        for (module, names, _) in brought.iter().filter(|(_, _, ty)| *ty) {
+                            imports.push_str(&format!(
+                                "    from {} import {}\n",
+                                module.replace('/', "."),
+                                names.join(", ")
+                            ));
+                        }
+                    }
+                    imports
                 }
-                ScorerLang::Typescript => {
-                    let lines: String = (brought.iter())
-                        .map(|(module, names, types)| {
-                            let kind = if *types { "import type" } else { "import" };
-                            format!("{kind} {{{}}} from \"./{module}.mts\";\n", names.join(", "))
-                        })
-                        .collect();
-                    if lines.is_empty() { lines } else { format!("{lines}\n") }
-                }
+                ScorerLang::Typescript => brought
+                    .iter()
+                    .map(|(module, names, types)| {
+                        let (kind, folder) = if *types { ("import type", "") } else { ("import", "lib/") };
+                        format!("{kind} {{{}}} from \"../{folder}{module}.mts\";\n", names.join(", "))
+                    })
+                    .collect(),
             };
-            sources.push(file(&system.module, format!("{header}{imports}{}", exported(&text))));
+            sources.push(super::SourceFile {
+                slugs: vec![],
+                lang,
+                name: format!("src/services/{}.{extension}", system.module),
+                contents: format!("{header}{imports}\n{}", exported(&text)),
+            });
         }
-        // the data a runtime reads is a module of its own, which the runtime imports
-        let mut imports = String::new();
-        let mut held: Vec<&str> = Vec::new();
-        for runtime in helpers.iter().filter_map(|helper| helper.runtime) {
-            let Some(data) = runtime.data else { continue };
-            if held.contains(&runtime.name) {
-                continue;
+        // provider data goes with its reader
+        let mut data_imports = |owner: Option<&str>| {
+            let mut imports = String::new();
+            let mut held = Vec::new();
+            for runtime in helpers.iter().filter(|h| h.module == owner).filter_map(|h| h.runtime) {
+                let Some(data) = runtime.data else { continue };
+                if held.contains(&runtime.name) {
+                    continue;
+                }
+                held.push(runtime.name);
+                let (name, contents) = data(lang);
+                let module = format!("{}_data", runtime.name);
+                imports.push_str(&bring(&module, &[name.to_string()]));
+                sources.push(file(&module, format!("{header}{contents}")));
             }
-            held.push(runtime.name);
-            let (name, contents) = data(lang);
-            let module = format!("{}_data", runtime.name);
-            imports.push_str(&bring(&module, &[name.to_string()]));
-            sources.push(file(&module, format!("{header}{contents}")));
+            imports
+        };
+        let imports = data_imports(None);
+        let mut built = Vec::new();
+        for (module, text, _) in modules.iter().filter(|(.., used)| *used) {
+            let needed = read(&shared, text);
+            let data = data_imports(Some(module));
+            built.push(file(
+                module,
+                format!("{header}{data}{}{}", bring(RUNTIME, &needed), exported(text)),
+            ));
         }
+        sources.extend(built);
         sources.push(file(RUNTIME, format!("{header}{imports}{}", exported(&runtime))));
     }
     sources.extend(types);
@@ -558,13 +719,13 @@ mod agent_tests {
                     built
                         .files
                         .iter()
-                        .find(|built| built.name == format!("src/agents/{file}.{extension}"))
+                        .find(|built| built.name == format!("src/{file}.{extension}"))
                 };
                 // the runtime is whole and holds no tokenizer, which stands in a module only its caller gets
-                let runtime = named("agent_runtime").unwrap();
+                let runtime = named("lib/agent_runtime").unwrap();
                 assert!(!runtime.contents.contains("tiktoken"), "{name}");
-                assert_eq!(named("token_count").is_some(), name == "count");
-                let source = named(&format!("{name}_agent")).unwrap();
+                assert_eq!(named("lib/token_count").is_some(), name == "count");
+                let source = named(&format!("agents/{name}/agent")).unwrap();
                 assert!(source.contents.contains("agent_runtime"));
                 assert_eq!(source.contents.contains("token_count"), name == "count");
                 for file in &built.files {

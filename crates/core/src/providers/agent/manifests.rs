@@ -42,7 +42,7 @@ pub fn plan(
             .files
             .iter()
             .filter(|file| file.lang == ScorerLang::Python)
-            .map(|file| format!("src/scorers/{}", file.name))
+            .map(|file| format!("src/evals/scorers/{}", file.name))
             .collect::<Vec<_>>();
         files.push(CodebaseFile {
             path: "pyproject.toml".into(),
@@ -449,6 +449,9 @@ fn python_modules(mut contents: String, modules: &[String], context: &CodebaseCo
                     .is_some_and(|name| {
                         name == filename
                             || name
+                                .strip_suffix("/agent.py")
+                                .is_some_and(|stem| format!("{stem}_agent.py") == filename)
+                            || name
                                 .strip_suffix(".py")
                                 .is_some_and(|stem| format!("{stem}_agent.py") == filename)
                     })
@@ -483,12 +486,10 @@ fn python_modules(mut contents: String, modules: &[String], context: &CodebaseCo
             "explicit package mappings without a different root directory",
         ));
     }
-    for module in modules {
-        let Some(package) = module.strip_prefix("src/").and_then(|v| v.split('/').next()) else {
-            continue;
-        };
-        let directory = format!("src/{package}");
-        if directories.get(package).is_some_and(|v| v.as_str() != Some(&directory)) {
+    for folder in package_paths(modules) {
+        let package = folder.replace('/', ".");
+        let directory = format!("src/{folder}");
+        if directories.get(&package).is_some_and(|v| v.as_str() != Some(&directory)) {
             return Err(invalid("tool.setuptools.package-dir", "generated packages mapped under src/"));
         }
         directories.insert(package.to_owned(), TomlValue::String(directory));
@@ -523,13 +524,20 @@ fn python_modules(mut contents: String, modules: &[String], context: &CodebaseCo
     Ok(kept)
 }
 
-fn python_packages(modules: &[String], context: &CodebaseContext<'_>) -> Result<Vec<CodebaseFile>, ManifestError> {
+fn package_paths(modules: &[String]) -> std::collections::BTreeSet<&str> {
     let mut packages = std::collections::BTreeSet::new();
     for module in modules {
-        if let Some(package) = module.strip_prefix("src/").and_then(|v| v.split('/').next()) {
-            packages.insert(package);
+        if let Some(path) = module.strip_prefix("src/") {
+            for (index, _) in path.match_indices('/') {
+                packages.insert(&path[..index]);
+            }
         }
     }
+    packages
+}
+
+fn python_packages(modules: &[String], context: &CodebaseContext<'_>) -> Result<Vec<CodebaseFile>, ManifestError> {
+    let packages = package_paths(modules);
     let mut files = Vec::new();
     for package in packages {
         let path = Path::new("src").join(package).join("__init__.py");

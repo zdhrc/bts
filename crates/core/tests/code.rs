@@ -403,13 +403,13 @@ fn alternate_agent_target_assembles_and_plans_without_sdk_or_filesystem_access()
         let source = plan
             .files
             .iter()
-            .find(|file| file.path == Path::new(&format!("generated/src/agents/support_agent.{extension}")))
+            .find(|file| file.path == Path::new(&format!("generated/src/agents/support/agent.{extension}")))
             .unwrap();
         assert!(source.contents.contains("hello"));
         let runtime = plan
             .files
             .iter()
-            .find(|file| file.path == Path::new(&format!("generated/src/agents/agent_runtime.{extension}")))
+            .find(|file| file.path == Path::new(&format!("generated/src/lib/agent_runtime.{extension}")))
             .unwrap();
         assert!(runtime.contents.contains(tracing));
         assert!(plan.files.iter().all(|file| !file.contents.contains("braintrust")));
@@ -439,7 +439,7 @@ fn language_functions_execute_in_generated_agents() {
             ScorerLang::Python,
             "python3",
             r#"
-from language_agent import run
+from agents.language.agent import run
 result = run(random_source=lambda: 0.25)
 assert result['text'] == '{Zoë}: 6.0 true', result
 assert result['composed'] == 'Hi! there'
@@ -459,7 +459,7 @@ for patch in [{'template':'{missing}'}, {'template':'{'}, {'parts':[1]}, {'count
             "node",
             r#"
 import assert from 'node:assert/strict';
-import {run} from './language_agent.mts';
+import {run} from './agents/language/agent.mts';
 const result = run(undefined, () => 0.25);
 assert.equal(result.text, '{Zoë}: 6.0 true');
 assert.equal(result.composed, 'Hi! there');
@@ -488,7 +488,7 @@ for (const patch of [{template:'{missing}'}, {template:'{'}, {parts:[1]}, {count
         } else {
             command.args(["--input-type=module", "-e"]);
         }
-        let output = command.arg(script).current_dir(root.join("src/agents")).output().unwrap();
+        let output = command.arg(script).current_dir(root.join("src")).output().unwrap();
         assert!(
             output.status.success(),
             "{lang:?}: {}",
@@ -508,7 +508,7 @@ fn english_toolkit_executes_in_packaged_python_and_typescript_agents() {
             ScorerLang::Python,
             "python3",
             r#"
-from language_agent import run
+from agents.language.agent import run
 for draw in [0.0, 0.5, 0.99]:
     result = run(random_source=lambda: draw)
     assert result['action'] == 'confirm_check_in', result
@@ -539,7 +539,7 @@ assert run(random_source=lambda: 0.0) == run(random_source=lambda: 0.0)
             "node",
             r#"
 import assert from 'node:assert/strict';
-import {run} from './language_agent.mts';
+import {run} from './agents/language/agent.mts';
 for (const draw of [0.0, 0.5, 0.99]) {
     const result = run(undefined, () => draw);
     assert.equal(result.action, 'confirm_check_in');
@@ -580,7 +580,7 @@ assert.deepEqual(run(undefined, () => 0.0), run(undefined, () => 0.0));
                 vec!["--input-type=module", "-e"]
             })
             .arg(script)
-            .current_dir(root.join("src/agents"))
+            .current_dir(root.join("src"))
             .output()
             .unwrap();
         assert!(
@@ -724,7 +724,7 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
             format!(
                 r#"
 import json
-from numeric_agent import run
+from agents.numeric.agent import run
 assert run() == json.loads({expected:?})
 for index in range({count}):
     assert globals()['scorer_render' + str(index)](None, {{'n':2}})['score'] == 1, index
@@ -749,7 +749,7 @@ assert scorer_integer(None, {{'n':2}})['score'] == 1
             format!(
                 r#"
 import assert from 'node:assert/strict';
-import {{run}} from './numeric_agent.mts';
+import {{run}} from './agents/numeric/agent.mts';
 assert.deepEqual(run(), {expected});
 for (const scorer of [{render_names}]) assert.equal(scorer({{output:null,input:{{n:2}}}}).score, 1);
 for (const scorer of [{sample_names}]) assert.throws(() => scorer({{output:null,input:{{n:2}}}}));
@@ -758,7 +758,7 @@ assert.equal(scorer_integer({{output:null,input:{{n:2}}}}).score, 1);
             )
         };
         let emitted = code::languages::Languages.emit(lang, &items).unwrap().source;
-        let path = root.join(format!("src/agents/check.{extension}"));
+        let path = root.join(format!("src/check.{extension}"));
         fs::write(&path, format!("{emitted}\n{script}")).unwrap();
         let output = std::process::Command::new(program).arg(&path).output().unwrap();
         assert!(

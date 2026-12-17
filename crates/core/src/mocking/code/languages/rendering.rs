@@ -2665,7 +2665,7 @@ function _language_sample(items: unknown, count: unknown, randomSource: () => nu
 use runtime::*;
 
 // The order the fields of each object are written in, wherever the agent writes one out.
-fn written_orders(agent: &crate::mocking::code::lowering::Agent) -> Vec<Vec<String>> {
+pub(in crate::mocking::code) fn written_orders(agent: &crate::mocking::code::lowering::Agent) -> Vec<Vec<String>> {
     use crate::mocking::code::lowering::code;
     let mut orders: Vec<Vec<String>> = Vec::new();
     let mut note = |value: &mut code::Expr| {
@@ -2968,10 +2968,9 @@ pub(in crate::mocking::code) fn runtime(lang: ScorerLang, tracing: Option<&str>,
 
 /// The text of the helpers that stand in one module of their own, called as the runtime calls them.
 pub(in crate::mocking::code) fn module(lang: ScorerLang, name: &str, helpers: &[Helper]) -> String {
-    let text: String = (helpers.iter())
-        .filter(|helper| helper.module == Some(name))
-        .map(|helper| helper.text)
-        .collect();
+    let group: Vec<_> = helpers.iter().filter(|helper| helper.module == Some(name)).copied().collect();
+    let mut text: String = group.iter().map(|helper| helper.text).collect();
+    text.push_str(&provider_runtimes(lang, &group));
     renamed(&text, &library_names(lang, helpers))
 }
 
@@ -2981,8 +2980,9 @@ pub(in crate::mocking::code) fn module(lang: ScorerLang, name: &str, helpers: &[
 pub(in crate::mocking::code) fn agent(
     agent: &crate::mocking::code::lowering::Agent,
     lang: ScorerLang,
+    orders: &[Vec<String>],
 ) -> (String, Option<String>, Vec<String>) {
-    let (functions, types, named) = written(agent, lang);
+    let (functions, types, named) = written(agent, lang, orders);
     let source = match lang {
         ScorerLang::Python => format!("{functions}\nif __name__ == \"__main__\":\n    print(run())\n"),
         ScorerLang::Typescript => format!("{functions}\nif (import.meta.main) console.log(run());\n"),
@@ -3006,12 +3006,30 @@ pub(in crate::mocking::code) fn outside(
         contracts: agent.contracts.clone(),
         systems: Vec::new(),
     };
+    let reserved = crate::mocking::code::lowering::reserved();
+    let member_name = |name: &str| {
+        if !name.chars().any(|c| c.is_ascii_uppercase()) || name.chars().any(|c| c.is_ascii_lowercase()) {
+            return name.to_owned();
+        }
+        let candidate = crate::mocking::code::lowering::cased(&name.to_ascii_lowercase(), lang);
+        if reserved.contains(&candidate) || defined.contains(&candidate) || !identifier(&candidate) {
+            name.to_owned()
+        } else {
+            candidate
+        }
+    };
     for (name, value) in &system.constants {
+        let timing = name == "TIMING" && matches!(value, Expr::Array(_)) && defined.iter().any(|n| n == "CLOCK");
         let value = expression(value, lang);
+        let open = system.open.contains(name);
+        let name = member_name(name);
         match lang {
             ScorerLang::Python => fields.push_str(&format!("        self.{name} = {value}\n")),
             ScorerLang::Typescript => {
-                let kind = if system.open.contains(name) {
+                // one array type across graphs with different states
+                let kind = if timing {
+                    ": Parameters<typeof standing>[0]"
+                } else if open {
                     ": Record<string, any>"
                 } else {
                     ""
@@ -3036,11 +3054,11 @@ pub(in crate::mocking::code) fn outside(
                 && defined.contains(name)
             {
                 let owner = if lang == ScorerLang::Python { "self" } else { "this" };
-                *value = Expr::from(owner).member(name.clone());
+                *value = Expr::from(owner).member(member_name(name));
             }
         });
     }
-    let (functions, _, named) = written(&module, lang);
+    let (functions, _, named) = written(&module, lang, &written_orders(&module));
     let methods = functions
         .lines()
         .map(|line| {
@@ -3076,15 +3094,18 @@ pub(in crate::mocking::code) fn system_class(lang: ScorerLang, fields: &str, met
 }
 
 // The constants and functions of a module, the types they are declared with, and those of them it names.
-fn written(agent: &crate::mocking::code::lowering::Agent, lang: ScorerLang) -> (String, Option<String>, Vec<String>) {
+pub(in crate::mocking::code) fn written(
+    agent: &crate::mocking::code::lowering::Agent,
+    lang: ScorerLang,
+    orders: &[Vec<String>],
+) -> (String, Option<String>, Vec<String>) {
     let mut declarations = Vec::new();
     if !agent.contracts.is_empty() && lang == ScorerLang::Python {
         declarations.push("from typing import Any, TypedDict".into());
     }
     let mut known = Vec::new();
-    let orders = written_orders(agent);
     for (name, schema) in &agent.contracts {
-        let kind = contract_type(schema, lang, name, &orders, &mut declarations, &mut known);
+        let kind = contract_type(schema, lang, name, orders, &mut declarations, &mut known);
         if &kind != name {
             declarations.push(if lang == ScorerLang::Python {
                 format!("{name} = {kind}")
@@ -3174,16 +3195,20 @@ fn runtime_helpers(lang: ScorerLang, helpers: &[Helper]) -> String {
             .collect()
     };
     // a runtime several helpers share comes last, once
+    let shared = provider_runtimes(lang, helpers);
+    format!(
+        "{}\n{language}\n{}\n{shared}",
+        base.replace("{samplers}\n", &text(true)),
+        text(false),
+    )
+}
+
+fn provider_runtimes(lang: ScorerLang, helpers: &[Helper]) -> String {
     let mut runtimes: Vec<crate::mocking::Runtime> = Vec::new();
     for runtime in helpers.iter().filter_map(|helper| helper.runtime) {
         if !runtimes.contains(&runtime) {
             runtimes.push(runtime);
         }
     }
-    let shared: String = runtimes.iter().map(|runtime| (runtime.source)(lang, true)).collect();
-    format!(
-        "{}\n{language}\n{}\n{shared}",
-        base.replace("{samplers}\n", &text(true)),
-        text(false),
-    )
+    runtimes.iter().map(|runtime| (runtime.source)(lang, true)).collect()
 }

@@ -85,13 +85,13 @@ fn intake_fixture_routes_known_and_unknown_patients() {
                 ScorerLang::Python,
                 "python3",
                 "check.py",
-                "import json\nfrom intake_agent import run_details\nprint(json.dumps(run_details()))",
+                "import json\nfrom agents.intake.agent import run_details\nprint(json.dumps(run_details()))",
             ),
             (
                 ScorerLang::Typescript,
                 "node",
                 "check.mts",
-                "import {runDetails} from './intake_agent.mts'; console.log(JSON.stringify(runDetails()));",
+                "import {runDetails} from './agents/intake/agent.mts'; console.log(JSON.stringify(runDetails()));",
             ),
         ] {
             let result = execute_generated(&model, lang, program, file, runner);
@@ -162,7 +162,7 @@ fn check_agent(source: &str, sibling: bool) {
                 "check.py",
                 r#"
 import json
-from intake_agent import run, run_details, run_traced
+from agents.intake.agent import run, run_details, run_traced
 records = []
 class Logger:
     def __init__(self, name=None): self.name = name
@@ -179,7 +179,7 @@ print(json.dumps({"default": run_details(), "supplied": run(value), "traced": ru
                 "node",
                 "check.mts",
                 r#"
-import {run, runDetails, runTraced} from "./intake_agent.mts";
+import {run, runDetails, runTraced} from "./agents/intake/agent.mts";
 const records: any[] = [];
 class Logger {
     name: string | null;
@@ -198,14 +198,15 @@ console.log(JSON.stringify({default: runDetails(), supplied: run(value), traced:
         let plain = match lang {
             ScorerLang::Python => {
                 r#"
-import json, intake_agent
-from intake_agent import run, run_details
+import json
+from agents.intake import agent as intake_agent
+from agents.intake.agent import run, run_details
 print(json.dumps({"default": run_details(), "supplied": run({"patient_id": "p-456"}), "traced": hasattr(intake_agent, "run_traced")}))
 "#
             }
             ScorerLang::Typescript => {
                 r#"
-import * as agent from "./intake_agent.mts";
+import * as agent from "./agents/intake/agent.mts";
 console.log(JSON.stringify({default: agent.runDetails(), supplied: agent.run({patient_id: "p-456"}), traced: "runTraced" in agent}));
 "#
             }
@@ -267,7 +268,7 @@ fn execute_built(
     }
     // an llm step counts its tokens, and the tokenizer is not installed where the tests run
     // these stand-ins count words, so token metrics here are not real counts
-    fs::write(directory.join("src/agents/tiktoken.py"), "def get_encoding(name):\n    class Words:\n        def encode_ordinary(self, text): return text.split()\n    return Words()\n").unwrap();
+    fs::write(directory.join("src/tiktoken.py"), "def get_encoding(name):\n    class Words:\n        def encode_ordinary(self, text): return text.split()\n    return Words()\n").unwrap();
     let tokenizer = directory.join("node_modules/js-tiktoken");
     fs::create_dir_all(&tokenizer).unwrap();
     fs::write(tokenizer.join("package.json"), r#"{"type":"module","exports":"./index.mjs"}"#).unwrap();
@@ -276,7 +277,7 @@ fn execute_built(
         "export function getEncoding() { return {encode: text => text.split(/\\s+/).filter(Boolean)}; }\n",
     )
     .unwrap();
-    let path = directory.join("src/agents").join(file);
+    let path = directory.join("src").join(file);
     fs::write(&path, runner).unwrap();
     let output = Command::new(program).arg(&path).output().expect("local language runtime");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -395,7 +396,7 @@ fn typed_propagation_is_checked_by_data_and_generated_code() {
             }
             let py = r#"
 import json
-from intake_agent import run
+from agents.intake.agent import run
 try:
     run()
     print(json.dumps({"valid": True}))
@@ -403,7 +404,7 @@ except TypeError as error:
     print(json.dumps({"valid": False, "error": str(error)}))
 "#;
             let ts = r#"
-import {run} from "./intake_agent.mts";
+import {run} from "./agents/intake/agent.mts";
 try {run(); console.log(JSON.stringify({valid: true}));}
 catch(error) {if (!(error instanceof TypeError)) throw error; console.log(JSON.stringify({valid: false, error: error.message}));}
 "#;
@@ -443,10 +444,8 @@ fn agent_result_does_not_overwrite_span_output() {
             Some(data::Value::from("request accepted"))
         };
         assert_eq!(batch.events[0].output, expected);
-        let py =
-            "import json\nfrom intake_agent import run_details\nprint(json.dumps(run_details({\"patient_id\": \"p-789\"})))";
-        let ts =
-            "import {runDetails} from './intake_agent.mts'; console.log(JSON.stringify(runDetails({patient_id: 'p-789'})));";
+        let py = "import json\nfrom agents.intake.agent import run_details\nprint(json.dumps(run_details({\"patient_id\": \"p-789\"})))";
+        let ts = "import {runDetails} from './agents/intake/agent.mts'; console.log(JSON.stringify(runDetails({patient_id: 'p-789'})));";
         for (lang, program, file, runner) in [
             (ScorerLang::Python, "python3", "check.py", py),
             (ScorerLang::Typescript, "node", "check.mts", ts),
@@ -490,8 +489,8 @@ fn guarded_splits_select_the_same_spans_in_data_and_code() {
         .unwrap();
         assert_eq!(batch.events.len(), count);
         assert_eq!(batch.events[0].output.as_ref().unwrap(), &data::Value::from(result));
-        let py = "import json\nfrom intake_agent import run_details\nprint(json.dumps(run_details()))";
-        let ts = "import {runDetails} from './intake_agent.mts'; console.log(JSON.stringify(runDetails()));";
+        let py = "import json\nfrom agents.intake.agent import run_details\nprint(json.dumps(run_details()))";
+        let ts = "import {runDetails} from './agents/intake/agent.mts'; console.log(JSON.stringify(runDetails()));";
         for (lang, program, file, runner) in [
             (ScorerLang::Python, "python3", "check.py", py),
             (ScorerLang::Typescript, "node", "check.mts", ts),
@@ -593,12 +592,12 @@ fn scorer_vertex_supports_span_and_callable_behaviors() {
             ScorerLang::Python => (
                 "python3",
                 "check.py",
-                "from checker_agent import run_details\nimport json\nprint(json.dumps(run_details()))\n",
+                "from agents.checker.agent import run_details\nimport json\nprint(json.dumps(run_details()))\n",
             ),
             ScorerLang::Typescript => (
                 "node",
                 "check.mts",
-                "import {runDetails} from './checker_agent.mts'\nconsole.log(JSON.stringify(runDetails()))\n",
+                "import {runDetails} from './agents/checker/agent.mts'\nconsole.log(JSON.stringify(runDetails()))\n",
             ),
         };
         let value = execute_generated(&model, lang, program, file, runner);
@@ -653,7 +652,7 @@ fn a_join_groups_results_and_rejects_missing_inputs() {
                 "python3",
                 "check.py",
                 r#"
-from joined_agent import run
+from agents.joined.agent import run
 import json
 ok = run(True)
 try:
@@ -668,7 +667,7 @@ print(json.dumps(ok))
                 "node",
                 "check.mts",
                 r#"
-import {run} from './joined_agent.mts';
+import {run} from './agents/joined/agent.mts';
 const ok = run(true);
 try {run(false); throw new Error('missing arrival was accepted');}
 catch (error) {if (!String(error).includes('missing listed input')) throw error;}
@@ -712,12 +711,12 @@ fn each_materializes_distinct_occurrences() {
             ScorerLang::Python => (
                 "python3",
                 "check.py",
-                "from batch_agent import run_details\nimport json\nprint(json.dumps(run_details()))\n",
+                "from agents.batch.agent import run_details\nimport json\nprint(json.dumps(run_details()))\n",
             ),
             ScorerLang::Typescript => (
                 "node",
                 "check.mts",
-                "import {runDetails} from './batch_agent.mts';\nconsole.log(JSON.stringify(runDetails()));\n",
+                "import {runDetails} from './agents/batch/agent.mts';\nconsole.log(JSON.stringify(runDetails()));\n",
             ),
         };
         let result = execute_generated(&model, lang, program, file, runner);
@@ -769,12 +768,12 @@ fn each_preserves_instance_scope_and_empty_groups() {
             ScorerLang::Python => (
                 "python3",
                 "check.py",
-                "from batch_agent import run_details\nimport json\nprint(json.dumps([run_details(3), run_details(0)]))\n",
+                "from agents.batch.agent import run_details\nimport json\nprint(json.dumps([run_details(3), run_details(0)]))\n",
             ),
             ScorerLang::Typescript => (
                 "node",
                 "check.mts",
-                "import {runDetails} from './batch_agent.mts';\nconsole.log(JSON.stringify([runDetails(3), runDetails(0)]));\n",
+                "import {runDetails} from './agents/batch/agent.mts';\nconsole.log(JSON.stringify([runDetails(3), runDetails(0)]));\n",
             ),
         };
         let result = execute_generated(&model, lang, program, file, runner);
@@ -842,12 +841,12 @@ fn the_history_of_an_each_contains_only_completed_earlier_instances() {
                 ScorerLang::Python => (
                     "python3",
                     "check.py",
-                    "from history_agent import run_details\nimport json\nprint(json.dumps(run_details()))\n",
+                    "from agents.history.agent import run_details\nimport json\nprint(json.dumps(run_details()))\n",
                 ),
                 ScorerLang::Typescript => (
                     "node",
                     "check.mts",
-                    "import {runDetails} from './history_agent.mts';\nconsole.log(JSON.stringify(runDetails()));\n",
+                    "import {runDetails} from './agents/history/agent.mts';\nconsole.log(JSON.stringify(runDetails()));\n",
                 ),
             };
             let result = execute_generated(&model, lang, program, file, runner);
@@ -921,7 +920,7 @@ fn weighted_splits_select_once_and_allow_no_selection() {
             "python3",
             "check.py",
             r#"
-from router_agent import run_details
+from agents.router.agent import run_details
 import json
 selected = run_details({"enabled": True, "weight": 8})
 assert len(selected["spans"]) == 2
@@ -940,7 +939,7 @@ print(json.dumps(selected["output"]))
             "node",
             "check.mts",
             r#"
-import {runDetails} from './router_agent.mts';
+import {runDetails} from './agents/router/agent.mts';
 const selected = runDetails({enabled: true, weight: 8});
 if (selected.spans.length !== 2) throw new Error('not one branch');
 if (runDetails({enabled: false, weight: -1}).spans.length !== 1) throw new Error('not empty');
@@ -986,13 +985,13 @@ fn weighted_splits_resample_in_each_repetition_scope() {
             ScorerLang::Python,
             "python3",
             "check.py",
-            "from router_agent import run_details\nimport json\nprint(json.dumps([span['name'] for span in run_details()['spans']]))",
+            "from agents.router.agent import run_details\nimport json\nprint(json.dumps([span['name'] for span in run_details()['spans']]))",
         ),
         (
             ScorerLang::Typescript,
             "node",
             "check.mts",
-            "import {runDetails} from './router_agent.mts'; console.log(JSON.stringify(runDetails().spans.map(span => span.name)));",
+            "import {runDetails} from './agents/router/agent.mts'; console.log(JSON.stringify(runDetails().spans.map(span => span.name)));",
         ),
     ] {
         assert_eq!(execute_generated(&model, lang, program, file, runner), json!(expected));
@@ -1034,14 +1033,14 @@ fn generated_runs(model: &bts_core::mocking::Model, name: &str) -> Vec<Value> {
                 lang,
                 "python3",
                 "check.py",
-                &format!("from {name}_agent import run_details\nimport json\nprint(json.dumps(run_details()))"),
+                &format!("from agents.{name}.agent import run_details\nimport json\nprint(json.dumps(run_details()))"),
             ),
             ScorerLang::Typescript => execute_generated(
                 model,
                 lang,
                 "node",
                 "check.mts",
-                &format!("import {{runDetails}} from './{name}_agent.mts'; console.log(JSON.stringify(runDetails()));"),
+                &format!("import {{runDetails}} from './agents/{name}/agent.mts'; console.log(JSON.stringify(runDetails()));"),
             ),
         })
         .collect()
@@ -1078,7 +1077,7 @@ fn cycles_create_fresh_occurrences_carry_inputs_and_preserve_history() {
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         let agent = (assembly.files.iter())
-            .find(|file| file.name.contains("retrying_agent."))
+            .find(|file| file.name.contains("/retrying/agent."))
             .unwrap();
         assert!(
             agent
@@ -1175,13 +1174,13 @@ fn a_loop_tests_each_guard_at_its_visit_and_allows_the_last_exit() {
                 ScorerLang::Python,
                 "python3",
                 "check.py",
-                "from retrying_agent import run_details\nimport json\ncalls=[]\ndef draw():\n    calls.append(1)\n    return 0.5\nr=run_details(random_source=draw)\nprint(json.dumps([[s['name'] for s in r['spans']], len(calls)]))",
+                "from agents.retrying.agent import run_details\nimport json\ncalls=[]\ndef draw():\n    calls.append(1)\n    return 0.5\nr=run_details(random_source=draw)\nprint(json.dumps([[s['name'] for s in r['spans']], len(calls)]))",
             ),
             (
                 ScorerLang::Typescript,
                 "node",
                 "check.mts",
-                "import {runDetails} from './retrying_agent.mts'; let calls=0; const r=runDetails(undefined, () => { calls++; return 0.5; }); console.log(JSON.stringify([r.spans.map(s=>s.name),calls]));",
+                "import {runDetails} from './agents/retrying/agent.mts'; let calls=0; const r=runDetails(undefined, () => { calls++; return 0.5; }); console.log(JSON.stringify([r.spans.map(s=>s.name),calls]));",
             ),
         ] {
             let result = execute_generated(&lower(&source).unwrap(), lang, program, file, runner);
@@ -1336,10 +1335,10 @@ fn join_strategies_execute_in_native_python_and_typescript() {
 
 fn generated_failure(model: &bts_core::mocking::Model, name: &str, message: &str) {
     let python = format!(
-        "from {name}_agent import run_details\nimport json\ntry:\n    run_details()\nexcept Exception as error:\n    assert {message:?} in str(error), str(error)\nelse:\n    raise AssertionError('expected failure')\nprint(json.dumps(True))"
+        "from agents.{name}.agent import run_details\nimport json\ntry:\n    run_details()\nexcept Exception as error:\n    assert {message:?} in str(error), str(error)\nelse:\n    raise AssertionError('expected failure')\nprint(json.dumps(True))"
     );
     let typescript = format!(
-        "import {{runDetails}} from './{name}_agent.mts'; let failed = false; try {{runDetails();}} catch (error) {{if (!String(error).includes({message:?})) throw error; failed = true;}} if (!failed) throw new Error('expected failure'); console.log(JSON.stringify(true));"
+        "import {{runDetails}} from './agents/{name}/agent.mts'; let failed = false; try {{runDetails();}} catch (error) {{if (!String(error).includes({message:?})) throw error; failed = true;}} if (!failed) throw new Error('expected failure'); console.log(JSON.stringify(true));"
     );
     assert_eq!(
         execute_generated(model, ScorerLang::Python, "python3", "check.py", &python),
@@ -2059,14 +2058,14 @@ fn kinds_compute_fields_for_data_and_code() {
         ScorerLang::Python,
         "python3",
         "check.py",
-        "from help_agent import run_details\nimport json\nprint(json.dumps(run_details(' New QUESTION  ')))",
+        "from agents.help.agent import run_details\nimport json\nprint(json.dumps(run_details(' New QUESTION  ')))",
     );
     let typescript = execute_generated(
         &model,
         ScorerLang::Typescript,
         "node",
         "check.mts",
-        "import {runDetails} from './help_agent.mts'; console.log(JSON.stringify(runDetails(' New QUESTION  ')));",
+        "import {runDetails} from './agents/help/agent.mts'; console.log(JSON.stringify(runDetails(' New QUESTION  ')));",
     );
     for details in [python, typescript] {
         assert_eq!(code(&details), spans(" New QUESTION  "));
@@ -2329,7 +2328,7 @@ fn the_world_example_agrees_in_data_and_code() {
             "python3",
             "check.py",
             &format!(
-                "from flight_change_agent import run_details\nimport json\nprint(json.dumps([run_details(seed=seed) for seed in {seeds:?}]))"
+                "from agents.flight_change.agent import run_details\nimport json\nprint(json.dumps([run_details(seed=seed) for seed in {seeds:?}]))"
             ),
         ),
         execute_generated(
@@ -2338,7 +2337,7 @@ fn the_world_example_agrees_in_data_and_code() {
             "node",
             "check.mts",
             &format!(
-                "import {{runDetails}} from './flight_change_agent.mts'; console.log(JSON.stringify([{}].map(seed => runDetails(undefined, Math.random, seed))));",
+                "import {{runDetails}} from './agents/flight_change/agent.mts'; console.log(JSON.stringify([{}].map(seed => runDetails(undefined, Math.random, seed))));",
                 (seeds.iter().map(|seed| format!("{seed}n")).collect::<Vec<_>>()).join(", ")
             ),
         ),
@@ -2386,14 +2385,14 @@ fn the_world_example_agrees_in_data_and_code() {
         ScorerLang::Python,
         "python3",
         "check.py",
-        "from flight_change_agent import run_details\nimport json\nprint(json.dumps(run_details(seed=7, trace=3)))",
+        "from agents.flight_change.agent import run_details\nimport json\nprint(json.dumps(run_details(seed=7, trace=3)))",
     );
     let typescript = execute_generated(
         &model,
         ScorerLang::Typescript,
         "node",
         "check.mts",
-        "import {runDetails} from './flight_change_agent.mts'; console.log(JSON.stringify(runDetails(undefined, Math.random, 7, 3)));",
+        "import {runDetails} from './agents/flight_change/agent.mts'; console.log(JSON.stringify(runDetails(undefined, Math.random, 7, 3)));",
     );
     assert_eq!(python["output"], fourth);
     assert_eq!(typescript["output"], fourth);
@@ -2417,14 +2416,16 @@ fn the_world_example_agrees_in_data_and_code() {
         let runtime = (assembly.files.iter())
             .find(|file| file.name.contains("agent_runtime"))
             .unwrap();
-        assert!(runtime.contents.contains("english_data") && runtime.contents.lines().all(|line| line.len() < 2000));
+        assert!(!runtime.contents.contains("english_data"));
+        let english = assembly.files.iter().find(|f| f.name.contains("english_runtime")).unwrap();
+        assert!(english.contents.contains("english_data") && english.contents.lines().all(|line| line.len() < 2000));
         for file in assembly.files.iter().filter(|file| !library(&file.name)) {
             for told in ["chance(", "included", "fee(", "FeeResult", "_lazy", "policies(", "ask("] {
                 assert!(!file.contents.contains(told), "{told} in {}", file.name);
             }
         }
         let agent = (assembly.files.iter())
-            .find(|file| file.name.contains("flight_change_agent.") && !file.name.contains("runtime"))
+            .find(|file| file.name.contains("/flight_change/agent.") && !file.name.contains("runtime"))
             .unwrap();
         let seeded = match lang {
             ScorerLang::Python => "ExecutionContext(logger, seeded(random_source, seed, trace))",
@@ -2436,7 +2437,7 @@ fn the_world_example_agrees_in_data_and_code() {
     let plain = lower(include_str!("fixtures/computed_fields.bt")).unwrap();
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let assembly = code::assemble_agents(&plain, lang, &CodeTarget::new("local-test")).unwrap();
-        // the runtime every agent shares is whole, so it is the agent's own module that says so
+        assert!(!assembly.files.iter().any(|file| file.name.contains("english_")));
         let own = (assembly.files.iter()).filter(|file| !file.name.contains("runtime") && !file.name.contains("_data"));
         assert!(own.into_iter().all(|file| !file.contents.contains("seed")));
     }
@@ -2485,7 +2486,9 @@ fn a_walk_drawn_for_more_than_a_trace_agrees_in_data_and_code() {
             ScorerLang::Python,
             "python3",
             "check.py",
-            &format!("from desk_hours_agent import run_details\nimport json\nprint(json.dumps(run_details(seed={seed})))"),
+            &format!(
+                "from agents.desk_hours.agent import run_details\nimport json\nprint(json.dumps(run_details(seed={seed})))"
+            ),
         );
         let typescript = execute_generated(
             &model,
@@ -2493,7 +2496,7 @@ fn a_walk_drawn_for_more_than_a_trace_agrees_in_data_and_code() {
             "node",
             "check.mts",
             &format!(
-                "import {{runDetails}} from './desk_hours_agent.mts'; console.log(JSON.stringify(runDetails(undefined, Math.random, {seed})));"
+                "import {{runDetails}} from './agents/desk_hours/agent.mts'; console.log(JSON.stringify(runDetails(undefined, Math.random, {seed})));"
             ),
         );
         assert_eq!(python["output"], said[0]);
@@ -2547,7 +2550,7 @@ fn every_piece_of_a_world_agrees_in_data_and_code() {
         ScorerLang::Python,
         "python3",
         "check.py",
-        &format!("from desk_agent import run\nimport json\nprint(json.dumps([run(seed=seed) for seed in {seeds:?}]))"),
+        &format!("from agents.desk.agent import run\nimport json\nprint(json.dumps([run(seed=seed) for seed in {seeds:?}]))"),
     );
     let typescript = execute_generated(
         &model,
@@ -2555,7 +2558,7 @@ fn every_piece_of_a_world_agrees_in_data_and_code() {
         "node",
         "check.mts",
         &format!(
-            "import {{run}} from './desk_agent.mts'; console.log(JSON.stringify({seeds:?}.map(seed => run(undefined, Math.random, seed))));"
+            "import {{run}} from './agents/desk/agent.mts'; console.log(JSON.stringify({seeds:?}.map(seed => run(undefined, Math.random, seed))));"
         ),
     );
     assert_eq!(python, Value::Array(outputs.clone()));
@@ -2564,7 +2567,7 @@ fn every_piece_of_a_world_agrees_in_data_and_code() {
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         let agent = (assembly.files.iter())
-            .find(|file| file.name.contains("desk_agent.") && !file.name.contains("runtime"))
+            .find(|file| file.name.contains("/desk/agent.") && !file.name.contains("runtime"))
             .unwrap();
         for told in ["_lazy", "_world"] {
             assert!(!agent.contents.contains(told), "{told} in {}", agent.contents);
@@ -2613,7 +2616,7 @@ fn a_way_of_talking_that_samples_agrees_in_data_and_code() {
         ScorerLang::Python,
         "python3",
         "check.py",
-        &format!("from texts_agent import run\nimport json\nprint(json.dumps([run(seed=seed) for seed in {seeds:?}]))"),
+        &format!("from agents.texts.agent import run\nimport json\nprint(json.dumps([run(seed=seed) for seed in {seeds:?}]))"),
     );
     let typescript = execute_generated(
         &model,
@@ -2621,7 +2624,7 @@ fn a_way_of_talking_that_samples_agrees_in_data_and_code() {
         "node",
         "check.mts",
         &format!(
-            "import {{run}} from './texts_agent.mts'; console.log(JSON.stringify({seeds:?}.map(seed => run(undefined, Math.random, seed))));"
+            "import {{run}} from './agents/texts/agent.mts'; console.log(JSON.stringify({seeds:?}.map(seed => run(undefined, Math.random, seed))));"
         ),
     );
     assert_eq!(python, Value::Array(said.clone()));
@@ -2676,7 +2679,7 @@ fn a_series_agrees_in_data_and_code() {
             "python3",
             "check.py",
             &format!(
-                "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(12)]))"
+                "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(12)]))"
             ),
         );
         let typescript = execute_generated(
@@ -2685,7 +2688,7 @@ fn a_series_agrees_in_data_and_code() {
             "node",
             "check.mts",
             &format!(
-                "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify([...Array(12).keys()].map(trace => runDetails(undefined, Math.random, {seed}n, trace))));"
+                "import {{runDetails}} from './agents/desk/agent.mts'; console.log(JSON.stringify([...Array(12).keys()].map(trace => runDetails(undefined, Math.random, {seed}n, trace))));"
             ),
         );
         for (index, trace) in traces.iter().enumerate() {
@@ -2701,7 +2704,7 @@ fn a_series_agrees_in_data_and_code() {
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         let agent = (assembly.files.iter())
-            .find(|file| file.name.contains("desk_agent.") && !file.name.contains("runtime"))
+            .find(|file| file.name.contains("/desk/agent.") && !file.name.contains("runtime"))
             .unwrap();
         for told in ["_floor", "_world", "_lazy"] {
             assert!(!agent.contents.contains(told), "{told} in {}", agent.contents);
@@ -2744,7 +2747,7 @@ fn an_agent_input_that_reads_a_series_agrees_in_data_and_code() {
             "python3",
             "check.py",
             &format!(
-                "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
+                "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
             ),
         );
         let typescript = execute_generated(
@@ -2753,7 +2756,7 @@ fn an_agent_input_that_reads_a_series_agrees_in_data_and_code() {
             "node",
             "check.mts",
             &format!(
-                "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+                "import {{runDetails}} from './agents/desk/agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
             ),
         );
         for (index, event) in batch.events.iter().enumerate() {
@@ -2939,14 +2942,14 @@ fn json_text_and_decimal_places_agree_in_data_and_code() {
         ScorerLang::Python,
         "python3",
         "check.py",
-        "from desk_agent import run_details\nimport json\nprint(json.dumps(run_details()))",
+        "from agents.desk.agent import run_details\nimport json\nprint(json.dumps(run_details()))",
     );
     let typescript = execute_generated(
         &model,
         ScorerLang::Typescript,
         "node",
         "check.mts",
-        "import {runDetails} from './desk_agent.mts'; console.log(JSON.stringify(runDetails()));",
+        "import {runDetails} from './agents/desk/agent.mts'; console.log(JSON.stringify(runDetails()));",
     );
     for (lang, run) in [("python", &python), ("typescript", &typescript)] {
         for (key, expected) in output.as_object().unwrap() {
@@ -3009,7 +3012,7 @@ fn a_conversation_agrees_in_data_and_code() {
             "python3",
             "check.py",
             &format!(
-                "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
+                "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
             ),
         );
         let typescript = execute_generated(
@@ -3018,7 +3021,7 @@ fn a_conversation_agrees_in_data_and_code() {
             "node",
             "check.mts",
             &format!(
-                "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+                "import {{runDetails}} from './agents/desk/agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
             ),
         );
         let steps: Vec<_> = batch.events.iter().filter(|event| event.name == "chat_completion").collect();
@@ -3046,7 +3049,7 @@ fn a_conversation_agrees_in_data_and_code() {
     ] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         let agent = (assembly.files.iter())
-            .find(|file| file.name.contains("desk_agent.") && !file.name.contains("runtime"))
+            .find(|file| file.name.contains("/desk/agent.") && !file.name.contains("runtime"))
             .unwrap();
         assert!(agent.contents.contains(name), "{}", agent.contents);
         assert!(!agent.contents.contains("_world"), "{}", agent.contents);
@@ -3076,7 +3079,7 @@ fn every_fixture_agent_reads_as_written_by_hand() {
         for lang in [ScorerLang::Python, ScorerLang::Typescript] {
             let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
             let agents: Vec<_> = (assembly.files.iter())
-                .filter(|file| file.name.contains("_agent.") && !file.name.contains("runtime"))
+                .filter(|file| file.name.contains("/agent.") && !file.name.contains("runtime"))
                 .collect();
             assert!(!agents.is_empty());
             for file in agents {
@@ -3120,11 +3123,9 @@ fn an_entry_that_reads_its_sibling_takes_a_name_no_value_has() {
         (ScorerLang::Typescript, "metricsPromptTokens2"),
     ] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
-        let agent = (assembly.files.iter())
-            .find(|file| file.name.contains("retrying_agent.") && !file.name.contains("runtime"))
-            .unwrap();
-        assert!(agent.contents.contains(name), "{}", agent.contents);
-        assert!(!agent.contents.contains("_lazy("), "{}", agent.contents);
+        let agent = workflow(&assembly, "retrying");
+        assert!(agent.contains(name), "{agent}");
+        assert!(!agent.contains("_lazy("), "{agent}");
     }
     let names = ["root", "lookup", "check", "lookup", "check", "lookup", "check", "finish"];
     for result in generated_runs(&model, "retrying") {
@@ -3227,25 +3228,23 @@ fn a_duration_reaches_the_step_that_logs_it() {
         // a written number is handed to the step, in either language, and not kept behind a helper
         for lang in [ScorerLang::Python, ScorerLang::Typescript] {
             let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
-            let agent = (assembly.files.iter())
-                .find(|file| file.name.contains("a_agent.") && !file.name.contains("runtime"))
-                .unwrap();
+            let agent = workflow(&assembly, "a");
             // one that is computed is a value of the branch that runs the step, and no helper is called for it
-            let helper = agent.contents.contains("def slow_duration") || agent.contents.contains("function slowDuration");
-            assert!(!helper, "{}", agent.contents);
+            let helper = agent.contains("def slow_duration") || agent.contains("function slowDuration");
+            assert!(!helper, "{}", agent);
             let computed = if lang == ScorerLang::Python {
                 "duration = 1.5 if turn_slow else 2"
             } else {
                 "const duration = turnSlow ? 1.5 : 2"
             };
-            assert_eq!(agent.contents.contains(computed), written != "3.0", "{}", agent.contents);
+            assert_eq!(agent.contains(computed), written != "3.0", "{}", agent);
             // a float needs no mark where it is only read as seconds
-            assert!(!agent.contents.contains("_float"), "{}", agent.contents);
+            assert!(!agent.contains("_float"), "{}", agent);
             // the agent's own value that a step is also called is named for the agent, not numbered
             let own = if lang == ScorerLang::Python { "turn_slow" } else { "turnSlow" };
-            assert!(agent.contents.contains(own), "{}", agent.contents);
+            assert!(agent.contains(own), "{}", agent);
             for numbered in ["slow2", "slow_2", "duration2", "duration_2"] {
-                assert!(!agent.contents.contains(numbered), "{numbered} in {}", agent.contents);
+                assert!(!agent.contains(numbered), "{numbered} in {}", agent);
             }
         }
         // a step that reads a name nothing gave it fails when it runs
@@ -3288,21 +3287,22 @@ fn a_result_that_may_be_null_has_one_named_type() {
                 .unwrap()
                 .contents
         };
-        let types = file("a_agent_types.");
+        let types = file("/a/contracts.");
         assert!(types.contains(declared), "{types}");
         // the type is declared once, and nothing declares it again as itself or null
         assert_eq!(types.matches("SendSummaryResult").count(), 1, "{types}");
-        let agent = file("a_agent.");
+        let agent = assembly
+            .files
+            .iter()
+            .find(|file| file.name.contains("/tools/") && file.contents.contains(returned))
+            .map(|f| &f.contents)
+            .unwrap();
         assert!(agent.contains(returned) && agent.contains(held), "{agent}");
         let imports = agent
             .split_once(returned.split_once("SendSummaryResult").unwrap().0)
             .unwrap()
             .0;
-        assert_eq!(
-            imports.matches("SendSummaryResult").count(),
-            if lang == ScorerLang::Python { 2 } else { 1 },
-            "{agent}"
-        );
+        assert_eq!(imports.matches("SendSummaryResult").count(), 1, "{agent}");
     }
 }
 
@@ -3345,7 +3345,7 @@ fn types_are_named_for_what_they_are_and_written_as_their_fields_are() {
         let (usage, blocks) = if lang == ScorerLang::Python {
             (
                 "span.log(metrics=token_usage(request, result))",
-                agent.matches("if __package__:").count(),
+                agent.matches("from lib.token_count import").count(),
             )
         } else {
             ("span.log({ metrics: tokenUsage(request, result) });", 1)
@@ -3365,6 +3365,21 @@ fn types_are_named_for_what_they_are_and_written_as_their_fields_are() {
     }
 }
 
+fn workflow(assembly: &code::Assembly, name: &str) -> String {
+    let dir = format!("src/agents/{name}/");
+    assembly
+        .files
+        .iter()
+        .filter(|file| {
+            file.name
+                .strip_prefix(&dir)
+                .is_some_and(|part| part.starts_with("agent.") || part.starts_with("tools/"))
+        })
+        .map(|file| file.contents.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 // the agent module of an assembly and the types it declares, which is empty when it declares none
 fn agent_module(model: &bts_core::mocking::Model, lang: ScorerLang) -> (String, String) {
     let assembly = code::assemble_agents(model, lang, &CodeTarget::new("local-test")).unwrap();
@@ -3374,7 +3389,7 @@ fn agent_module(model: &bts_core::mocking::Model, lang: ScorerLang) -> (String, 
             .map(|file| file.contents.clone())
             .unwrap_or_default()
     };
-    (file("a_agent."), file("a_agent_types."))
+    (workflow(&assembly, "a"), file("/a/contracts."))
 }
 
 // the text of one function of an agent module
@@ -3384,10 +3399,17 @@ fn function_text<'a>(agent: &'a str, name: &str) -> &'a str {
         .find_map(|keyword| agent.find(&format!("{keyword}{name}(")))
         .unwrap_or_else(|| panic!("no function {name} in {agent}"));
     let rest = &agent[start..];
-    let end = (["\ndef ", "\nfunction ", "\nexport function "].iter())
-        .filter_map(|keyword| rest[1..].find(keyword))
-        .min()
-        .map_or(rest.len(), |end| end + 1);
+    let end = ([
+        "\ndef ",
+        "\nfunction ",
+        "\nexport function ",
+        "\n# Generated by bts",
+        "\n// Generated by bts",
+    ]
+    .iter())
+    .filter_map(|keyword| rest[1..].find(keyword))
+    .min()
+    .map_or(rest.len(), |end| end + 1);
     &rest[..end]
 }
 
@@ -3665,14 +3687,14 @@ fn a_step_reads_the_steps_inside_an_earlier_turn() {
         ScorerLang::Python,
         "python3",
         "check.py",
-        "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(random_source=lambda: draw) for draw in [0.99, 0.0]]))",
+        "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details(random_source=lambda: draw) for draw in [0.99, 0.0]]))",
     );
     let typescript = execute_generated(
         &model,
         ScorerLang::Typescript,
         "node",
         "check.mts",
-        "import {runDetails} from './desk_agent.mts'; console.log(JSON.stringify([0.99, 0].map(draw => runDetails(undefined, () => draw))));",
+        "import {runDetails} from './agents/desk/agent.mts'; console.log(JSON.stringify([0.99, 0].map(draw => runDetails(undefined, () => draw))));",
     );
     for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
         for (run, expected) in runs.as_array().unwrap().iter().zip(&branches) {
@@ -3687,7 +3709,7 @@ fn a_step_reads_the_steps_inside_an_earlier_turn() {
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         let agent = (assembly.files.iter())
-            .find(|file| file.name.contains("desk_agent.") && !file.name.contains("runtime"))
+            .find(|file| file.name.contains("/desk/agent.") && !file.name.contains("runtime"))
             .unwrap();
         for helper in ["_child(", "_at(", ".children"] {
             assert!(!agent.contents.contains(helper), "{helper} in {}", agent.contents);
@@ -3894,19 +3916,17 @@ fn a_world_is_computed_once_as_typed_values() {
         ),
     ] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
-        let agent = (assembly.files.iter())
-            .find(|file| file.name.contains("desk_agent.") && !file.name.contains("runtime"))
-            .unwrap();
+        let agent = workflow(&assembly, "desk");
         // nothing is deferred, and no step is handed a function to call for a value
-        assert!(!agent.contents.contains("_lazy("), "{}", agent.contents);
-        assert_eq!(called_parameters(&agent.contents), Vec::<String>::new(), "{}", agent.contents);
+        assert!(!agent.contains("_lazy("), "{}", agent);
+        assert_eq!(called_parameters(&agent), Vec::<String>::new(), "{}", agent);
         // the steps take what the world gives as values of the types the walks give them
         for parameter in typed {
-            assert!(agent.contents.contains(parameter), "{parameter} in {}", agent.contents);
+            assert!(agent.contains(parameter), "{parameter} in {}", agent);
         }
         let any = if lang == ScorerLang::Python { ": Any" } else { ": any" };
         for function in ["lookup", "reply"] {
-            assert!(!function_text(&agent.contents, function).contains(any), "{}", agent.contents);
+            assert!(!function_text(&agent, function).contains(any), "{}", agent);
         }
     }
     let mut turns = std::collections::BTreeSet::new();
@@ -3928,7 +3948,7 @@ fn a_world_is_computed_once_as_typed_values() {
             "python3",
             "check.py",
             &format!(
-                "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(10)]))"
+                "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(10)]))"
             ),
         );
         let typescript = execute_generated(
@@ -3937,7 +3957,7 @@ fn a_world_is_computed_once_as_typed_values() {
             "node",
             "check.mts",
             &format!(
-                "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify([...Array(10).keys()].map(trace => runDetails(undefined, Math.random, {seed}n, trace))));"
+                "import {{runDetails}} from './agents/desk/agent.mts'; console.log(JSON.stringify([...Array(10).keys()].map(trace => runDetails(undefined, Math.random, {seed}n, trace))));"
             ),
         );
         for (index, records) in expected.iter().enumerate() {
@@ -4010,13 +4030,13 @@ fn a_value_that_can_fail_is_computed_on_the_branch_that_reads_it() {
         ScorerLang::Python,
         "python3",
         "check.py",
-        "from a_agent import run_details\nimport json\ntry:\n    run_details('bye')\n    print(json.dumps({'error': ''}))\nexcept Exception as error:\n    print(json.dumps({'error': str(error)}))",
+        "from agents.a.agent import run_details\nimport json\ntry:\n    run_details('bye')\n    print(json.dumps({'error': ''}))\nexcept Exception as error:\n    print(json.dumps({'error': str(error)}))",
     );
     failed(
         ScorerLang::Typescript,
         "node",
         "check.mts",
-        "import {runDetails} from './a_agent.mts'; let error = ''; try { runDetails('bye'); } catch (raised) { error = String(raised); } console.log(JSON.stringify({error}));",
+        "import {runDetails} from './agents/a/agent.mts'; let error = ''; try { runDetails('bye'); } catch (raised) { error = String(raised); } console.log(JSON.stringify({error}));",
     );
 }
 
@@ -4156,7 +4176,7 @@ fn a_value_that_can_fail_on_two_branches_is_computed_on_each() {
             "python3",
             "check.py",
             &format!(
-                "from a_agent import run_details\nimport json\ntry:\n    print(json.dumps(run_details('{input}')))\nexcept Exception as error:\n    print(json.dumps({{'error': str(error)}}))"
+                "from agents.a.agent import run_details\nimport json\ntry:\n    print(json.dumps(run_details('{input}')))\nexcept Exception as error:\n    print(json.dumps({{'error': str(error)}}))"
             ),
         );
         let typescript = execute_generated(
@@ -4165,7 +4185,7 @@ fn a_value_that_can_fail_on_two_branches_is_computed_on_each() {
             "node",
             "check.mts",
             &format!(
-                "import {{runDetails}} from './a_agent.mts'; let details; try {{ details = runDetails('{input}'); }} catch (raised) {{ details = {{error: String(raised)}}; }} console.log(JSON.stringify(details));"
+                "import {{runDetails}} from './agents/a/agent.mts'; let details; try {{ details = runDetails('{input}'); }} catch (raised) {{ details = {{error: String(raised)}}; }} console.log(JSON.stringify(details));"
             ),
         );
         [python, typescript]
@@ -5030,8 +5050,8 @@ fn a_tool_call_agrees_in_data_and_code() {
     let priced = traces.iter().filter(|trace| checked(trace)).count();
     assert!(priced > 0 && priced < 8, "{priced}");
     // a generated agent draws for itself, so each of its runs is held to the same account
-    let python = "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details() for _ in range(8)]))";
-    let typescript = "import {runDetails} from './desk_agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(() => runDetails())));";
+    let python = "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details() for _ in range(8)]))";
+    let typescript = "import {runDetails} from './agents/desk/agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(() => runDetails())));";
     for (lang, program, file, runner) in [
         (ScorerLang::Python, "python3", "check.py", python),
         (ScorerLang::Typescript, "node", "check.mts", typescript),
@@ -5048,10 +5068,7 @@ fn a_tool_call_agrees_in_data_and_code() {
     // the generated agent writes the call into the reply of the model and hands the tool its arguments
     let module = |lang: ScorerLang| {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
-        (assembly.files.iter())
-            .find(|file| file.name.contains("desk_agent.") && !file.name.contains("runtime"))
-            .map(|file| file.contents.clone())
-            .unwrap()
+        workflow(&assembly, "desk")
     };
     let (python, typescript) = (module(ScorerLang::Python), module(ScorerLang::Typescript));
     for line in [
@@ -5792,10 +5809,10 @@ fn check_generated_clock(source: &str) {
 
 fn check_generated_latencies(source: &str, expected: [f64; 4]) {
     let model = lower(source).unwrap();
-    let python = r#"from desk_agent import run_details
+    let python = r#"from agents.desk.agent import run_details
 import json
 print(json.dumps([run_details(now="2026-03-02T08:" + at + ":00Z") for at in ["00", "07", "11", "16"]]))"#;
-    let typescript = r#"import {runDetails} from './desk_agent.mts';
+    let typescript = r#"import {runDetails} from './agents/desk/agent.mts';
 console.log(JSON.stringify(["00", "07", "11", "16"].map(at => runDetails(undefined, Math.random, "2026-03-02T08:" + at + ":00Z"))));"#;
     for (lang, program, file, runner) in [
         (ScorerLang::Python, "python3", "check.py", python),
@@ -6086,15 +6103,186 @@ fn record_membership_checks_keys_even_when_the_value_is_null() {
 }
 
 #[test]
+fn tracing_a_lookup_keeps_the_decision_made_from_its_reply() {
+    let source = include_str!("../../../examples/password_recovery.bt")
+        .lines()
+        .take_while(|line| !line.starts_with("(recovery_regressions:dataset"))
+        .filter(|line| !line.ends_with(":provider);"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let model = lower(&source).unwrap();
+    let request = json!({"email":"ines@northwind.example","message":"I am locked out.","locked":true,"email_verified":true,"mfa_available":true});
+    let py = format!(
+        "import json\nfrom agents.basic import agent as basic_agent\nfrom agents.recovery import agent as recovery_agent\nrequest = json.loads('{request}')\nprint(json.dumps([m.run(request, seed=42)['action'] for m in [basic_agent, recovery_agent]]))"
+    );
+    let ts = format!(
+        "import * as basic from './agents/basic/agent.mts'; import * as recovery from './agents/recovery/agent.mts'; console.log(JSON.stringify([basic,recovery].map(m=>m.run({request}, Math.random, 42).action)));"
+    );
+    for (lang, program, file, runner) in [
+        (ScorerLang::Python, "python3", "check.py", py),
+        (ScorerLang::Typescript, "node", "check.mts", ts),
+    ] {
+        assert_eq!(
+            execute_generated(&model, lang, program, file, &runner),
+            json!(["send_reset", "escalate_locked"])
+        );
+    }
+}
+
+#[test]
+fn mock_tools_follow_the_callers_records() {
+    for (source, agent, inputs, tool) in [
+        (
+            include_str!("../../../examples/warehouse_returns.bt"),
+            "returns_desk",
+            json!([
+                {"tracking":"1Z84A20E0391557421","dock":"A"},
+                {"tracking":"1Z84A20E0391562203","dock":"B"},
+                {"tracking":"1Z84A20E0391560877","dock":"C"},
+                {"tracking":"1Z84A20E0391562203","dock":"D"}
+            ]),
+            "issue_refund",
+        ),
+        (
+            include_str!("../../../examples/code_review.bt"),
+            "review_bot",
+            json!([{"repo":"payments-api","pull":"2127"}]),
+            "submit_review",
+        ),
+        (
+            include_str!("../../../examples/pharmacy_refill.bt"),
+            "refill_desk",
+            json!([
+                {"rx":"RX58120","message":"Please do not refill, just check status."},
+                {"rx":"RX40377","message":"Please refill."},
+                {"rx":"RX77102","message":"Please refill."},
+                {"rx":"RX58120","message":"Please refill."},
+                {"rx":"constructor","message":"Please refill."}
+            ]),
+            "request_fill",
+        ),
+    ] {
+        let source = source
+            .lines()
+            .filter(|l| !l.ends_with(":provider);"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let model = lower(&source).unwrap();
+        let python = format!(
+            "from agents.{agent}.agent import run_details\nimport json\nprint(json.dumps([run_details(i, seed=42) for i in {inputs}]))"
+        );
+        let typescript = format!(
+            "import {{runDetails}} from './agents/{agent}/agent.mts'; console.log(JSON.stringify({inputs}.map(i => runDetails(i, Math.random, 42))));"
+        );
+        for (lang, program, file, runner) in [
+            (ScorerLang::Python, "python3", "check.py", python),
+            (ScorerLang::Typescript, "node", "check.mts", typescript),
+        ] {
+            if agent == "returns_desk" {
+                let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
+                let (price, condition) = match lang {
+                    ScorerLang::Python => (
+                        r#"round_currency(authorization["price"] * 0.8)"#,
+                        r#"inspection["condition"] == "used""#,
+                    ),
+                    ScorerLang::Typescript => (
+                        "roundCurrency(authorization.price * 0.8)",
+                        r#"inspection.condition === "used""#,
+                    ),
+                };
+                let source = workflow(&assembly, "returns_desk");
+                let refusal = match lang {
+                    ScorerLang::Python => "span.invoke_result(",
+                    ScorerLang::Typescript => "span.invokeResult(",
+                };
+                for expected in [price, condition, "span.invoke(", refusal] {
+                    assert!(source.contains(expected), "{expected}");
+                }
+            }
+            if agent == "refill_desk" {
+                let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
+                let source = workflow(&assembly, "refill_desk");
+                let (trim, predicate, unused, join) = match lang {
+                    ScorerLang::Python => (
+                        "trim_text(",
+                        "def matches_message(",
+                        "read_request_result =",
+                        "if info or order:",
+                    ),
+                    ScorerLang::Typescript => (
+                        "trimText(",
+                        "function matchesMessage(",
+                        "readRequestResult =",
+                        "if (info || order)",
+                    ),
+                };
+                let system = &assembly
+                    .files
+                    .iter()
+                    .find(|f| f.name.contains("dispensary."))
+                    .unwrap()
+                    .contents;
+                let (reply, write) = match lang {
+                    ScorerLang::Python => (
+                        "FindPrescriptionReply | None",
+                        r#"prescription_record["refills"] = result["refills_left"]"#,
+                    ),
+                    ScorerLang::Typescript => ("FindPrescriptionReply | null", ".refills = result.refills_left"),
+                };
+                assert!(source.contains(reply) && system.contains(write));
+                assert_eq!(source.matches(trim).count(), 1);
+                assert!(source.contains(predicate) && source.contains("context.alphanumeric(24)"));
+                assert!(!source.contains(unused) && !source.contains(join));
+            }
+            let runs = execute_generated(&model, lang, program, file, &runner);
+            let call = |i: usize| runs[i]["spans"].as_array().unwrap().iter().find(|s| s["name"] == tool);
+            match agent {
+                "returns_desk" => {
+                    assert_eq!(call(0).unwrap()["input"]["rma"], "RMA-20418");
+                    assert_eq!(runs[0]["output"]["refunded"].as_f64(), Some(64.0));
+                    assert_eq!(runs[1]["output"]["refunded"].as_f64(), Some(96.0));
+                    assert_eq!(runs[2]["output"]["refunded"].as_f64(), Some(89.5));
+                    assert_eq!(runs[2]["output"]["restocked"], true);
+                    let refused = call(3).unwrap();
+                    assert_eq!(refused["error"], "this return was already refunded");
+                    assert_eq!(refused["metadata"]["dock"], "D");
+                    assert!((0.2..=0.6).contains(&refused["duration"].as_f64().unwrap()));
+                    let lookup = runs[1]["spans"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|s| s["name"] == "find_authorization")
+                        .unwrap();
+                    assert_eq!(lookup["metadata"]["dock"], "B");
+                    assert_eq!(lookup["output"]["rma"], "RMA-20471");
+                    assert!((0.1..=0.3).contains(&lookup["duration"].as_f64().unwrap()));
+                }
+                "review_bot" => {
+                    assert_eq!(call(0).unwrap()["input"]["pull"], "2127");
+                    assert_eq!(runs[0]["output"]["verdict"], "APPROVE");
+                }
+                _ => {
+                    assert!(call(0).is_none() && call(1).is_none() && call(4).is_none());
+                    assert!(runs[4]["output"]["content"].as_str().unwrap().contains("couldn't find"));
+                    assert_eq!(call(2).unwrap()["error"], "out of stock");
+                    assert!(runs[2]["output"]["content"].as_str().unwrap().contains("stock"));
+                    assert!(runs[3]["output"]["content"].as_str().unwrap().contains("5 refills"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn callers_can_share_or_isolate_live_systems() {
     let model = lower(OUTSIDE).unwrap();
-    let python = r#"from desk_agent import run
-from dispensary import System
+    let python = r#"from agents.desk.agent import run
+from services.dispensary import System
 import json
 a, b = System(), System()
 print(json.dumps([run(now=0, systems={"dispensary": s})["content"] for s in [a,a,a,a,b]]))"#;
-    let typescript = r#"import {run} from './desk_agent.mts';
-import {System} from './dispensary.mts';
+    let typescript = r#"import {run} from './agents/desk/agent.mts';
+import {System} from './services/dispensary.mts';
 const a = new System(), b = new System();
 console.log(JSON.stringify([a,a,a,a,b].map(dispensary => run(undefined, Math.random, 0, {dispensary}).content)));"#;
     for (lang, program, file, runner) in [
@@ -6111,8 +6299,8 @@ console.log(JSON.stringify([a,a,a,a,b].map(dispensary => run(undefined, Math.ran
 #[test]
 fn a_live_clock_rejects_earlier_starts_without_filling() {
     let model = lower(OUTSIDE).unwrap();
-    let python = r#"from dispensary import System
-from agent_runtime import ExecutionContext
+    let python = r#"from services.dispensary import System
+from lib.agent_runtime import ExecutionContext
 import json
 s = System()
 def fill(at):
@@ -6122,8 +6310,8 @@ def fill(at):
         assert "now precedes" in str(error)
         return "earlier"
 print(json.dumps([fill(t) for t in [0, 2, 1, 2]]))"#;
-    let typescript = r#"import {System} from './dispensary.mts';
-import {ExecutionContext} from './agent_runtime.mts';
+    let typescript = r#"import {System} from './services/dispensary.mts';
+import {ExecutionContext} from './lib/agent_runtime.mts';
 const s = new System();
 function fill(at) {
     try { return s.requestFill({rx:"RX58120"}, new ExecutionContext(null, () => 0.5, at)).output.left; }
@@ -6150,8 +6338,8 @@ fn direct_tool_replies_are_independent_of_system_records() {
         prescriptions["RX40377"]: prescriptions[request_fill.rx],"#,
     );
     let model = lower(&source).unwrap();
-    let python = r#"from dispensary import System
-from agent_runtime import ExecutionContext
+    let python = r#"from services.dispensary import System
+from lib.agent_runtime import ExecutionContext
 import json
 s = System()
 c = ExecutionContext(None, lambda: 0.5, 0)
@@ -6162,8 +6350,8 @@ before = first["refills"]
 first["refills"] = 99
 saved = s.find_prescription({"rx": "RX40377"}, c)
 print(json.dumps([before, s.find_prescription(request, c)["refills"], saved["refills"]]))"#;
-    let typescript = r#"import {System} from './dispensary.mts';
-import {ExecutionContext} from './agent_runtime.mts';
+    let typescript = r#"import {System} from './services/dispensary.mts';
+import {ExecutionContext} from './lib/agent_runtime.mts';
 const s = new System();
 const c = new ExecutionContext(null, () => 0.5, 0);
 const request = {rx: "RX58120"};
@@ -6189,8 +6377,8 @@ fn built_systems_keep_their_own_draws_and_records() {
     let rate = OUTSIDE
         .replace("steady:vertex {latency: 0.2}", r#"steady:timer{rate: "1/m"} {latency: 1}"#)
         .replace(r#"after: {amount: 20, unit: "m"},"#, "");
-    let python = r#"from dispensary import System
-from agent_runtime import ExecutionContext
+    let python = r#"from services.dispensary import System
+from lib.agent_runtime import ExecutionContext
 import json
 a, b = System(), System()
 draws = []
@@ -6204,8 +6392,8 @@ before = a.health(context)["latency"]
 context.wait(1)
 after = a.health(context)["latency"]
 print(json.dumps([first, count, before, after, fill(a), fill(b), len(draws)]))"#;
-    let typescript = r#"import {System} from './dispensary.mts';
-import {ExecutionContext} from './agent_runtime.mts';
+    let typescript = r#"import {System} from './services/dispensary.mts';
+import {ExecutionContext} from './lib/agent_runtime.mts';
 const a = new System(), b = new System();
 let draws = 0;
 const context = new ExecutionContext(null, () => { draws++; return 0.5; }, 0);
@@ -6316,10 +6504,10 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
     // same live system across calls, caller sets the start time
     let times = ["08:00:00", "08:01:00", "08:25:00", "08:26:00", "08:40:00"];
     let python = format!(
-        "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(now='2026-03-02T' + at + 'Z') for at in {times:?}]))"
+        "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details(now='2026-03-02T' + at + 'Z') for at in {times:?}]))"
     );
     let typescript = format!(
-        "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify({times:?}.map((at) => runDetails(undefined, Math.random, '2026-03-02T' + at + 'Z'))));"
+        "import {{runDetails}} from './agents/desk/agent.mts'; console.log(JSON.stringify({times:?}.map((at) => runDetails(undefined, Math.random, '2026-03-02T' + at + 'Z'))));"
     );
     for (lang, program, file, runner) in [
         (ScorerLang::Python, "python3", "check.py", &python),
@@ -6353,49 +6541,51 @@ fn a_system_keeps_what_its_calls_change_in_data_and_code() {
                 .map(|file| file.contents.clone())
                 .unwrap()
         };
-        (read("desk_agent"), read("dispensary"))
+        (workflow(&assembly, "desk"), read("dispensary"))
     };
     let (agent, system) = files(ScorerLang::Python);
     for line in [
-        "    from . import dispensary\n",
-        "    import dispensary\n",
-        "dispensary.find_prescription(request, context)",
-        "served = dispensary.request_fill(request, context)",
-        "dispensary.health(context)",
-        "def run(input=_MISSING, *, random_source=random.random, now=None):",
+        "from services import dispensary\n",
+        "context.system(\"dispensary\", dispensary).find_prescription(request, context)",
+        "context.system(\"dispensary\", dispensary).request_fill(request, context)",
+        "context.system(\"dispensary\", dispensary).health(context)",
+        "def run(input=_MISSING, *, random_source=random.random, now=None, systems=None):",
         "context = ExecutionContext(logger, random_source, now)",
     ] {
         assert!(agent.contains(line), "{line}\n{agent}");
     }
     assert!(!agent.contains("lisinopril") && !agent.contains("_lazy("), "{agent}");
     for line in [
-        "PRESCRIPTIONS = {",
-        "HELD = {\"filled\": 0}",
-        "CLOCK = Clock()",
+        "prescriptions = {",
+        "held = {\"filled\": 0}",
+        "clock = Clock()",
         "def health(self, context: ExecutionContext):",
-        "state = standing(self.TIMING, self.CLOCK, context, \"dispensary.health\")",
-        "    \"\"\"Look up a prescription.\"\"\"\n        standing(self.TIMING, self.CLOCK, context, \"\")\n        return self.PRESCRIPTIONS[",
-        "HELD[\"filled\"] = new_filled",
+        ") -> FindPrescriptionReply:",
+        "state = standing(self.timing, self.clock, context, \"dispensary.health\")",
+        "    \"\"\"Look up a prescription.\"\"\"\n        standing(self.timing, self.clock, context, \"\")\n        return copy_of(self.prescriptions[",
+        "held[\"filled\"] = new_filled",
         "return {\"output\": None, \"error\": \"no refills remain\"}",
     ] {
         assert!(system.contains(line), "{line}\n{system}");
     }
     let (agent, system) = files(ScorerLang::Typescript);
     for line in [
-        "import * as dispensary from \"./dispensary.mts\";",
-        "dispensary.findPrescription(request, context)",
-        "const served = dispensary.requestFill(request, context);",
+        "import * as dispensary from \"../../../services/dispensary.mts\";",
+        "context.system(\"dispensary\", dispensary).findPrescription(request, context)",
+        "context.system(\"dispensary\", dispensary).requestFill(request, context)",
         "now: Date | string | number | null = null,",
     ] {
         assert!(agent.contains(line), "{line}\n{agent}");
     }
     assert!(!agent.contains("lisinopril"), "{agent}");
     for line in [
-        "PRESCRIPTIONS: Record<string, any> = {",
-        "HELD: Record<string, any> = { filled: 0 };",
-        "CLOCK = new Clock();",
+        "prescriptions: Record<string, any> = {",
+        "held: Record<string, any> = { filled: 0 };",
+        "clock = new Clock();",
+        "timing: Parameters<typeof standing>[0]",
         "/** Look up a prescription. */\n    findPrescription(",
-        "HELD.filled = newFilled;",
+        "): RequestFillReply {",
+        "held.filled = newFilled;",
     ] {
         assert!(system.contains(line), "{line}\n{system}");
     }
@@ -6479,10 +6669,10 @@ fn a_call_takes_as_long_as_its_edge_or_its_system_says_and_a_model_lists_its_too
     // a built agent waits inside the system's own function, so its spans take the same time
     let times = ["08:00:00", "08:01:00", "08:25:00"];
     let python = format!(
-        "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(now='2026-03-02T' + at + 'Z') for at in {times:?}]))"
+        "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details(now='2026-03-02T' + at + 'Z') for at in {times:?}]))"
     );
     let typescript = format!(
-        "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify({times:?}.map((at) => runDetails(undefined, Math.random, '2026-03-02T' + at + 'Z'))));"
+        "import {{runDetails}} from './agents/desk/agent.mts'; console.log(JSON.stringify({times:?}.map((at) => runDetails(undefined, Math.random, '2026-03-02T' + at + 'Z'))));"
     );
     for (lang, program, file, runner) in [
         (ScorerLang::Python, "python3", "check.py", &python),
@@ -6516,8 +6706,9 @@ fn a_call_takes_as_long_as_its_edge_or_its_system_says_and_a_model_lists_its_too
     };
     let python = system(ScorerLang::Python);
     for line in [
-        "context.wait(item_at(self.health(context), \"latency\"))",
-        "result = copy_of(self.PRESCRIPTIONS[item_at(request, \"rx\")])",
+        "context.wait(self.health(context)[\"latency\"])",
+        "prescription_record = self.prescriptions[request[\"rx\"]]",
+        "result = copy_of(prescription_record)",
         "        context.wait(7)\n",
         "        context.wait(7)\n        return {\"output\": None, \"error\": \"no refills remain\"}",
     ] {
@@ -6550,8 +6741,8 @@ fn a_system_holds_a_field_of_any_name_and_a_read_inside_a_refused_answer_says_so
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         let held = match lang {
-            ScorerLang::Python => "HELD[\"history\"] = new_history",
-            ScorerLang::Typescript => "HELD.history = newHistory;",
+            ScorerLang::Python => "held[\"history\"] = new_history",
+            ScorerLang::Typescript => "held.history = newHistory;",
         };
         assert!(assembly.files.iter().any(|file| file.contents.contains(held)), "{held}");
     }
@@ -6598,8 +6789,8 @@ fn a_system_moves_between_states_and_says_what_it_cannot_take() {
         });
 "#;
     let model = lower(source).unwrap();
-    let python = "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details({'count': count, 'close': close}) for count, close in [(3, False), (3, False), (2, True), (1, False)]]))";
-    let typescript = "import {runDetails} from './desk_agent.mts'; console.log(JSON.stringify([[3, false], [3, false], [2, true], [1, false]].map(([count, close]) => runDetails({count, close}))));";
+    let python = "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details({'count': count, 'close': close}) for count, close in [(3, False), (3, False), (2, True), (1, False)]]))";
+    let typescript = "import {runDetails} from './agents/desk/agent.mts'; console.log(JSON.stringify([[3, false], [3, false], [2, true], [1, false]].map(([count, close]) => runDetails({count, close}))));";
     for (lang, program, file, runner) in [
         (ScorerLang::Python, "python3", "check.py", python),
         (ScorerLang::Typescript, "node", "check.mts", typescript),
@@ -6778,8 +6969,8 @@ fn a_conversation_that_comes_back_is_a_loop_in_data_and_code() {
     let asked: std::collections::BTreeSet<usize> = traces.iter().map(|trace| rounds(trace)).collect();
     assert!(asked.contains(&1) && asked.len() > 1, "{asked:?}");
     // the runs draw from a seeded source, so the rounds they take are the same wherever the test runs
-    let python = "from bot_agent import run_details\nimport json, random\ndraw = random.Random(7).random\nprint(json.dumps([run_details(random_source=draw) for _ in range(16)]))";
-    let typescript = "import {runDetails} from './bot_agent.mts'; let state = 7; const draw = () => (state = (state * 48271) % 2147483647) / 2147483647; console.log(JSON.stringify([...Array(16).keys()].map(() => runDetails(undefined, draw))));";
+    let python = "from agents.bot.agent import run_details\nimport json, random\ndraw = random.Random(7).random\nprint(json.dumps([run_details(random_source=draw) for _ in range(16)]))";
+    let typescript = "import {runDetails} from './agents/bot/agent.mts'; let state = 7; const draw = () => (state = (state * 48271) % 2147483647) / 2147483647; console.log(JSON.stringify([...Array(16).keys()].map(() => runDetails(undefined, draw))));";
     for (lang, program, file, runner) in [
         (ScorerLang::Python, "python3", "check.py", python),
         (ScorerLang::Typescript, "node", "check.mts", typescript),
@@ -6798,7 +6989,7 @@ fn a_conversation_that_comes_back_is_a_loop_in_data_and_code() {
         // the members come back to one place, so the agent takes rounds from there and holds no state
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         let agent = (assembly.files.iter())
-            .find(|file| file.name.contains("bot_agent.") && !file.name.contains("types"))
+            .find(|file| file.name.contains("/bot/agent.") && !file.name.contains("types"))
             .map(|file| file.contents.clone())
             .unwrap();
         let round = if lang == ScorerLang::Python {
@@ -6843,7 +7034,7 @@ fn a_composition_agrees_in_data_and_code() {
         "python3",
         "check.py",
         &format!(
-            "from support_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
+            "from agents.support.agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
         ),
     );
     let typescript = execute_generated(
@@ -6852,7 +7043,7 @@ fn a_composition_agrees_in_data_and_code() {
         "node",
         "check.mts",
         &format!(
-            "import {{runDetails}} from './support_agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+            "import {{runDetails}} from './agents/support/agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
         ),
     );
     for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
@@ -6872,7 +7063,7 @@ fn a_composition_agrees_in_data_and_code() {
     let module = |lang: ScorerLang| {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         (assembly.files.iter())
-            .find(|file| file.name.contains("support_agent.") && !file.name.contains("runtime"))
+            .find(|file| file.name.contains("/support/agent.") && !file.name.contains("runtime"))
             .map(|file| file.contents.clone())
             .unwrap()
     };
@@ -6904,7 +7095,7 @@ fn a_composition_agrees_in_data_and_code() {
     assert_ne!(read, CONVERSED);
     let assembly = code::assemble_agents(&lower(&read).unwrap(), ScorerLang::Python, &CodeTarget::new("local-test")).unwrap();
     let kept = (assembly.files.iter())
-        .find(|file| file.name.contains("support_agent.") && !file.name.contains("runtime"))
+        .find(|file| file.name.contains("/support/agent.") && !file.name.contains("runtime"))
         .unwrap();
     assert!(kept.contents.contains("\"kind\": \"ask\""), "{}", kept.contents);
     assert!(kept.contents.contains("\"component\": \"shopper\""), "{}", kept.contents);
@@ -6977,7 +7168,7 @@ fn a_belief_and_the_record_disagree_at_the_same_turn_for_the_same_seed() {
         "python3",
         "check.py",
         &format!(
-            "from support_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
+            "from agents.support.agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
         ),
     );
     let typescript = execute_generated(
@@ -6986,7 +7177,7 @@ fn a_belief_and_the_record_disagree_at_the_same_turn_for_the_same_seed() {
         "node",
         "check.mts",
         &format!(
-            "import {{runDetails}} from './support_agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+            "import {{runDetails}} from './agents/support/agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
         ),
     );
     for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
@@ -7121,7 +7312,7 @@ fn a_message_said_piece_by_piece_agrees_in_data_and_code() {
         "python3",
         "check.py",
         &format!(
-            "from support_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
+            "from agents.support.agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(8)]))"
         ),
     );
     let typescript = execute_generated(
@@ -7130,7 +7321,7 @@ fn a_message_said_piece_by_piece_agrees_in_data_and_code() {
         "node",
         "check.mts",
         &format!(
-            "import {{runDetails}} from './support_agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+            "import {{runDetails}} from './agents/support/agent.mts'; console.log(JSON.stringify([...Array(8).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
         ),
     );
     for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
@@ -7142,7 +7333,7 @@ fn a_message_said_piece_by_piece_agrees_in_data_and_code() {
     let module = |lang: ScorerLang| {
         let assembly = code::assemble_agents(&model, lang, &CodeTarget::new("local-test")).unwrap();
         (assembly.files.iter())
-            .find(|file| file.name.contains("support_agent.") && !file.name.contains("runtime"))
+            .find(|file| file.name.contains("/support/agent.") && !file.name.contains("runtime"))
             .map(|file| file.contents.clone())
             .unwrap()
     };
@@ -7286,7 +7477,7 @@ fn a_graph_is_a_step_and_its_steps_run_where_it_stands() {
         "python3",
         "check.py",
         &format!(
-            "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(4)]))"
+            "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(4)]))"
         ),
     );
     let typescript = execute_generated(
@@ -7295,7 +7486,7 @@ fn a_graph_is_a_step_and_its_steps_run_where_it_stands() {
         "node",
         "check.mts",
         &format!(
-            "import {{runDetails}} from './desk_agent.mts'; console.log(JSON.stringify([...Array(4).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+            "import {{runDetails}} from './agents/desk/agent.mts'; console.log(JSON.stringify([...Array(4).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
         ),
     );
     for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
@@ -7414,7 +7605,7 @@ fn a_state_reads_what_its_member_holds_and_what_ran_inside_an_earlier_state() {
         "python3",
         "check.py",
         &format!(
-            "from returns_agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(4)]))"
+            "from agents.returns.agent import run_details\nimport json\nprint(json.dumps([run_details(seed={seed}, trace=trace) for trace in range(4)]))"
         ),
     );
     let typescript = execute_generated(
@@ -7423,7 +7614,7 @@ fn a_state_reads_what_its_member_holds_and_what_ran_inside_an_earlier_state() {
         "node",
         "check.mts",
         &format!(
-            "import {{runDetails}} from './returns_agent.mts'; console.log(JSON.stringify([...Array(4).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
+            "import {{runDetails}} from './agents/returns/agent.mts'; console.log(JSON.stringify([...Array(4).keys()].map(trace => runDetails(undefined, Math.random, {seed}, trace))));"
         ),
     );
     for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
@@ -7471,7 +7662,7 @@ fn agrees(source: &str, agent: &str, traces: usize, seed: Option<u64>) -> (Vec<V
         "python3",
         "check.py",
         &format!(
-            "from {agent}_agent import run_details\nimport json\nprint(json.dumps([{python} for trace in range({traces})]))"
+            "from agents.{agent}.agent import run_details\nimport json\nprint(json.dumps([{python} for trace in range({traces})]))"
         ),
     );
     let typescript = execute_generated(
@@ -7480,7 +7671,7 @@ fn agrees(source: &str, agent: &str, traces: usize, seed: Option<u64>) -> (Vec<V
         "node",
         "check.mts",
         &format!(
-            "import {{runDetails}} from './{agent}_agent.mts'; console.log(JSON.stringify([...Array({traces}).keys()].map(trace => {typescript})));"
+            "import {{runDetails}} from './agents/{agent}/agent.mts'; console.log(JSON.stringify([...Array({traces}).keys()].map(trace => {typescript})));"
         ),
     );
     for (lang, runs) in [("python", &python), ("typescript", &typescript)] {
@@ -7492,10 +7683,7 @@ fn agrees(source: &str, agent: &str, traces: usize, seed: Option<u64>) -> (Vec<V
         }
     }
     let assembly = code::assemble_agents(&model, ScorerLang::Python, &CodeTarget::new("local-test")).unwrap();
-    let written = (assembly.files.iter())
-        .find(|file| file.name.ends_with(&format!("{agent}_agent.py")))
-        .map(|file| file.contents.clone())
-        .unwrap();
+    let written = workflow(&assembly, agent);
     (made, written)
 }
 
@@ -7923,8 +8111,8 @@ fn a_system_tool_in_a_graph_used_twice_is_one_function_keyed_by_its_request() {
         -|:control|->(second:marking);
 "#;
     let model = lower(source).unwrap();
-    let python = "from desk_agent import run_details\nimport json\nprint(json.dumps([run_details({'key': key}) for key in ['a', 'b', 'a']]))";
-    let typescript = "import {runDetails} from './desk_agent.mts'; console.log(JSON.stringify(['a', 'b', 'a'].map((key) => runDetails({key}))))";
+    let python = "from agents.desk.agent import run_details\nimport json\nprint(json.dumps([run_details({'key': key}) for key in ['a', 'b', 'a']]))";
+    let typescript = "import {runDetails} from './agents/desk/agent.mts'; console.log(JSON.stringify(['a', 'b', 'a'].map((key) => runDetails({key}))))";
     for (lang, program, file, runner) in [
         (ScorerLang::Python, "python3", "check.py", python),
         (ScorerLang::Typescript, "node", "check.mts", typescript),

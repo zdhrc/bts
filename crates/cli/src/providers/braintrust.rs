@@ -94,7 +94,7 @@ impl CodeAdapter for Adapter {
             .join(" ");
         println!(
             "from {} run: bt functions push --if-exists replace {names}",
-            out.join("src/scorers").display()
+            out.join("src/evals/scorers").display()
         );
     }
 }
