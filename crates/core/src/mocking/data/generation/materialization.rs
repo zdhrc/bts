@@ -15,7 +15,7 @@ const EVENT_SLOT: Duration = Duration::from_millis(100);
 /// How traces arrive across the window.
 #[derive(Debug, Clone)]
 pub enum Distribution {
-    /// Evenly spaced, with the last trace ending as the window does.
+    /// Evenly spaced. With a system the last trace starts at the window end.
     Even,
     /// Drawn in proportion to a rate over the clock, so busy stretches get more traces and quiet ones get gaps.
     Rate(Rate),
@@ -330,7 +330,7 @@ impl Materializer {
         let last_descendants = last_descendants(&plan.events);
         let mut starts = vec![Duration::ZERO; plan.events.len()];
         let mut ends = vec![Duration::ZERO; plan.events.len()];
-        let places = places(&plan.events, &last_descendants);
+        let places = places(&plan.events, &last_descendants, plan.arrivals.as_ref().map(|_| 0));
         for trace in plan.traces.iter() {
             layout(
                 &plan.events,
@@ -366,58 +366,39 @@ impl Materializer {
             .collect::<Option<Box<[_]>>>()
             .ok_or_else(overflow)?;
 
-        // leave room after the trace for scorer spans, even when filtered out
-        let max_extent = plan.traces.iter().map(|trace| ends[trace.start]).max().unwrap_or_default();
-        let max_extent = if plan.scorer_postlude {
-            max_extent
-                .checked_add(EVENT_SLOT)
-                .ok_or_else(|| Error::new(ErrorKind::TimestampOutOfRange, EventRef(0)))?
-        } else {
-            max_extent
-        };
-        let available = over
-            .checked_sub(max_extent)
-            .ok_or_else(|| Error::new(ErrorKind::WindowTooShort, EventRef(0)))?;
-        let window_start = now
-            .checked_sub(over)
-            .ok_or_else(|| Error::new(ErrorKind::TimestampOutOfRange, EventRef(0)))?;
-        let mut anchors = Vec::with_capacity(plan.events.len());
-        let whole = [plan.traces.len()];
-        let groups = if plan.groups.is_empty() {
-            &whole[..]
-        } else {
-            &plan.groups[..]
-        };
-        let mut first = 0;
-        for (group, (count, distribution)) in groups.iter().zip(distributions).enumerate() {
-            let last_index = count.saturating_sub(1);
-            let positions = match distribution {
-                Distribution::Even => None,
-                // each stream after the first draws its own arrivals
-                Distribution::Rate(rate) => Some(
-                    rate.positions(
-                        *count,
-                        window_start,
-                        over,
-                        available,
-                        seed.unwrap_or_default() ^ (group as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-                    )
-                    .ok_or_else(|| Error::new(ErrorKind::EmptyRate, EventRef(0)))?,
-                ),
-            };
-            for (index, trace) in plan.traces[first..first + count].iter().enumerate() {
-                let position = match &positions {
-                    Some(positions) => positions[index],
-                    None if last_index == 0 => 1.0,
-                    None => index as f64 / last_index as f64,
+        let window_start = now.checked_sub(over).ok_or_else(overflow)?;
+        let offsets;
+        let arrivals = match &plan.arrivals {
+            Some(arrivals) => arrivals.as_ref(),
+            None => {
+                // no system clock, so fit the scorers too
+                let longest = plan.traces.iter().map(|trace| ends[trace.start]).max().unwrap_or_default();
+                let extent = if plan.scorer_postlude {
+                    longest.checked_add(EVENT_SLOT).ok_or_else(overflow)?
+                } else {
+                    longest
                 };
-                let anchor = window_start
-                    .checked_add(available.mul_f64(position))
-                    .ok_or_else(|| Error::new(ErrorKind::TimestampOutOfRange, EventRef(trace.start)))?;
-
-                anchors.extend(std::iter::repeat_n(anchor, trace.len()));
+                let available = over
+                    .checked_sub(extent)
+                    .ok_or_else(|| Error::new(ErrorKind::WindowTooShort, EventRef(0)))?;
+                let whole = [plan.traces.len()];
+                let groups = if plan.groups.is_empty() { &whole[..] } else { &plan.groups };
+                let when = When {
+                    over,
+                    now,
+                    distributions: distributions.to_vec(),
+                    seed: seed.unwrap_or_default(),
+                };
+                offsets = clocks(groups, &when, available).ok_or_else(|| Error::new(ErrorKind::EmptyRate, EventRef(0)))?;
+                &offsets
             }
-            first += count;
+        };
+        let mut anchors = Vec::with_capacity(plan.events.len());
+        for (trace, offset) in plan.traces.iter().zip(arrivals) {
+            let anchor = window_start
+                .checked_add(*offset)
+                .ok_or_else(|| Error::new(ErrorKind::TimestampOutOfRange, EventRef(trace.start)))?;
+            anchors.extend(std::iter::repeat_n(anchor, trace.len()));
         }
 
         Ok(Self {
@@ -620,6 +601,38 @@ fn model_usage(input: Option<&JsonValue>, metrics: &mut JsonMap<String, JsonValu
     }
 }
 
+pub(super) fn elapsed(events: &[EventPlan], index: usize, began: &Began, end: &Moment) -> Result<Duration, Error> {
+    let last = last_descendants(events);
+    let places = places(events, &last, Some(index));
+    let mut starts = vec![Duration::ZERO; events.len()];
+    let mut ends = starts.clone();
+    layout(events, &last, &places, 0, Duration::ZERO, &mut starts, &mut ends)?;
+    let overflow = || Error::new(ErrorKind::TimestampOutOfRange, EventRef(0));
+    let opened = |event: &EventRef| {
+        starts[event.0]
+            .checked_add(pause(places[event.0], 0, 5, 45))
+            .ok_or_else(overflow)
+    };
+    let (start, base) = match began {
+        Began::Span(event) => (starts[event.0], opened(event)?),
+        Began::Reached(parent, moment) => {
+            let base = parent.as_ref().map(opened).transpose()?.unwrap_or_default();
+            (reached(moment, base, &places, &ends).ok_or_else(overflow)?, base)
+        }
+    };
+    Ok(reached(end, base, &places, &ends).ok_or_else(overflow)?.saturating_sub(start))
+}
+
+// count joins and earlier siblings just like the trace does
+pub(super) fn call_start(events: &[EventPlan], call: EventRef, index: usize) -> Result<Duration, Error> {
+    let last = last_descendants(events);
+    let places = places(events, &last, Some(index));
+    let mut starts = vec![Duration::ZERO; events.len()];
+    let mut ends = starts.clone();
+    layout(events, &last, &places, 0, Duration::ZERO, &mut starts, &mut ends)?;
+    Ok(starts[call.0])
+}
+
 // scorer children start after their parent ends and do not change its timing
 fn layout(
     events: &[EventPlan],
@@ -661,6 +674,7 @@ fn layout(
 // when a moment is reached, for the children of a span that opened at `opened`
 fn reached(moment: &Moment, opened: Duration, places: &[u64], ends: &[Duration]) -> Option<Duration> {
     match moment {
+        Moment::At(offset) => Some(*offset),
         Moment::Opened => Some(opened),
         Moment::Ended(event) => ends[event.0].checked_add(pause(places[event.0], 1, 1, 12)),
         Moment::Passed(count, moments) => {
@@ -676,10 +690,17 @@ fn reached(moment: &Moment, opened: Duration, places: &[u64], ends: &[Duration])
 
 // where each span sits among the application spans of a run
 // scorer spans and what is under them do not count, so leaving them out moves nothing else
-fn places(events: &[EventPlan], last_descendants: &[usize]) -> Vec<u64> {
+fn places(events: &[EventPlan], last_descendants: &[usize], mut trace: Option<usize>) -> Vec<u64> {
     let mut places = Vec::with_capacity(events.len());
     let (mut place, mut scored_until) = (0, None);
     for (index, event) in events.iter().enumerate() {
+        // plan order can differ from arrival order
+        if event.parent.is_none()
+            && let Some(index) = &mut trace
+        {
+            place = (*index as u64) << 32;
+            *index += 1;
+        }
         if scored_until.is_some_and(|last| index > last) {
             scored_until = None;
         }
@@ -715,22 +736,20 @@ pub(super) struct When<'a> {
     pub seed: u64,
 }
 
-/// How far into the window each trace starts, in seconds, in the order the traces are planned.
-///
-/// The window is taken whole, so a trace starts within the length of the longest trace of where it is written.
-pub(super) fn clocks(groups: &[usize], when: &When<'_>) -> Vec<f64> {
+/// Trace starts in plan order, measured from the beginning of the window.
+pub(super) fn clocks(groups: &[usize], when: &When<'_>, available: Duration) -> Option<Vec<Duration>> {
     let mut clocks = Vec::new();
     let window_start = when.now.checked_sub(when.over).unwrap_or(UNIX_EPOCH);
     for (group, count) in groups.iter().enumerate() {
         let distribution = when.distributions.get(group).or(when.distributions.last());
         let positions = match distribution {
-            Some(Distribution::Rate(rate)) => rate.positions(
+            Some(Distribution::Rate(rate)) => Some(rate.positions(
                 *count,
                 window_start,
                 when.over,
-                when.over,
+                available,
                 when.seed ^ (group as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-            ),
+            )?),
             _ => None,
         };
         let last = count.saturating_sub(1);
@@ -740,10 +759,10 @@ pub(super) fn clocks(groups: &[usize], when: &When<'_>) -> Vec<f64> {
                 None if last == 0 => 1.0,
                 None => index as f64 / last as f64,
             };
-            when.over.as_secs_f64() * position
+            available.mul_f64(position)
         }));
     }
-    clocks
+    Some(clocks)
 }
 
 pub(super) fn materialize(
@@ -963,6 +982,7 @@ mod tests {
             }]),
             traces: Box::new([0..1]),
             scorer_postlude: false,
+            arrivals: None,
             groups: Box::default(),
             epochs: Box::default(),
         };

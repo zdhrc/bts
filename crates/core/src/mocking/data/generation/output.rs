@@ -12,10 +12,13 @@ use crate::providers::time::{self, Reading};
 use crate::selection::filter::WriteFilter;
 use bts_lang::walking::{Datum, Enabling, Failure, FailureKind, Instances, Occurred, Outcome, Part, Plan as Walk, run, unfold};
 use bts_lang::{ArrayElem, BindingId, ElementId, Object, ObjectField, Value, VertexId};
+use std::cell::Cell;
 use std::collections::BTreeMap as JsonMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
+use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -25,6 +28,8 @@ pub(super) struct Plan {
     pub(super) attachments: Box<[Attachment]>,
     // keep application times the same with or without scorer spans
     pub(super) scorer_postlude: bool,
+    // a system clock fixes arrivals before the walk
+    pub(super) arrivals: Option<Box<[Duration]>>,
     // how many traces each stream of arrivals has, in order, and empty when all arrive as one
     pub(super) groups: Box<[usize]>,
     // each time a composition that keeps a clock started, with the trace it was in, for the reads of how long it has run
@@ -120,6 +125,7 @@ impl Mark {
 // A point in the time of a trace, told by what has happened by then. Spans that begin at one point overlap.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Moment {
+    At(Duration),
     // the parent span is open and ready for what is inside it
     Opened,
     // a span has ended
@@ -231,6 +237,8 @@ struct Reader<'a> {
     begun: HashSet<usize>,
     // whether a read of a clock was placed in a field since this was last cleared
     marked: bool,
+    scheduling: bool,
+    calls: Option<&'a JsonMap<usize, Duration>>,
 }
 
 impl<'a> Reader<'a> {
@@ -258,6 +266,8 @@ impl<'a> Reader<'a> {
             epochs,
             begun: HashSet::new(),
             marked: false,
+            scheduling: false,
+            calls: None,
         }
     }
 
@@ -713,7 +723,9 @@ impl<'a> Reader<'a> {
                         }
                         let event = EventRef(self.events.len());
                         self.marked = false;
-                        let (fields, scores) = if kind == EventKind::Scorer {
+                        let (fields, scores) = if self.scheduling {
+                            (EventFields::default(), None)
+                        } else if kind == EventKind::Scorer {
                             let fields = self.scorer(occurrence, vertex, &name, parent)?;
                             let score = fields.output.as_ref().and_then(|output| match output {
                                 JsonValue::Object(output) => output.get("score").cloned(),
@@ -732,7 +744,10 @@ impl<'a> Reader<'a> {
                             fields,
                             scores,
                             duration,
-                            begins: after.clone(),
+                            begins: self
+                                .calls
+                                .and_then(|calls| calls.get(&occurrence))
+                                .map_or_else(|| after.clone(), |offset| Moment::At(*offset)),
                             // a scorer's input is what its span holds, marks and all
                             timed: match (kind, parent) {
                                 (EventKind::Scorer, Some(scored)) => self.events[scored.0].timed,
@@ -813,6 +828,7 @@ fn failed(graph: &bts_lang::Model, plan: &Walk, failure: &Failure) -> Error {
         FailureKind::Ambiguous => ErrorKind::AmbiguousRead,
         FailureKind::Unsupplied => ErrorKind::Unsupplied,
         FailureKind::Environment => ErrorKind::InvalidCall,
+        FailureKind::Deadlock => ErrorKind::Deadlock,
         _ => ErrorKind::Unsupported,
     };
     // a failure inside a definition is reported where the author wrote the element, since the definition is not theirs to change
@@ -857,6 +873,131 @@ fn entry(outcome: &Outcome, agent: &WalkedAgent) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
+// timing only for now, unfinished spans may need this reply
+pub(super) struct Schedule<'a> {
+    agent: &'a WalkedAgent,
+    task: Option<VertexId>,
+    filter: &'a WriteFilter,
+    start: Duration,
+    index: usize,
+    calls: std::cell::RefCell<JsonMap<usize, Duration>>,
+    pub(super) now: Cell<Duration>,
+    pub(super) changes: Cell<usize>,
+    // wait for the request start and a matching offer
+    pub(super) pending: Cell<Option<(Duration, Option<VertexId>)>>,
+}
+
+fn shared_windows(graph: &bts_lang::Model) -> bool {
+    graph
+        .bindings
+        .iter()
+        .any(|b| b.property && (b.path == ["invariant"] || b.path == ["guard"] && time::reads_clock(graph, &b.value)))
+}
+
+struct Progress {
+    events: Vec<EventPlan>,
+    epochs: Vec<Epoch>,
+    end: Moment,
+}
+
+impl<'a> Schedule<'a> {
+    fn new(agent: &'a WalkedAgent, filter: &'a WriteFilter, index: usize, start: Duration, task: Option<VertexId>) -> Rc<Self> {
+        Rc::new(Self {
+            agent,
+            filter,
+            index,
+            start,
+            task,
+            calls: Default::default(),
+            now: Cell::new(start),
+            changes: Default::default(),
+            pending: Default::default(),
+        })
+    }
+
+    pub(super) fn started(&self, occurrence: usize, at: Duration) {
+        self.calls.borrow_mut().insert(occurrence, at - self.start);
+    }
+
+    pub(super) fn wait(&self, occurrence: usize, delay: Duration) {
+        if let Some(offset) = self.calls.borrow_mut().get_mut(&occurrence) {
+            *offset += delay;
+        }
+    }
+
+    pub(super) fn elapsed(
+        &self,
+        graph: &bts_lang::Model,
+        outcome: &Outcome,
+        composition: VertexId,
+        last: usize,
+    ) -> Result<Option<Duration>, String> {
+        let Some(Progress { events, epochs, end }) = self.through(graph, outcome, last, &[composition])? else {
+            return Ok(None);
+        };
+        let Some(epoch) = epochs.last() else {
+            return Ok(None);
+        };
+        super::materialization::elapsed(&events, self.index, &epoch.began, &end)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    fn through(
+        &self,
+        graph: &bts_lang::Model,
+        outcome: &Outcome,
+        occurrence: usize,
+        keeping: &[VertexId],
+    ) -> Result<Option<Progress>, String> {
+        let root = match self.task {
+            Some(task) => outcome
+                .steps()
+                .find(|(_, step)| matches!(step.what, Occurred::Step { element, .. } if element == ElementId::Vertex(task)))
+                .map(|(index, _)| index),
+            None => entry(outcome, self.agent),
+        };
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        let (mut events, mut attachments, mut epochs) = (Vec::new(), Vec::new(), Vec::new());
+        let calls = self.calls.borrow();
+        let mut reader = Reader::new(
+            graph,
+            &self.agent.plan,
+            outcome,
+            self.filter,
+            root,
+            keeping,
+            (&mut events, &mut attachments, &mut epochs),
+        );
+        reader.scheduling = true;
+        reader.calls = Some(&calls);
+        reader
+            .emit(if self.task.is_some() { root } else { 0 }, None, Moment::Opened)
+            .map_err(|e| e.to_string())?;
+        let end = reader.times[occurrence].take();
+        Ok(end.map(|end| Progress { events, epochs, end }))
+    }
+
+    pub(super) fn arrive(&self, graph: &bts_lang::Model, outcome: &Outcome) -> Result<Duration, String> {
+        let current = outcome.occurrences.len() - 1;
+        let Some(Progress {
+            events,
+            end: Moment::Ended(call),
+            ..
+        }) = self.through(graph, outcome, current, &[])?
+        else {
+            return Ok(self.start);
+        };
+        let offset = super::materialization::call_start(&events, call, self.index).map_err(|error| error.to_string())?;
+        self.calls.borrow_mut().insert(current, offset);
+        self.start
+            .checked_add(offset)
+            .ok_or_else(|| "system clock is out of range".to_owned())
+    }
+}
+
 pub(super) fn plan_with_filter(
     model: &Model,
     count: usize,
@@ -897,6 +1038,69 @@ pub(super) fn plan_streams(
     planned(model, order, groups.into(), seed, filter, when)
 }
 
+// only the systems and clock are shared across traces
+fn interleave(
+    model: &Model,
+    order: &[&WalkedAgent],
+    starts: &[Duration],
+    filter: &WriteFilter,
+    seed: u64,
+    kept: Kept,
+) -> Result<Vec<Option<Completed>>, Error> {
+    use bts_lang::walking::Execution;
+    let walked = walked(model);
+    let graph = &walked.graph;
+    // start walks as they come up, breaking ties by trace index
+    let mut queue: JsonMap<_, _> = starts.iter().enumerate().map(|(i, &start)| ((start, i), None)).collect();
+    let kept = Rc::new(std::cell::RefCell::new(kept));
+    let mut waiting: HashMap<VertexId, HashSet<(Duration, usize)>> = HashMap::new();
+    let mut completed = vec![None; order.len()];
+    while let Some(((now, index), walk)) = queue.pop_first() {
+        let agent = order[index];
+        let plan = &agent.plan;
+        let (mut walk, schedule) = walk.unwrap_or_else(|| {
+            let schedule = Schedule::new(agent, filter, index, now, None);
+            let mut env = Mocking::with_systems(graph, plan, model.functions, &walked.supplied, seed, kept.clone());
+            env.schedule = Some(schedule.clone());
+            (Execution::new(graph, plan, env, index), schedule)
+        });
+        schedule.now.set(now);
+        if let Some((due, Some(owner))) = schedule.pending.get()
+            && let Some(calls) = waiting.get_mut(&owner)
+        {
+            calls.remove(&(due, index));
+        }
+        let result = walk.resume();
+        // a state change can let a waiting call in sooner
+        for owner in kept.borrow_mut().changed.drain(..) {
+            for key in waiting.remove(&owner).into_iter().flatten() {
+                if let Some(walk) = queue.remove(&key) {
+                    queue.insert((now, key.1), walk);
+                }
+            }
+        }
+        match result {
+            Poll::Ready(outcome) => {
+                if let Some(failure) = outcome.failures[..outcome.halted].first() {
+                    return Err(failed(graph, plan, failure));
+                }
+                kept.borrow_mut().completed(index);
+                completed[index] = Some((outcome, Some(schedule.calls.take())));
+            }
+            Poll::Pending => {
+                let (due, owner) = schedule.pending.get().expect("a suspended walk has a pending call");
+                if let Some(owner) = owner {
+                    waiting.entry(owner).or_default().insert((due, index));
+                }
+                queue.insert((due, index), Some((walk, schedule)));
+            }
+        }
+    }
+    Ok(completed)
+}
+
+type Completed = (Outcome, Option<JsonMap<usize, Duration>>);
+
 fn planned(
     model: &Model,
     order: Vec<&WalkedAgent>,
@@ -913,38 +1117,43 @@ fn planned(
     let mut attachments = Vec::new();
     let mut epochs = Vec::new();
     let keeping = keeping(graph);
-    // A system holds what it holds for the whole run, so traces that reach one are walked in the
-    // order they start, each after what the ones before it changed.
-    let kept = std::rc::Rc::new(std::cell::RefCell::new(Kept::new(graph, seed)));
-    let mut ahead: Vec<Option<Outcome>> = Vec::new();
-    if kept.borrow().any() {
-        let whole = [order.len()];
-        let clocks = when.map(|when| clocks(if groups.is_empty() { &whole } else { &groups }, when));
-        let clock = |index: usize| clocks.as_ref().and_then(|clocks| clocks.get(index)).copied().unwrap_or(0.0);
-        let mut turns: Vec<usize> = (0..order.len()).collect();
-        turns.sort_by(|left, right| clock(*left).total_cmp(&clock(*right)));
-        ahead.resize_with(order.len(), || None);
-        for index in turns {
-            kept.borrow_mut().begin(clock(index));
-            let agent = order[index];
-            let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed).keeping(kept.clone());
-            ahead[index] = Some(ran(model, &agent.plan, &environment, index)?);
-        }
-    }
+    let kept = Kept::new(graph, seed);
+    let whole = [order.len()];
+    let starts = when
+        .filter(|_| kept.any())
+        .and_then(|when| clocks(if groups.is_empty() { &whole } else { &groups }, when, when.over));
+    let mut ahead = if kept.any() {
+        let fallback;
+        let times = match &starts {
+            Some(times) => times,
+            None => {
+                fallback = vec![Duration::ZERO; order.len()];
+                &fallback
+            }
+        };
+        interleave(model, &order, times, filter, seed, kept)?
+    } else {
+        Vec::new()
+    };
+    let shared = shared_windows(graph);
     for (index, agent) in order.into_iter().enumerate() {
         // every draw is addressed by the seed, the trace index and its place in the plan,
         // so a trace's values depend on nothing generated before it unless it reaches a system
-        let outcome = match ahead.get_mut(index).and_then(Option::take) {
+        let (outcome, calls) = match ahead.get_mut(index).and_then(Option::take) {
             Some(outcome) => outcome,
             None => {
-                let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed);
-                ran(model, &agent.plan, &environment, index)?
+                let mut environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed);
+                if shared {
+                    environment.schedule = Some(Schedule::new(agent, filter, index, Duration::ZERO, None));
+                }
+                (ran(model, &agent.plan, &environment, index)?, None)
             }
         };
         let start = events.len();
         if let Some(entry) = entry(&outcome, agent) {
             let into = (&mut events, &mut attachments, &mut epochs);
             let mut reader = Reader::new(graph, &agent.plan, &outcome, filter, entry, &keeping, into);
+            reader.calls = calls.as_ref();
             reader.emit(0, None, Moment::Opened)?;
         }
         traces.push(start..events.len());
@@ -954,6 +1163,7 @@ fn planned(
         traces: traces.into_boxed_slice(),
         attachments: attachments.into_boxed_slice(),
         scorer_postlude,
+        arrivals: starts.map(Vec::into_boxed_slice),
         groups,
         epochs: epochs.into_boxed_slice(),
     })
@@ -976,9 +1186,13 @@ pub(super) fn plan_experiment(
     let agent = (walked.agents.iter())
         .find(|agent| agent.plan.steps().iter().any(|step| step.element == ElementId::Vertex(task)))
         .expect("a validated experiment task belongs to an agent");
-    let environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed).fed(task, row);
-    let outcome = run(graph, &agent.plan, &environment, index);
     let filter = "part.kind != \"scorer\"".parse().expect("valid scorer filter");
+    let mut environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed).fed(task, row);
+    if shared_windows(graph) {
+        environment.schedule = Some(Schedule::new(agent, &filter, 0, Duration::ZERO, Some(task)));
+    }
+    let outcome = run(graph, &agent.plan, &environment, index);
+    let calls = environment.schedule.map(|schedule| schedule.calls.take());
     let mut events = Vec::new();
     let mut attachments = Vec::new();
     let mut epochs = Vec::new();
@@ -1001,6 +1215,7 @@ pub(super) fn plan_experiment(
         let into = (&mut events, &mut attachments, &mut epochs);
         let mut reader = Reader::new(graph, &agent.plan, &outcome, &filter, from, &keeping, into);
         reader.row = Some((task, row));
+        reader.calls = calls.as_ref();
         reader.emit(from, None, Moment::Opened)?;
     }
     let traces = std::iter::once(0..events.len()).collect::<Vec<_>>();
@@ -1009,6 +1224,7 @@ pub(super) fn plan_experiment(
         traces: traces.into_boxed_slice(),
         attachments: attachments.into_boxed_slice(),
         scorer_postlude: false,
+        arrivals: None,
         groups: Box::default(),
         epochs: epochs.into_boxed_slice(),
     })
@@ -1132,6 +1348,7 @@ pub(super) fn plan_case_data(model: &Model, case: &Case, seed: u64) -> Result<Pl
         traces: std::iter::once(0..1).collect(),
         attachments: attachments.into_boxed_slice(),
         scorer_postlude: false,
+        arrivals: None,
         groups: Box::default(),
         epochs: Box::default(),
     })
@@ -1182,6 +1399,7 @@ pub enum ErrorKind {
     ScorerReasonNotString,
     DurationOutOfRange,
     InvalidCall,
+    Deadlock,
     ClampBoundsOutOfOrder,
     EmptySplitSeparator,
     JoinElementNotScalar,
@@ -1221,6 +1439,7 @@ impl fmt::Display for ErrorKind {
             Self::ScorerReasonNotString => "synthetic scorer reason is not a string",
             Self::DurationOutOfRange => "duration is not a positive number of seconds",
             Self::InvalidCall => "invalid provider function call",
+            Self::Deadlock => "no component can move",
             Self::ClampBoundsOutOfOrder => "clamp bounds are out of order",
             Self::EmptySplitSeparator => "split separator is empty",
             Self::InvalidRender => "render requires balanced braces and named string, number, or boolean values",

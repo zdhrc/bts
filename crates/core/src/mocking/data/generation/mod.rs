@@ -70,7 +70,11 @@ impl std::error::Error for PrepareError {
     }
 }
 
-/// Evaluates a compiled model and places its traces in the window ending at `now`.
+/// Evaluates a compiled model over the window ending at `now`.
+///
+/// With a system the window bounds trace starts. Overlapping traces share records
+/// and clocks in order of call start time. A tool sees the
+/// system state at the start of its span, which can fall after `now`.
 ///
 /// The model must preserve compiler-established references, types, and scopes.
 /// This does not resolve attachment paths, read files, or deliver events. Use
