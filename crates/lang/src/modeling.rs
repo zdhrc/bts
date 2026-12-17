@@ -3826,7 +3826,13 @@ impl Modeler {
                 binding.value.clone()
             };
             pending.extend(expr::dependencies(&definition));
-            bindings.push((id, definition, self.model.bindings[id.0].ty));
+            let object = !binding.property
+                && self
+                    .model
+                    .kind_of(binding.owner)
+                    .detail::<crate::ObjectComparison>()
+                    .is_some_and(|field| binding.path == [field.0]);
+            bindings.push((id, definition, binding.ty, object));
         }
         ReferenceValue { value, bindings }
     }
@@ -6455,6 +6461,20 @@ impl Modeler {
                 .filter(|(element, around)| **around == holder && matches!(element, ElementId::Vertex(_)))
                 .filter_map(|(element, _)| element.vertex())
                 .collect();
+            let clocks: BTreeMap<_, _> = members
+                .iter()
+                .filter_map(|id| {
+                    let v = &self.model.vertices[id.0];
+                    v.def.detail::<crate::ObjectComparison>()?;
+                    Some((v.name.clone()?, vec![ElementId::Vertex(*id)]))
+                })
+                .collect();
+            if let Some(guard) = props.iter().find(|attr| attr.key == "guard") {
+                self.rule_fields.entry(owner).or_default().push(RuleBindings {
+                    range: guard.range,
+                    values: Rc::new(clocks.clone()),
+                });
+            }
             held.extend(members.iter().filter_map(|member| self.model.vertices[member.0].name.clone()));
             let mut offered: Vec<EdgeId> = (self.served.keys().copied())
                 .filter(|edge| {
@@ -6512,7 +6532,29 @@ impl Modeler {
             }
             for edge in offered {
                 let range = self.model.edges[edge.0].range;
-                let (guard, body) = self.served[&edge].clone();
+                let (mut guard, body) = self.served[&edge].clone();
+                // clock guards schedule the call, record guards check the request
+                if let Some(test) = &mut guard {
+                    let mut timed = false;
+                    each_expr(test, &mut |expr| {
+                        if let ExprKind::Ref { path } = &expr.kind
+                            && clocks.contains_key(&path[0])
+                        {
+                            timed = true;
+                        }
+                    });
+                    if timed {
+                        let props = self.fields.entry((ElementId::Edge(edge), true)).or_default();
+                        if !props.iter().any(|attr| attr.key == "guard") {
+                            props.push(ast::Attr {
+                                key: "guard".into(),
+                                range: test.range,
+                                value: test.clone(),
+                            });
+                        }
+                        guard = None;
+                    }
+                }
                 // the names that stand for the step and the keeper hold wherever the edge is written
                 let mut written = range;
                 for part in guard
@@ -8102,7 +8144,7 @@ impl<'a> Check<'a> {
             if seen.insert(id) {
                 let binding = &self.model.bindings[id.0];
                 pending.extend(expr::dependencies(&binding.value));
-                bindings.push((id, binding.value.clone(), binding.ty));
+                bindings.push((id, binding.value.clone(), binding.ty, false));
             }
         }
         expr::schema_type(
@@ -8131,7 +8173,7 @@ impl<'a> Check<'a> {
             }
             let binding = &self.scope.predicates[id.0];
             pending.extend(expr::dependencies(&binding.value));
-            bindings.push((id, binding.value.clone(), binding.ty));
+            bindings.push((id, binding.value.clone(), binding.ty, false));
         }
         ReferenceValue {
             value: value.clone(),
@@ -9087,6 +9129,7 @@ pub mod kinds {
         Control: Element, Endpoint, Connector, Control => EdgeKind,
         edge("control")
             .extends(Edge)
+            .property("reset", FieldType::Array)
             .summary("Directed progression from source to target. An eligible traversal advances behavior to the target. It does not imply copying source fields into the target.")
             .directed()
             .control(Control)
@@ -9329,6 +9372,22 @@ pub mod kinds {
                 }
                 _ => Ok(()),
             };
+            if let Some(reset) = cx.binding("reset")
+                && cx.kind().derives(Control)
+            {
+                let model = cx.model();
+                let holders = std::iter::successors(Some(cx.element()), |at| {
+                    model.containers.get(at).copied().map(ElementId::Vertex)
+                });
+                if cx.kind().derives(Action)
+                    || cx.kind().call().is_some()
+                    || !holders
+                        .skip(1)
+                        .any(|holder| model.kind_of(holder).container().is_some_and(|kind| kind.keeps()))
+                {
+                    return cx.error_at(reset.range, "`reset` belongs on an internal control edge of a keeper's graph");
+                }
+            }
             every([guard, limit, rank, delay])
         }
     }
@@ -10298,6 +10357,7 @@ mod tests {
                 ("guard", FieldType::Any, false),
                 ("weight", FieldType::Number, false),
                 ("max_traversals", FieldType::Number, false),
+                ("reset", FieldType::Array, false),
                 ("severity", FieldType::Number, true),
             ]
         );
