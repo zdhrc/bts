@@ -796,8 +796,8 @@ fn random_name(lang: ScorerLang) -> &'static str {
 }
 
 // the names an agent's own values and functions may not take
-fn reserved() -> HashSet<String> {
-    "context ExecutionContext input random run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals join_firings joinFirings select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf standing copy_of copyOf"
+pub(super) fn reserved() -> HashSet<String> {
+    "context ExecutionContext systems input random run run_details runDetails run_traced runTraced logger random_source randomSource root scope range len str int bool float type isinstance abs object print None True False def class return for while if else elif in is not and or lambda yield import from as with try except finally pass break continue global nonlocal assert del raise await async match case function const let var new this null true false switch default export extends super typeof void delete throw catch do of enum implements interface package private protected public static arguments eval item_at trim_text format_value duration_seconds checked_number validate_input count_tokens as_list new_uuid sample_range step_history fold_items agent_result slice_items length_of as_count values_equal calculate require_arrivals group_arrivals join_firings joinFirings select_option weighted_option as_number as_boolean as_integer itemAt trimText formatValue durationSeconds checkedNumber validateInput countTokens asList newUuid sampleRange stepHistory foldItems agentResult sliceItems lengthOf asCount valuesEqual requireArrivals groupArrivals selectOption weightedOption asNumber asBoolean asInteger remainder divide parse_input parseInput round_down round_up round_number absolute clamp roundDown roundUp roundNumber seed seeded trace trace_of traceOf standing copy_of copyOf round_currency roundCurrency"
         .split_whitespace()
         .map(str::to_owned)
         .collect()
@@ -819,7 +819,97 @@ pub(crate) fn agent(
     if !traced {
         untraced(&mut agent.functions);
     }
+    if !agent.systems.is_empty() {
+        inject_systems(&mut agent, lang)?;
+    }
     Ok(agent)
+}
+
+// overrides last so positional calls still work
+fn inject_systems(agent: &mut Agent, lang: ScorerLang) -> Result<(), String> {
+    use code::{Parameter, Variable};
+    let python = lang == ScorerLang::Python;
+    let parameter = if python {
+        Parameter::new("systems").keyword().with_default(Expr::Null)
+    } else {
+        let fields = agent
+            .systems
+            .iter()
+            .map(|s| {
+                let methods = s
+                    .functions
+                    .iter()
+                    .map(|f| format!("{:?}", f.name))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                format!("{}?: Pick<{}.System, {}>", s.name, s.name, methods)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Parameter::new("systems")
+            .typed(format!("{{ {fields} }}"))
+            .with_default(Expr::Object(vec![]))
+    };
+    let details_parameters = agent
+        .functions
+        .iter()
+        .find(|f| f.name == details_name(lang))
+        .ok_or("missing agent entry point")?
+        .parameters
+        .len();
+    for function in &mut agent.functions {
+        code::rewrite(&mut function.body, &mut |expr| {
+            if let Expr::Member(base, _) = expr
+                && let Expr::Name(name) = &**base
+                && agent.systems.iter().any(|system| system.name == *name)
+            {
+                **base = Expr::call(
+                    Expr::from("context").member("system"),
+                    vec![Expr::string(name), Expr::from(name.as_str())],
+                );
+            }
+        });
+        if function.name == details_name(lang) {
+            function.parameters.push(parameter.clone());
+            let at = function
+                .body
+                .iter()
+                .position(|statement| {
+                    matches!(statement, Statement::Variable(Variable::Declare {
+                        value: Expr::New { class, .. }, ..
+                    }) if class == "ExecutionContext")
+                })
+                .ok_or("a system needs a run context")?;
+            function.body.insert(
+                at + 1,
+                Statement::Variable(Variable::Assign {
+                    name: Expr::from("context").member("systems"),
+                    value: "systems".into(),
+                }),
+            );
+        } else if matches!(function.name.as_str(), "run" | "run_traced" | "runTraced") {
+            function.parameters.push(parameter.clone());
+            code::rewrite(&mut function.body, &mut |expr| {
+                if let Expr::Call {
+                    function,
+                    args,
+                    keywords,
+                } = expr
+                    && matches!(&**function,Expr::Name(name) if name==details_name(lang))
+                {
+                    if python {
+                        keywords.push(("systems".into(), "systems".into()));
+                    } else {
+                        if args.len() < details_parameters {
+                            args.push(Expr::Null);
+                        }
+                        args.push("systems".into());
+                    }
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Takes the logger out of an agent's functions, for a target that keeps no trace.
@@ -1697,6 +1787,8 @@ fn details_name(lang: ScorerLang) -> &'static str {
     }
 }
 
+pub(super) const ALPHANUMERIC: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
 // The functions of an agent around what its entry function does. `told` is whether the agent
 // reads which trace of a run it is.
 fn assemble(
@@ -1842,14 +1934,35 @@ fn assemble(
             traced.returns = Some("unknown".into());
         }
         let mut functions = vec![details, run, traced];
-        let contracts = if matches!(functions[0].body.get(1), Some(Statement::TraceScope { .. })) {
+        let mut contracts = if matches!(functions[0].body.get(1), Some(Statement::TraceScope { .. })) {
             typing::functions(&mut functions, lang, &numbered, &helpers)
         } else {
             vec![]
         };
         let handed = share(&mut functions, &twins, &constants, lang);
         let held = model.added::<crate::mocking::Systems>();
-        let systems = outside(&mut functions, mocked, held.map_or(&[][..], |systems| &systems.0), lang)?;
+        // use the noun if it's free
+        let nouns: std::collections::HashMap<_, _> = mocked
+            .iter()
+            .flat_map(|system| &system.tools)
+            .filter_map(|(span, _, _)| {
+                let (verb, noun) = span.split_once('_')?;
+                if !matches!(verb, "find" | "fetch" | "record" | "read")
+                    || !noun.starts_with(|c: char| c.is_ascii_lowercase())
+                    || !span.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit())
+                {
+                    return None;
+                }
+                Some((cased(span, lang), cased(noun, lang)))
+            })
+            .collect();
+        let systems = outside(
+            &mut functions,
+            mocked,
+            held.map_or(&[][..], |systems| &systems.0),
+            &mut contracts,
+            lang,
+        )?;
         let constants: Vec<(String, Expr)> = (constants.into_iter()).filter(|(name, _)| handed.contains(name)).collect();
         if seeded {
             let seeded = |source: Expr| Expr::call("seeded", vec![source, "seed".into(), "trace".into()]);
@@ -1894,10 +2007,20 @@ fn assemble(
             });
         }
         for function in &mut functions {
+            let mut used = HashSet::new();
+            code::rewrite(&mut function.body, &mut |expr| {
+                if let Expr::Name(name) = expr {
+                    used.insert(name.clone());
+                }
+            });
+            simplify_steps(&mut function.body, &used);
+        }
+        for function in &mut functions {
             renamed_once(function);
-            one_word(function, lang);
+            one_word(function, lang, &nouns);
         }
         drawn(&mut functions, lang);
+        text_predicates(&mut functions, lang);
         Ok(Agent {
             helpers,
             functions,
@@ -1910,7 +2033,7 @@ fn assemble(
 
 // What a step hands back is its result. A value called an output keeps that name only where the
 // function also holds the result it is a part of, so that one word is not said two ways.
-fn one_word(function: &mut code::Function, lang: ScorerLang) {
+fn one_word(function: &mut code::Function, lang: ScorerLang, nouns: &std::collections::HashMap<String, String>) {
     let (output, result) = match lang {
         ScorerLang::Python => ("_output", "_result"),
         ScorerLang::Typescript => ("Output", "Result"),
@@ -1949,12 +2072,28 @@ fn one_word(function: &mut code::Function, lang: ScorerLang) {
     names.extend(code::declared(&function.body));
     names.sort_unstable();
     names.dedup();
+    let mut occupied = reserved();
+    occupied.extend(names.iter().cloned());
+    occupied.insert(function.name.clone());
+    code::rewrite(&mut function.body, &mut |expr| {
+        if let Expr::Name(name) = expr {
+            occupied.insert(name.clone());
+        }
+    });
     for name in &names {
-        let Some(stem) = name.strip_suffix(output).filter(|stem| !stem.is_empty()) else {
+        let Some(stem) = name
+            .strip_suffix(output)
+            .or_else(|| name.strip_suffix(result))
+            .filter(|stem| !stem.is_empty())
+        else {
             continue;
         };
-        let to = format!("{stem}{result}");
-        if names.contains(&to) {
+        let to = nouns
+            .get(stem)
+            .filter(|noun| !occupied.contains(*noun))
+            .cloned()
+            .unwrap_or_else(|| format!("{stem}{result}"));
+        if !occupied.insert(to.clone()) {
             continue;
         }
         named(function, name, &to);
@@ -1969,6 +2108,136 @@ fn one_word(function: &mut code::Function, lang: ScorerLang) {
             _ => {}
         });
     }
+}
+
+// keep the missing row check ahead of the field tests
+fn text_predicates(functions: &mut Vec<code::Function>, lang: ScorerLang) {
+    fn tested(value: &Expr) -> Option<(&Expr, usize)> {
+        let text = match value {
+            Expr::Binary {
+                op: BinOp::And | BinOp::Or,
+                left,
+                right,
+            } => {
+                let (a, n) = tested(left)?;
+                let (b, m) = tested(right)?;
+                return (a == b).then_some((a, n + m));
+            }
+            Expr::Unary { op: UnaryOp::Not, value } => return tested(value),
+            Expr::Contains(part, text) if matches!(**part, Expr::String(_)) => text,
+            Expr::Binary {
+                op: BinOp::Eq | BinOp::Ne,
+                left,
+                right,
+            } if matches!(**right, Expr::String(_)) => left,
+            Expr::Call { function, args, .. } if matches!(args.as_slice(), [Expr::String(_)]) => {
+                let Expr::Member(text, method) = &**function else {
+                    return None;
+                };
+                if !matches!(method.as_str(), "startswith" | "endswith" | "startsWith" | "endsWith") {
+                    return None;
+                }
+                text
+            }
+            _ => return None,
+        };
+        Some((text, 1))
+    }
+    let Some(position) = functions.iter().position(|f| f.name == details_name(lang)) else {
+        return;
+    };
+    let mut used: HashSet<_> = functions.iter().map(|f| f.name.clone()).collect();
+    let entry = &mut functions[position];
+    used.extend(code::declared(&entry.body));
+    used.extend(entry.parameters.iter().map(|p| p.name.clone()));
+    let mut predicates = Vec::new();
+    code::rewrite(&mut entry.body, &mut |value| {
+        let Expr::Conditional { condition, .. } = value else { return };
+        let mut group = condition.as_mut();
+        while tested(group).is_none() {
+            let Expr::Binary {
+                op: BinOp::And | BinOp::Or,
+                right,
+                ..
+            } = group
+            else {
+                return;
+            };
+            group = right;
+        }
+        let Some((text, 3..)) = tested(group) else { return };
+        let Expr::Call { function, args, .. } = text else { return };
+        let Expr::Member(trim, method) = &**function else { return };
+        if !args.is_empty() || !matches!(method.as_str(), "lower" | "upper" | "toLowerCase" | "toUpperCase") {
+            return;
+        }
+        let Some((Op::Trim, [field])) = trim.operation() else { return };
+        let Some((Op::Index, [Expr::Name(_), Expr::String(key)])) = field.operation() else {
+            return;
+        };
+        let name = allocate(&format!("matches_{key}"), "", lang, &mut used);
+        let python = lang == ScorerLang::Python;
+        let parameter = code::Parameter::new("text").typed(if python { "str" } else { "string" });
+        let mut predicate = code::Function::new(name.clone(), vec![parameter]);
+        predicate.returns = Some(if python { "bool" } else { "boolean" }.into());
+        let mut result = group.clone();
+        code::rewrite_expr(&mut result, &mut |v| {
+            if v == text {
+                *v = Expr::from("text")
+            }
+        });
+        predicate.body.push(Statement::Return(result));
+        predicates.push(predicate);
+        *group = Expr::call(name, vec![text.clone()]);
+    });
+    functions.splice(position..position, predicates);
+}
+
+// keep checks that can draw or fail, even on an empty join
+fn simplify_steps(body: &mut Vec<Statement>, used: &HashSet<String>) {
+    fn flag(value: &Expr) -> bool {
+        match value {
+            Expr::Name(_) | Expr::Bool(_) => true,
+            Expr::Binary {
+                op: BinOp::And | BinOp::Or,
+                left,
+                right,
+            } => flag(left) && flag(right),
+            _ => false,
+        }
+    }
+    body.retain_mut(|step| {
+        match step {
+            // tracing might be the only reader
+            Statement::Variable(Variable::Declare {
+                name,
+                value,
+                mutable: false,
+                ..
+            }) if !used.contains(name)
+                && matches!(&*value, Expr::Call {function, ..} if matches!(&**function, Expr::Name(_))) =>
+            {
+                *step = Statement::Evaluate(value.clone());
+            }
+            Statement::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                simplify_steps(then_body, used);
+                simplify_steps(else_body, used);
+                if then_body.is_empty() && else_body.is_empty() && flag(condition) {
+                    return false;
+                }
+            }
+            Statement::TraceScope { body, .. } | Statement::Repeat { body, .. } | Statement::ForRange { body, .. } => {
+                simplify_steps(body, used)
+            }
+            Statement::Function(function) => simplify_steps(&mut function.body, used),
+            _ => {}
+        }
+        true
+    });
 }
 
 // A value that is only ever handed straight on under another name is given that name where it is made.
@@ -2245,7 +2514,7 @@ pub(super) struct Mocked {
     // the name the system states
     pub system: String,
     // each tool by the name of its span
-    pub tools: Vec<(String, code::Function)>,
+    pub tools: Vec<(String, code::Function, Option<String>)>,
     pub members: Vec<code::Function>,
     pub tables: Vec<(String, Expr)>,
     // whether a graph of timers reads the system's clock
@@ -2266,7 +2535,7 @@ pub(super) fn system_names(system: &str, lang: ScorerLang) -> Result<(String, St
 }
 
 // a name as a function of the language is written
-fn cased(name: &str, lang: ScorerLang) -> String {
+pub(super) fn cased(name: &str, lang: ScorerLang) -> String {
     match lang {
         ScorerLang::Python => name.to_owned(),
         ScorerLang::Typescript => {
@@ -2277,6 +2546,217 @@ fn cased(name: &str, lang: ScorerLang) -> String {
     }
 }
 
+// name the lookup at first use, after any early exits
+fn name_record_reads(body: &mut Vec<Statement>, tables: &[String], lang: ScorerLang) {
+    fn indexed(value: &Expr) -> Option<(&Expr, &Expr)> {
+        match value {
+            Expr::Index(base, key) => Some((base, key)),
+            _ => match value.operation()? {
+                (Op::Index, [base, key]) => Some((base, key)),
+                _ => None,
+            },
+        }
+    }
+    fn replaces(body: &[Statement], read: &Expr) -> bool {
+        body.iter().any(|step| match step {
+            Statement::Variable(Variable::Assign { name, .. }) => name == read,
+            Statement::If {
+                then_body, else_body, ..
+            } => replaces(then_body, read) || replaces(else_body, read),
+            _ => false,
+        })
+    }
+    let mut used = reserved();
+    used.extend(["request", "result", "self"].map(str::to_owned));
+    let mut at = 0;
+    while at < body.len() {
+        let first = match &body[at] {
+            Statement::If { condition, .. } => condition,
+            Statement::Variable(Variable::Declare { value, .. }) => value,
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        let mut eager = true;
+        let mut candidates = Vec::new();
+        code::rewrite_expr(&mut first.clone(), &mut |expr| {
+            if matches!(
+                expr,
+                Expr::Conditional { .. }
+                    | Expr::Lambda { .. }
+                    | Expr::Map { .. }
+                    | Expr::Binary {
+                        op: BinOp::And | BinOp::Or,
+                        ..
+                    }
+            ) {
+                eager = false;
+            }
+            if let Some((Expr::Name(table), key)) = indexed(expr)
+                && tables.contains(table)
+                && let Some((Expr::Name(base), Expr::String(_))) = indexed(key)
+                && base == "request"
+                && !candidates.iter().any(|(_, read)| read == expr)
+            {
+                candidates.push((table.to_lowercase(), expr.clone()));
+            }
+        });
+        if eager {
+            for (table, read) in candidates {
+                let mut count = 0;
+                code::rewrite(&mut body[at..], &mut |value| count += usize::from(*value == read));
+                if count < 2 || replaces(&body[at..], &read) {
+                    continue;
+                }
+                let stem = table.strip_suffix('s').unwrap_or(&table);
+                let local = allocate(stem, "record", lang, &mut used);
+                code::rewrite(&mut body[at..], &mut |value| {
+                    if *value == read {
+                        *value = Expr::Name(local.clone())
+                    }
+                });
+                body.insert(at, Statement::Variable(Variable::constant(local, read)));
+                at += 1;
+            }
+        }
+        at += 1;
+    }
+}
+
+// let the span log plain replies
+fn trace_invocation(body: &mut Vec<Statement>, call: &Expr, lang: ScorerLang, forwards: bool) {
+    fn logged(step: &Statement) -> Option<(&str, &Expr)> {
+        let Statement::Evaluate(Expr::Call {
+            function,
+            args,
+            keywords,
+        }) = step
+        else {
+            return None;
+        };
+        if **function != Expr::from("span").member("log") {
+            return None;
+        }
+        let fields = match args.as_slice() {
+            [] => keywords,
+            [Expr::Object(fields)] if keywords.is_empty() => fields,
+            _ => return None,
+        };
+        let [(key, value)] = fields.as_slice() else { return None };
+        Some((key, value))
+    }
+    let Some(index) = body
+        .iter()
+        .position(|step| matches!(logged(step), Some(("input", Expr::Name(n))) if n == "request"))
+    else {
+        return;
+    };
+    // only fold the usual log calls so custom steps stay in order
+    if let [
+        _,
+        Statement::Variable(Variable::Declare { name, value, .. }),
+        Statement::Variable(Variable::Declare {
+            name: result,
+            value: output,
+            ..
+        }),
+        log,
+        rest @ ..,
+    ] = &body[index..]
+        && name == "served"
+        && value == call
+        && result == "result"
+        && matches!(logged(log), Some(("output", Expr::Name(n))) if n == result)
+    {
+        let read = |key| Expr::op(Op::Index, vec![Expr::from("served"), Expr::string(key)]);
+        if *output != Expr::op(Op::Value, vec![read("output")]) {
+            return;
+        }
+        let method = if lang == ScorerLang::Python {
+            "invoke_result"
+        } else {
+            "invokeResult"
+        };
+        let invoke = Expr::call(
+            Expr::from("span").member(method),
+            vec!["request".into(), call.clone().lambda(vec![])],
+        );
+        match rest {
+            [error, tail @ ..]
+                if matches!(logged(error), Some(("error", v)) if *v == read("error"))
+                    && !code::references(tail).contains(&Dependency::Variable("served".into())) =>
+            {
+                let result = invoke.index(Expr::string("result"));
+                body.splice(index..index + 5, [Statement::Variable(Variable::constant("result", result))]);
+            }
+            [
+                Statement::Variable(Variable::Declare { name, value, .. }),
+                error,
+                Statement::Return(Expr::Object(fields)),
+            ] if *value == Expr::op(Op::Value, vec![read("error")])
+                && matches!(logged(error), Some(("error", Expr::Name(n))) if n == name)
+                && *fields
+                    == vec![
+                        ("error".to_owned(), Expr::Name(name.clone())),
+                        ("result".to_owned(), Expr::from("result")),
+                    ] =>
+            {
+                body.truncate(index);
+                body.push(Statement::Return(invoke));
+            }
+            _ => {}
+        }
+        return;
+    }
+    // the caller still picks the route
+    if !forwards {
+        return;
+    }
+    let [
+        _,
+        Statement::Variable(Variable::Declare { name, value, .. }),
+        output,
+        extra @ ..,
+        Statement::Return(_),
+    ] = &body[index..]
+    else {
+        return;
+    };
+    if name != "result"
+        || !matches!(value.operation(), Some((Op::Value, [v])) if v == call)
+        || !matches!(logged(output), Some(("output", Expr::Name(n))) if n == "result")
+    {
+        return;
+    }
+    let mut keywords = Vec::new();
+    for (i, log) in extra.iter().enumerate() {
+        match logged(log) {
+            Some(("metadata", obj @ Expr::Object(fields)))
+                if keywords.is_empty()
+                    && fields
+                        .iter()
+                        .all(|(_, v)| matches!(v, Expr::Name(_) | Expr::String(_) | Expr::Number(_) | Expr::Bool(_))) =>
+            {
+                keywords.push(("metadata".into(), obj.clone()))
+            }
+            Some(("duration", duration)) if i + 1 == extra.len() => {
+                let Some((Op::Duration, [v @ Expr::Name(_)])) = duration.operation() else {
+                    return;
+                };
+                keywords.push(("duration".into(), v.clone()));
+            }
+            _ => return,
+        }
+    }
+    body.truncate(index);
+    body.push(Statement::Return(Expr::Call {
+        function: Box::new(Expr::from("span").member("invoke")),
+        args: vec!["request".into(), call.clone().lambda(vec![])],
+        keywords,
+    }));
+}
+
 // A system the agent's tools call is a module of its own. It holds what the system knows, which a
 // call may change, and one function for each tool. The step that is the tool hands the system its
 // request and the run, and reads what comes back.
@@ -2284,6 +2764,7 @@ fn outside(
     functions: &mut [code::Function],
     mocked: Vec<Mocked>,
     systems: &[crate::mocking::System],
+    contracts: &mut Vec<(String, Json)>,
     lang: ScorerLang,
 ) -> Result<Vec<Outside>, String> {
     fn written(value: &Json) -> Expr {
@@ -2296,6 +2777,8 @@ fn outside(
             Json::Object(fields) => Expr::Object(fields.iter().map(|(key, value)| (key.clone(), written(value))).collect()),
         }
     }
+    let mut plain_lookups = HashSet::new();
+    let first_reply = contracts.len();
     let mut modules = Vec::new();
     for system in mocked {
         let (module, name) = system_names(&system.system, lang)?;
@@ -2334,33 +2817,117 @@ fn outside(
             ));
         }
         let tables: Vec<String> = known.constants.iter().map(|(name, _)| name.clone()).collect();
+        // direct reads need the field on every record
+        fn common_fields<'a>(records: impl Iterator<Item = &'a Expr>) -> HashSet<String> {
+            records
+                .map(|row| match row {
+                    Expr::Object(fields) => fields.iter().map(|(key, _)| key.clone()).collect::<HashSet<_>>(),
+                    _ => HashSet::new(),
+                })
+                .reduce(|mut fields, keys| {
+                    fields.retain(|key| keys.contains(key));
+                    fields
+                })
+                .unwrap_or_default()
+        }
+        fn replaces_row(body: &[Statement], table: &str) -> bool {
+            body.iter().any(|step| match step {
+                Statement::Variable(Variable::Assign {
+                    name: Expr::Index(base, _),
+                    ..
+                }) => matches!(&**base, Expr::Name(name) if name == table),
+                Statement::If {
+                    then_body, else_body, ..
+                } => replaces_row(then_body, table) || replaces_row(else_body, table),
+                _ => false,
+            })
+        }
+        let mut row_fields = std::collections::HashMap::new();
+        for (table, value) in &known.constants {
+            if let Expr::Object(rows) = value
+                && !system.tools.iter().any(|(_, tool, _)| replaces_row(&tool.body, table))
+            {
+                row_fields.insert(table, common_fields(rows.iter().map(|(_, row)| row)));
+            }
+        }
+        let mut member_fields = std::collections::HashMap::new();
+        for member in &system.members {
+            let records = member.body.iter().filter_map(|step| match step {
+                Statement::Return(value) => Some(value),
+                Statement::If { then_body, .. } => match then_body.first() {
+                    Some(Statement::Return(value)) => Some(value),
+                    _ => None,
+                },
+                _ => None,
+            });
+            member_fields.insert(cased(&member.name, lang), common_fields(records));
+        }
         // a table read by a key it does not hold fails, as the call would have
-        let native = |body: &mut Vec<Statement>| {
-            // a system draws from the run that calls it
+        let native = |body: &mut Vec<Statement>, schema: Option<&Json>| {
             code::rewrite(body, &mut |value| {
                 if matches!(value, Expr::Name(name) if name == random_name(lang)) {
                     *value = Expr::from("context").member("random");
                 }
-            });
-            if lang == ScorerLang::Python {
-                code::rewrite(body, &mut |value| {
-                    if let Expr::Call { function, args, .. } = value
-                        && matches!(&**function, Expr::Op(Op::Index))
-                        && let [Expr::Name(table), key] = &args[..]
-                        && tables.contains(table)
-                        && !matches!(key, Expr::String(_))
-                    {
-                        *value = Expr::from(table.as_str()).index(key.clone());
+                if let Expr::Call { function, args, .. } = value
+                    && matches!(args.last(), Some(Expr::Member(base, field)) if field == "random" && **base == Expr::from("context"))
+                    && let Some(method) = match function.as_op() {
+                        Some(Op::Sample) => Some("sample"),
+                        Some(Op::Chance) if matches!(args.first(), Some(Expr::Number(_))) => Some("chance"),
+                        _ => None,
                     }
-                });
-            }
+                {
+                    args.pop();
+                    **function = Expr::from("context").member(method);
+                    return;
+                }
+                if let Some((Op::Boolean, [test])) = value.operation()
+                    && matches!(
+                        test.operation(),
+                        Some((Op::Contains | Op::StartsWith | Op::EndsWith | Op::Equal | Op::Chance, _))
+                    )
+                {
+                    *value = test.clone();
+                    return;
+                }
+                if let Some((Op::Num, [Expr::Number(n)])) = value.operation() {
+                    *value = Expr::number(n);
+                    return;
+                }
+                let Expr::Call { function, args, .. } = value else { return };
+                if !matches!(&**function, Expr::Op(Op::Index)) {
+                    return;
+                }
+                let [base, key] = &args[..] else { return };
+                // keep the missing key check for dynamic keys
+                let direct = match (base, key) {
+                    (Expr::Call { function, .. }, Expr::String(key)) => match base.operation() {
+                        Some((Op::Index, [Expr::Name(table), _])) => {
+                            row_fields.get(table).is_some_and(|keys| keys.contains(key))
+                        }
+                        _ => {
+                            matches!(&**function, Expr::Name(name) if member_fields.get(name).is_some_and(|fields| fields.contains(key)))
+                        }
+                    },
+                    (Expr::Name(name), Expr::String(key)) if name == "request" => {
+                        lang == ScorerLang::Python || schema.is_some_and(|s| s["properties"].get(key).is_some())
+                    }
+                    (Expr::Name(name), _) => lang == ScorerLang::Python && tables.contains(name),
+                    (Expr::Index(owner, _), Expr::String(_)) => {
+                        lang == ScorerLang::Python && matches!(&**owner,Expr::Name(name) if tables.contains(name))
+                    }
+                    _ => false,
+                };
+                if direct {
+                    *value = base.clone().index(key.clone());
+                }
+            });
         };
         for mut member in system.members {
             member.name = cased(&member.name, lang);
-            native(&mut member.body);
+            native(&mut member.body, None);
             known.functions.push(member);
         }
-        for (span, mut asked) in system.tools {
+        for (span, mut asked, prepare) in system.tools {
             // the step that is this tool, which says what the function is called and what it is handed
             // two steps can share a span name, so the one taken is the first still waiting on its system
             let step = functions.iter_mut().position(|function| {
@@ -2412,7 +2979,20 @@ fn outside(
             };
             // the system's function takes the tool's own name where that reads as one, and two steps
             // that ask the same thing of the system share the function
-            native(&mut asked.body);
+            let schema = asked.parameters[0].annotation.as_ref().and_then(|annotation| {
+                contracts
+                    .iter()
+                    .find(|(name, _)| name == annotation)
+                    .map(|(_, schema)| schema)
+            });
+            let reply = typing::tool_reply(&asked.body, &known.constants, schema, lang);
+            // read-only tables give us plain numbers, even in typescript
+            let plain_lookup = matches!(asked.body.as_slice(), [Statement::Return(Expr::Call {function, args, ..})]
+                if function.called() == Some("_snapshot")
+                && matches!(args.first().and_then(Expr::operation), Some((Op::Index, [Expr::Name(table), _]))
+                    if tables.contains(table) && !known.open.contains(table)));
+            native(&mut asked.body, schema);
+            name_record_reads(&mut asked.body, &tables, lang);
             let stated = cased(&span, lang);
             let plain = span.starts_with(|first: char| first.is_ascii_lowercase())
                 && span
@@ -2434,15 +3014,178 @@ fn outside(
                     *value = calls.clone();
                 }
             });
+            // reuse the reply type unless error handling changes it
+            let forwards = matches!(body.last(), Some(Statement::Return(Expr::Name(name))) if name == "result")
+                && body.iter().any(|step| matches!(step, Statement::Variable(Variable::Declare {name, value, mutable:false, ..})
+                    if name == "result" && (value == &calls || matches!(value.operation(), Some((Op::Value, [call])) if call == &calls))));
+            trace_invocation(body, &calls, lang, forwards);
+            if forwards && plain_lookup {
+                plain_lookups.insert(step.name.clone());
+            }
+            if let Some(prepare) = prepare {
+                let wait = Expr::call(Expr::from(name.as_str()).member(prepare), vec!["context".into()]);
+                step.body.insert(0, Statement::Evaluate(wait));
+            }
             // a tool written once in a graph that is used several times is one function of the system
-            if known.functions.iter().any(|function| function.name == asked.name) {
+            if let Some(existing) = known.functions.iter().find(|function| function.name == asked.name) {
+                if forwards && existing.returns.is_some() {
+                    step.returns.clone_from(&existing.returns);
+                }
                 continue;
+            }
+            if let Some(reply) = reply {
+                let label = asked
+                    .name
+                    .split('_')
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p[..1].to_ascii_uppercase() + &p[1..])
+                    .collect::<String>();
+                let base = format!("{label}Reply");
+                let mut name = base.clone();
+                let mut suffix = 2;
+                while contracts.iter().any(|(existing, _)| existing == &name) {
+                    name = format!("{base}{suffix}");
+                    suffix += 1;
+                }
+                if let Some(record) = reply.get("anyOf").and_then(|types| types.get(0)) {
+                    contracts.push((name.clone(), record.clone()));
+                    let empty = if lang == ScorerLang::Python { "None" } else { "null" };
+                    asked.returns = Some(format!("{name} | {empty}"));
+                } else {
+                    contracts.push((name.clone(), reply));
+                    asked.returns = Some(name);
+                }
+            }
+            if forwards && asked.returns.is_some() {
+                step.returns.clone_from(&asked.returns);
             }
             known.functions.push(asked);
         }
         modules.push(known);
     }
+    reply_reads(functions, &contracts[first_reply..], &plain_lookups, lang);
     Ok(modules)
+}
+
+// no separate record type for a nullable reply
+fn reply_reads(functions: &mut [code::Function], contracts: &[(String, Json)], plain: &HashSet<String>, lang: ScorerLang) {
+    use std::collections::HashMap;
+    let replies: HashMap<_, _> = functions
+        .iter()
+        .filter_map(|step| {
+            let annotation = step.returns.as_ref()?;
+            let (name, schema) = contracts.iter().find(|(name, _)| name == annotation)?;
+            Some((step.name.clone(), (name, &schema["properties"], plain.contains(&step.name))))
+        })
+        .collect();
+    if replies.is_empty() {
+        return;
+    }
+    let Some(entry) = functions.iter().find(|f| f.name == details_name(lang)) else {
+        return;
+    };
+    let mut locals = HashMap::new();
+    if let Some(Statement::TraceScope { body, .. }) = entry.body.iter().find(|s| matches!(s, Statement::TraceScope { .. })) {
+        for step in body {
+            if let Statement::Variable(Variable::Declare {
+                name,
+                value: Expr::Call { function, .. },
+                mutable: false,
+                ..
+            }) = step
+                && let Expr::Name(tool) = &**function
+                && let Some(record) = replies.get(tool)
+            {
+                locals.insert(name.clone(), *record);
+            }
+        }
+    }
+    if locals.is_empty() {
+        return;
+    }
+    // all callers need to agree on the type
+    let mut passed = HashMap::new();
+    for caller in functions.iter_mut() {
+        let root = caller.name == details_name(lang);
+        code::rewrite(&mut caller.body, &mut |expr| {
+            if let Expr::Call { function, args, .. } = expr
+                && let Expr::Name(name) = &**function
+            {
+                for (i, arg) in args.iter().enumerate() {
+                    let record = match arg {
+                        Expr::Name(key) if root => locals.get(key).copied(),
+                        _ => None,
+                    };
+                    passed
+                        .entry((name.clone(), i))
+                        .and_modify(|known| {
+                            if *known != record {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(record);
+                }
+            }
+        });
+    }
+    for step in functions {
+        let mut records = if step.name == details_name(lang) {
+            locals.clone()
+        } else {
+            HashMap::new()
+        };
+        for (i, param) in step.parameters.iter_mut().enumerate() {
+            if let Some(Some(record)) = passed.get(&(step.name.clone(), i))
+                && matches!(param.annotation.as_deref(), None | Some("Any" | "unknown"))
+            {
+                param.annotation = Some(record.0.clone());
+                records.insert(param.name.clone(), *record);
+            }
+        }
+        if records.is_empty() {
+            continue;
+        }
+        let field = |expr: &Expr| {
+            if let Expr::Index(owner, key) = expr
+                && let (Expr::Name(owner), Expr::String(key)) = (&**owner, &**key)
+                && let Some((_, fields, plain)) = records.get(owner)
+            {
+                return Some((&fields[key]["type"], *plain));
+            }
+            None
+        };
+        code::rewrite(&mut step.body, &mut |expr| {
+            if let Some((Op::Index, [Expr::Name(record), Expr::String(key)])) = expr.operation()
+                && records.get(record).is_some_and(|(_, fields, _)| fields.get(key).is_some())
+            {
+                *expr = Expr::Name(record.clone()).index(Expr::string(key));
+            } else if let Some((Op::Equal, [left, right @ Expr::String(_)])) = expr.operation()
+                && field(left).is_some_and(|(ty, _)| ty == "string")
+            {
+                *expr = left.clone().binary(BinOp::Eq, right.clone());
+            } else if let Some((Op::Text, [value])) = expr.operation()
+                && field(value).is_some_and(|(ty, _)| ty == "string")
+            {
+                *expr = value.clone();
+            } else if let Expr::Call { function, args, .. } = expr
+                && function.called() == Some("_decimal")
+                && let [product, Expr::Number(places)] = args.as_slice()
+                && places == "2"
+                && let Some((Op::Arithmetic, [Expr::String(op), price, factor @ Expr::Number(rate)])) = product.operation()
+                && op == "*"
+                && rate.parse::<f64>().is_ok_and(|n| n.abs() < 1.0 && n != 0.0)
+                && field(price).is_some_and(|(ty, plain)| plain && (ty == "number" || ty == "integer"))
+                && matches!(price, Expr::Index(_,key) if matches!(&**key, Expr::String(k) if matches!(k.as_str(), "price" | "amount" | "cost")))
+            {
+                let round = if lang == ScorerLang::Python {
+                    "round_currency"
+                } else {
+                    "roundCurrency"
+                };
+                *expr = Expr::call(round, vec![price.clone().binary(BinOp::Mul, factor.clone())]);
+            }
+        });
+    }
 }
 
 fn scope_expr(name: &str, kind: &str, parent: Expr) -> Expr {
@@ -3446,6 +4189,63 @@ mod typing {
             .filter(|((_, parameter), kind)| !vague(kind) && types.get(parameter).map(type_schema) != Some(type_schema(kind)))
             .collect()
     }
+    // shared fields only, plus null for refusals
+    pub(super) fn tool_reply(
+        body: &[Statement],
+        tables: &[(String, Expr)],
+        request: Option<&Json>,
+        lang: ScorerLang,
+    ) -> Option<Json> {
+        fn infer(value: &Expr, env: &Environment, lang: ScorerLang) -> Type {
+            let mut value = value.clone();
+            code::rewrite_expr(&mut value, &mut |expr| {
+                if let Expr::Call { function, args, .. } = expr
+                    && matches!(&**function,Expr::Name(name) if name=="_snapshot")
+                    && args.len() == 1
+                {
+                    *expr = args.remove(0);
+                }
+            });
+            expression(value, env, lang).1
+        }
+        fn answers(body: &[Statement], mut env: Environment, lang: ScorerLang, out: &mut Vec<Type>) {
+            for statement in body {
+                match statement {
+                    Statement::Variable(Variable::Declare { name, value, .. }) if name == "result" => {
+                        env.names.insert(name.clone(), infer(value, &env, lang));
+                    }
+                    Statement::Return(value) => out.push(infer(value, &env, lang)),
+                    Statement::If {
+                        then_body, else_body, ..
+                    } => {
+                        answers(then_body, env.clone(), lang, out);
+                        if !else_body.is_empty() {
+                            answers(else_body, env.clone(), lang, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut env = Environment::default();
+        for (name, value) in tables {
+            if !matches!(name.as_str(), "TIMING" | "CLOCK" | "STATE") {
+                env.names.insert(name.clone(), expression(value.clone(), &env, lang).1);
+            }
+        }
+        if let Some(request) = request {
+            env.names.insert("request".into(), schema_type(request));
+        }
+        let mut kinds = Vec::new();
+        answers(body, env, lang, &mut kinds);
+        let kind = kinds.into_iter().reduce(join)?;
+        let record = match &kind {
+            Type::Optional(inner) => inner.as_ref(),
+            other => other,
+        };
+        matches!(record,Type::Object(fields) if !fields.is_empty()).then(|| type_schema(&kind))
+    }
+
     fn type_schema(kind: &Type) -> Json {
         match kind {
             Type::Null => json!({"type":"null"}),
@@ -5535,6 +6335,14 @@ mod typing {
                         && matches!(args.last(), Some(Expr::Member(target, field)) if field == "random" && matches!(&**target, Expr::Name(n) if n == "context"))
                     {
                         args.pop();
+                        let method = if op == Some(Op::RandomText)
+                            && matches!(args.first(), Some(Expr::String(alphabet)) if alphabet == ALPHANUMERIC)
+                        {
+                            args.remove(0);
+                            "alphanumeric"
+                        } else {
+                            method
+                        };
                         **function = Expr::from("context").member(method);
                     }
                 }
@@ -7918,6 +8726,22 @@ mod typing {
                             }
                             return (Expr::op(Op::Value, vec![value]), normalized(&kind));
                         }
+                        // python checks the needle first, so watch the draw order
+                        (Some(Op::Contains), [target, needle], [Type::String, Type::String])
+                            if lang == ScorerLang::Typescript || matches!(needle, Expr::String(_)) =>
+                        {
+                            return (Expr::Contains(Box::new(needle.clone()), Box::new(target.clone())), Type::Bool);
+                        }
+                        (Some(Op::StartsWith | Op::EndsWith), [text, part], [Type::String, Type::String]) => {
+                            let method = match (op, lang) {
+                                (Some(Op::StartsWith), ScorerLang::Python) => "startswith",
+                                (Some(Op::StartsWith), _) => "startsWith",
+                                (_, ScorerLang::Python) => "endswith",
+                                _ => "endsWith",
+                            };
+                            return (Expr::call(text.clone().member(method), vec![part.clone()]), Type::Bool);
+                        }
+                        (Some(Op::Contains | Op::StartsWith | Op::EndsWith), _, _) => return (call, Type::Bool),
                         (Some(Op::Boolean), [value], [Type::Bool]) => return (value.clone(), Type::Bool),
                         (Some(Op::Boolean), _, _) | (Some(Op::Equal), _, _) | (Some(Op::Chance), _, _) => {
                             if op == Some(Op::Equal) && args.len() == 2 && compatible(&kinds[0], &kinds[1]) {
@@ -8091,6 +8915,11 @@ mod typing {
                             }
                         }
                         (Some(Op::Index), _, [Type::List(kind), _]) => return (call, (**kind).clone()),
+                        (Some(Op::Index), _, [Type::Object(entries), _])
+                            if !entries.is_empty() && entries.values().all(|v| matches!(v, Type::String)) =>
+                        {
+                            return (call, Type::String);
+                        }
                         // a table of entries written alike gives one of them, whichever key it is read by
                         (Some(Op::Index), _, [Type::Object(entries), _])
                             if !entries.is_empty()
@@ -9489,6 +10318,10 @@ pub(crate) mod scoring {
                         vec![self.language_value(start)?, self.language_value(end)?],
                     )
                 }
+                Func::Contains { target, needle } if !python => {
+                    self.need(Helper::Contains);
+                    Expr::call("_contains", vec![self.lower(target)?, self.lower(needle)?])
+                }
                 Func::Contains { target, needle } => {
                     Expr::Contains(Box::new(self.lower(needle)?), Box::new(self.lower(target)?))
                 }
@@ -9633,6 +10466,7 @@ pub(crate) mod scoring {
     #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
     pub(in crate::mocking::code) enum Helper {
         Language,
+        Contains,
         // the text a provider's functions are defined in
         Runtime(crate::mocking::Runtime),
         Normal,

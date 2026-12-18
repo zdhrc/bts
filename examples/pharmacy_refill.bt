@@ -1,10 +1,5 @@
-# A pharmacy refill desk answers a patient who asks for more of a medicine.
-# The dispensing system stands outside the agent and is mocked whole. A `system` vertex holds its
-# records, a clock, and the graphs that say how it behaves. Each call a tool makes is an action one
-# of those graphs accepts, and the edge that accepts it says what the call changes and what it answers.
-# So a fill uses up a refill, the next patient with that prescription sees one fewer, and a backlog
-# two hours in makes every call slow and some of them time out.
-# A built agent gets the system as a module of its own, and its tool steps call that module.
+# each fill leaves one fewer refill for the next call
+# two hours in, a quick lookup can still lead to a slow fill
 
 # the providers this shape is written with
 (agent:provider);
@@ -27,23 +22,46 @@
     -|:extends|->(action);
 
 # how the system keeps up: steady, then a backlog two hours in that lasts half an hour
+# recovery starts at the backlog, run time keeps ticking
 +(load:graph
-    -|:entry|->(steady:vertex {latency: range(0.1, 0.3), times_out: false})
-        -|:control|->(backlog:timer{
-            after: {amount: 2, unit: "h"},
-            duration: {amount: 30, unit: "m"},
-        } {latency: lognormal(1.2, 0.4), times_out: chance(0.3)})
-            -|:control|->(steady),
+    -|:entry|->(steady:vertex{
+        invariant: clock.elapsed <= {amount: 2, unit: "h"},
+    } {latency: range(0.1, 0.3), times_out: false})
+        -|:control{
+            guard: clock.elapsed == {amount: 2, unit: "h"},
+            reset: [(recovery)],
+        }|->(dispatch:vertex{urgent: true} {latency: 0.2, times_out: false})
+            -|:control|->(backlog:vertex{
+                # the gap stays fixed at the backlog start time
+                invariant: clock.elapsed - recovery.elapsed == {amount: 2, unit: "h"}
+                    && recovery.elapsed <= {amount: 30, unit: "m"},
+            } {latency: lognormal(1.2, 0.4), times_out: chance(0.3)})
+                -|:control{guard: recovery.elapsed >= {amount: 30, unit: "m"}}|->(recovered:vertex {
+                    latency: range(0.1, 0.3),
+                    times_out: false,
+                }),
 );
 
 # what the system does with a call: the first edge that can take it answers
 +(dispensing:graph
     -|:entry|->(open:vertex)
-        -|:find_prescription {reply: prescriptions[find_prescription.rx]}|->(open),
+        # eight seconds to warm up the index
+        -|:find_prescription{guard: clock.elapsed >= {amount: 8}} {
+            reply: contains(prescriptions, find_prescription.rx) ? prescriptions[find_prescription.rx] : null,
+        }|->(open),
+    (open)-|:request_fill{guard: !contains(prescriptions, request_fill.rx)} {
+        error: "prescription not found",
+    }|->(open),
     # a call that times out takes the whole wait, which this edge says for itself
     (open)-|:request_fill{guard: health.times_out} {
         error: "the dispensary did not answer in time",
         duration: 30,
+    }|->(open),
+    (open)-|:request_fill{guard: request_fill.supply_days != prescriptions[request_fill.rx].supply_days} {
+        error: "supply does not match prescription",
+    }|->(open),
+    (open)-|:request_fill{guard: shelf[prescriptions[request_fill.rx].drug].on_hand < request_fill.supply_days} {
+        error: "out of stock",
     }|->(open),
     (open)-|:request_fill{guard: prescriptions[request_fill.rx].refills > 0} {
         prescriptions[request_fill.rx].refills: prescriptions[request_fill.rx].refills - 1,
@@ -75,6 +93,7 @@
     },
 }
     (clock:clock),
+    (recovery:clock),
     (health:load),
     (counter:dispensing),
 );
@@ -84,11 +103,11 @@
         rx: patient.attributes.rx,
         message: format("Hi, this is {}. Can I get a refill of {}?", patient.attributes.name, patient.attributes.rx),
     },
-    output: answer.output,
+    output: response.reply,
 });
 (refill_desk)-|:control|->(handle:task{name: "handle_refill"} {
     input: refill_desk.input,
-    output: answer.output,
+    output: response.reply,
     tags: ["pharmacy"],
 })
     -|:calls|->(read:llm{name: "read_request"} {
@@ -106,38 +125,76 @@
         -|:tool_call|->(find:tool{
             name: "find_prescription",
             system: dispensary,
+            # connect after five seconds, then wait for the index
+            guard: clock.elapsed >= {amount: 5},
             description: "Look up a prescription on file by its number.",
         } {
             input: {rx: handle.input.rx},
         })
-            # the model reads what came back and asks for the fill, on the same thread
-            -|:control|->(plan:llm{name: "plan_refill"} {
-                output: {role: "assistant", content: format("Found {} {}. Requesting the fill.", find.output.drug, find.output.strength)},
-                metadata: {model: "claude-haiku-4-5", temperature: 0},
-                duration: lognormal(0.6, 0.3),
+            -|:control|->(decision:vertex {
+                message: lower(trim(handle.input.message)),
+                requested: starts_with(self.message, "please refill")
+                    || starts_with(self.message, "refill ")
+                    || self.message == "refill"
+                    || contains(self.message, "can i get a refill"),
+                refill: self.requested && !contains(self.message, "status"),
+                route: find.output != null && find.output.refills > 0 && self.refill ? "fill" : "status",
             })
-                # the system refuses a prescription with no refills left, and a fill uses one up
-                -|:tool_call|->(fill:tool{
-                    name: "request_fill",
-                    system: dispensary,
-                    description: "Fill a prescription from the shelf. Fails when no refills remain.",
-                } {
-                    input: {rx: handle.input.rx, supply_days: find.output.supply_days},
-                })
-                    -|:control|->(answer:llm{name: "answer_patient"} {
+                =|:exclusive|=>[
+                    -|info:control{guard: decision.route == "status"}|->(status:llm{name: "report_status"} {
+                        input: [
+                            {role: "user", content: handle.input.message},
+                            {role: "user", content: json(find.output)},
+                        ],
                         output: {
                             role: "assistant",
-                            content: fill.error == null
-                                ? format(
-                                    "Your {} will be ready in {}. You have {} refills left after this one.",
-                                    fill.output.drug,
-                                    fill.output.ready_in,
-                                    fill.output.refills_left,
-                                )
-                                : fill.error == "no refills remain on this prescription"
-                                    ? "That prescription has no refills left. I have sent your prescriber a renewal request."
-                                    : "Our dispensing system is running behind. Please try again in a few minutes.",
+                            content: find.output == null
+                                ? "I couldn't find that prescription. Please check the number on the label."
+                                : find.output.refills == 0
+                                    ? "That prescription has no refills left. Please contact your prescriber for a renewal."
+                                    : format("Your {} has {} refills left. I haven't placed an order.", find.output.drug, find.output.refills),
                         },
                         metadata: {model: "claude-haiku-4-5", temperature: 0.3},
-                        duration: lognormal(0.9, 0.3),
-                    });
+                        duration: lognormal(0.6, 0.3),
+                    }),
+                    -|order:control{guard: decision.route == "fill"}|->(order_flow:graph
+                        -|:entry|->(plan:llm{name: "plan_refill"} {
+                            input: [
+                                {role: "user", content: handle.input.message},
+                                {role: "user", content: json(find.output)},
+                            ],
+                            output: {role: "assistant", content: format("Found {} {}. Requesting the fill.", find.output.drug, find.output.strength)},
+                            metadata: {model: "claude-haiku-4-5", temperature: 0},
+                            duration: lognormal(0.6, 0.3),
+                        })
+                            # one refill per fill, refuse at zero
+                            -|:tool_call|->(fill:tool{
+                                name: "request_fill",
+                                system: dispensary,
+                                description: "Fill a prescription if refills and shelf stock are available.",
+                            } {
+                                input: {rx: handle.input.rx, supply_days: find.output.supply_days},
+                            })
+                                -|:control|->(answer:llm{name: "answer_patient"} {
+                                    output: {
+                                        role: "assistant",
+                                        content: fill.error == null
+                                            ? format(
+                                                "Your {} will be ready in {}. You have {} refills left after this one.",
+                                                fill.output.drug,
+                                                fill.output.ready_in,
+                                                fill.output.refills_left,
+                                            )
+                                            : fill.error == "no refills remain on this prescription"
+                                                ? "That prescription has no refills left. Please contact your prescriber for a renewal."
+                                                : fill.error == "out of stock"
+                                                    ? "We do not have enough in stock. Please contact the pharmacy about availability."
+                                                    : "Our dispensing system is running behind. Please try again in a few minutes.",
+                                    },
+                                    metadata: {model: "claude-haiku-4-5", temperature: 0.3},
+                                    duration: lognormal(0.9, 0.3),
+                                })
+                                    -|:exit|->,
+                    ),
+                ]
+                    [|info|, |order|]=|:discriminator{observe: "result"}|=>(response:vertex {reply: decision.route == "fill" ? (order_flow).(answer).output : status.output});

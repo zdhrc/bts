@@ -24,6 +24,7 @@ use crate::model::{
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 /// One element a kind is asked about, with read access to the model it is in.
@@ -2698,6 +2699,55 @@ pub enum Draw<'a> {
     },
 }
 
+/// Ordered, disjoint intervals of elapsed time, including both endpoints.
+pub type Windows = Vec<std::ops::RangeInclusive<Duration>>;
+
+/// Merge overlapping and adjacent intervals into disjoint windows.
+pub fn union(mut ranges: Windows) -> Windows {
+    ranges.sort_by_key(|range| *range.start());
+    let mut result: Windows = Vec::new();
+    for range in ranges {
+        if let Some(last) = result.last_mut()
+            && *range.start() <= last.end().saturating_add(Duration::from_nanos(1))
+        {
+            *last = *last.start()..=(*last.end()).max(*range.end());
+        } else {
+            result.push(range);
+        }
+    }
+    result
+}
+
+/// Both lists are ordered and disjoint. A shared endpoint is one possible instant.
+pub fn intersect(mut left: &[std::ops::RangeInclusive<Duration>], mut right: &[std::ops::RangeInclusive<Duration>]) -> Windows {
+    let mut common = Vec::new();
+    while let (Some(a), Some(b)) = (left.first(), right.first()) {
+        let first = (*a.start()).max(*b.start());
+        let last = (*a.end()).min(*b.end());
+        if first <= last {
+            common.push(first..=last);
+        }
+        if a.end() <= b.end() {
+            left = &left[1..];
+        }
+        if b.end() <= a.end() {
+            right = &right[1..];
+        }
+    }
+    common
+}
+
+#[test]
+fn shared_windows_keep_single_instants_and_skip_gaps() {
+    let t = Duration::from_nanos;
+    let left = [t(1)..=t(3), t(7)..=t(10)];
+    let right = [t(3)..=t(4), t(6)..=t(8), t(10)..=Duration::MAX];
+    let expected = [t(3)..=t(3), t(7)..=t(8), t(10)..=t(10)];
+    assert_eq!(intersect(&left, &right), expected);
+    assert_eq!(intersect(&right, &left), expected);
+    assert!(intersect(&left, &[t(4)..=t(6)]).is_empty());
+}
+
 /// The provider's side of a run: everything the language cannot compute from the model.
 ///
 /// An answer depends on what is asked and where, and on nothing else, so the same run
@@ -2711,6 +2761,21 @@ pub trait Environment {
     /// The next matching event at or after the earliest eligible time for this occurrence.
     fn event(&self, _at: &Position, _name: &str, _earliest: Duration) -> Option<Duration> {
         None
+    }
+
+    /// Time spent in a composition through its most recent move, including provider work.
+    fn elapsed(&self, _so_far: &Outcome, _composition: VertexId, _last: usize) -> Result<Option<Duration>, String> {
+        Ok(None)
+    }
+
+    /// Times when a clock condition holds. Ordinary guards use expression evaluation.
+    fn windows(&self, _binding: BindingId) -> Option<Windows> {
+        None
+    }
+
+    /// Whether the current state forbids the passage of time.
+    fn urgent(&self, _state: VertexId) -> bool {
+        false
     }
 
     /// Whether a state of a member keeps time: what leaves it waits until its time is up.
@@ -2727,6 +2792,24 @@ pub trait Environment {
 
     /// A value of a step the environment is told when the step is arrived at, before anything after it runs.
     fn settles(&self, _step: VertexId) -> Option<BindingId> {
+        None
+    }
+
+    /// Prepare the environment before evaluating the value requested by `settles`.
+    /// The last occurrence is the step being entered. Only fields requested by
+    /// `on_completion` are available on earlier steps.
+    fn arriving(&self, _so_far: &Outcome) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A scheduler can defer this arrival before any offer is evaluated.
+    /// The next resume polls the same occurrence with its inputs still untouched.
+    fn poll_arrival(&self, so_far: &Outcome) -> Poll<Result<(), String>> {
+        Poll::Ready(self.arriving(so_far))
+    }
+
+    /// A field to evaluate when the step finishes so later arrivals can use it.
+    fn on_completion(&self, _step: VertexId) -> Option<BindingId> {
         None
     }
 
@@ -3077,7 +3160,36 @@ fn written(value: &Value) -> Option<SrcRange> {
 /// kept. A failure is recorded and stops the part it happened in. A run in which a
 /// loop went round ten thousand times with no limit yields nothing.
 pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usize) -> Outcome {
+    let mut walk = Box::pin(execute(model, plan, environment, index, false));
+    match walk.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(outcome) => outcome,
+        Poll::Pending => unreachable!("a synchronous walk never suspends"),
+    }
+}
+
+/// A walk that can pause at an arrival while other walks run.
+pub struct Execution<'a> {
+    walk: std::pin::Pin<Box<dyn Future<Output = Outcome> + 'a>>,
+}
+
+impl<'a> Execution<'a> {
+    /// Start a walk with the same inputs and draw positions as [run].
+    pub fn new(model: &'a Model, plan: &'a Plan, environment: impl Environment + 'a, index: usize) -> Self {
+        Self {
+            walk: Box::pin(async move { execute(model, plan, &environment, index, true).await }),
+        }
+    }
+
+    /// Run until the environment defers an arrival or the walk finishes.
+    /// After the environment is ready, resume to continue at that arrival.
+    pub fn resume(&mut self) -> Poll<Outcome> {
+        self.walk.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    }
+}
+
+async fn execute(model: &Model, plan: &Plan, environment: &dyn Environment, index: usize, suspend: bool) -> Outcome {
     let mut runner = Runner {
+        suspend,
         model,
         plan,
         environment,
@@ -3124,12 +3236,12 @@ pub fn run(model: &Model, plan: &Plan, environment: &dyn Environment, index: usi
     runner.finish(root, plan.root.holder);
     match plan.root.holder.vertex().filter(|vertex| model.composes(*vertex)) {
         Some(composition) => {
-            let states = runner.compose(composition, &plan.root.parts, root);
-            runner.parts(&plan.root.parts[states..], root);
+            let states = runner.compose(composition, &plan.root.parts, root).await;
+            Box::pin(runner.parts(&plan.root.parts[states..], root)).await;
         }
-        None => runner.parts(&plan.root.parts, root),
+        None => Box::pin(runner.parts(&plan.root.parts, root)).await,
     }
-    runner.settle(root);
+    runner.settle(root).await;
     let halted = runner.failures.len();
     runner.yields();
     if model.vertices.iter().any(|n| n.def.container().is_some()) {
@@ -3179,6 +3291,7 @@ struct WaitingBranch<'a> {
 }
 
 struct Runner<'a> {
+    suspend: bool,
     model: &'a Model,
     environment: &'a dyn Environment,
     plan: &'a Plan,
@@ -3317,11 +3430,11 @@ impl<'a> Runner<'a> {
 
     // ---- control ----
 
-    fn parts(&mut self, parts: &'a [Part], frame: usize) {
+    async fn parts(&mut self, parts: &'a [Part], frame: usize) {
         let mut routes = HashMap::new();
         for part in parts {
             match part {
-                Part::Step(step) => self.step(step, frame),
+                Part::Step(step) => Box::pin(self.step(step, frame)).await,
                 Part::Scope(scope) => {
                     let inside = self.add(
                         Some(frame),
@@ -3332,7 +3445,7 @@ impl<'a> Runner<'a> {
                         },
                         Held::Nothing,
                     );
-                    self.parts(&scope.parts, inside);
+                    Box::pin(self.parts(&scope.parts, inside)).await;
                 }
                 Part::Split(split) => {
                     if matches!(split.routing, Routing::Exited)
@@ -3341,19 +3454,19 @@ impl<'a> Runner<'a> {
                     {
                         self.continuations.push((holder, frame, split));
                     } else {
-                        self.split(split, frame, &mut routes);
+                        Box::pin(self.split(split, frame, &mut routes)).await;
                     }
                 }
-                Part::Loop(part) => self.looped(part, frame),
-                Part::Instances(part) => self.instances(part, frame),
+                Part::Loop(part) => self.looped(part, frame).await,
+                Part::Instances(part) => self.instances(part, frame).await,
                 Part::Join(join) => {
-                    self.join(join, frame);
+                    self.join(join, frame).await;
                 }
             }
         }
     }
 
-    fn step(&mut self, step: &'a Step, frame: usize) {
+    async fn step(&mut self, step: &'a Step, frame: usize) {
         let kind = self.model.kind_of(step.element);
         let arrival = match kind.endpoint() {
             Some(endpoint) => endpoint.arrive(&Site::new(self.model, step.element)),
@@ -3413,6 +3526,23 @@ impl<'a> Runner<'a> {
         if let ElementId::Vertex(vertex) = step.element
             && let Some(binding) = self.environment.settles(vertex)
         {
+            let so_far = Outcome {
+                occurrences: std::mem::take(&mut self.occurrences),
+                failures: Vec::new(),
+                halted: 0,
+                held: std::mem::take(&mut self.kept),
+            };
+            let arrived = if self.suspend {
+                std::future::poll_fn(|_| self.environment.poll_arrival(&so_far)).await
+            } else {
+                self.environment.arriving(&so_far)
+            };
+            self.occurrences = so_far.occurrences;
+            self.kept = so_far.held;
+            if let Err(detail) = arrived {
+                let refused = self.refused(detail, range(self.model, step.element));
+                return self.record(refused);
+            }
             let told = Position {
                 run: self.run,
                 address: step.address.clone(),
@@ -3433,13 +3563,21 @@ impl<'a> Runner<'a> {
         if let Some(inside) = &step.inside {
             match step.element.vertex().filter(|vertex| self.model.composes(*vertex)) {
                 Some(composition) => {
-                    self.compose(composition, &inside.parts, occurrence);
+                    self.compose(composition, &inside.parts, occurrence).await;
                 }
-                None => self.parts(&inside.parts, occurrence),
+                None => Box::pin(self.parts(&inside.parts, occurrence)).await,
             }
             if kind.container().is_none() {
-                self.settle(occurrence);
+                self.settle(occurrence).await;
             }
+        }
+        if let ElementId::Vertex(vertex) = step.element
+            && let Some(binding) = self.environment.on_completion(vertex)
+            && let [name] = self.model.bindings[binding.0].path.as_slice()
+            && let Ok(value) = self.force(occurrence, binding)
+            && let Occurred::Step { yielded, .. } = &mut self.occurrences[occurrence].what
+        {
+            yielded.push((name.clone(), value));
         }
         self.finish(occurrence, step.element);
     }
@@ -3448,7 +3586,7 @@ impl<'a> Runner<'a> {
 
     // Walks the members of a composition together until every member is at an exit.
     // The parts start with a step for each state of each member, and their number is returned.
-    fn compose(&mut self, composition: VertexId, parts: &'a [Part], occurrence: usize) -> usize {
+    async fn compose(&mut self, composition: VertexId, parts: &'a [Part], occurrence: usize) -> usize {
         let at = range(self.model, composition.into());
         let address = self.occurrences[occurrence].address.clone();
         let stop = |this: &mut Self, kind: FailureKind, range: SrcRange, detail: Option<String>| {
@@ -3507,7 +3645,9 @@ impl<'a> Runner<'a> {
                 action: None,
                 waited: Duration::ZERO,
             };
-            let arrived = self.arrive(homes[index], &address, entered, states.get(&member.start).copied());
+            let arrived = self
+                .arrive(homes[index], &address, entered, states.get(&member.start).copied())
+                .await;
             current.push((member.start, arrived));
         }
         let position = |this: &Self, index: usize, draw: usize| {
@@ -3522,11 +3662,83 @@ impl<'a> Runner<'a> {
             }
         };
         let mut index = 0;
+        let mut elapsed = Duration::ZERO;
+        let invariant = |state: VertexId| {
+            Site::new(self.model, state.into())
+                .property("invariant")
+                .and_then(|id| self.environment.windows(id))
+        };
+        let allowed = |step: &Move| {
+            let guard = Site::new(self.model, ElementId::Edge(step.edge))
+                .property("guard")
+                .and_then(|id| self.environment.windows(id));
+            match (guard, invariant(step.to)) {
+                (Some(a), Some(b)) => Some(intersect(&a, &b)),
+                (a, b) => a.or(b),
+            }
+        };
+        let constrained = layout.members.iter().any(|member| {
+            member.states.iter().any(|state| invariant(*state).is_some())
+                || member.moves.values().flatten().any(|step| allowed(step).is_some())
+        });
         // the time left on the timer of the state each member is in, while something waits on it
         let mut pending: Vec<Option<f64>> = vec![None; layout.members.len()];
         // the step each member has settled on, kept until the member moves or the step is closed to it
         let mut settled: Vec<Option<EdgeId>> = vec![None; layout.members.len()];
         loop {
+            if constrained {
+                let last = homes
+                    .iter()
+                    .filter_map(|home| self.occurrences[*home].children.last())
+                    .copied()
+                    .max()
+                    .unwrap_or(occurrence);
+                let so_far = Outcome {
+                    occurrences: std::mem::take(&mut self.occurrences),
+                    failures: Vec::new(),
+                    halted: 0,
+                    held: std::mem::take(&mut self.kept),
+                };
+                let observed = self.environment.elapsed(&so_far, composition, last);
+                self.occurrences = so_far.occurrences;
+                self.kept = so_far.held;
+                match observed {
+                    Ok(Some(time)) => elapsed = time.max(elapsed),
+                    Ok(None) => {}
+                    Err(detail) => {
+                        let failure = self.refused(detail, at);
+                        self.record(failure);
+                        return count;
+                    }
+                }
+            }
+            let positions = || {
+                current
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (state, _))| format!("`{}` at `{}`", name(layout.members[i].graph), name(*state)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut deadline = Duration::MAX;
+            for &(state, _) in &current {
+                if self.environment.urgent(state) {
+                    deadline = elapsed;
+                }
+                if let Some(ranges) = invariant(state) {
+                    let Some(range) = ranges.iter().find(|range| range.contains(&elapsed)) else {
+                        stop(
+                            self,
+                            FailureKind::Deadlock,
+                            at,
+                            Some(format!("`{}` violates its invariant", name(state))),
+                        );
+                        return count;
+                    };
+                    deadline = deadline.min(*range.end());
+                }
+            }
+            let mut windows = HashMap::new();
             // the steps each member can take by itself, with their weights
             let mut movers: Vec<(usize, Vec<(&Move, f64)>)> = Vec::new();
             let mut waits = false;
@@ -3554,23 +3766,41 @@ impl<'a> Runner<'a> {
                         Role::Emit => layout.timers(member, action),
                         _ => &[],
                     };
-                    let mut open = Ok(true);
-                    for timer in timers {
-                        let (state, there) = current[*timer];
-                        let timing = layout.timing(self.model, *timer, state, action);
-                        open = self.eligible(there, &timing, 1.0).map(|timing| !timing.is_empty());
-                        if !matches!(open, Ok(true)) {
-                            break;
-                        }
+                    let mut common = vec![elapsed..=deadline];
+                    if let Some(ranges) = allowed(step) {
+                        common = intersect(&common, &ranges);
                     }
-                    match open {
-                        Ok(true) => ready.push((step, weight)),
-                        Ok(false) => held = true,
-                        Err(failure) => {
-                            self.record(failure);
-                            return count;
-                        }
+                    let partner = (step.role == Role::Emit).then(|| layout.partner(member, action)).flatten();
+                    for peer in partner.into_iter().chain(timers.iter().copied()) {
+                        let (state, there) = current[peer];
+                        let ways = if Some(peer) == partner {
+                            let ways = layout.accepting(self.model, peer, state, action);
+                            if !ways.iter().any(|way| allowed(way).is_some()) {
+                                continue;
+                            }
+                            ways
+                        } else {
+                            layout.timing(self.model, peer, state, action)
+                        };
+                        let choices = match self.eligible(there, &ways, 1.0) {
+                            Ok(choices) => choices,
+                            Err(failure) => {
+                                self.record(failure);
+                                return count;
+                            }
+                        };
+                        let alternatives = choices
+                            .into_iter()
+                            .flat_map(|(way, _)| allowed(way).unwrap_or_else(|| vec![elapsed..=deadline]))
+                            .collect();
+                        common = intersect(&common, &union(alternatives));
                     }
+                    if common.is_empty() {
+                        held = true;
+                        continue;
+                    }
+                    windows.insert(step.edge, common);
+                    ready.push((step, weight));
                 }
                 if !ready.is_empty() {
                     movers.push((member, ready));
@@ -3587,14 +3817,109 @@ impl<'a> Runner<'a> {
                 if short.is_empty() {
                     self.exited.insert(occurrence);
                 } else if !waits {
-                    let detail = format!("no member can move and {} is not at an exit", short.join(" and "));
+                    let detail = if let Some((state, _)) = current.iter().find(|(state, _)| self.environment.urgent(*state)) {
+                        format!(
+                            "urgent state `{}` cannot wait and no member can move with {}",
+                            name(*state),
+                            positions()
+                        )
+                    } else if held {
+                        format!("no shared action window with {}", positions())
+                    } else {
+                        format!("no member can move and {} is not at an exit", short.join(" and "))
+                    };
                     stop(self, FailureKind::Deadlock, at, Some(detail));
                 }
                 return count;
             }
             index += 1;
             if index > LOOP_BUDGET {
-                stop(self, FailureKind::LoopBudget, at, None);
+                stop(
+                    self,
+                    FailureKind::LoopBudget,
+                    at,
+                    Some(format!("composition exceeded its move budget with {}", positions())),
+                );
+                return count;
+            }
+            // wait on both timers and drop elapsed time when nobody's waiting
+            let mut running = vec![false; layout.members.len()];
+            let mut available = HashMap::new();
+            for (member, choices) in &mut movers {
+                for (step, _) in choices.iter() {
+                    let action = &self.model.edges[step.edge.0].kind;
+                    let timers: &[usize] = match step.role {
+                        Role::Emit => layout.timers(*member, action),
+                        _ => &[],
+                    };
+                    let mut delay: Option<f64> = None;
+                    for keeper in [*member].into_iter().chain(timers.iter().copied()) {
+                        let (state, there) = current[keeper];
+                        if !self.environment.keeps_time(state) {
+                            continue;
+                        }
+                        let left = match pending[keeper] {
+                            Some(left) => left,
+                            None => {
+                                let mut stated = Vec::new();
+                                for binding in &self.model.vertices[state.0].props {
+                                    if let [key] = self.model.bindings[binding.0].path.as_slice() {
+                                        if key == "invariant" || key == "urgent" {
+                                            continue;
+                                        }
+                                        match self.force(there, *binding) {
+                                            Ok(value) => stated.push((key.clone(), value)),
+                                            Err(failure) => {
+                                                self.record(failure);
+                                                return count;
+                                            }
+                                        }
+                                    }
+                                }
+                                let asked = position(self, index, 4 + 2 * keeper);
+                                match self.environment.timer(&asked, state, &stated) {
+                                    Ok(left) if left.is_finite() && left >= 0.0 => left,
+                                    Ok(_) => {
+                                        let refused = self.refused("a timer takes a number of seconds".to_owned(), at);
+                                        self.record(refused);
+                                        return count;
+                                    }
+                                    Err(detail) => {
+                                        let refused = self.refused(detail, range(self.model, state.into()));
+                                        self.record(refused);
+                                        return count;
+                                    }
+                                }
+                            }
+                        };
+                        pending[keeper] = Some(left);
+
+                        delay = Some(delay.map_or(left, |longest| longest.max(left)));
+                    }
+                    let ready =
+                        elapsed.saturating_add(Duration::try_from_secs_f64(delay.unwrap_or_default()).unwrap_or(Duration::MAX));
+                    let next = windows[&step.edge]
+                        .iter()
+                        .find(|window| *window.end() >= ready)
+                        .map(|window| ready.max(*window.start()));
+                    if let Some(when) = next {
+                        let wait = (when > elapsed || delay.is_some()).then_some(when - elapsed);
+                        available.insert(step.edge, wait);
+                    }
+                }
+                choices.retain(|(step, _)| available.contains_key(&step.edge));
+            }
+            movers.retain(|(_, choices)| !choices.is_empty());
+            if movers.is_empty() {
+                stop(
+                    self,
+                    FailureKind::Deadlock,
+                    at,
+                    Some(format!(
+                        "no shared action window remains after the timers finish with {}",
+                        positions()
+                    )),
+                );
                 return count;
             }
             // each member that can move settles on one step, and keeps to it while it can still take it
@@ -3614,59 +3939,15 @@ impl<'a> Runner<'a> {
                 settled[*member] = Some(step.edge);
                 steps.push(step);
             }
-            // The time a step takes is what is left on the timers it waits on: the one of the state its
-            // member is in, and the one of the state the member that times it is in. A timer runs while
-            // a step waits on it, and gives up its time when none does.
-            let mut running = vec![false; layout.members.len()];
-            let mut delays: Vec<Option<f64>> = Vec::new();
+            let mut delays = Vec::new();
             for ((member, _), step) in movers.iter().zip(&steps) {
-                let action = &self.model.edges[step.edge.0].kind;
-                let timers: &[usize] = match step.role {
-                    Role::Emit => layout.timers(*member, action),
-                    _ => &[],
-                };
-                let mut delay: Option<f64> = None;
-                for keeper in [*member].into_iter().chain(timers.iter().copied()) {
-                    let (state, there) = current[keeper];
-                    if !self.environment.keeps_time(state) {
-                        continue;
+                running[*member] = true;
+                if step.role == Role::Emit {
+                    for &timer in layout.timers(*member, &self.model.edges[step.edge.0].kind) {
+                        running[timer] = true;
                     }
-                    let left = match pending[keeper] {
-                        Some(left) => left,
-                        None => {
-                            let mut stated = Vec::new();
-                            for binding in &self.model.vertices[state.0].props {
-                                if let [key] = self.model.bindings[binding.0].path.as_slice() {
-                                    match self.force(there, *binding) {
-                                        Ok(value) => stated.push((key.clone(), value)),
-                                        Err(failure) => {
-                                            self.record(failure);
-                                            return count;
-                                        }
-                                    }
-                                }
-                            }
-                            let asked = position(self, index, 4 + 2 * keeper);
-                            match self.environment.timer(&asked, state, &stated) {
-                                Ok(left) if left.is_finite() && left >= 0.0 => left,
-                                Ok(_) => {
-                                    let refused = self.refused("a timer takes a number of seconds".to_owned(), at);
-                                    self.record(refused);
-                                    return count;
-                                }
-                                Err(detail) => {
-                                    let refused = self.refused(detail, range(self.model, state.into()));
-                                    self.record(refused);
-                                    return count;
-                                }
-                            }
-                        }
-                    };
-                    pending[keeper] = Some(left);
-                    running[keeper] = true;
-                    delay = Some(delay.map_or(left, |longest| longest.max(left)));
                 }
-                delays.push(delay);
+                delays.push(available[&step.edge]);
             }
             for (keeper, left) in pending.iter_mut().enumerate() {
                 if !running[keeper] {
@@ -3710,9 +3991,10 @@ impl<'a> Runner<'a> {
                 }
                 let least = delays[first].expect("every step waits on a timer");
                 for left in pending.iter_mut().flatten() {
-                    *left = (*left - least).max(0.0);
+                    *left = (*left - least.as_secs_f64()).max(0.0);
                 }
-                waited = Duration::try_from_secs_f64(least).unwrap_or(Duration::MAX);
+                waited = least;
+                elapsed = elapsed.saturating_add(waited);
                 Ok(first)
             };
             let (member, step) = match mover {
@@ -3734,7 +4016,7 @@ impl<'a> Runner<'a> {
                     action: None,
                     waited,
                 };
-                let arrived = self.arrive(homes[member], &address, moved, state);
+                let arrived = self.arrive(homes[member], &address, moved, state).await;
                 current[member] = (step.to, arrived);
                 continue;
             }
@@ -3761,7 +4043,8 @@ impl<'a> Runner<'a> {
             let mut accepted = None;
             if let Some(partner) = partner {
                 let (state, there) = current[partner];
-                let accepting = layout.accepting(self.model, partner, state, &edge.kind);
+                let mut accepting = layout.accepting(self.model, partner, state, &edge.kind);
+                accepting.retain(|way| allowed(way).is_none_or(|ranges| ranges.iter().any(|range| range.contains(&elapsed))));
                 let chosen = (self.eligible(there, &accepting, 1.0)).and_then(|eligible| match eligible.is_empty() {
                     true => Ok(None),
                     false => self.pick_step(&eligible, position(self, index, 2), at).map(Some),
@@ -3790,7 +4073,8 @@ impl<'a> Runner<'a> {
             let mut timed = Vec::new();
             for timer in layout.timers(member, &edge.kind) {
                 let (state, there) = current[*timer];
-                let timing = layout.timing(self.model, *timer, state, &edge.kind);
+                let mut timing = layout.timing(self.model, *timer, state, &edge.kind);
+                timing.retain(|way| allowed(way).is_none_or(|ranges| ranges.iter().any(|range| range.contains(&elapsed))));
                 let chosen = (self.eligible(there, &timing, 1.0))
                     .and_then(|eligible| self.pick_step(&eligible, position(self, index, 1), at));
                 match chosen {
@@ -3812,7 +4096,9 @@ impl<'a> Runner<'a> {
                 action: Some(action.clone()),
                 waited,
             };
-            let arrived = self.arrive(homes[member], &address, emitted, states.get(&step.to).copied());
+            let arrived = self
+                .arrive(homes[member], &address, emitted, states.get(&step.to).copied())
+                .await;
             current[member] = (step.to, arrived);
             // the members move at once, so the time the emitter took is the only time that passes
             for (other, with) in accepted.into_iter().chain(timed) {
@@ -3822,7 +4108,7 @@ impl<'a> Runner<'a> {
                     action: Some(action.clone()),
                     waited: Duration::ZERO,
                 };
-                let arrived = self.arrive(homes[other], &address, went, states.get(&with.to).copied());
+                let arrived = self.arrive(homes[other], &address, went, states.get(&with.to).copied()).await;
                 current[other] = (with.to, arrived);
                 pending[other] = None;
                 settled[other] = None;
@@ -3831,11 +4117,11 @@ impl<'a> Runner<'a> {
     }
 
     // one move of a member: the move, and inside it the state arrived at
-    fn arrive(&mut self, home: usize, address: &Address, moved: Occurred, state: Option<&'a Step>) -> usize {
+    async fn arrive(&mut self, home: usize, address: &Address, moved: Occurred, state: Option<&'a Step>) -> usize {
         let moved = self.add(Some(home), address.clone(), moved, Held::Nothing);
         let arrived = self.occurrences.len();
         match state {
-            Some(step) => self.step(step, moved),
+            Some(step) => Box::pin(self.step(step, moved)).await,
             None => return moved,
         }
         arrived
@@ -3849,7 +4135,9 @@ impl<'a> Runner<'a> {
         for step in steps {
             let edge = Site::new(self.model, ElementId::Edge(step.edge));
             let at = self.model.edges[step.edge.0].range;
-            if let Some(guard) = edge.property("guard") {
+            if let Some(guard) = edge.property("guard")
+                && self.environment.windows(guard).is_none()
+            {
                 match self.force(site, guard)? {
                     Datum::Bool(true) => {}
                     Datum::Bool(false) => continue,
@@ -4019,7 +4307,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn split(&mut self, split: &'a Split, frame: usize, routes: &mut HashMap<ElementId, (usize, Vec<usize>)>) {
+    async fn split(&mut self, split: &'a Split, frame: usize, routes: &mut HashMap<ElementId, (usize, Vec<usize>)>) {
         let first = split.routing_index(0);
         if first == 0 {
             routes.remove(&split.by);
@@ -4047,7 +4335,7 @@ impl<'a> Runner<'a> {
                     index,
                     branch,
                 }),
-                Ok(Some(_)) => self.take_branch(occurrence, index, branch),
+                Ok(Some(_)) => self.take_branch(occurrence, index, branch).await,
                 Ok(None) => {}
                 Err(error) => self.record(error),
             }
@@ -4129,7 +4417,7 @@ impl<'a> Runner<'a> {
                 .any(|(holder, _, _)| *holder != frame && self.inside(*holder, frame))
     }
 
-    fn resume_graphs(&mut self) {
+    async fn resume_graphs(&mut self) {
         while let Some(index) = self
             .continuations
             .iter()
@@ -4137,11 +4425,11 @@ impl<'a> Runner<'a> {
         {
             let (holder, frame, split) = self.continuations.remove(index);
             self.finish(holder, split.by);
-            self.split(split, frame, &mut HashMap::new());
+            Box::pin(self.split(split, frame, &mut HashMap::new())).await;
         }
     }
 
-    fn settle(&mut self, frame: usize) {
+    async fn settle(&mut self, frame: usize) {
         while let Some((index, _)) = self
             .pending
             .iter()
@@ -4151,18 +4439,18 @@ impl<'a> Runner<'a> {
         {
             let waiting = self.pending.remove(index);
             self.time = self.time.max(waiting.due);
-            self.take_branch(waiting.split, waiting.index, waiting.branch);
-            self.resume_graphs();
+            self.take_branch(waiting.split, waiting.index, waiting.branch).await;
+            Box::pin(self.resume_graphs()).await;
         }
     }
 
-    fn take_branch(&mut self, split: usize, index: usize, branch: &'a Branch) {
+    async fn take_branch(&mut self, split: usize, index: usize, branch: &'a Branch) {
         let inside = self.add(Some(split), branch.address.clone(), Occurred::Branch { index }, Held::Nothing);
         // a branch that loops back tells the loop it is in to go iteration again
         for edge in &branch.edges {
             let target = self.model.edges[edge.0].target;
             if self.model.edges[edge.0].def.cancel().is_some() {
-                self.cancel_pending(target, split);
+                self.cancel_pending(target, split).await;
                 continue;
             }
             if self
@@ -4186,10 +4474,10 @@ impl<'a> Runner<'a> {
                 self.again.entry(round).or_default().push(*edge);
             }
         }
-        self.parts(&branch.parts, inside);
+        Box::pin(self.parts(&branch.parts, inside)).await;
     }
 
-    fn cancel_pending(&mut self, target: ElementId, from: usize) {
+    async fn cancel_pending(&mut self, target: ElementId, from: usize) {
         let group = self.split_round(from).unwrap_or(0);
         let model = self.model;
         let includes = |mut element: ElementId| {
@@ -4224,7 +4512,7 @@ impl<'a> Runner<'a> {
                 })
         });
         self.pending = pending;
-        self.resume_graphs();
+        Box::pin(self.resume_graphs()).await;
     }
 
     // the branches a split takes, computed where the split is
@@ -4308,7 +4596,7 @@ impl<'a> Runner<'a> {
         None
     }
 
-    fn instances(&mut self, part: &'a Instances, frame: usize) {
+    async fn instances(&mut self, part: &'a Instances, frame: usize) {
         let at = range(self.model, part.by);
         let occurrence = self.add(Some(frame), part.address.clone(), Occurred::Instances, Held::Nothing);
         let count = match &part.how {
@@ -4345,15 +4633,15 @@ impl<'a> Runner<'a> {
                         Held::Instances,
                     );
                     let body = expanded.map_or(part.parts.as_slice(), |rounds| rounds[index].parts.as_ref());
-                    self.parts(body, round);
-                    self.settle(round);
+                    Box::pin(self.parts(body, round)).await;
+                    self.settle(round).await;
                 }
             }
             Err(failure) => self.record(failure),
         }
     }
 
-    fn looped(&mut self, part: &'a Loop, frame: usize) {
+    async fn looped(&mut self, part: &'a Loop, frame: usize) {
         let occurrence = self.add(Some(frame), part.address.clone(), Occurred::Loop, Held::Nothing);
         let mut traversals = HashMap::new();
         for index in 0.. {
@@ -4363,8 +4651,8 @@ impl<'a> Runner<'a> {
                 Occurred::Round { index, count: index + 1 },
                 Held::Loop(part),
             );
-            self.parts(&part.parts, ran);
-            self.settle(ran);
+            Box::pin(self.parts(&part.parts, ran)).await;
+            self.settle(ran).await;
             let Some(traversed) = self.again.get(&ran).cloned() else {
                 break;
             };
@@ -4400,7 +4688,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn settle_inputs(&mut self, join: &'a Join, frame: usize) -> Computed<()> {
+    async fn settle_inputs(&mut self, join: &'a Join, frame: usize) -> Computed<()> {
         let site = Site::new(self.model, ElementId::Join(join.join));
         let cancel = match site.property("cancel_remaining") {
             Some(id) => match self.read(frame, id)? {
@@ -4416,12 +4704,12 @@ impl<'a> Runner<'a> {
                 _ => return Err(self.failure(FailureKind::Shape, self.model.bindings[id.0].range)),
             },
             _ => {
-                self.settle(frame);
+                self.settle(frame).await;
                 return Ok(());
             }
         };
         if !cancel && join.enabled.correlate.is_some() {
-            self.settle(frame);
+            self.settle(frame).await;
             return Ok(());
         }
         while let Some((index, _)) = self
@@ -4454,16 +4742,25 @@ impl<'a> Runner<'a> {
                 }
             } else {
                 self.time = self.time.max(wait.due);
-                self.take_branch(wait.split, wait.index, wait.branch);
-                self.resume_graphs();
+                self.take_branch(wait.split, wait.index, wait.branch).await;
+                Box::pin(self.resume_graphs()).await;
             }
         }
         Ok(())
     }
 
-    fn join(&mut self, join: &'a Join, frame: usize) {
+    async fn join(&mut self, join: &'a Join, frame: usize) {
         let at = self.model.joins[join.join.0].range;
-        if let Err(error) = self.at(frame, at, |this| this.settle_inputs(join, frame)) {
+        let outer = self.cx;
+        self.cx = Cx {
+            site: frame,
+            binding: None,
+            draws: 0,
+            range: at,
+        };
+        let result = self.settle_inputs(join, frame).await;
+        self.cx = outer;
+        if let Err(error) = result {
             return self.record(error);
         }
         let occurrence = self.add(Some(frame), join.address.clone(), Occurred::Join, Held::Nothing);
@@ -4497,7 +4794,7 @@ impl<'a> Runner<'a> {
                     }
                 }
             }
-            self.parts(&join.parts, firing);
+            Box::pin(self.parts(&join.parts, firing)).await;
         }
     }
 
@@ -5700,6 +5997,10 @@ impl<'a> Runner<'a> {
             }
             Func::Contains { target, needle } => match self.eval(target)? {
                 Datum::Str(text) => Datum::Bool(text.contains(&self.text(needle)?)),
+                Datum::Object(fields) => {
+                    let key = self.text(needle)?;
+                    Datum::Bool(fields.iter().any(|(name, _)| name == &key))
+                }
                 Datum::Array(items) => {
                     let needle = self.eval(needle)?;
                     // an integer and a float that are the same number match

@@ -429,7 +429,7 @@ const fn function(name: &'static str, data: Evaluate, texts: bool, draws: fn(&[K
         draws: Some(draws),
         text: "",
         operation: Some(name),
-        module: None,
+        module: Some("english_runtime"),
         whole: None,
         runtime: Some(Runtime {
             name: "english",

@@ -78,8 +78,8 @@ export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
 `;
     const agent = build(agentSource, agentOptions);
     if (!agent.ok) throw new Error(`${agent.error.stage}: ${agent.error.message}`);
-    assert(agent.value.files.some(file => file.path === "src/agents/hello_agent.mts" && file.contents.includes("export function run(")), "missing callable agent");
-    assert(agent.value.files.some(file => file.path === "src/agents/agent_runtime.mts"), "missing agent runtime");
+    assert(agent.value.files.some(file => file.path === "src/agents/hello/agent.mts" && file.contents.includes("export function run(")), "missing callable agent");
+    assert(agent.value.files.some(file => file.path === "src/lib/agent_runtime.mts"), "missing agent runtime");
     assert(agent.value.removals.length === 1 && agent.value.removals[0].path === "hello_agent.mts"
         && agent.value.removals[0].expected === previous, "missing guarded removal");
     const evaluationSource = `${agentSource}
@@ -94,7 +94,7 @@ export async function check(bytes: Uint8Array<ArrayBuffer>): Promise<void> {
     if (!evaluation.ok) throw new Error(`${evaluation.error.stage}: ${evaluation.error.message}`);
     assert(evaluation.value.files.some(file => file.path === "src/evals/hello_eval.py" && file.contents.includes("evaluate()")), "missing registered eval");
     assert(evaluation.value.files.some(file => file.path === "src/evals/hello_definition.py" && file.contents.includes("Eval(")), "missing eval definition");
-    assert(evaluation.value.files.some(file => file.path.startsWith("src/scorers/") && file.contents.includes("scorer_quality")), "missing eval scorer");
+    assert(evaluation.value.files.some(file => file.path.startsWith("src/evals/scorers/") && file.contents.includes("scorer_quality")), "missing eval scorer");
     const invalidSelection = build(agentSource, { target: "agent", select: ["agent.missing"] });
     assert(!invalidSelection.ok && invalidSelection.error.stage === "build", "missing selection error");
 

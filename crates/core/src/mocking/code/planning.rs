@@ -70,7 +70,7 @@ pub(crate) fn agents(model: &Model, lang: ScorerLang) -> Result<Vec<Agent<'_>>, 
         .map(|agent| {
             let stem = agent_stem(&agent.name)?;
             let extension = if lang == ScorerLang::Python { "py" } else { "mts" };
-            let file = format!("src/agents/{stem}.{extension}");
+            let file = format!("src/agents/{stem}/agent.{extension}");
             if !names.insert(file.clone()) {
                 return Err(format!("multiple agents generate {file}"));
             }
@@ -89,10 +89,11 @@ pub(crate) fn agents(model: &Model, lang: ScorerLang) -> Result<Vec<Agent<'_>>, 
 
 pub(crate) fn agent_stem(name: &str) -> Result<String, String> {
     let stem = module_stem(name)?;
-    Ok(if stem.ends_with("_agent") {
-        stem
+    let name = stem.strip_suffix("_agent").unwrap_or(&stem);
+    Ok(if name.is_empty() || "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield".split_whitespace().any(|word| word == name) {
+        format!("{name}_agent")
     } else {
-        format!("{stem}_agent")
+        name.to_owned()
     })
 }
 pub(crate) fn module_stem(name: &str) -> Result<String, String> {

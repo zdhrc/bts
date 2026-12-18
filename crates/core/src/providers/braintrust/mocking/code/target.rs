@@ -78,7 +78,7 @@ impl Target for CodeTarget {
         )
         .map_err(Error::Manifest)?;
         files.extend(assembly.files.iter().map(|file| CodebaseFile {
-            path: std::path::Path::new("src/scorers").join(&file.name),
+            path: std::path::Path::new("src/evals/scorers").join(&file.name),
             contents: file.contents.clone(),
             slugs: file.slugs.clone(),
         }));
@@ -326,13 +326,13 @@ mod writing_tests {
         let code = &scorers[0].path;
         assert_eq!(code.file_name().unwrap(), "answer_quality_scorer.py");
         assert!(
-            fs::read_to_string(out.join("src/scorers/answer_quality_impl.py"))
+            fs::read_to_string(out.join("src/evals/scorers/answer_quality_impl.py"))
                 .unwrap()
                 .contains("def scorer_answer_quality(")
         );
         assert_eq!(scorers[0].slugs, ["answer-quality", "answer-coverage"]);
         assert!(
-            fs::read_to_string(out.join("src/scorers/answer_quality_impl.py"))
+            fs::read_to_string(out.join("src/evals/scorers/answer_quality_impl.py"))
                 .unwrap()
                 .contains("def scorer_answer_coverage(")
         );
@@ -356,7 +356,7 @@ mod writing_tests {
         assert_eq!(scorers[0].slugs, ["response-quality", "response-length"]);
         let path = &scorers[0].path;
         assert_eq!(path.file_name().unwrap(), "quality_scorer.py");
-        let contents = fs::read_to_string(out.join("src/scorers/quality_impl.py")).unwrap();
+        let contents = fs::read_to_string(out.join("src/evals/scorers/quality_impl.py")).unwrap();
         assert!(contents.contains("def scorer_response_quality(") && contents.contains("def scorer_response_length("));
 
         fs::remove_dir_all(out).unwrap();
@@ -373,7 +373,7 @@ mod writing_tests {
         assert!(
             built
                 .iter()
-                .any(|file| file.path == out.join("src/scorers/quality_scorer.py"))
+                .any(|file| file.path == out.join("src/evals/scorers/quality_scorer.py"))
         );
         fs::remove_dir_all(out.parent().unwrap()).unwrap();
     }
@@ -383,7 +383,7 @@ mod writing_tests {
         let model = compile("(\"s\":scorer {score: 0.5});").unwrap();
         let assembly = assemble(&model, None, "test-project").unwrap();
         let out = out_dir();
-        let path = out.join("src/scorers/s_scorer.py");
+        let path = out.join("src/evals/scorers/s_scorer.py");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "old\n").unwrap();
         let mut observed = false;

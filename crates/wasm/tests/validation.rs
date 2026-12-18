@@ -206,12 +206,12 @@ fn builds_callable_agents_without_a_project_in_both_languages() {
         assert!(
             files
                 .iter()
-                .any(|file| file["path"] == format!("src/agents/hello_agent.{extension}"))
+                .any(|file| file["path"] == format!("src/agents/hello/agent.{extension}"))
         );
         assert!(
             files
                 .iter()
-                .any(|file| file["path"] == format!("src/agents/agent_runtime.{extension}"))
+                .any(|file| file["path"] == format!("src/lib/agent_runtime.{extension}"))
         );
         // the browser build compiles with the world beside braintrust, so the runtime carries both
         let model = bts_core::providers::Provider::compile(
@@ -290,7 +290,7 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
     );
     assert_eq!(helper["ok"], true, "{helper}");
     let files = helper["value"]["files"].as_array().unwrap();
-    assert!(files.iter().any(|file| file["path"] == "src/agents/helper_agent.py"));
+    assert!(files.iter().any(|file| file["path"] == "src/agents/helper/agent.py"));
     assert!(
         !files
             .iter()
@@ -299,7 +299,7 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
     assert!(
         !files
             .iter()
-            .any(|file| file["path"].as_str().unwrap().starts_with("src/scorers/"))
+            .any(|file| file["path"].as_str().unwrap().starts_with("src/evals/scorers/"))
     );
     let helper_files = files
         .iter()
@@ -307,16 +307,23 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
         .collect::<serde_json::Map<_, _>>();
     let helper_runtime = files
         .iter()
-        .find(|file| file["path"] == "src/agents/agent_runtime.py")
+        .find(|file| file["path"] == "src/lib/agent_runtime.py")
         .unwrap()
         .clone();
-    for (lang, extension, eval_path, definition_path) in [
-        ("python", "py", "src/evals/first_eval.py", "src/evals/first_definition.py"),
+    for (lang, extension, eval_path, definition_path, dataset_path) in [
+        (
+            "python",
+            "py",
+            "src/evals/first_eval.py",
+            "src/evals/first_definition.py",
+            "src/evals/datasets/first_cases.py",
+        ),
         (
             "typescript",
             "mts",
             "src/evals/first.eval.ts",
             "src/evals/first.definition.ts",
+            "src/evals/datasets/first.cases.ts",
         ),
     ] {
         let options = serde_json::json!({ "target": "agent", "project": "Browser Project", "lang": lang, "select": ["experiment.first"], "files": helper_files });
@@ -327,7 +334,7 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
         assert_eq!(default, build_result(AGENT_EVALS, &seeded));
         let files = default["value"]["files"].as_array().unwrap();
         // the other agent's module is left alone, and the runtime the two share is written as it was
-        assert!(!files.iter().any(|file| file["path"] == "src/agents/helper_agent.py"));
+        assert!(!files.iter().any(|file| file["path"] == "src/agents/helper/agent.py"));
         if lang == "python" {
             let runtime = files.iter().find(|file| file["path"] == helper_runtime["path"]).unwrap();
             assert_eq!(runtime["contents"], helper_runtime["contents"]);
@@ -335,17 +342,18 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
         assert!(
             files
                 .iter()
-                .any(|file| file["path"] == format!("src/agents/first_agent.{extension}"))
+                .any(|file| file["path"] == format!("src/agents/first/agent.{extension}"))
         );
         assert!(
             !files
                 .iter()
-                .any(|file| file["path"] == format!("src/agents/second_agent.{extension}"))
+                .any(|file| file["path"] == format!("src/agents/second/agent.{extension}"))
         );
         let entrypoint = files.iter().find(|file| file["path"] == eval_path).unwrap();
         assert!(entrypoint["contents"].as_str().unwrap().contains("evaluate()"));
         let evaluation = files.iter().find(|file| file["path"] == definition_path).unwrap();
         assert!(evaluation["contents"].as_str().unwrap().contains("Eval("));
+        let dataset = files.iter().find(|file| file["path"] == dataset_path).unwrap();
         seeded["seed"] = "43".into();
         let different = build_result(AGENT_EVALS, &seeded);
         assert_eq!(different["ok"], true, "{different}");
@@ -353,9 +361,9 @@ fn agent_selections_limit_evals_and_seed_the_dataset_snapshot() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|file| file["path"] == definition_path)
+            .find(|file| file["path"] == dataset_path)
             .unwrap();
-        assert_ne!(evaluation["contents"], changed["contents"]);
+        assert_ne!(dataset["contents"], changed["contents"]);
         seeded["seed"] = u64::MAX.to_string().into();
         assert_eq!(build_result(AGENT_EVALS, &seeded)["ok"], true);
     }

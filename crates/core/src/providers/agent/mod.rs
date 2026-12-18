@@ -139,7 +139,7 @@ impl Target for CodeTarget {
 
     fn codebase(&self, assembly: &Assembly, context: &CodebaseContext<'_>) -> Result<CodebasePlan, CodeError> {
         let mut files = manifests::plan(assembly, context, &[], &[]).map_err(CodeError::Manifest)?;
-        files.extend(placed(&assembly.files, "src/scorers"));
+        files.extend(placed(&assembly.files, "src/evals/scorers"));
         Ok(CodebasePlan {
             files,
             removals: Vec::new(),
@@ -190,6 +190,17 @@ pub fn replaced(
         let Some(name) = folders.iter().find_map(|folder| source.name.strip_prefix(folder)) else {
             continue;
         };
+        if let Some((package, "agent.py" | "agent.mts")) = name.split_once('/')
+            && source.name.starts_with("src/agents/")
+        {
+            let extension = name.rsplit_once('.').unwrap().1;
+            let old = format!("{package}_agent.{extension}");
+            candidates.insert(PathBuf::from(&old));
+            candidates.insert(PathBuf::from("src/agents").join(old));
+        }
+        if name.contains('/') {
+            continue;
+        }
         candidates.insert(PathBuf::from(name));
         if source.name.starts_with("src/agents/")
             && let Some((stem, extension)) = name.rsplit_once('.')

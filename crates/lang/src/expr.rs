@@ -139,7 +139,7 @@ enum Iteration {
 #[derive(Clone)]
 pub(crate) struct ReferenceValue {
     pub value: Value,
-    pub bindings: Vec<(BindingId, Value, FieldType)>,
+    pub bindings: Vec<(BindingId, Value, FieldType, bool)>,
 }
 type Resolver<'a> = dyn FnMut(ast::Expr) -> Result<ReferenceValue, Diags> + 'a;
 struct ExpressionModeler<'a> {
@@ -147,6 +147,7 @@ struct ExpressionModeler<'a> {
     scopes: Vec<Scope>,
     vars: HashMap<BindingId, Folded>,
     types: HashMap<BindingId, FieldType>,
+    object_comparisons: std::collections::HashSet<BindingId>,
     errors: Errors,
     reference_errors: Diags,
     // the functions the provider contributes, checked from their descriptors
@@ -171,7 +172,10 @@ impl<'a> ExpressionModeler<'a> {
         let range = expr.range;
         match (self.resolve)(expr) {
             Ok(reference) => {
-                for (id, value, ty) in reference.bindings {
+                for (id, value, ty, object) in reference.bindings {
+                    if object {
+                        self.object_comparisons.insert(id);
+                    }
                     self.types.insert(id, ty);
                     self.vars.insert(id, folded_value(value, range));
                 }
@@ -471,7 +475,20 @@ impl<'a> ExpressionModeler<'a> {
             return Some(Folded::value(Value::Bool((left == right) == (op == ast::BinOp::Eq)), range));
         }
 
+        let comparable = |value: &Value| matches!(value, Value::BindingRef(id, _) if self.object_comparisons.contains(id));
+        let object_comparison = matches!(rhs.kind, FoldedKind::Object(_))
+            && match &lhs.kind {
+                FoldedKind::Value(Value::Binary {
+                    op: BinOp::Sub,
+                    lhs,
+                    rhs,
+                    ..
+                }) => comparable(lhs) && comparable(rhs),
+                FoldedKind::Value(value) => comparable(value),
+                _ => false,
+            };
         let valid = match op_class(op) {
+            OpClass::Cmp | OpClass::Eq if object_comparison => true,
             OpClass::Arith | OpClass::Cmp => {
                 let left = self.check_operand(&lhs, StaticType::Number, op.to_string());
                 self.check_operand(&rhs, StaticType::Number, op.to_string()) && left
@@ -1608,7 +1625,7 @@ impl<'a> ExpressionModeler<'a> {
             "contains" => {
                 let [target, needle] = self.func_args(func, args, "exactly two arguments (target, needle)", range)?;
                 match self.static_type(&target) {
-                    Some(StaticType::String) => {
+                    Some(StaticType::String | StaticType::Object) => {
                         let needle = self.model_typed_arg(needle, func, StaticType::String);
                         Some(Func::Contains {
                             target: Box::new(target.into_value()),
@@ -1622,7 +1639,7 @@ impl<'a> ExpressionModeler<'a> {
                             needle: Box::new(needle?),
                         })
                     }
-                    // a reference-fed target settles string-vs-array when it evaluates
+                    // check the target type once the reference resolves
                     _ if self.defers_to_evaluation(&target) => {
                         let needle = self.model_scalar_arg(needle, func);
                         Some(Func::Contains {
@@ -1631,7 +1648,7 @@ impl<'a> ExpressionModeler<'a> {
                         })
                     }
                     _ => {
-                        self.push_func_arg_type(&target, func, "string or array");
+                        self.push_func_arg_type(&target, func, "string, array, or object");
                         None
                     }
                 }
@@ -2858,6 +2875,7 @@ pub(crate) fn lower_scoped(
         scopes: Vec::new(),
         vars: HashMap::new(),
         types: HashMap::new(),
+        object_comparisons: Default::default(),
         errors: Vec::new(),
         reference_errors: Vec::new(),
         functions,
@@ -2914,13 +2932,17 @@ fn with_value(
         scopes: Vec::new(),
         vars: HashMap::new(),
         types: HashMap::new(),
+        object_comparisons: Default::default(),
         errors: Vec::new(),
         reference_errors: Vec::new(),
         functions: &[],
         resolve: &mut resolve,
     };
     let bindings = value.bindings.clone();
-    for (id, shape, ty) in &bindings {
+    for (id, shape, ty, object) in &bindings {
+        if *object {
+            modeler.object_comparisons.insert(*id);
+        }
         modeler.types.insert(*id, *ty);
         modeler.vars.insert(*id, folded_value(shape.clone(), range));
     }

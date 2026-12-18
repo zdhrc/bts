@@ -909,7 +909,7 @@ A tool that stands in front of something the agent does not own names it with th
 - Inside its parentheses is a graph that `accepts` those actions. The edges for an action are tried in the order written, and an edge is taken when the graph stands in the state it leaves and its `guard` holds.
 - The body of such an edge is a guarded update. `reply` is what the tool gets back. `error` is what it is told when the guard fails. Every other entry assigns a variable, or a place inside one, as in `stock[item].count: stock[item].count - 1`. All values are read from the state before the edge.
 - A tool of a system writes its `input` and leaves `output` and `error` to the system. A refused call has an `error` and no `output`, so test `fill.error == null` before reading `fill.output`. A tool with no system that should fail states its own `error` and is reached by `control` or `calls`.
-- State lasts for one run and traces reach the system in order, so a later trace sees what an earlier one changed.
+- State lasts for one run. Overlapping traces share records and clocks. Calls read and update the system when their tool spans start, with ties in trace index order. For any system, the window bounds trace starts and spans can finish later.
 
 ```bts
 (agent:provider);
@@ -952,6 +952,10 @@ A tool that stands in front of something the agent does not own names it with th
             },
         });
 ```
+
+When callers can supply unknown IDs, check `contains(records, request.id)` before indexing. A key with a null value still exists. Model a missing record as a separate outcome.
+
+Draw a default request from the world, then take IDs from the actual input and business facts from tool replies. Try overriding the input and repeating a call. Check what changed, what was refused and whether the final message agrees with the tools.
 
 A system can also hold a timing graph that says how it keeps up over a run. See `time.md`.
 
@@ -1004,7 +1008,7 @@ Give each message action `role` and `content` fields. `context.actions` is then 
 
 `context.history.name` lists a record with `input` and `output` for each earlier time a state ran, and is empty before it has run. Use it for anything that depends on how often something has already happened.
 
-`context.trace_index` is the place of the trace in the run, counted from zero, and any step can read it. Traces are numbered in the order they start, so a change part way through a run, such as a release that switches a model, is a guard on it, as `context.trace_index >= 600` in a run of a thousand.
+`context.trace_index` is the place of the trace in the run, counted from zero, and any step can read it. The index stays fixed as traces interleave. In a single stream, a change part way through a run, such as a release that switches a model, is a guard on it, as `context.trace_index >= 600` in a run of a thousand.
 
 ## Fan out and fold
 
@@ -1358,7 +1362,7 @@ The components of a composition take turns and take no time doing it. Timing is 
     );
 ```
 
-- A timer in a composition measures against a `clock` vertex in that composition or one around it. `clock.now` is the time of day in UTC and `clock.elapsed` the seconds since the composition started. A read stands alone as a field or an entry of one. It cannot be compared, added to or put inside text.
+- A timer in a composition measures against a `clock` vertex in that composition or one around it. `clock.now` is the time of day in UTC and `clock.elapsed` the seconds since the composition started. Outside system timing guards and invariants, a clock read stands alone as a field or an entry of one. It cannot be compared, added to or put inside text.
 - A timing component names the action kind that is emitted. It needs no exit of its own.
 - When several timed actions can happen their timers race, the first to finish goes, and the others keep what they have left.
 - A timer can also be a state of an ordinary component. A step that leaves it, an action it emits or a `control` edge, waits until its time is up.
@@ -1367,6 +1371,12 @@ The components of a composition take turns and take no time doing it. Timing is 
 ## Timing a system
 
 A `system` of the agent provider can hold a graph that accepts nothing and times nothing, whose states say how the system is doing as its clock runs. A timer state there takes `after`, how far into the run it is entered, and `duration`, how long it lasts. Each state's body states the fields that hold while the system stands in it, and a step reads them as `system.graph.field`. A field is drawn again at each read.
+
+In a system timing graph, a `control` edge can wait for `guard: clock.elapsed >= {amount: 10, unit: "m"}`. A state can set `invariant: clock.elapsed <= {amount: 12, unit: "m"}`. Together these let the edge fire between minutes 10 and 12. Equal bounds fix a single instant. Declare extra clocks beside `(clock:clock)` in the system. A control edge with `reset: [(recovery), (retry)]` resets those clocks to zero together after its guard passes and before the destination invariant is checked. Other clocks keep running. Timing graphs in one system share clocks. The earliest move wins, with ties in declaration order. Other timers keep their scheduled times while their moves remain eligible. A guard or invariant can compare two elapsed times by subtraction. After a reset of `recovery`, `clock.elapsed - recovery.elapsed >= {amount: 10, unit: "m"}` means the reset happened at least ten minutes after the run began if `clock` has kept running. A system tool reads the clock when the call starts.
+
+A state with `urgent: true` must be left before time can advance. A guard that only opens later cannot release it. Use `guard: clock.elapsed == {amount: 10}` for a transition at exactly ten seconds. The transition fires even between calls. If time cannot advance and no action can release the state, the error names the blocked state.
+
+A shared action waits for the first instant all its timers, clock guards and invariants allow. In a composition, put clock guards on the emitting, accepting or timing edges. For a system call, put a clock guard on the `tool` vertex, the accepting action edge or both. Both read the named system's clocks. A reset during the wait can change when the call starts. The wait comes before the tool span. A `tool_call` branch guard still decides whether to make the call.
 
 ```bts
 (agent:provider);

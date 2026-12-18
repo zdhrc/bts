@@ -59,6 +59,7 @@ fn helper_snippet(helper: Helper) -> String {
         return (runtime.source)(ScorerLang::Python, false);
     }
     match helper {
+        Helper::Contains => unreachable!("Python uses the in operator"),
         Helper::Language => super::rendering::PY_LANGUAGE,
         // the stdlib covers every other sampler
         Helper::Poisson => {

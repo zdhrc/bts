@@ -101,6 +101,8 @@ fn expression_at(value: &Expr, lang: ScorerLang, context: u8) -> String {
                     format!("{} {} {}", at(left, 6), if python { "is not" } else { "!==" }, at(right, 6)),
                     5,
                 )
+            } else if python && let (UnaryOp::Not, Expr::Contains(needle, target)) = (op, &**value) {
+                (format!("{} not in {}", at(needle, 6), at(target, 6)), 5)
             } else {
                 (format!("{operator}{}", at(value, prec + 1)), prec)
             }
@@ -369,7 +371,32 @@ pub(in crate::mocking::code) fn function(function: &Function, lang: ScorerLang, 
             function.name
         ),
     };
-    source.push_str(&statements(&function.body, lang, width, width));
+    // bind here since the root span can outlive this scope
+    if let [
+        before @ ..,
+        Statement::Variable(Variable::Declare { name, value, .. }),
+        Statement::TraceScope { scope, body },
+    ] = function.body.as_slice()
+        && name == "span"
+        && matches!(scope, Expr::Name(n) if n == name)
+        && matches!(value, Expr::Call {function,..} if matches!(&**function, Expr::Member(_,method) if method == "trace"))
+    {
+        source.push_str(&statements(before, lang, width, width));
+        let trace = expression(value, lang);
+        let indent = " ".repeat(width);
+        if lang == ScorerLang::Python {
+            source.push_str(&format!("{indent}with {trace} as span:\n"));
+        } else {
+            let returned = if self::returns(body) { "return " } else { "" };
+            source.push_str(&format!("{indent}{returned}{trace}.run((span) => {{\n"));
+        }
+        source.push_str(&block(body, lang, width, width * 2));
+        if lang == ScorerLang::Typescript {
+            source.push_str(&format!("{indent}}});\n"));
+        }
+    } else {
+        source.push_str(&statements(&function.body, lang, width, width));
+    }
     if lang == ScorerLang::Python && function.body.is_empty() {
         source.push_str(&format!("{}pass\n", " ".repeat(width)));
     }
@@ -696,6 +723,7 @@ function _len(value: unknown): number {
     throw new TypeError("len requires a list or string");
 }
 
+function _index<T extends Record<string, unknown>, K extends keyof T>(value: T, key: K): T[K];
 function _index<T>(value: T[], key: unknown): T;
 function _index<T>(value: Record<string, T>, key: unknown): T;
 function _index(value: unknown, key: unknown): unknown;
@@ -802,7 +830,18 @@ def divide(left, right): return _arithmetic("/", left, right)
 
 class Clock:
     """The clock a system keeps. It starts the first time a run reads it and runs on from there."""
-    def __init__(self): self.started = None
+    def __init__(self):
+        self.started = None
+        self.latest = None
+        self.members = None
+        self.origins = {}
+        self.at = 0
+
+    def enter(self, context, name, state):
+        member = next(m for m in self.members if m["name"] == name)
+        self.at = round(context.since(self) * 1_000_000_000)
+        member.update(state=state, entered=self.at, pending=None)
+        member.pop("delay", None)
 
 
 # when a run begins: the time its caller gives, or the clock on the wall
@@ -824,24 +863,117 @@ def _snapshot(value):
 
 
 # the state a graph of timers stands in once its clock has run this many seconds
-def _standing(table, start, elapsed, name):
-    state, entered = start, 0.0
-    for step in range(1000000):
-        # the same draws every time, so a state reached once is reached again
-        draw = _random.Random(name + ":" + str(step))
-        held = table[state]
-        leaves = entered + (held["duration"] if "duration" in held else draw.expovariate(held["rate"]) if "rate" in held else 0.0)
-        # the states it can still move to, each with when it does
+def _standing(graphs, clock, context, name, offers=None):
+    if clock.members is None:
+        clock.members = [dict(g, state=g["start"], entered=0, pending=None) for g in graphs]
+    members, origins, now = clock.members, clock.origins, clock.at
+    initial = context.since(clock)
+    elapsed = round(initial * 1_000_000_000)
+    forever = float("inf")
+
+    def windows(test, reset=()):
+        if test is None: return [(0, forever)]
+        if "constant" in test: return [(0, forever)] if test["constant"] else []
+        if "negate" in test:
+            gaps, first = [], 0
+            for low, high in windows(test["negate"], reset):
+                if first < low: gaps.append((first, low - 1))
+                first = high + 1
+            if first < forever: gaps.append((first, forever))
+            return gaps
+        if "either" in test:
+            merged = []
+            for low, high in sorted(pair for part in test["either"] for pair in windows(part, reset)):
+                if merged and low <= merged[-1][1] + 1:
+                    merged[-1] = (merged[-1][0], max(high, merged[-1][1]))
+                else:
+                    merged.append((low, high))
+            return merged
+        clock = test["clock"]
+        if "minus" in test and test["minus"] not in reset:
+            right = origins.get(test["minus"], 0)
+            if clock in reset:
+                return [(right, right)] if any(pair[0] == 0 for pair in test["ranges"]) else []
+            difference = right - origins.get(clock, 0)
+            holds = any(pair[0] <= difference and (len(pair) == 1 or difference <= pair[1]) for pair in test["ranges"])
+            return [(0, forever)] if holds else []
+        if clock in reset:
+            return [(0, forever)] if any(pair[0] == 0 for pair in test["ranges"]) else []
+        origin = origins.get(clock, 0)
+        return [(origin + pair[0], origin + pair[1] if len(pair) == 2 else forever) for pair in test["ranges"]]
+
+    def propose(member):
+        table = member["states"]
+        held = table[member["state"]]
+        limit = next((end for start, end in windows(held.get("invariant")) if start <= now <= end), -1)
+        if held.get("urgent"): limit = min(limit, member["entered"])
+        if "delay" not in member:
+            member["delay"] = context.sample("exponential", [1 / held["rate"]]) if "rate" in held else held.get("duration", 0)
+        delay = member["delay"]
+        ready = member["entered"] + round(delay * 1_000_000_000)
         moves = []
-        for to in held["then"]:
-            after = table[to].get("after")
-            if after is None: moves.append((to, leaves))
-            elif leaves <= after: moves.append((to, after))
-        if not moves: return state
-        to, at = moves[draw.randrange(len(moves))]
-        if at > elapsed: return state
-        state, entered = to, at
-    raise RuntimeError(name + " moves without taking any time, so its state is never settled")
+        pending = member["pending"]
+        for edge in held["then"]:
+            target = table[edge["to"]]
+            fixed = round(target["after"] * 1_000_000_000) if "after" in target else None if "guard" in edge else ready
+            reset = edge.get("reset", ())
+            valid = windows(target.get("invariant"), reset)
+            if reset:
+                for peer in members:
+                    if peer is member: continue
+                    test = peer["states"][peer["state"]].get("invariant")
+                    if test is None: continue
+                    allowed = windows(test, reset)
+                    valid = [(max(a, c), min(b, d)) for a, b in valid for c, d in allowed if a <= d and c <= b]
+            for opens, closes in windows(edge.get("guard")):
+                for first, last in valid:
+                    low = max(now, ready, opens, first, fixed if fixed is not None else 0)
+                    high = min(limit, closes, last, fixed if fixed is not None else forever)
+                    if pending and pending[0] is edge and low <= pending[1] <= high:
+                        return limit, pending
+                    if low <= high: moves.append((edge, low, high))
+        if not moves: return limit, None
+        edge, low, high = moves[0 if len(moves) == 1 else int(_draw(context.random) * len(moves))]
+        at = low if high == forever or low == high else low + int(_draw(context.random) * (high - low + 1))
+        return limit, (edge, at)
+
+    for _ in range(1000000):
+        winner, at, deadline = None, forever, forever
+        for member in members:
+            limit, pending = propose(member)
+            member["pending"] = pending
+            if limit < deadline: deadline, blocked = limit, member
+            if pending and pending[1] < at: winner, at = member, pending[1]
+        if offers is not None and at > elapsed:
+            earliest = max(now, elapsed)
+            starts = []
+            for offer in offers:
+                valid = [(earliest, end) for start, end in windows(offer.get("invariant")) if start <= earliest <= end]
+                for test in offer["tests"]:
+                    allowed = windows(test)
+                    valid = [(max(a, c), min(b, d)) for a, b in valid for c, d in allowed if a <= d and c <= b]
+                starts.append(valid[0][0] if offer["active"] and valid else forever)
+            when = min(starts)
+            if when == at == forever:
+                states = ", ".join(dict.fromkeys(offer["state"] for offer in offers))
+                raise RuntimeError("no shared clock window for " + name + " at " + states)
+            if when < at and when <= deadline:
+                context.wait(when / 1_000_000_000 - initial)
+                context.prepared = True
+                context.available = [start == when for start in starts]
+                return name
+        if min(at, elapsed if offers is None else forever) > deadline:
+            if blocked["states"][blocked["state"]].get("urgent"):
+                raise RuntimeError("urgent state " + blocked["state"] + " cannot wait")
+            raise RuntimeError(blocked["name"] + " cannot leave " + blocked["state"] + " before its invariant expires")
+        if winner is None or (offers is None and at > elapsed):
+            return next(m["state"] for m in members if m["name"] == name) if name else ""
+        edge, now = winner["pending"]
+        clock.at = now
+        for key in edge.get("reset", ()): origins[key] = now
+        del winner["delay"]
+        winner.update(state=edge["to"], entered=now, pending=None)
+    raise RuntimeError(name + " did not settle at " + ", ".join(m["state"] for m in members))
 
 
 class ExecutionContext:
@@ -854,11 +986,15 @@ class ExecutionContext:
 %end
         self.current = None
         self.records = []
+        self.prepared = False
+        self.systems = None
         # seconds into the run, as the spans report it
         self.clock = 0.0
         # when the run began
+        self.explicit = now is not None
         self.began = _instant(now)
 
+    def system(self, name, default): return default if self.systems is None else self.systems.get(name, default)
     def parallel(self, lanes=None): return Parallel(self, lanes)
     # the time of day where the run has got to, in UTC
     def now(self):
@@ -870,16 +1006,32 @@ class ExecutionContext:
     def elapsed(self, since): return round(self.clock - since, 3)
     # the seconds a system's clock has run, which starts when the first run reads it
     def since(self, clock):
+        if self.explicit and clock.latest is not None and self.began < clock.latest:
+            raise ValueError("now precedes the last run on this system. Use a fresh System() to replay.")
         if clock.started is None: clock.started = self.began
-        return self.began + self.clock - clock.started
+        clock.latest = max(self.began, clock.latest if clock.latest is not None else self.began)
+        return (self.began - clock.started) + self.clock
     # the time a timer takes, drawn around a mean number of seconds
     def pause(self, mean): self.clock += _sample("exponential", [mean], self.random)
     # the time a timer takes when it is exact
+    def synchronize(self, began, source, windows, urgent, states, delays, check=False):
+        now = round((self.clock - began) * 1_000_000_000)
+        ready = now + round(max(delays, default=0) * 1_000_000_000)
+        limit = next((b[0] if b else float("inf") for a, *b in source if a <= now and (not b or now <= b[0])), -1)
+        if urgent: limit = min(limit, now)
+        for low, *end in windows:
+            at = max(low, ready)
+            if at <= limit and (not end or at <= end[0]):
+                if not check: self.clock = began + at / 1_000_000_000
+                return True
+        if check: return False
+        raise RuntimeError("no shared clock window for action at " + states)
     def wait(self, seconds): self.clock += max(_num(seconds), 0)
     def choose(self, options): return options[_pick(len(options), self.random)]
     def weighted_choice(self, options, weights): return _weighted(weights, [lambda value=value: value for value in options], self.random)
     def pick(self, count): return _pick(count, self.random)
     def chance(self, probability): return _chance(probability, self.random)
+    def alphanumeric(self, length): return self.random_text("%alphabet", length)
     def random_text(self, alphabet, length): return _random_text(alphabet, length, self.random)
     def sample(self, distribution, parameters): return _sample(distribution, parameters, self.random)
 
@@ -983,6 +1135,23 @@ class Span:
         if key in ("input", "output", "expected", "error", "metadata", "metrics", "tags"):
             return _read(self, key)
         raise AttributeError(key)
+
+    def invoke_result(self, request, call):
+        self.log(input=request)
+        reply = call()
+        result = _value(_index(reply, "output"))
+        self.log(output=result)
+        error = _value(_index(reply, "error"))
+        self.log(error=error)
+        return {"error": error, "result": result}
+
+    def invoke(self, request, call, **fields):
+        self.log(input=request)
+        result = _value(call())
+        self.log(output=result)
+        if "metadata" in fields: self.log(metadata=fields["metadata"])
+        if "duration" in fields: self.log(duration=_duration(fields["duration"]))
+        return result
 
     def log(self, **fields):
         fields = {key: _value(value) for key, value in fields.items()}
@@ -1291,7 +1460,21 @@ function remainder(left: unknown, right: unknown): number { return _arithmetic("
 function divide(left: unknown, right: unknown): number { return _arithmetic("/", left, right); }
 
 // The clock a system keeps. It starts the first time a run reads it and runs on from there.
-class Clock { started: number | null = null; }
+class Clock {
+    started: number | null = null;
+    latest = -Infinity;
+    members?: TimingMember[];
+    origins = new Map<string, number>();
+    at = 0;
+
+    enter(context: ExecutionContext, name: string, state: string): void {
+        const member = this.members!.find(m => m.name === name)!;
+        this.at = Math.round(context.since(this) * 1e9);
+        member.state = state;
+        member.entered = this.at;
+        member.pending = member.delay = undefined;
+    }
+}
 
 // when a run begins: the time its caller gives, or the clock on the wall
 function _instant(now: Date | string | number | null): number {
@@ -1301,47 +1484,163 @@ function _instant(now: Date | string | number | null): number {
     return at;
 }
 
-// draws that are the same every time for the same text
-function _drawn(text: string): () => number {
-    let seed = 2166136261;
-    for (let index = 0; index < text.length; index++) seed = Math.imul(seed ^ text.charCodeAt(index), 16777619);
-    return () => {
-        seed = (seed + 0x6D2B79F5) | 0;
-        let mixed = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-        mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
-        return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
-    };
-}
-
 // a value as it stands now, which later changes to where it was read from do not reach
 function _snapshot<T>(value: T): T {
-    return structuredClone(value);
+    if (value instanceof _Float) return new _Float(value.value) as T;
+    if (Array.isArray(value)) return value.map(_snapshot) as T;
+    if (value !== null && typeof value === "object") {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, _snapshot(item)])) as T;
+    }
+    return value;
 }
 
-// the state a graph of timers stands in once its clock has run this many seconds
-function _standing(table: Record<string, {after?: number, duration?: number, rate?: number, then: string[]}>, start: string, elapsed: number, name: string): string {
-    let state = start, entered = 0;
-    for (let step = 0; step < 1000000; step++) {
-        // the same draws every time, so a state reached once is reached again
-        const draw = _drawn(name + ":" + step);
-        const held = table[state];
-        const leaves = entered + (held.duration ?? (held.rate === undefined ? 0 : -Math.log(1 - draw()) / held.rate));
-        // the states it can still move to, each with when it does
-        const moves: [string, number][] = [];
-        for (const to of held.then) {
-            const after = table[to].after;
-            if (after === undefined) moves.push([to, leaves]);
-            else if (leaves <= after) moves.push([to, after]);
+type ClockCondition = {
+    clock?: string, minus?: string, ranges?: number[][], constant?: boolean,
+    negate?: ClockCondition, either?: ClockCondition[]
+};
+type ClockEdge = {to: string, guard?: ClockCondition, reset?: string[]};
+
+type TimingGraph = {name: string, start: string, states: Record<string, {
+    after?: number, duration?: number, rate?: number, urgent?: boolean, invariant?: ClockCondition, then: ClockEdge[]
+}>};
+type Proposal = {edge: ClockEdge, at: number};
+
+type Offer = {state: string, active: boolean, tests: ClockCondition[], invariant?: ClockCondition};
+type TimingMember = TimingGraph & {state: string, entered: number, pending?: Proposal, delay?: number};
+function _standing(graphs: TimingGraph[], clock: Clock, context: ExecutionContext, name: string, offers?: Offer[]): string {
+    clock.members ??= graphs.map(g => ({...g, state: g.start, entered: 0}));
+    const members = clock.members, origins = clock.origins;
+    let now = clock.at;
+    const initial = context.since(clock);
+    const elapsed = Math.round(initial * 1e9);
+    function windows(test?: ClockCondition, reset: string[] = []): [number, number][] {
+        if (!test) return [[0, Infinity]];
+        if (test.constant !== undefined) return test.constant ? [[0, Infinity]] : [];
+        if (test.negate) {
+            const gaps: [number, number][] = [];
+            let first = 0;
+            for (const [low, high] of windows(test.negate, reset)) {
+                if (first < low) gaps.push([first, low - 1]);
+                first = high + 1;
+            }
+            if (first < Infinity) gaps.push([first, Infinity]);
+            return gaps;
         }
-        if (moves.length === 0) return state;
-        const [to, at] = moves[Math.floor(draw() * moves.length)];
-        if (at > elapsed) return state;
-        state = to; entered = at;
+        if (test.either) {
+            const merged: [number, number][] = [];
+            const parts = test.either.flatMap(part => windows(part, reset)).sort((a, b) => a[0] - b[0]);
+            for (const [low, high] of parts) {
+                const last = merged[merged.length - 1];
+                if (last && low <= last[1] + 1) last[1] = Math.max(last[1], high);
+                else merged.push([low, high]);
+            }
+            return merged;
+        }
+        const clock = test.clock!, ranges = test.ranges!;
+        if (test.minus !== undefined && !reset.includes(test.minus)) {
+            const right = origins.get(test.minus) ?? 0;
+            if (reset.includes(clock)) return ranges.some(([low]) => low === 0) ? [[right, right]] : [];
+            const difference = right - (origins.get(clock) ?? 0);
+            return ranges.some(([low, high = Infinity]) => low <= difference && difference <= high) ? [[0, Infinity]] : [];
+        }
+        if (reset.includes(clock)) return ranges.some(([low]) => low === 0) ? [[0, Infinity]] : [];
+        const origin = origins.get(clock) ?? 0;
+        return ranges.map(([low, high = Infinity]) => [origin + low, origin + high]);
     }
-    throw new RangeError(name + " moves without taking any time, so its state is never settled");
+    function propose(member: TimingMember): [number, Proposal?] {
+        const held = member.states[member.state];
+        let limit = windows(held.invariant).find(([a, b]) => a <= now && now <= b)?.[1] ?? -1;
+        if (held.urgent) limit = Math.min(limit, member.entered);
+        member.delay ??= _num(held.duration ?? (held.rate === undefined ? 0 : context.sample("exponential", [1 / _num(held.rate)])));
+        const ready = member.entered + Math.round(member.delay * 1e9);
+        const moves: [ClockEdge, number, number][] = [];
+        const pending = member.pending;
+        for (const edge of held.then) {
+            const target = member.states[edge.to];
+            const fixed = target.after === undefined ? (edge.guard ? undefined : ready) : Math.round(_num(target.after) * 1e9);
+            let valid = windows(target.invariant, edge.reset);
+            if (edge.reset?.length) {
+                for (const peer of members) {
+                    if (peer === member) continue;
+                    const test = peer.states[peer.state].invariant;
+                    if (!test) continue;
+                    const allowed = windows(test, edge.reset);
+                    valid = valid.flatMap(([a, b]) => allowed.filter(([c, d]) => a <= d && c <= b)
+                        .map(([c, d]): [number, number] => [Math.max(a, c), Math.min(b, d)]));
+                }
+            }
+            for (const [opens, closes] of windows(edge.guard)) {
+                for (const [first, last] of valid) {
+                    const low = Math.max(now, ready, opens, first, fixed ?? 0);
+                    const high = Math.min(limit, closes, last, fixed ?? Infinity);
+                    if (pending?.edge === edge && low <= pending.at && pending.at <= high) return [limit, pending];
+                    if (low <= high) moves.push([edge, low, high]);
+                }
+            }
+        }
+        if (!moves.length) return [limit];
+        const [edge, low, high] = moves[moves.length === 1 ? 0 : Math.floor(_draw(context.random) * moves.length)];
+        const at = high === Infinity || low === high ? low : low + Math.floor(_draw(context.random) * (high - low + 1));
+        return [limit, {edge, at}];
+    }
+    for (let i = 0; i < 1000000; i++) {
+        let winner: TimingMember | undefined, blocked: TimingMember | undefined;
+        let at = Infinity, deadline = Infinity;
+        for (const member of members) {
+            const [limit, pending] = propose(member);
+            member.pending = pending;
+            if (limit < deadline) { deadline = limit; blocked = member; }
+            if (pending && pending.at < at) { winner = member; at = pending.at; }
+        }
+        if (offers && context && at > elapsed) {
+            const earliest = Math.max(now, elapsed);
+            const starts = offers.map(offer => {
+                if (!offer.active) return Infinity;
+                const end = windows(offer.invariant).find(([a, b]) => a <= earliest && earliest <= b)?.[1];
+                if (end === undefined) return Infinity;
+                let valid: [number, number][] = [[earliest, end]];
+                for (const test of offer.tests) {
+                    const allowed = windows(test);
+                    valid = valid.flatMap(([a, b]) => allowed.filter(([c, d]) => a <= d && c <= b)
+                        .map(([c, d]): [number, number] => [Math.max(a, c), Math.min(b, d)]));
+                }
+                return valid[0]?.[0] ?? Infinity;
+            });
+            const when = Math.min(...starts);
+            if (when === Infinity && at === Infinity) {
+                const states = [...new Set(offers.map(offer => offer.state))].join(", ");
+                throw new RangeError("no shared clock window for " + name + " at " + states);
+            }
+            if (when < at && when <= deadline) {
+                context.wait(when / 1e9 - initial);
+                context.prepared = true;
+                context.available = starts.map(start => start === when);
+                return name;
+            }
+        }
+        if (blocked && Math.min(at, offers ? Infinity : elapsed) > deadline) {
+            if (blocked.states[blocked.state].urgent) throw new RangeError("urgent state " + blocked.state + " cannot wait");
+            throw new RangeError(blocked.name + " cannot leave " + blocked.state + " before its invariant expires");
+        }
+        if (!winner || (!offers && at > elapsed)) return name ? members.find(m => m.name === name)!.state : "";
+        const edge = winner.pending!.edge;
+        now = at;
+        for (const clock of edge.reset ?? []) origins.set(clock, now);
+        winner.state = edge.to;
+        winner.entered = now;
+        clock.at = now;
+        winner.delay = undefined;
+        winner.pending = undefined;
+    }
+    throw new RangeError(name + " did not settle at " + members.map(m => m.state).join(", "));
 }
 
 class ExecutionContext {
+    systems: Record<string, unknown> = {};
+    system<T>(name: string, fallback: T): T { return Object.hasOwn(this.systems, name) ? this.systems[name] as T : fallback; }
+    explicit: boolean;
+    available: boolean[] = [];
+    prepared = false;
     current: Span | null = null;
     records: Span[] = [];
     // seconds into the run, as the spans report it
@@ -1355,25 +1654,45 @@ class ExecutionContext {
     elapsed(since: number): number { return _float(Math.round((this.clock - since) * 1000) / 1000); }
     // the seconds a system's clock has run, which starts when the first run reads it
     since(clock: Clock): number {
+        if (this.explicit && this.began < clock.latest) {
+            throw new RangeError("now precedes the last run on this system. Use a fresh System() to replay.");
+        }
+        clock.latest = Math.max(this.began, clock.latest);
         clock.started ??= this.began;
         return (this.began - clock.started) / 1000 + this.clock;
     }
     // the time a timer takes, drawn around a mean number of seconds
     pause(mean: number): void { this.clock += _num(_sample("exponential", [mean], this.random)); }
     // the time a timer takes when it is exact
+    synchronize(began: number, source: number[][], windows: number[][], urgent: boolean, states: string, delays: unknown[], check = false): boolean {
+        const now = Math.round((this.clock - began) * 1e9);
+        const ready = now + Math.round(Math.max(0, ...delays.map(value => _num(value))) * 1e9);
+        const current = source.find(([a, b = Infinity]) => a <= now && now <= b);
+        const limit = current ? Math.min(current[1] ?? Infinity, urgent ? now : Infinity) : -1;
+        for (const [low, end = Infinity] of windows) {
+            const at = Math.max(low, ready);
+            if (at <= Math.min(limit, end)) {
+                if (!check) this.clock = began + at / 1e9;
+                return true;
+            }
+        }
+        if (check) return false;
+        throw new RangeError("no shared clock window for action at " + states);
+    }
     wait(seconds: unknown): void { this.clock += Math.max(_num(seconds), 0); }
 %traced
     logger: any;
     random: () => number;
-    constructor(logger: any, random: () => number, now: Date | string | number | null = null) { this.logger = logger; this.random = random; this.began = _instant(now); }
+    constructor(logger: any, random: () => number, now: Date | string | number | null = null) { this.logger = logger; this.random = random; this.explicit = now !== null; this.began = _instant(now); }
 %plain
     random: () => number;
-    constructor(random: () => number, now: Date | string | number | null = null) { this.random = random; this.began = _instant(now); }
+    constructor(random: () => number, now: Date | string | number | null = null) { this.random = random; this.explicit = now !== null; this.began = _instant(now); }
 %end
     choose<T>(options: T[]): T { return options[_pick(options.length, this.random)]; }
     weightedChoice<T>(options: T[], weights: number[]): T { return _weighted(weights, options.map(value => () => value), this.random) as T; }
     pick(count: number): number { return _pick(count, this.random); }
     chance(probability: number): boolean { return _chance(probability, this.random); }
+    alphanumeric(length: number): string { return this.randomText("%alphabet", length); }
     randomText(alphabet: string, length: number): string { return _random_text(alphabet, length, this.random); }
     sample(distribution: string, parameters: number[]): number { return _sample(distribution, parameters, this.random); }
     trace(name: string, kind: string, key: string | null = null): Span {
@@ -1466,9 +1785,9 @@ class Span {
             this.opened.push(this);
         }
     }
-    run<T>(work: () => T): T {
+    run<T>(work: (span: Span) => T): T {
         this.enter();
-        try {return work();} catch(error) {this.fail(error);throw error;} finally {
+        try {return work(this);} catch(error) {this.fail(error);throw error;} finally {
             this.close(); this.leave();
         }
     }
@@ -1477,9 +1796,9 @@ class Span {
         this.name = name; this.kind = kind; this.parent = parent; this.key = key;
         if (parent !== null && key !== null) parent.children[key] = this;
     }
-    run<T>(work: () => T): T {
+    run<T>(work: (span: Span) => T): T {
         this.enter();
-        try {return work();} finally {
+        try {return work(this);} finally {
             this.leave();
         }
     }
@@ -1491,6 +1810,23 @@ class Span {
     get metadata(): any {return _read(this,"metadata");}
     get metrics(): any {return _read(this,"metrics");}
     get tags(): any {return _read(this,"tags");}
+    invokeResult<T, E>(request: unknown, call: () => {output: T, error: E}): {error: E, result: T} {
+        this.log({input: request});
+        const reply = call();
+        const result = _value(_index(reply, "output"));
+        this.log({output: result});
+        const error = _value(_index(reply, "error"));
+        this.log({error});
+        return {error, result};
+    }
+    invoke<T>(request: unknown, call: () => T, fields: {metadata?: Record<string, unknown>, duration?: unknown} = {}): T {
+        this.log({input: request});
+        const result = _value(call());
+        this.log({output: result});
+        if ("metadata" in fields) this.log({metadata: fields.metadata});
+        if ("duration" in fields) this.log({duration: _duration(fields.duration)});
+        return result;
+    }
     log(fields: Record<string, any>): void {
         fields = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, _value(value)]));
         Object.assign(this.fields, fields);
@@ -1847,10 +2183,11 @@ def _compose(parts, separator): return _language_compose(_value(parts), _string(
 def _sample_items(items, count, random_source):
     return _language_sample(_value(items), _force(count), lambda: _draw(random_source))
 def _contains(target, needle):
-    target, needle = _value(target), _force(needle)
+    target, needle = _force(target), _force(needle)
+    if isinstance(target, dict): return _string(needle) in target
     if type(target) is str: return _string(needle) in target
     if needle is not None and type(needle) not in (str, bool, int, float): raise TypeError("contains requires a scalar needle")
-    return any(_compatible_equal(_force(value), needle) for value in _array(target))
+    return any(_compatible_equal(_force(value), needle) for value in _array(_value(target)))
 def _compatible_equal(a, b):
     if type(a) in (int, float) and type(b) in (int, float): return a == b
     return type(a) is type(b) and type(a) in (str, bool, type(None)) and a == b
@@ -2018,11 +2355,14 @@ function _render(template: unknown, values: unknown): string { return _language_
 function _compose(parts: unknown, separator: unknown): string { return _language_compose(_value(parts), _string(separator)); }
 function _sample_items(items: unknown, count: unknown, randomSource: () => number): unknown[] { const value = _force(count); return _language_sample(_value(items), value instanceof _Float ? NaN : value, () => _draw(randomSource)); }
 function _contains(target: unknown, needle: unknown): boolean {
-    target = _value(target); needle = _force(needle);
+    target = _force(target); needle = _force(needle);
+    if (target !== null && typeof target === "object" && !Array.isArray(target) && !(target instanceof _Float)) {
+        return Object.hasOwn(target, _string(needle));
+    }
     if (needle instanceof _Float) needle = needle.value;
     if (typeof target === "string") return target.includes(_string(needle));
     if (needle !== null && !["string", "boolean", "number"].includes(typeof needle)) throw new TypeError("contains requires a scalar needle");
-    return _array(target).some(value => { value = _force(value); return (value instanceof _Float ? value.value : value) === needle; });
+    return _array(_value(target)).some(value => { value = _force(value); return (value instanceof _Float ? value.value : value) === needle; });
 }
 function _starts_with(text: unknown, prefix: unknown): boolean { return _string(text).startsWith(_string(prefix)); }
 function _ends_with(text: unknown, suffix: unknown): boolean { return _string(text).endsWith(_string(suffix)); }
@@ -2325,7 +2665,7 @@ function _language_sample(items: unknown, count: unknown, randomSource: () => nu
 use runtime::*;
 
 // The order the fields of each object are written in, wherever the agent writes one out.
-fn written_orders(agent: &crate::mocking::code::lowering::Agent) -> Vec<Vec<String>> {
+pub(in crate::mocking::code) fn written_orders(agent: &crate::mocking::code::lowering::Agent) -> Vec<Vec<String>> {
     use crate::mocking::code::lowering::code;
     let mut orders: Vec<Vec<String>> = Vec::new();
     let mut note = |value: &mut code::Expr| {
@@ -2609,7 +2949,7 @@ pub(in crate::mocking::code) fn runtime(lang: ScorerLang, tracing: Option<&str>,
                 _ => {}
             }
         }
-        text
+        text.replace("%alphabet", super::super::lowering::ALPHANUMERIC)
     };
     let tracing = tracing.unwrap_or_default();
     let base = match lang {
@@ -2628,10 +2968,9 @@ pub(in crate::mocking::code) fn runtime(lang: ScorerLang, tracing: Option<&str>,
 
 /// The text of the helpers that stand in one module of their own, called as the runtime calls them.
 pub(in crate::mocking::code) fn module(lang: ScorerLang, name: &str, helpers: &[Helper]) -> String {
-    let text: String = (helpers.iter())
-        .filter(|helper| helper.module == Some(name))
-        .map(|helper| helper.text)
-        .collect();
+    let group: Vec<_> = helpers.iter().filter(|helper| helper.module == Some(name)).copied().collect();
+    let mut text: String = group.iter().map(|helper| helper.text).collect();
+    text.push_str(&provider_runtimes(lang, &group));
     renamed(&text, &library_names(lang, helpers))
 }
 
@@ -2641,8 +2980,9 @@ pub(in crate::mocking::code) fn module(lang: ScorerLang, name: &str, helpers: &[
 pub(in crate::mocking::code) fn agent(
     agent: &crate::mocking::code::lowering::Agent,
     lang: ScorerLang,
+    orders: &[Vec<String>],
 ) -> (String, Option<String>, Vec<String>) {
-    let (functions, types, named) = written(agent, lang);
+    let (functions, types, named) = written(agent, lang, orders);
     let source = match lang {
         ScorerLang::Python => format!("{functions}\nif __name__ == \"__main__\":\n    print(run())\n"),
         ScorerLang::Typescript => format!("{functions}\nif (import.meta.main) console.log(run());\n"),
@@ -2655,38 +2995,117 @@ pub(in crate::mocking::code) fn outside(
     system: &crate::mocking::code::lowering::Outside,
     agent: &crate::mocking::code::lowering::Agent,
     lang: ScorerLang,
+    defined: &[String],
+    fields: &mut String,
 ) -> (String, Vec<String>) {
-    let module = crate::mocking::code::lowering::Agent {
+    use crate::mocking::code::lowering::code;
+    let mut module = crate::mocking::code::lowering::Agent {
         functions: system.functions.clone(),
-        constants: system.constants.clone(),
+        constants: Vec::new(),
         helpers: agent.helpers.clone(),
         contracts: agent.contracts.clone(),
         systems: Vec::new(),
     };
-    let (mut functions, _, named) = written(&module, lang);
-    // a table a call changes holds whatever a call puts in it
-    if lang == ScorerLang::Typescript {
-        for name in &system.open {
-            functions = functions.replacen(
-                &format!("const {name} = "),
-                &format!("const {name}: Record<string, any> = "),
-                1,
-            );
+    let reserved = crate::mocking::code::lowering::reserved();
+    let member_name = |name: &str| {
+        if !name.chars().any(|c| c.is_ascii_uppercase()) || name.chars().any(|c| c.is_ascii_lowercase()) {
+            return name.to_owned();
+        }
+        let candidate = crate::mocking::code::lowering::cased(&name.to_ascii_lowercase(), lang);
+        if reserved.contains(&candidate) || defined.contains(&candidate) || !identifier(&candidate) {
+            name.to_owned()
+        } else {
+            candidate
+        }
+    };
+    for (name, value) in &system.constants {
+        let timing = name == "TIMING" && matches!(value, Expr::Array(_)) && defined.iter().any(|n| n == "CLOCK");
+        let value = expression(value, lang);
+        let open = system.open.contains(name);
+        let name = member_name(name);
+        match lang {
+            ScorerLang::Python => fields.push_str(&format!("        self.{name} = {value}\n")),
+            ScorerLang::Typescript => {
+                // one array type across graphs with different states
+                let kind = if timing {
+                    ": Parameters<typeof standing>[0]"
+                } else if open {
+                    ": Record<string, any>"
+                } else {
+                    ""
+                };
+                fields.push_str(&format!("    {name}{kind} = {value};\n"));
+            }
         }
     }
-    (functions, named)
+    for method in &mut module.functions {
+        method.exported = false;
+        if lang == ScorerLang::Python {
+            method.parameters.insert(
+                0,
+                code::Parameter {
+                    name: "self".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        code::rewrite(&mut method.body, &mut |value| {
+            if let Expr::Name(name) = value
+                && defined.contains(name)
+            {
+                let owner = if lang == ScorerLang::Python { "self" } else { "this" };
+                *value = Expr::from(owner).member(member_name(name));
+            }
+        });
+    }
+    let (functions, _, named) = written(&module, lang, &written_orders(&module));
+    let methods = functions
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                return "\n".to_owned();
+            }
+            let line = line.strip_prefix("function ").unwrap_or(line);
+            format!("    {line}\n")
+        })
+        .collect();
+    (methods, named)
+}
+
+pub(in crate::mocking::code) fn system_class(lang: ScorerLang, fields: &str, methods: &str, names: &[String]) -> String {
+    match lang {
+        ScorerLang::Python => {
+            let init = if fields.is_empty() {
+                String::new()
+            } else {
+                format!("    def __init__(self):\n{fields}\n")
+            };
+            let aliases: String = names.iter().map(|name| format!("{name} = _instance.{name}\n")).collect();
+            format!("class System:\n{init}{methods}\n\n_instance = System()\n{aliases}")
+        }
+        ScorerLang::Typescript => {
+            let aliases: String = names
+                .iter()
+                .map(|name| format!("const {name} = _instance.{name}.bind(_instance);\n"))
+                .collect();
+            format!("class System {{\n{fields}\n{methods}}}\n\nconst _instance = new System();\n{aliases}")
+        }
+    }
 }
 
 // The constants and functions of a module, the types they are declared with, and those of them it names.
-fn written(agent: &crate::mocking::code::lowering::Agent, lang: ScorerLang) -> (String, Option<String>, Vec<String>) {
+pub(in crate::mocking::code) fn written(
+    agent: &crate::mocking::code::lowering::Agent,
+    lang: ScorerLang,
+    orders: &[Vec<String>],
+) -> (String, Option<String>, Vec<String>) {
     let mut declarations = Vec::new();
     if !agent.contracts.is_empty() && lang == ScorerLang::Python {
         declarations.push("from typing import Any, TypedDict".into());
     }
     let mut known = Vec::new();
-    let orders = written_orders(agent);
     for (name, schema) in &agent.contracts {
-        let kind = contract_type(schema, lang, name, &orders, &mut declarations, &mut known);
+        let kind = contract_type(schema, lang, name, orders, &mut declarations, &mut known);
         if &kind != name {
             declarations.push(if lang == ScorerLang::Python {
                 format!("{name} = {kind}")
@@ -2776,16 +3195,20 @@ fn runtime_helpers(lang: ScorerLang, helpers: &[Helper]) -> String {
             .collect()
     };
     // a runtime several helpers share comes last, once
+    let shared = provider_runtimes(lang, helpers);
+    format!(
+        "{}\n{language}\n{}\n{shared}",
+        base.replace("{samplers}\n", &text(true)),
+        text(false),
+    )
+}
+
+fn provider_runtimes(lang: ScorerLang, helpers: &[Helper]) -> String {
     let mut runtimes: Vec<crate::mocking::Runtime> = Vec::new();
     for runtime in helpers.iter().filter_map(|helper| helper.runtime) {
         if !runtimes.contains(&runtime) {
             runtimes.push(runtime);
         }
     }
-    let shared: String = runtimes.iter().map(|runtime| (runtime.source)(lang, true)).collect();
-    format!(
-        "{}\n{language}\n{}\n{shared}",
-        base.replace("{samplers}\n", &text(true)),
-        text(false),
-    )
+    runtimes.iter().map(|runtime| (runtime.source)(lang, true)).collect()
 }

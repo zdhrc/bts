@@ -1345,6 +1345,12 @@ pub enum UnaryOp {
     Not,
 }
 
+/// A field whose provider checks comparisons against object literals, including
+/// comparisons of the difference between two such fields.
+/// The provider validates the literal and evaluates the comparison in its own domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectComparison(pub &'static str);
+
 /// An operator applied to two expressions.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum BinOp {

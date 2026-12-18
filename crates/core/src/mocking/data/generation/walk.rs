@@ -15,11 +15,14 @@ use rand::{Rng, SeedableRng};
 use rand_distr::{Beta, Exp, LogNormal, Normal, Pareto, Poisson};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::collections::HashMap;
+use std::task::Poll;
+use std::time::Duration;
 
 /// The environment of one mocking run over one agent's plan.
 ///
 /// The run index is the trace index.
 pub struct Mocking<'a> {
+    pub(super) schedule: Option<std::rc::Rc<super::output::Schedule<'a>>>,
     model: &'a Model,
     functions: &'a [Function],
     supplied: &'a Supplied,
@@ -33,6 +36,8 @@ pub struct Mocking<'a> {
     offered: HashMap<VertexId, (BindingId, VertexId)>,
 }
 
+type Replies = HashMap<(bts_lang::walking::Address, Vec<usize>), (Duration, Datum)>;
+
 /// What the systems of a model hold through one run: their values, the state each of their
 /// graphs is in, and how far their clocks have run.
 ///
@@ -42,11 +47,14 @@ pub struct Mocking<'a> {
 #[derive(Debug, Clone)]
 pub struct Kept {
     systems: Vec<Held>,
+    appointments: HashMap<VertexId, Vec<time::Offer>>,
+    available: Vec<bool>,
     seed: u64,
-    // the seconds the systems' clocks have run where the trace being walked starts
-    clock: f64,
-    // what each step a system answered was told, by where the step is in its trace
-    answers: HashMap<(bts_lang::walking::Address, Vec<usize>), Datum>,
+    // the seconds the systems' clocks have run at the current call
+    clock: Duration,
+    // use the original call's reply and clock
+    answers: HashMap<usize, Replies>,
+    pub(super) changed: Vec<VertexId>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +63,16 @@ struct Held {
     name: String,
     fields: Vec<(String, Datum)>,
     members: Vec<Standing>,
+    at: Duration,
+    origins: HashMap<VertexId, Duration>,
+}
+
+#[derive(Debug, Clone)]
+struct Proposal {
+    edge: bts_lang::EdgeId,
+    to: VertexId,
+    at: Duration,
+    reset: Vec<VertexId>,
 }
 
 // one graph a system is made of
@@ -65,12 +83,12 @@ struct Standing {
     // a graph that accepts no call moves with the clock
     timed: bool,
     start: VertexId,
-    // the state a graph that accepts calls is in
     state: VertexId,
     // from each state, the states a step of its own leads to
-    moves: Vec<(VertexId, Vec<VertexId>)>,
-    // where the clock last put a timed graph: the step it is on, its state and when it entered it
-    reached: (u64, VertexId, f64),
+    moves: Vec<(VertexId, Vec<bts_lang::Move>)>,
+    step: u64,
+    entered: Duration,
+    pending: Option<Proposal>,
 }
 
 // a value as it is written, when nothing in it is read or worked out
@@ -106,6 +124,128 @@ fn label(model: &Model, vertex: VertexId) -> String {
     (model.vertices[vertex.0].name.clone()).unwrap_or_else(|| format!("state {}", vertex.0))
 }
 
+fn expired(model: &Model, state: VertexId) -> String {
+    if time::urgent(model, state) {
+        return format!(
+            "urgent state `{}` cannot wait and has no immediate transition",
+            model.label(state)
+        );
+    }
+    format!(
+        "no transition can leave `{}` before its invariant expires",
+        model.label(state)
+    )
+}
+
+impl Held {
+    fn positions(&self, model: &Model) -> String {
+        self.members
+            .iter()
+            .map(|member| format!("`{}` at `{}`", member.name, model.label(member.state)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn blocked_call(&self, model: &Model, tool: VertexId) -> String {
+        format!(
+            "no shared clock window for `{}` in `{}` with {}",
+            model.label(tool),
+            self.name,
+            self.positions(model)
+        )
+    }
+
+    // keep the losing timer while its edge stays open
+    fn propose(&self, model: &Model, seed: u64, standing: &Standing) -> Result<(Duration, Option<Proposal>), String> {
+        let owner = self.vertex;
+        let (state, entered, step) = (standing.state, standing.entered, standing.step);
+        let mut generator = Xoshiro256PlusPlus::seed_from_u64(mix(mix(mix(FNV_BASIS, seed), standing.graph.0 as u64), step));
+        let length =
+            |seconds| Duration::try_from_secs_f64(seconds).map_err(|_| format!("time in `{}` is out of range", standing.name));
+        let delay = match time::stated(model, state)?.0 {
+            None => Duration::ZERO,
+            Some(time::Span::Fixed(seconds)) => length(seconds)?,
+            Some(time::Span::Rate(pace)) => length(generator.sample(Exp::new(pace).map_err(|error| error.to_string())?))?,
+        };
+        let ready = entered
+            .checked_add(delay)
+            .ok_or_else(|| format!("time in `{}` is out of range", standing.name))?;
+        let invariant = time::condition(model, &model.vertices[state.0].props, "invariant")?
+            .map(|test| test.windows(&self.origins, &[]))
+            .unwrap_or_else(|| vec![Duration::ZERO..=Duration::MAX])
+            .into_iter()
+            .find(|range| range.contains(&self.at))
+            .ok_or_else(|| expired(model, state))?;
+        let invariant = if time::urgent(model, state) {
+            entered..=entered
+        } else {
+            invariant
+        };
+        let mut open = Vec::new();
+        for step in standing
+            .moves
+            .iter()
+            .filter(|(from, _)| *from == state)
+            .flat_map(|(_, moves)| moves)
+        {
+            let reset = time::resets(model, owner, step.edge)?;
+            let guards =
+                time::condition(model, &model.edges[step.edge.0].props, "guard")?.map(|test| test.windows(&self.origins, &[]));
+            let mut target = time::condition(model, &model.vertices[step.to.0].props, "invariant")?
+                .map(|test| test.windows(&self.origins, &reset))
+                .unwrap_or_else(|| vec![Duration::ZERO..=Duration::MAX]);
+            if !reset.is_empty() {
+                for peer in self.members.iter().filter(|peer| peer.timed && peer.graph != standing.graph) {
+                    if let Some(test) = time::condition(model, &model.vertices[peer.state.0].props, "invariant")? {
+                        let allowed = test.windows(&self.origins, &reset);
+                        target = time::intersect(&target, &allowed);
+                    }
+                }
+            }
+            let after = time::stated(model, step.to)?.1.map(length).transpose()?;
+            // fixed arrival if given, otherwise go as soon as the timer allows
+            let fixed = after.or_else(|| guards.is_none().then_some(ready));
+            let earliest = ready.max(fixed.unwrap_or_default());
+            let latest = fixed.unwrap_or(Duration::MAX);
+            for guard in guards.unwrap_or_else(|| vec![Duration::ZERO..=Duration::MAX]) {
+                for valid in &target {
+                    let first = earliest.max(*guard.start()).max(*valid.start());
+                    let last = latest.min(*guard.end()).min(*valid.end());
+                    if let Some(range) = time::transition(self.at, invariant.clone(), first..=last) {
+                        if let Some(pending) = &standing.pending
+                            && pending.edge == step.edge
+                            && range.contains(&pending.at)
+                        {
+                            return Ok((*invariant.end(), Some(pending.clone())));
+                        }
+                        open.push((step, range, reset.clone()));
+                    }
+                }
+            }
+        }
+        let limit = *invariant.end();
+        if open.is_empty() {
+            return Ok((limit, None));
+        }
+        let (step, range, reset) = open.swap_remove(generator.random_range(0..open.len()));
+        let at = if range.start() == range.end() || *range.end() == Duration::MAX {
+            *range.start()
+        } else {
+            let nanos = generator.random_range(range.start().as_nanos()..=range.end().as_nanos());
+            Duration::new((nanos / 1_000_000_000) as u64, (nanos % 1_000_000_000) as u32)
+        };
+        Ok((
+            limit,
+            Some(Proposal {
+                edge: step.edge,
+                to: step.to,
+                at,
+                reset,
+            }),
+        ))
+    }
+}
+
 impl Kept {
     /// What the systems of a model hold when a run starts.
     pub fn new(model: &Model, seed: u64) -> Self {
@@ -134,12 +274,14 @@ impl Kept {
                         .map(|(state, moves)| {
                             let own = (moves.iter())
                                 .filter(|step| step.role == bts_lang::Role::Internal)
-                                .map(|step| step.to)
+                                .cloned()
                                 .collect();
                             (*state, own)
                         })
                         .collect(),
-                    reached: (0, member.start, 0.0),
+                    step: 0,
+                    entered: Duration::ZERO,
+                    pending: None,
                 })
                 .collect();
             systems.push(Held {
@@ -147,13 +289,25 @@ impl Kept {
                 name: label(model, id),
                 fields,
                 members,
+                at: Duration::ZERO,
+                origins: HashMap::new(),
             });
         }
         Self {
+            available: Vec::new(),
+            appointments: (0..model.vertices.len())
+                .filter_map(|index| {
+                    let tool = VertexId(index);
+                    let system = crate::providers::agent::lowering::system(model, tool)?;
+                    let offers = time::appointments(model, &model.composition(system).ok()?, tool).ok()?;
+                    (!offers.is_empty()).then_some((tool, offers))
+                })
+                .collect(),
             systems,
             seed,
-            clock: 0.0,
+            clock: Duration::ZERO,
             answers: HashMap::new(),
+            changed: Vec::new(),
         }
     }
 
@@ -162,61 +316,158 @@ impl Kept {
         !self.systems.is_empty()
     }
 
-    /// Starts a trace this many seconds after the systems' clocks started.
-    pub fn begin(&mut self, clock: f64) {
-        self.clock = clock;
-        self.answers.clear();
+    pub(super) fn completed(&mut self, index: usize) {
+        self.answers.remove(&index);
     }
 
-    // The state the clock puts a graph of timers in. A state holds for the time its timer states and
-    // for no time when it states none, and a state that states `after` is entered when the clock reads
-    // that, once. Where no step can be taken the graph stays.
-    fn stands(&mut self, model: &Model, system: usize, member: usize) -> Result<VertexId, String> {
-        let (seed, clock) = (self.seed, self.clock);
-        let standing = &mut self.systems[system].members[member];
-        // a clock that reads earlier than last time is walked again from its start
-        let (mut step, mut state, mut entered) = match standing.reached {
-            reached if reached.2 <= clock => reached,
-            _ => (0, standing.start, 0.0),
-        };
+    /// Starts a trace this many seconds after the systems' clocks started.
+    pub fn begin(&mut self, clock: f64) {
+        self.begin_at(Duration::try_from_secs_f64(clock).unwrap_or_default());
+    }
+
+    pub(super) fn begin_at(&mut self, clock: Duration) {
+        self.clock = clock;
+        self.answers.clear();
+        self.changed.clear();
+    }
+
+    fn rendezvous(&mut self, model: &Model, system: usize, tool: VertexId, mut now: Duration) -> Result<Duration, String> {
         for _ in 0..1_000_000 {
-            standing.reached = (step, state, entered);
-            let mut generator =
-                Xoshiro256PlusPlus::seed_from_u64(mix(mix(mix(FNV_BASIS, seed), standing.graph.0 as u64), step));
-            let leaves = match time::stated(model, state)?.0 {
-                None => entered,
-                Some(time::Span::Fixed(seconds)) => entered + seconds,
-                Some(time::Span::Rate(pace)) => entered + generator.sample(Exp::new(pace).map_err(|error| error.to_string())?),
+            let Some(next) = self.next_call(model, system, tool, now)? else {
+                break;
             };
-            // the steps that can still be taken, each with when it is
-            let mut open = Vec::new();
-            for to in (standing.moves.iter())
-                .filter(|(from, _)| *from == state)
-                .flat_map(|(_, to)| to)
-            {
-                match time::stated(model, *to)?.1 {
-                    None => open.push((*to, leaves)),
-                    Some(after) if leaves <= after => open.push((*to, after)),
-                    Some(_) => {}
+            if next == now {
+                return Ok(now);
+            }
+            now = next;
+        }
+        Err(self.systems[system].blocked_call(model, tool))
+    }
+
+    // stop here in case another trace changes the state
+    fn next_call(&mut self, model: &Model, system: usize, tool: VertexId, now: Duration) -> Result<Option<Duration>, String> {
+        self.available.clear();
+        self.advance(model, system, now)?;
+        let Some(offers) = self.appointments.get(&tool) else {
+            return Ok(Some(now));
+        };
+        let held = &self.systems[system];
+        let mut next = None;
+        let mut accepting = false;
+        for offer in offers {
+            let active = held
+                .members
+                .iter()
+                .any(|member| member.graph == offer.member && member.state == offer.from);
+            let mut common = vec![now..=Duration::MAX];
+            if let Some(test) = &offer.invariant {
+                common = test
+                    .windows(&held.origins, &[])
+                    .into_iter()
+                    .filter(|r| r.contains(&now))
+                    .map(|r| now..=*r.end())
+                    .collect();
+            }
+            for test in &offer.tests {
+                common = time::intersect(&common, &test.windows(&held.origins, &[]));
+            }
+            let first = common.first().map(|w| *w.start());
+            self.available.push(active && first == Some(now));
+            if active {
+                accepting = true;
+                next = next.into_iter().chain(first).min();
+            }
+        }
+        if next == Some(now) {
+            return Ok(Some(now));
+        }
+        if !accepting
+            || (next.is_none()
+                && !held
+                    .members
+                    .iter()
+                    .filter(|m| m.timed)
+                    .flat_map(|m| &m.moves)
+                    .flat_map(|(_, steps)| steps)
+                    .any(|step| {
+                        model.edges[step.edge.0]
+                            .props
+                            .iter()
+                            .any(|id| model.bindings[id.0].path == ["reset"])
+                    }))
+        {
+            return Ok(None);
+        }
+        // a reset can shift either end
+        let change = held.members.iter().filter_map(|m| m.pending.as_ref()).map(|p| p.at).min();
+        Ok(next.into_iter().chain(change).min())
+    }
+
+    fn advance(&mut self, model: &Model, system: usize, clock: Duration) -> Result<(), String> {
+        let held = &mut self.systems[system];
+        // replay all clocks when a read goes back to an earlier call
+        if clock < held.at {
+            held.at = Duration::ZERO;
+            held.origins.clear();
+            for member in held.members.iter_mut().filter(|m| m.timed) {
+                member.state = member.start;
+                member.entered = Duration::ZERO;
+                member.step = 0;
+                member.pending = None;
+            }
+        }
+        for _ in 0..1_000_000 {
+            let mut winner = None;
+            let mut deadline = Duration::MAX;
+            let mut blocked = None;
+            for index in 0..held.members.len() {
+                let member = &held.members[index];
+                if !member.timed {
+                    if time::urgent(model, member.state) && member.entered < deadline {
+                        deadline = member.entered;
+                        blocked = Some(member.state);
+                    }
+                    continue;
                 }
+                let (limit, pending) = held.propose(model, self.seed, member)?;
+                if limit < deadline {
+                    deadline = limit;
+                    blocked = Some(member.state);
+                }
+                if let Some(next) = &pending
+                    && winner.is_none_or(|(_, at)| next.at < at)
+                {
+                    winner = Some((index, next.at));
+                }
+                held.members[index].pending = pending;
             }
-            if open.is_empty() {
-                return Ok(state);
+            if let Some(state) = blocked
+                && winner.map_or(clock, |(_, at)| clock.min(at)) > deadline
+            {
+                return Err(expired(model, state));
             }
-            let (to, at) = open[generator.random_range(0..open.len())];
-            if at > clock {
-                return Ok(state);
+            let Some((index, at)) = winner.filter(|(_, at)| *at <= clock) else {
+                return Ok(());
+            };
+            let member = &mut held.members[index];
+            let next = member.pending.take().unwrap();
+            held.at = at;
+            for id in next.reset {
+                held.origins.insert(id, at);
             }
-            (step, state, entered) = (step + 1, to, at);
+            member.state = next.to;
+            member.entered = at;
+            member.step += 1;
         }
         Err(format!(
-            "`{}` moves without taking any time, so its state is never settled",
-            standing.name
+            "`{}` did not settle after a million moves with {}",
+            held.name,
+            held.positions(model)
         ))
     }
 
     // What a system holds under a name: a value, or the fields of the state one of its graphs is in.
-    fn read(&mut self, model: &Model, vertex: VertexId, key: &str) -> Option<Result<Answer, String>> {
+    fn read(&mut self, model: &Model, vertex: VertexId, key: &str, at: &Position) -> Option<Result<Answer, String>> {
         let system = self.systems.iter().position(|held| held.vertex == vertex)?;
         if let Some((_, value)) = self.systems[system].fields.iter().find(|(name, _)| name == key) {
             return Some(Ok(Answer::Is(value.clone())));
@@ -226,7 +477,14 @@ impl Kept {
             let state = self.systems[system].members[member].state;
             return Some(Ok(Answer::Is(Datum::Str(label(model, state)))));
         }
-        Some(self.stands(model, system, member).map(|state| {
+        // the call may be long over by now
+        let clock = self
+            .answers
+            .get(&at.run)
+            .and_then(|answers| answers.get(&(at.address.clone(), at.rounds.clone())))
+            .map_or(self.clock, |(time, _)| *time);
+        Some(self.advance(model, system, clock).map(|()| {
+            let state = self.systems[system].members[member].state;
             // the fields of the state are worked out where they are read, so each read draws its own
             let elem = (model.vertices[state.0].fields.iter())
                 .filter_map(|binding| {
@@ -269,7 +527,10 @@ impl Kept {
         let Datum::Array(offers) = offers else {
             return Err("what a system offers a step is a list".to_owned());
         };
-        for offer in offers {
+        for (index, offer) in offers.iter().enumerate() {
+            if self.available.get(index) == Some(&false) {
+                continue;
+            }
             let Datum::Object(entries) = offer else { continue };
             let entry = |key: &str| entries.iter().find(|(name, _)| name == key).map(|(_, value)| value);
             let text = |key: &str| match entry(key) {
@@ -291,7 +552,12 @@ impl Kept {
             }
             let to = (held.members[member].moves.iter())
                 .flat_map(|(from, _)| [*from])
-                .chain(held.members[member].moves.iter().flat_map(|(_, to)| to.iter().copied()))
+                .chain(
+                    held.members[member]
+                        .moves
+                        .iter()
+                        .flat_map(|(_, to)| to.iter().map(|step| step.to)),
+                )
                 .find(|state| label(model, *state) == text("to"));
             let to = to.or_else(|| {
                 (0..model.vertices.len()).map(VertexId).find(|state| {
@@ -299,8 +565,12 @@ impl Kept {
                         && label(model, *state) == text("to")
                 })
             });
-            if let Some(to) = to {
+            if let Some(to) = to
+                && held.members[member].state != to
+            {
+                self.changed.push(vertex);
                 held.members[member].state = to;
+                held.members[member].entered = self.clock;
             }
             if entry("refuses") == Some(&Datum::Bool(true)) {
                 return Ok(answer(Datum::Null, failed, entry("duration")));
@@ -390,6 +660,24 @@ fn mix(hash: u64, value: u64) -> u64 {
 impl<'a> Mocking<'a> {
     /// The environment for runs of one plan of a model.
     pub fn new(model: &'a Model, plan: &Plan, functions: &'a [Function], supplied: &'a Supplied, seed: u64) -> Self {
+        Self::with_systems(
+            model,
+            plan,
+            functions,
+            supplied,
+            seed,
+            std::rc::Rc::new(std::cell::RefCell::new(Kept::new(model, seed))),
+        )
+    }
+
+    pub(super) fn with_systems(
+        model: &'a Model,
+        plan: &Plan,
+        functions: &'a [Function],
+        supplied: &'a Supplied,
+        seed: u64,
+        kept: std::rc::Rc<std::cell::RefCell<Kept>>,
+    ) -> Self {
         fn gather(parts: &[Part], holder: Option<VertexId>, holders: &mut HashMap<VertexId, VertexId>) {
             for part in parts {
                 match part {
@@ -423,8 +711,9 @@ impl<'a> Mocking<'a> {
             supplied,
             seed,
             holders,
+            schedule: None,
             row: Vec::new(),
-            kept: std::rc::Rc::new(std::cell::RefCell::new(Kept::new(model, seed))),
+            kept,
             offered: (0..model.vertices.len())
                 .filter_map(|index| {
                     let tool = VertexId(index);
@@ -615,6 +904,26 @@ fn datum(value: &Json) -> Datum {
 }
 
 impl Environment for Mocking<'_> {
+    fn elapsed(
+        &self,
+        so_far: &bts_lang::walking::Outcome,
+        composition: VertexId,
+        last: usize,
+    ) -> Result<Option<Duration>, String> {
+        match &self.schedule {
+            Some(schedule) => schedule.elapsed(self.model, so_far, composition, last),
+            None => Ok(None),
+        }
+    }
+
+    fn windows(&self, binding: BindingId) -> Option<time::Windows> {
+        time::clock_test(self.model, binding).map(|test| test.windows(&HashMap::new(), &[]))
+    }
+
+    fn urgent(&self, state: VertexId) -> bool {
+        time::urgent(self.model, state)
+    }
+
     fn keeps_time(&self, state: VertexId) -> bool {
         time::timer(self.model, state)
     }
@@ -640,6 +949,83 @@ impl Environment for Mocking<'_> {
         }
     }
 
+    fn poll_arrival(&self, so_far: &bts_lang::walking::Outcome) -> Poll<Result<(), String>> {
+        let Some(schedule) = &self.schedule else {
+            return Poll::Ready(self.arriving(so_far));
+        };
+        let occurrence = so_far.occurrences.len() - 1;
+        let bts_lang::walking::Occurred::Step {
+            element: ElementId::Vertex(tool),
+            ..
+        } = so_far.occurrences[occurrence].what
+        else {
+            return Poll::Ready(Ok(()));
+        };
+        let (_, owner) = self.offered[&tool];
+        let now = schedule.now.get();
+        let requested = if schedule.pending.take().is_none() {
+            schedule.changes.set(0);
+            let requested = schedule.arrive(self.model, so_far)?;
+            if requested > now {
+                schedule.pending.set(Some((requested, None)));
+                return Poll::Pending;
+            }
+            requested
+        } else {
+            now
+        };
+        let mut kept = self.kept.borrow_mut();
+        let Some(system) = kept.systems.iter().position(|system| system.vertex == owner) else {
+            return Poll::Ready(Err("the system of this step is not known".into()));
+        };
+        if now == Duration::MAX || schedule.changes.get() >= 1_000_000 {
+            return Poll::Ready(Err(kept.systems[system].blocked_call(self.model, tool)));
+        }
+        // a later sibling can have an earlier clock
+        let due = if requested < now {
+            kept.rendezvous(self.model, system, tool, requested)?
+        } else {
+            kept.next_call(self.model, system, tool, now)?.unwrap_or(Duration::MAX)
+        };
+        if due > now {
+            schedule.changes.set(schedule.changes.get() + 1);
+            schedule.pending.set(Some((due, Some(owner))));
+            return Poll::Pending;
+        }
+        schedule.started(occurrence, due);
+        kept.clock = due;
+        Poll::Ready(Ok(()))
+    }
+
+    fn arriving(&self, so_far: &bts_lang::walking::Outcome) -> Result<(), String> {
+        let mut kept = self.kept.borrow_mut();
+        let time = match &self.schedule {
+            Some(schedule) => schedule.arrive(self.model, so_far)?,
+            None => kept.clock,
+        };
+        if let bts_lang::walking::Occurred::Step {
+            element: ElementId::Vertex(tool),
+            ..
+        } = so_far.occurrences.last().unwrap().what
+            && let Some((_, owner)) = self.offered.get(&tool)
+            && let Some(system) = kept.systems.iter().position(|system| system.vertex == *owner)
+            && (self.schedule.is_some() || kept.appointments.contains_key(&tool))
+        {
+            let at = kept.rendezvous(self.model, system, tool, time)?;
+            if let Some(schedule) = &self.schedule {
+                schedule.wait(so_far.occurrences.len() - 1, at - time);
+            }
+            kept.clock = at;
+        }
+        Ok(())
+    }
+
+    fn on_completion(&self, step: VertexId) -> Option<BindingId> {
+        self.schedule.as_ref()?;
+        crate::mocking::data::emits(self.model, step)?;
+        self.field(step, "duration")
+    }
+
     fn settles(&self, step: VertexId) -> Option<BindingId> {
         self.offered.get(&step).map(|(offers, _)| *offers)
     }
@@ -650,7 +1036,11 @@ impl Environment for Mocking<'_> {
         };
         let mut kept = self.kept.borrow_mut();
         let answer = kept.serve(self.model, *system, value)?;
-        kept.answers.insert((at.address.clone(), at.rounds.clone()), answer);
+        let clock = kept.clock;
+        kept.answers
+            .entry(at.run)
+            .or_default()
+            .insert((at.address.clone(), at.rounds.clone()), (clock, answer));
         Ok(())
     }
 
@@ -749,12 +1139,13 @@ impl Environment for Mocking<'_> {
                 .kept
                 .borrow()
                 .answers
-                .get(&(at.address.clone(), at.rounds.clone()))
-                .cloned();
+                .get(&at.run)
+                .and_then(|answers| answers.get(&(at.address.clone(), at.rounds.clone())))
+                .map(|(_, value)| value.clone());
             return Some(Answer::Is(told.unwrap_or(Datum::Null)));
         }
         // what a system holds is what the run has made of it by now
-        if let Some(read) = self.kept.borrow_mut().read(self.model, vertex, key) {
+        if let Some(read) = self.kept.borrow_mut().read(self.model, vertex, key, at) {
             return Some(match read {
                 Ok(answer) => answer,
                 Err(_) => Answer::Is(Datum::Null),
