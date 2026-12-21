@@ -56,6 +56,14 @@ pub(crate) static SPEC: Spec = Spec {
         },
         CommandDesc {
             tags: &["preview"],
+            path: &["write", "feedback"],
+            guidance: &[
+                "Record synthetic feedback against existing project log rows. Select feedback.NAME to limit the write. A dry run renders rows locally. Each live invocation submits feedback again and can replace expected values.",
+            ],
+            examples: &["bts write feedback --from shape.bt --dry-run"],
+        },
+        CommandDesc {
+            tags: &["preview"],
             path: &["sync", "project"],
             guidance: &[
                 "Sync review fields, saved views, custom browser renderers and chat prompts. Select by resource kind and name. A dry run reads existing objects. Use --update to apply changes to matching resources. Removed declarations leave remote resources in place.",

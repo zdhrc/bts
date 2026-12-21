@@ -48,9 +48,9 @@ impl Cli {
         use clap::Parser as _;
         let mut args: Vec<_> = std::env::args_os().collect();
         if args.get(1).is_some_and(|arg| arg == "write")
-            && args
-                .get(2)
-                .is_some_and(|arg| arg != "traces" && arg != "experiments" && arg != "--help" && arg != "-h")
+            && args.get(2).is_some_and(|arg| {
+                arg != "traces" && arg != "experiments" && arg != "feedback" && arg != "--help" && arg != "-h"
+            })
         {
             args.insert(2, "traces".into());
         }
