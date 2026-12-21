@@ -173,6 +173,13 @@ fn prepare_for_project(
             let mut row =
                 serde_json::to_value(braintrust_data::Format.encode(&data).map_err(Error::Format)?)?["events"][0]["input"]
                     .clone();
+            if let Some(origin) = row.get("origin") {
+                let id = origin
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid(format!("case {:?} needs a project log row id", case.name)))?;
+                row["origin"] = json!({"object_type":"project_logs","object_id":project_id,"id":id});
+            }
             row["id"] = json!(row_id);
             if row.get("metadata").is_some_and(|value| !value.is_object()) {
                 return Err(invalid(format!("case {:?}: metadata must evaluate to an object", case.name)));
@@ -707,6 +714,19 @@ pub fn preview_rows(dataset: &Dataset, model: &Model, path: &Path, now: SystemTi
     }
     Ok(cases.into_iter().map(|case| case.row).collect())
 }
+
+// only authored origins can identify existing rows for feedback
+pub(super) fn correction_rows(dataset: &Dataset, model: &Model, path: &Path) -> Result<Vec<Value>, Error> {
+    let cases = prepare_for_project(dataset, model, PREVIEW_PROJECT, path, SystemTime::now())?;
+    if cases
+        .iter()
+        .any(|case| !case.sources.is_empty() || !case.data.attachments.is_empty())
+    {
+        return Err(invalid("feedback requires explicit log origins and inline values"));
+    }
+    Ok(cases.into_iter().map(|c| c.row).collect())
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::InvalidData(message.into())
 }

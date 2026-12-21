@@ -16,6 +16,7 @@ pub(crate) enum Resource {
     CustomView,
     View,
     Review,
+    Feedback,
 }
 
 impl Named for Resource {
@@ -26,6 +27,7 @@ impl Named for Resource {
             Self::Eval => "eval",
             Self::Experiment => "experiment",
             Self::Facet => "facet",
+            Self::Feedback => "feedback",
             Self::Review => "review",
             Self::View => "view",
             Self::CustomView => "custom_view",
@@ -54,6 +56,7 @@ static CASE: LazyLock<VertexKind> = LazyLock::new(|| {
         .property("name", T::String)
         .describes(Resource::Case)
         .field("key", T::String)
+        .field("origin", T::String)
         .field("input", T::Any)
         .field("source", T::Any)
         .field("traces", T::Array)
@@ -106,6 +109,33 @@ static AUTOMATION: LazyLock<VertexKind> = LazyLock::new(|| {
         .field("span_names", T::Array)
         .field("sampling_rate", T::Number)
         .field("enabled", T::Boolean)
+        .build()
+});
+
+static FEEDBACK: LazyLock<VertexKind> = LazyLock::new(|| {
+    named("feedback")
+        .describes(Resource::Feedback)
+        .field("rows", T::Array)
+        .field("dataset", T::Any)
+        .field("review", T::Any)
+        .required()
+        .field("category", T::String)
+        .field("score", T::Number)
+        .field("expected", T::Any)
+        .field("comment", T::String)
+        .build()
+});
+
+static REVIEW_QUEUE: LazyLock<VertexKind> = LazyLock::new(|| {
+    ext::vertex("review_queue")
+        .extends(kinds::Vars)
+        .closed()
+        .field("enabled", T::Boolean)
+        .value("true")
+        .field("assignees", T::Array)
+        .value("[]")
+        .field("metadata", T::Object)
+        .value(r#"{"~__bt_review_lists": self.enabled ? {"__bt_default_review_list": {status: "PENDING"}} : {}, "~__bt_assignments": self.enabled ? self.assignees : []}"#)
         .build()
 });
 
@@ -163,5 +193,7 @@ pub(crate) const KINDS: &[fn() -> KindDef] = &[
     || PROMPT.clone().into(),
     || CUSTOM_VIEW.clone().into(),
     || VIEW.clone().into(),
+    || FEEDBACK.clone().into(),
+    || REVIEW_QUEUE.clone().into(),
     || REVIEW.clone().into(),
 ];

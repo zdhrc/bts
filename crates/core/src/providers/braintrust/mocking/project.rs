@@ -133,3 +133,113 @@ pub(super) fn lower(
         body,
     })
 }
+
+/// An explicit feedback action over a set of project log row identities.
+#[derive(Debug, Clone)]
+pub struct Feedback {
+    pub name: String,
+    pub review: String,
+    pub rows: Vec<String>,
+    pub dataset: Option<String>,
+    pub(crate) category: Option<String>,
+    pub(crate) body: Value,
+}
+
+fn literal(graph: &graph::Model, value: &graph::Value, depth: usize) -> Result<Value, Error> {
+    if depth > 64 {
+        return Err("feedback value exceeds nesting limit".into());
+    }
+    Ok(match resolved(graph, value) {
+        graph::Value::Null => Value::Null,
+        graph::Value::Str(v) => json!(v),
+        graph::Value::Bool(v) => json!(v),
+        graph::Value::Num(graph::Number::Int(v)) => json!(v),
+        graph::Value::Num(graph::Number::Float(v)) if v.is_finite() => json!(v),
+        graph::Value::Object(obj) => {
+            let mut result = json!({});
+            for f in &obj.elem {
+                result[&f.key] = literal(graph, &f.value, depth + 1)?;
+            }
+            result
+        }
+        graph::Value::Array(arr) => {
+            let mut values = vec![];
+            for elem in &arr.elem {
+                let graph::ArrayElem::Item(v) = elem else {
+                    return Err("feedback needs constant array entries".into());
+                };
+                values.push(literal(graph, v, depth + 1)?);
+            }
+            Value::Array(values)
+        }
+        _ => return Err("feedback needs constant values".into()),
+    })
+}
+
+pub(super) fn feedback(
+    graph: &graph::Model,
+    id: graph::VertexId,
+    name: String,
+    review: String,
+    (dataset, rows): (Option<String>, Vec<String>),
+    category: Option<String>,
+    comment: Option<String>,
+) -> Result<Feedback, Error> {
+    if (dataset.is_none() && rows.is_empty()) || rows.iter().any(|r| r.trim().is_empty()) {
+        return Err("feedback needs project log row ids".into());
+    }
+    let mut body = json!({"source":"api","metadata":{"synthetic":true,"bts_feedback":name}});
+    if let Some(comment) = comment {
+        body["comment"] = comment.into();
+    }
+    if let Some(value) = field(graph, id, "expected") {
+        body["expected"] = literal(graph, value, 0)?;
+    }
+    if let Some(value) = field(graph, id, "score") {
+        let score = literal(graph, value, 0)?;
+        if !score.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)) {
+            return Err("feedback score must be between zero and one".into());
+        }
+        body["scores"] = json!({(review.clone()):score});
+    }
+    Ok(Feedback {
+        name,
+        review,
+        rows,
+        dataset,
+        category,
+        body,
+    })
+}
+
+pub(super) fn validate_feedback(resources: &mut super::Resources) -> Result<(), Error> {
+    let mut seen = std::collections::BTreeSet::new();
+    for action in &mut resources.feedback {
+        let review = resources
+            .project
+            .iter()
+            .find(|r| r.kind == "review" && r.name == action.review)
+            .ok_or("missing review")?;
+        for row in &action.rows {
+            if !seen.insert((row, &action.review)) {
+                return Err(format!("duplicate feedback on {row} for {}", action.review).into());
+            }
+        }
+        let score = action.body.get("scores").is_some();
+        match (review.body["score_type"].as_str(), action.category.as_ref(), score) {
+            (Some("categorical"), Some(category), false) => {
+                let selected = review.body["categories"]
+                    .as_array()
+                    .and_then(|items| items.iter().find(|c| c["name"] == *category))
+                    .ok_or_else(|| format!("unknown category {category:?} for {}", action.review))?;
+                action.body["scores"] = json!({(action.review.clone()):selected["value"]});
+            }
+            (Some("slider"), None, true) => {}
+            (Some("free-form"), None, false)
+                if (action.dataset.is_some() || action.body.get("expected").is_some())
+                    && review.body["config"]["destination"] == "expected" => {}
+            _ => return Err(format!("feedback {:?} does not match review {:?}", action.name, action.review).into()),
+        }
+    }
+    Ok(())
+}

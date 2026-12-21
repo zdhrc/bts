@@ -121,6 +121,7 @@ pub struct Experiment {
 /// The resources of a Braintrust project that a graph declares, each in declaration order.
 #[derive(Debug, Clone, Default)]
 pub struct Resources {
+    pub feedback: Vec<project::Feedback>,
     pub project: Vec<project::Item>,
     pub datasets: Vec<Dataset>,
     pub evals: Vec<Experiment>,
@@ -198,6 +199,7 @@ impl Dataset {
 /// The Braintrust resources of a lowered model, which are none when it was lowered without Braintrust.
 pub fn resources(model: &execution::Model) -> &Resources {
     static NONE: Resources = Resources {
+        feedback: Vec::new(),
         project: Vec::new(),
         datasets: Vec::new(),
         evals: Vec::new(),
@@ -233,6 +235,7 @@ pub fn extend(functions: &[execution::Function], lowered: &mut execution::Model)
     {
         return Err(located(model.vertices[0].range, "the graph declares no agent or resource to lower").diag());
     }
+    project::validate_feedback(&mut result).map_err(Error::diag)?;
     lowered.add(result);
     Ok(())
 }
@@ -294,7 +297,24 @@ fn resource(
             })
             .collect()
     };
-    if matches!(
+    if *resource == Resource::Feedback {
+        let review = vertex_of(graph, required("review")?, Resource::Review)?;
+        let dataset = field(graph, id, "dataset")
+            .map(|value| vertex_of(graph, value, Resource::Dataset).and_then(|v| vertex_name(graph, v)))
+            .transpose()?;
+        if dataset.is_some() && (field(graph, id, "rows").is_some() || field(graph, id, "expected").is_some()) {
+            return Err("dataset feedback takes rows and expected values from its cases".into());
+        }
+        result.feedback.push(project::feedback(
+            graph,
+            id,
+            name.clone(),
+            vertex_name(graph, review)?,
+            (dataset, targets("rows")?),
+            string("category")?,
+            string("comment")?,
+        )?);
+    } else if matches!(
         resource,
         Resource::Review | Resource::View | Resource::CustomView | Resource::Prompt
     ) {
@@ -413,6 +433,9 @@ fn resource(
         for case in explicit {
             let range = graph.vertices[case.0].range;
             let stated = |name: &str| field(graph, case, name).is_some();
+            if stated("origin") && !stated("input") {
+                return Err(located(range, "an explicit log origin requires an inline input"));
+            }
             if stated("key") {
                 return Err(located(range, "case key is only used in dataset flows"));
             }

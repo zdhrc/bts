@@ -1295,7 +1295,10 @@ pub(super) fn case_fields(
     seed: u64,
 ) -> Result<(JsonMap<String, JsonValue>, Vec<Attachment>), Error> {
     if let CaseSource::Captured(fields, attachments) = &case.source {
-        let values = fields.clone();
+        let mut values = fields.clone();
+        if sources {
+            values.remove("origin");
+        }
         return Ok((values, attachments.clone()));
     }
     let walked = walked(model);
@@ -1354,6 +1357,9 @@ pub(super) fn case_fields(
         if let Some(value) = outcome.yielded(0, name) {
             fields.insert(name.to_owned(), reader.json(value));
         }
+    }
+    if !sources && let Some(value) = outcome.yielded(0, "origin") {
+        fields.insert("origin".into(), reader.json(value));
     }
     if sources && let Some((name, _)) = source {
         let read = outcome.yielded(0, name);

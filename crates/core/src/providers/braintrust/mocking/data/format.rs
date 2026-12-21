@@ -199,6 +199,29 @@ mod tests {
     }
 
     #[test]
+    fn review_queue_metadata_follows_the_observed_decision() {
+        let source = r#"
+(vehicle:vars {selected:"short",cached:"long"});
+(queue:review_queue {enabled:vehicle.selected != vehicle.cached,assignees:["reviewer"]});
+(app:agent {input:{selected:vehicle.selected,cached:vehicle.cached},output:root.output});
+(app)-|:control|->(root:task {input:app.input,output:self.input.cached,
+metadata:queue.metadata});
+"#;
+        let render = |source| serde_json::to_value(Format.encode(&generate(source)).unwrap()).unwrap();
+        let event = render(source);
+        let metadata = &event["events"][0]["metadata"];
+        assert_eq!(metadata["~__bt_assignments"], json!(["reviewer"]));
+        assert_eq!(
+            metadata["~__bt_review_lists"]["__bt_default_review_list"]["status"],
+            "PENDING"
+        );
+        assert!(
+            render(&source.replace("long", "short"))["events"][0]["metadata"]["~__bt_review_lists"]["__bt_default_review_list"]
+                .is_null()
+        );
+    }
+
+    #[test]
     fn preserves_event_order_timestamps_and_optional_wire_fields() {
         let batch = generate(
             r#"(example_root:task{name: "example"} {duration: 2, expected: "4", error: {message: "timeout"}, tags: ["chat", "prod"], input: example.input});

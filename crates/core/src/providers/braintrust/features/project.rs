@@ -156,6 +156,75 @@ pub fn sync(
     Ok(())
 }
 
+pub fn feedback_rows(
+    model: &crate::mocking::Model,
+    path: &std::path::Path,
+    selectors: &[ResourceSelector],
+) -> Result<Vec<Value>, String> {
+    let resources = super::super::resources(model);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = vec![];
+    for s in selectors {
+        if s.kind != "feedback" || !resources.feedback.iter().any(|action| action.name == s.name) {
+            return Err(format!("unknown feedback {:?}", s.name));
+        }
+    }
+    for action in &resources.feedback {
+        if !selectors.is_empty() && !selectors.iter().any(|s| s.name == action.name) {
+            continue;
+        }
+        let mut add = |id: &str, expected: Option<&Value>| -> Result<(), String> {
+            if !seen.insert((id.to_owned(), &action.review)) {
+                return Err(format!("duplicate feedback for {id} and {}", action.review));
+            }
+            let mut row = action.body.clone();
+            row["id"] = json!(id);
+            if let Some(value) = expected {
+                row["expected"] = value.clone();
+            }
+            rows.push(row);
+            Ok(())
+        };
+        if let Some(name) = &action.dataset {
+            let dataset = resources
+                .datasets
+                .iter()
+                .find(|d| &d.name == name)
+                .ok_or_else(|| format!("unknown dataset {name}"))?;
+            let cases = super::datasets::correction_rows(dataset, model, path).map_err(|e| e.to_string())?;
+            for case in cases {
+                let id = case["origin"]["id"]
+                    .as_str()
+                    .ok_or_else(|| format!("feedback from {name} requires a log origin on every case"))?;
+                let expected = case
+                    .get("expected")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| format!("missing correction for {id}"))?;
+                add(id, Some(expected))?;
+            }
+        } else {
+            for id in &action.rows {
+                add(id, None)?;
+            }
+        }
+    }
+    if rows.is_empty() {
+        return Err("no feedback selected".into());
+    }
+    Ok(rows)
+}
+
+pub fn write_feedback(client: &Client, rows: &[Value]) -> Result<(), String> {
+    let path = format!("/v1/project_logs/{}/feedback", client.config().project_id);
+    let response = client
+        .post(path)
+        .json(&json!({"feedback":rows}))
+        .send()
+        .map_err(|e| e.to_string())?;
+    client::checked(response, "write feedback").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +232,89 @@ mod tests {
         client::tests::{Reply, serve},
         mocking::{compile, resources},
     };
+
+    #[test]
+    fn routed_corrections_keep_their_input_identity_across_order_changes() {
+        let source = r#"
+(batch:vertex {tickets:[
+    {id:"A",request:"Reverse duplicate charge",predicted:"sales",verified:"billing"},
+    {id:"B",request:"Change card",predicted:"billing",verified:"billing"},
+    {id:"C",request:"Account locked",predicted:"billing",verified:"access"}
+]});
+(batch)=|:each{items:batch.tickets}|=>[
+    -|:control|->(inspect:vertex {ticket: ~|:data {context.item}|~>}),
+];
+(inspect)-|:control{guard:inspect.ticket.predicted != inspect.ticket.verified}|->(correct:vertex {
+        ticket: <~|:data ticket|~>,
+        label: ~|:data {self.ticket.verified}|~>,
+});
++(ticket_case:vertex {ticket:{type:"object"}})-|:extends|->(case);
+(correct)-|:control|->(example:ticket_case {
+    ticket: <~,
+    key: self.ticket.id,
+    origin: self.ticket.id,
+    input: self.ticket.request,
+    expected: <~|label|~,
+    metadata: {observed:self.ticket.predicted},
+});
+(regressions:dataset {flows:[(batch)]});
+(approval:review {type:"categorical",categories:{approved:1,rejected:0}});
+(corrections:feedback {review:(approval),category:"approved",dataset:(regressions)});
+"#;
+        let preview = |source: &str| {
+            let model = compile(source).unwrap();
+            let dataset = &resources(&model).datasets[0];
+            let path = std::path::Path::new(".");
+            let cases = super::super::datasets::preview_rows(dataset, &model, path, std::time::SystemTime::now()).unwrap();
+            let feedback = feedback_rows(&model, path, &[]).unwrap();
+            (cases, feedback)
+        };
+        let (cases, feedback) = preview(source);
+        assert_eq!(cases.len(), 2);
+        assert_eq!(feedback.len(), 2);
+        assert_eq!(feedback[0]["id"], "A");
+        assert_eq!(feedback[1]["id"], "C");
+        assert_eq!(cases[1]["origin"]["id"], "C");
+        assert_eq!(cases[1]["metadata"]["observed"], "billing");
+        assert_eq!(feedback[1]["expected"], "access");
+        let (more, labels) = preview(&source.replace("Change card", "New ticket").replace(
+            "predicted:\"billing\",verified:\"billing\"",
+            "predicted:\"sales\",verified:\"billing\"",
+        ));
+        assert_eq!(more.len(), 3);
+        assert_eq!(labels[1]["id"], "B");
+        assert_eq!(more[2]["id"], cases[1]["id"]);
+        let duplicate = compile(&source.replace("id:\"C\"", "id:\"A\"")).unwrap();
+        assert!(
+            resources(&duplicate).datasets[0]
+                .materialize(&duplicate)
+                .unwrap_err()
+                .contains("distinct key")
+        );
+    }
+
+    #[test]
+    fn feedback_resolves_categories_and_corrections_without_syncing_them() {
+        let source = r#"
+(incident:vars {id:"observed",correct:{box:"short",fits:false}});
+(decision:feedback {rows:[incident.id],review:(approval),category:"approve",expected:incident.correct});
+(approval:review {type:"categorical",categories:{reject:0,approve:1}});
+"#;
+        let model = compile(source).unwrap();
+        let resources = resources(&model);
+        assert_eq!(resources.project.len(), 1);
+        let rows = feedback_rows(&model, std::path::Path::new("."), &["feedback.decision".parse().unwrap()]).unwrap();
+        assert_eq!(rows[0]["id"], "observed");
+        assert_eq!(rows[0]["scores"]["approval"], 1.0);
+        assert_eq!(rows[0]["expected"]["fits"], false);
+        assert_eq!(rows[0]["metadata"]["synthetic"], true);
+        assert!(compile(&source.replace("approve:1", "accept:1")).is_err());
+        let (client, requests) = serve(vec![Reply::json(json!({"status":"success"}))]);
+        write_feedback(&client, &rows).unwrap();
+        let request = requests.recv().unwrap();
+        assert!(request.starts_with("POST /v1/project_logs/00000000-0000-0000-0000-000000000000/feedback "));
+        assert!(request.contains("observed"));
+    }
 
     #[test]
     fn rejects_wrong_project_even_with_update() {
