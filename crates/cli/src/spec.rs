@@ -56,6 +56,14 @@ pub(crate) static SPEC: Spec = Spec {
         },
         CommandDesc {
             tags: &["preview"],
+            path: &["sync", "project"],
+            guidance: &[
+                "Sync review fields, saved views, custom browser renderers and chat prompts. Select by resource kind and name. A dry run reads existing objects. Use --update to apply changes to matching resources. Removed declarations leave remote resources in place.",
+            ],
+            examples: &["bts sync project --from shape.bt --select review.approval --dry-run"],
+        },
+        CommandDesc {
+            tags: &["preview"],
             path: &["write", "experiments"],
             guidance: &[
                 "An experiment selects a dataset, a whole trace or static span subtree, and scorer references. Sync its dataset and build/push its scorers before a live write. Live generation consumes the synced dataset snapshot, including reviewed row changes.",
@@ -80,7 +88,7 @@ pub(crate) static SPEC: Spec = Spec {
                 "For Python, run uv sync in the output directory, then uv run python to import agents.<name>.agent. For TypeScript, run npm install, then import the module from a script of your own that ends in .mts, with the extension written out, as `import { runDetails } from \"./src/agents/<name>/agent.mts\";`, and run it with `node script.mts`. Node runs the .mts files as they are. npm run build type-checks them with tsc and is not needed to run them. Agent-only shapes need no project or API key to build or run.",
                 "Shapes with experiments require the project selected by bt switch. From the output directory, use `uv run bt eval --runner python src/evals/<experiment>_eval.py --no-send-logs` or `bt eval --runner node src/evals/<experiment>.eval.ts --no-send-logs`. Install bt separately. Omit --no-send-logs to upload with configured credentials, or use --dev for the eval development server.",
                 "Generated eval entrypoints register during CLI discovery and execute during a normal import. The *_definition.py and *.definition.ts modules can be imported without starting a run. Import agent or scorer implementation modules for standalone functions. Eval tasks receive only case input, while expected answers stay available to scorers.",
-                "Use repeatable --select agent or experiment traversals to choose a build. Agent selection includes matching evals; experiment selection includes its baseline chain and required agents, datasets, and scorers. Omitting --select builds all agents and experiments.",
+                "Use repeatable --select agent, eval or experiment traversals to choose a build. Agent selection includes matching evals; experiment selection includes its baseline chain and required agents, datasets, and scorers. Omitting --select builds all agents and experiments.",
                 "Generated evals snapshot dynamic inline, trace, span, and grouped dataset cases at build time. --seed defaults to 42. Source input becomes case input, source output becomes expected unless overridden, and groups become ordered arrays. References within one case share the same sampled instance. Metadata and tags are preserved.",
                 "Generated evals support code and judge scorers. Judges use autoevals locally without a separate deployment. Judge inference requires model credentials and incurs costs even with --no-send-logs. Rebuild agents to refresh local judges after edits; build scorers generates deployment registrations. Eval builds include src/evals/run_evals.py or src/evals/run-evals.mts for ordered execution linked by the returned experiment IDs. The suite accepts --no-send-logs for local execution without uploaded comparisons. Individual bt eval entrypoints resolve baselines by their existing experiment names.",
                 "Local attachments remain unsupported in generated agents. Generated agents execute mock behavior without calling LLMs or tools.",
@@ -117,7 +125,7 @@ pub(crate) static SPEC: Spec = Spec {
             path: &["sync", "datasets"],
             guidance: &[
                 "Removing a previously synced dataset deletes its remote dataset on the next sync. .bt/bts/state.json tracks ownership by project ID and shape path. Definitions shared by another shape are retained. An empty shape can remove all datasets previously synced from it; --select can address a previously synced dataset that is now absent locally. Dry runs do not write state.",
-                "A dataset vertex may set `description` and a `cases` array of case references such as `[(invoice_case)]`. Cases can capture a vertex with `source: (request)` or supply inline input and expected fields. Sync reconciles all rows, including deleting cases absent locally, and writes changed source traces before their rows. Use `--dry-run` to review changes. --select accepts a dataset traversal, such as dataset.regressions or dataset[\"Regression cases\"]; repeat it to select multiple datasets. Only selected datasets and their required source traces are reconciled.",
+                "A dataset accepts cases, flows, or both. Flows reference graph roots and collect reached case steps. Use --dry-run --local to preview rows offline. Cases can capture a vertex with `source: (request)` or supply inline input and expected fields. Sync reconciles all rows, including deleting cases absent locally, and writes changed source traces before their rows. Use `--dry-run` to review changes. --select accepts a dataset traversal, such as dataset.regressions or dataset[\"Regression cases\"]; repeat it to select multiple datasets. Only selected datasets and their required source traces are reconciled.",
             ],
             examples: &["bts sync datasets --from shape.bt --select 'dataset.regressions' --dry-run"],
         },
