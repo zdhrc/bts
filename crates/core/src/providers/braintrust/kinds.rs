@@ -12,6 +12,10 @@ pub(crate) enum Resource {
     Experiment,
     Facet,
     Automation,
+    Prompt,
+    CustomView,
+    View,
+    Review,
 }
 
 impl Named for Resource {
@@ -22,6 +26,10 @@ impl Named for Resource {
             Self::Eval => "eval",
             Self::Experiment => "experiment",
             Self::Facet => "facet",
+            Self::Review => "review",
+            Self::View => "view",
+            Self::CustomView => "custom_view",
+            Self::Prompt => "prompt",
             Self::Automation => "automation",
         }
     }
@@ -101,6 +109,50 @@ static AUTOMATION: LazyLock<VertexKind> = LazyLock::new(|| {
         .build()
 });
 
+static REVIEW: LazyLock<VertexKind> = LazyLock::new(|| {
+    named("review")
+        .describes(Resource::Review)
+        .field("type", T::String)
+        .required()
+        .field("categories", T::Object)
+        .field("destination", T::String)
+        .field("description", T::String)
+        .build()
+});
+
+static VIEW: LazyLock<VertexKind> = LazyLock::new(|| {
+    named("view")
+        .describes(Resource::View)
+        .field("type", T::String)
+        .required()
+        .field("filter", T::String)
+        .field("tags", T::Array)
+        .field("sort", T::String)
+        .field("match", T::String)
+        .build()
+});
+
+static CUSTOM_VIEW: LazyLock<VertexKind> = LazyLock::new(|| {
+    named("custom_view")
+        .describes(Resource::CustomView)
+        .field("slug", T::String)
+        .field("code", T::String)
+        .required()
+        .build()
+});
+
+static PROMPT: LazyLock<VertexKind> = LazyLock::new(|| {
+    named("prompt")
+        .describes(Resource::Prompt)
+        .field("slug", T::String)
+        .field("model", T::String)
+        .required()
+        .field("system", T::String)
+        .field("user", T::String)
+        .required()
+        .build()
+});
+
 pub(crate) const KINDS: &[fn() -> KindDef] = &[
     || DATASET.clone().into(),
     || CASE.clone().into(),
@@ -108,4 +160,8 @@ pub(crate) const KINDS: &[fn() -> KindDef] = &[
     || EXPERIMENT.clone().into(),
     || FACET.clone().into(),
     || AUTOMATION.clone().into(),
+    || PROMPT.clone().into(),
+    || CUSTOM_VIEW.clone().into(),
+    || VIEW.clone().into(),
+    || REVIEW.clone().into(),
 ];

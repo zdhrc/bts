@@ -38,11 +38,21 @@ impl FromStr for ResourceSelector {
         let kind = path.pop().expect("two traversal segments");
         if !matches!(
             kind.as_str(),
-            "agent" | "scorer" | "facet" | "automation" | "dataset" | "eval" | "experiment"
+            "agent"
+                | "scorer"
+                | "facet"
+                | "automation"
+                | "review"
+                | "view"
+                | "custom_view"
+                | "prompt"
+                | "dataset"
+                | "eval"
+                | "experiment"
         ) || name.is_empty()
         {
             return Err(ParseError::Expected(
-                "a named agent, scorer, facet, automation, dataset, eval, or experiment",
+                "a named agent, scorer, facet, automation, dataset, eval, experiment, review, view, custom_view, or prompt",
             ));
         }
         Ok(Self { kind, name })

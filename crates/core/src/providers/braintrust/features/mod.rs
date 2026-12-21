@@ -3,3 +3,4 @@
 pub mod automations;
 pub mod datasets;
 pub mod experiments;
+pub mod project;

@@ -7,6 +7,7 @@
 
 pub mod code;
 pub mod data;
+pub mod project;
 
 use super::kinds::Resource;
 use crate::mocking as execution;
@@ -120,6 +121,7 @@ pub struct Experiment {
 /// The resources of a Braintrust project that a graph declares, each in declaration order.
 #[derive(Debug, Clone, Default)]
 pub struct Resources {
+    pub project: Vec<project::Item>,
     pub datasets: Vec<Dataset>,
     pub evals: Vec<Experiment>,
     pub experiments: Vec<Experiment>,
@@ -196,6 +198,7 @@ impl Dataset {
 /// The Braintrust resources of a lowered model, which are none when it was lowered without Braintrust.
 pub fn resources(model: &execution::Model) -> &Resources {
     static NONE: Resources = Resources {
+        project: Vec::new(),
         datasets: Vec::new(),
         evals: Vec::new(),
         experiments: Vec::new(),
@@ -221,6 +224,7 @@ pub fn extend(functions: &[execution::Function], lowered: &mut execution::Model)
     if !model.vertices.is_empty()
         && lowered.agents.is_empty()
         && lowered.scorers.is_empty()
+        && result.project.is_empty()
         && result.datasets.is_empty()
         && result.evals.is_empty()
         && result.experiments.is_empty()
@@ -290,7 +294,16 @@ fn resource(
             })
             .collect()
     };
-    if *resource == Resource::Facet {
+    if matches!(
+        resource,
+        Resource::Review | Resource::View | Resource::CustomView | Resource::Prompt
+    ) {
+        let item = project::lower(graph, id, resource, name.clone(), string, targets)?;
+        if result.project.iter().any(|other| item.conflicts(other)) {
+            return Err(format!("duplicate project resource {name:?}").into());
+        }
+        result.project.push(item);
+    } else if *resource == Resource::Facet {
         result.facets.push(Facet {
             prompt: string("prompt")?.ok_or_else(|| format!("{name} needs prompt"))?,
             no_match_pattern: string("no_match_pattern")?,
