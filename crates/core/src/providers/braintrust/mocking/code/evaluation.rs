@@ -1,4 +1,4 @@
-//! The eval entrypoints of a built agent, one for each experiment.
+//! The eval entrypoints of a built agent, for declared evals and experiments.
 use super::{CodeTarget, Error, registrations};
 use crate::mocking::code::{
     self, Assembly, CodeGroup, CodebaseContext, CodebasePlan, Judge, Module, SourceFile, Target, languages::Languages,
@@ -24,7 +24,7 @@ fn evals(model: &Model) -> Result<Vec<Evaluation<'_>>, String> {
     let mut plans = Vec::new();
     let mut names = HashSet::new();
     let resources = resources(model);
-    for experiment in &resources.experiments {
+    for experiment in resources.experiments.iter().chain(&resources.evals) {
         let matches = (model.agents.iter())
             .filter(|agent| agent.entry == experiment.task)
             .collect::<Vec<_>>();
@@ -126,6 +126,14 @@ pub(super) fn assemble(model: &Model, lang: ScorerLang, project: &str, seed: u64
         let rows = lowering::cases(model, &plan.dataset.name, &plan.dataset.cases, seed, lang).map_err(Error::Agent)?;
         files.extend(evaluation(plan, &rows, lang, project, &exports));
     }
+    // keep the eval entrypoint but skip a second run of its defaults
+    let bound = resources(model)
+        .experiments
+        .iter()
+        .filter_map(|plan| plan.eval.as_deref())
+        .collect::<HashSet<_>>();
+    let mut plans = plans;
+    plans.retain(|plan| !bound.contains(plan.experiment.name.as_str()));
     files.push(runner(&plans, lang, project));
     files.extend(scorers.files.into_iter().map(|mut file| {
         file.name = format!("src/evals/scorers/{}", file.name);

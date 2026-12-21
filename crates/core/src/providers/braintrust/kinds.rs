@@ -1,4 +1,4 @@
-//! The kinds Braintrust adds to those of an agent: datasets and their cases, experiments, facets and automations.
+//! Braintrust project definitions, evaluation resources and review actions.
 use crate::providers::agent::lowering::Named;
 use bts_lang::{FieldType as T, KindDef, VertexKind, ext, kinds};
 use std::sync::LazyLock;
@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 pub(crate) enum Resource {
     Dataset,
     Case,
+    Eval,
     Experiment,
     Facet,
     Automation,
@@ -18,6 +19,7 @@ impl Named for Resource {
         match self {
             Self::Dataset => "dataset",
             Self::Case => "case",
+            Self::Eval => "eval",
             Self::Experiment => "experiment",
             Self::Facet => "facet",
             Self::Automation => "automation",
@@ -48,9 +50,9 @@ static CASE: LazyLock<VertexKind> = LazyLock::new(|| {
         .field("tags", T::Array)
         .build()
 });
-static EXPERIMENT: LazyLock<VertexKind> = LazyLock::new(|| {
-    named("experiment")
-        .describes(Resource::Experiment)
+static EVAL: LazyLock<VertexKind> = LazyLock::new(|| {
+    named("eval")
+        .describes(Resource::Eval)
         .field("description", T::String)
         .field("dataset", T::Any)
         .required()
@@ -58,6 +60,16 @@ static EXPERIMENT: LazyLock<VertexKind> = LazyLock::new(|| {
         .required()
         .field("scorers", T::Array)
         .required()
+        .build()
+});
+static EXPERIMENT: LazyLock<VertexKind> = LazyLock::new(|| {
+    named("experiment")
+        .describes(Resource::Experiment)
+        .field("description", T::String)
+        .field("eval", T::Any)
+        .field("dataset", T::Any)
+        .field("task", T::Any)
+        .field("scorers", T::Array)
         .field("baseline", T::Any)
         .build()
 });
@@ -88,6 +100,7 @@ static AUTOMATION: LazyLock<VertexKind> = LazyLock::new(|| {
 pub(crate) const KINDS: &[fn() -> KindDef] = &[
     || DATASET.clone().into(),
     || CASE.clone().into(),
+    || EVAL.clone().into(),
     || EXPERIMENT.clone().into(),
     || FACET.clone().into(),
     || AUTOMATION.clone().into(),

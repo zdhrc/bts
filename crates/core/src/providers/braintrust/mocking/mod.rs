@@ -100,6 +100,8 @@ pub struct Dataset {
 /// A dataset evaluation definition linking a task, scorers, and optional baseline.
 #[derive(Debug, Clone)]
 pub struct Experiment {
+    /// The reusable eval behind this experiment, when referenced by name.
+    pub eval: Option<String>,
     /// The name written in source.
     pub name: String,
     /// Optional descriptive text supplied in source.
@@ -118,6 +120,7 @@ pub struct Experiment {
 #[derive(Debug, Clone, Default)]
 pub struct Resources {
     pub datasets: Vec<Dataset>,
+    pub evals: Vec<Experiment>,
     pub experiments: Vec<Experiment>,
     pub facets: Vec<Facet>,
     pub automations: Vec<Automation>,
@@ -127,6 +130,7 @@ pub struct Resources {
 pub fn resources(model: &execution::Model) -> &Resources {
     static NONE: Resources = Resources {
         datasets: Vec::new(),
+        evals: Vec::new(),
         experiments: Vec::new(),
         facets: Vec::new(),
         automations: Vec::new(),
@@ -151,6 +155,7 @@ pub fn extend(functions: &[execution::Function], lowered: &mut execution::Model)
         && lowered.agents.is_empty()
         && lowered.scorers.is_empty()
         && result.datasets.is_empty()
+        && result.evals.is_empty()
         && result.experiments.is_empty()
         && result.facets.is_empty()
         && result.automations.is_empty()
@@ -324,6 +329,17 @@ fn resource(
             cases,
         });
     } else {
+        let definition = if let Some(reference) = field(graph, id, "eval") {
+            for key in ["task", "dataset", "scorers"] {
+                if field(graph, id, key).is_some() {
+                    return Err(format!("{name} cannot combine eval and {key}").into());
+                }
+            }
+            vertex_of(graph, reference, Resource::Eval)?
+        } else {
+            id
+        };
+        let required = |key| field(graph, definition, key).ok_or_else(|| format!("{name} needs {key}"));
         let dataset = vertex_name(graph, vertex_of(graph, required("dataset")?, Resource::Dataset)?)?;
         let (task, _) = task(graph, vertex_ref(graph, required("task")?)?, agents)?;
         let scorers = vertex_refs(graph, required("scorers")?, |value| vertex_of(graph, value, Role::Scorer))?
@@ -333,7 +349,13 @@ fn resource(
         let baseline = field(graph, id, "baseline")
             .map(|value| vertex_of(graph, value, Resource::Experiment).and_then(|id| vertex_name(graph, id)))
             .transpose()?;
-        result.experiments.push(Experiment {
+        let definitions = if *resource == Resource::Eval {
+            &mut result.evals
+        } else {
+            &mut result.experiments
+        };
+        definitions.push(Experiment {
+            eval: (definition != id).then(|| vertex_name(graph, definition)).transpose()?,
             name,
             description,
             dataset,
@@ -375,6 +397,7 @@ pub fn select_agents(
     if selectors.is_empty() {
         return Ok(model.clone());
     }
+    let plans = resources.experiments.iter().chain(&resources.evals).collect::<Vec<_>>();
     let mut selected_agents = BTreeSet::new();
     let mut selected_experiments = BTreeSet::new();
     for selector in selectors {
@@ -382,6 +405,14 @@ pub fn select_agents(
             "agent" => (
                 model.agents.iter().position(|agent| agent.name == selector.name),
                 &mut selected_agents,
+            ),
+            "eval" => (
+                resources
+                    .evals
+                    .iter()
+                    .position(|eval| eval.name == selector.name)
+                    .map(|index| index + resources.experiments.len()),
+                &mut selected_experiments,
             ),
             "experiment" => (
                 resources
@@ -404,7 +435,7 @@ pub fn select_agents(
         selected.1.insert(index);
     }
     let matches = |experiment: &Experiment, agent: &execution::Agent| agent.entry == experiment.task;
-    for (index, experiment) in resources.experiments.iter().enumerate() {
+    for (index, experiment) in plans.iter().enumerate() {
         if selected_agents.iter().any(|&agent| matches(experiment, &model.agents[agent])) {
             selected_experiments.insert(index);
         }
@@ -412,7 +443,7 @@ pub fn select_agents(
     let explicit_agents = selected_agents.clone();
     let mut pending = selected_experiments.iter().copied().collect::<Vec<_>>();
     while let Some(index) = pending.pop() {
-        let experiment = &resources.experiments[index];
+        let experiment = plans[index];
         let candidates = (0..model.agents.len())
             .filter(|agent| matches(experiment, &model.agents[*agent]))
             .collect::<Vec<_>>();
@@ -453,11 +484,7 @@ pub fn select_agents(
         }
     }
     let agent_names = model.agents.iter().map(|agent| agent.name.as_str()).collect::<Vec<_>>();
-    let experiment_names = resources
-        .experiments
-        .iter()
-        .map(|experiment| experiment.name.as_str())
-        .collect::<Vec<_>>();
+    let experiment_names = plans.iter().map(|experiment| experiment.name.as_str()).collect::<Vec<_>>();
     selection::collisions(
         "agent",
         &agent_names,
@@ -473,10 +500,19 @@ pub fn select_agents(
     let mut selected = model.clone();
     selected.agents = selected_agents.into_iter().map(|index| model.agents[index].clone()).collect();
     let mut kept = resources.clone();
-    kept.experiments = (selected_experiments.into_iter())
-        .map(|index| resources.experiments[index].clone())
-        .collect();
-    let datasets = (kept.experiments.iter())
+    kept.experiments.clear();
+    kept.evals.clear();
+    for index in selected_experiments {
+        if index < resources.experiments.len() {
+            kept.experiments.push(plans[index].clone());
+        } else {
+            kept.evals.push(plans[index].clone());
+        }
+    }
+    let datasets = kept
+        .experiments
+        .iter()
+        .chain(&kept.evals)
         .map(|experiment| experiment.dataset.clone())
         .collect::<BTreeSet<_>>();
     kept.datasets.retain(|dataset| datasets.contains(&dataset.name));
