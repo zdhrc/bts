@@ -202,7 +202,7 @@ fn resource(
             _ => Err(format!("{name}.{key} must be a constant boolean").into()),
         }
     };
-    let strings = |key: &str| -> Result<Vec<String>, Error> {
+    let targets = |key: &str| -> Result<Vec<String>, Error> {
         let Some(value) = field(graph, id, key) else {
             return Ok(vec![]);
         };
@@ -215,6 +215,8 @@ fn resource(
             .map(|item| match item {
                 graph::ArrayElem::Item(value) => match resolved(graph, value) {
                     graph::Value::Str(value) => Ok(value.clone()),
+                    value if key == "scorers" => vertex_name(graph, vertex_of(graph, value, Role::Scorer)?),
+                    value if key == "facets" => vertex_name(graph, vertex_of(graph, value, Resource::Facet)?),
                     _ => Err(format!("{name}.{key} must contain constant strings").into()),
                 },
                 _ => Err(format!("{name}.{key} must contain explicit entries").into()),
@@ -231,7 +233,7 @@ fn resource(
     } else if *resource == Resource::Automation {
         let kind = match string("type")?.as_deref() {
             Some("scorer") => {
-                let scorers = strings("scorers")?;
+                let scorers = targets("scorers")?;
                 if scorers.is_empty() {
                     return Err(format!("{name} needs scorers").into());
                 }
@@ -244,11 +246,11 @@ fn resource(
                 AutomationKind::Scorer {
                     scorers,
                     root: boolean("root", false)?,
-                    span_names: strings("span_names")?,
+                    span_names: targets("span_names")?,
                 }
             }
             Some("topics") => {
-                let facets = strings("facets")?;
+                let facets = targets("facets")?;
                 if facets.is_empty() {
                     return Err(format!("{name} needs facets").into());
                 }
@@ -283,32 +285,65 @@ fn resource(
         });
     } else if *resource == Resource::Dataset {
         let mut cases = Vec::new();
+        let mut names = BTreeSet::new();
         for case in vertex_refs(graph, required("cases")?, |value| vertex_of(graph, value, Resource::Case))? {
             let range = graph.vertices[case.0].range;
             let stated = |name: &str| field(graph, case, name).is_some();
-            let source = if stated("input") {
-                if stated("source") || stated("traces") {
-                    return Err(located(range, "case needs exactly one input source"));
+            let case_name = vertex_name(graph, case)?;
+            let mut add = |name: String, source| -> Result<(), Error> {
+                if !names.insert(name.clone()) {
+                    return Err(located(range, format!("duplicate case {name:?} in dataset")));
                 }
-                execution::CaseSource::Inline
-            } else if let Some(value) = field(graph, case, "source") {
-                if stated("traces") {
-                    return Err(located(range, "case needs exactly one input source"));
+                cases.push(execution::Case {
+                    vertex: case,
+                    name,
+                    source,
+                });
+                Ok(())
+            };
+            if ["input", "source", "traces"].into_iter().filter(|key| stated(key)).count() != 1 {
+                return Err(located(range, "case needs exactly one input source"));
+            }
+            if let Some(value) = field(graph, case, "source") {
+                let many = matches!(resolved(graph, value), graph::Value::Array(_));
+                let vertices = if many {
+                    vertex_refs(graph, value, |item| vertex_ref(graph, item)).at(range)?
+                } else {
+                    vec![vertex_ref(graph, value).at(range)?]
+                };
+                if vertices.is_empty() {
+                    return Err(located(range, "case source matched no vertices"));
                 }
-                match task(graph, vertex_ref(graph, value).at(range)?, agents)? {
-                    (entry, true) => execution::CaseSource::Trace(entry),
-                    (span, false) => execution::CaseSource::Span(span),
+                let mut seen = BTreeSet::new();
+                for vertex in vertices {
+                    if !seen.insert(vertex) {
+                        continue;
+                    }
+                    let source = match task(graph, vertex, agents)? {
+                        (entry, true) => execution::CaseSource::Trace(entry),
+                        (span, false) => execution::CaseSource::Span(span),
+                    };
+                    let key = if many {
+                        let id = graph.vertices[vertex.0]
+                            .name
+                            .as_ref()
+                            .ok_or_else(|| located(range, "case source needs a named vertex for stable row identity"))?;
+                        format!("{case_name}/{id}")
+                    } else {
+                        case_name.clone()
+                    };
+                    add(key, source)?;
                 }
             } else if let Some(value) = field(graph, case, "traces") {
-                let steps = (vertex_refs(graph, value, |value| vertex_ref(graph, value))
+                let steps = vertex_refs(graph, value, |value| vertex_ref(graph, value))
                     .at(range)?
-                    .into_iter())
-                .map(|vertex| task(graph, vertex, agents).map(|(step, _)| step))
-                .collect::<Result<_, _>>()?;
-                execution::CaseSource::Group(steps)
+                    .into_iter()
+                    .map(|vertex| task(graph, vertex, agents).map(|(step, _)| step))
+                    .collect::<Result<_, _>>()?;
+                add(case_name, execution::CaseSource::Group(steps))?;
             } else {
-                return Err(located(range, "case needs input, source or traces"));
-            };
+                add(case_name, execution::CaseSource::Inline)?;
+            }
             // a case reads its own fields and what other elements hold as written
             let mut called = Called::of(graph, case, functions, agents);
             for name in ["input", "expected", "metadata", "tags"] {
@@ -317,11 +352,6 @@ fn resource(
                     called.value(&graph.bindings[binding.0].value).at(range)?;
                 }
             }
-            cases.push(execution::Case {
-                vertex: case,
-                name: vertex_name(graph, case)?,
-                source,
-            });
         }
         result.datasets.push(Dataset {
             name,
@@ -682,6 +712,86 @@ pub fn dataset_names(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automation_patterns_resolve_typed_targets() {
+        let source = r#"
++(online:vertex)-|:extends|->(scorer);
+(check:online {score: 1});
+(offline:scorer {score: 0});
+(intent:facet{name: "User intent"} {prompt: "Describe the request"});
+(checks:automation {type: "scorer", scorers: /:all {select: s} (s:online)/});
+(insights:automation {type: "topics", facets: [(intent)]});
+"#;
+        let model = compile(source).unwrap();
+        let rules = &resources(&model).automations;
+        assert!(matches!(&rules[0].kind, AutomationKind::Scorer {scorers,..} if scorers == &["check"]));
+        assert!(matches!(&rules[1].kind, AutomationKind::Topics {facets} if facets == &["User intent"]));
+        assert!(
+            compile(&source.replace("[(intent)]", "[(check)]"))
+                .err()
+                .unwrap()
+                .contains("expected a facet")
+        );
+    }
+
+    #[test]
+    fn patterns_expand_sources_and_eval_dependencies() {
+        let source = r#"
++(failure:vertex)-|:extends|->(task);
+(app:agent {input: "test", output: root.output});
+(app)-|:control|->(root:task {input: app.input, output: self.input});
+(root)-|:calls|->(first:failure {input: "a", output: "bad"});
+(first)-|:control|->(second:failure {input: "b", output: "bad"});
+(errors:case {source: /:all {select: f} (f:failure)/, expected: "fixed"});
+(regression:dataset {cases: [(errors)]});
+(correct:scorer {score: 1});
+(candidate:experiment {eval: (cargo)});
+(cargo:eval {task: (app), dataset: (regression), scorers: /:all {select: s} (s:scorer)/});
+"#;
+        let model = compile(source).unwrap();
+        let project = resources(&model);
+        let cases = &project.datasets[0].cases;
+        assert_eq!(
+            cases.iter().map(|case| case.name.as_str()).collect::<Vec<_>>(),
+            ["errors/first", "errors/second"]
+        );
+        let preview = |m: &execution::Model| {
+            crate::providers::braintrust::features::datasets::preview_rows(
+                &resources(m).datasets[0],
+                m,
+                std::path::Path::new("."),
+                std::time::SystemTime::now(),
+            )
+            .unwrap()
+        };
+        let rows = preview(&model);
+        assert_eq!(rows[0]["input"], "a");
+        assert_eq!(rows[1]["input"], "b");
+        assert_eq!(rows[1]["expected"], "fixed");
+        let extended = compile(&format!(
+            "{source} (second)-|:control|->(third:failure {{input: 3, output: 4}});"
+        ))
+        .unwrap();
+        let more = preview(&extended);
+        assert_eq!(more.len(), 3);
+        assert_eq!(more[0]["id"], rows[0]["id"]);
+        assert_eq!(more[2]["input"], 3);
+        assert_eq!(project.experiments[0].scorers, ["correct"]);
+        assert_eq!(project.experiments[0].eval.as_deref(), Some("cargo"));
+        for (from, to, error) in [
+            ("eval: (cargo)", "eval: (cargo), task: (app)", "cannot combine eval and task"),
+            ("eval: (cargo)", "eval: (regression)", "eval vertex"),
+            ("(f:failure)", "(f:tool)", "matched no vertices"),
+        ] {
+            let message = compile(&source.replace(from, to)).err().unwrap();
+            assert!(message.contains(error), "{message}");
+        }
+        let selected = select_agents(&model, &["eval.cargo".parse().unwrap()]).unwrap();
+        assert_eq!(resources(&selected).evals.len(), 1);
+        assert!(resources(&selected).experiments.is_empty());
+        assert_eq!(selected.agents.len(), 1);
+    }
 
     fn source() -> execution::Model {
         let mut model = compile(

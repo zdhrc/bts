@@ -431,6 +431,34 @@ mod tests {
     use code::Item;
 
     #[test]
+    fn standalone_evals_embed_each_matching_source_in_both_languages() {
+        let model = crate::providers::braintrust::mocking::compile(
+            r#"
++(incident:vertex)-|:extends|->(task);
+(app:agent {input: "test", output: root.output});
+(app)-|:control|->(root:task {input: app.input, output: self.input});
+(root)-|:calls|->(first:incident {input: "short-bed", output: "bad"});
+(first)-|:control|->(second:incident {input: "long-bed", output: "bad"});
+(errors:case {source: /:all {select: f} (f:incident)/, expected: "fixed"});
+(regression:dataset {cases: [(errors)]});
+(correct:scorer {score: 1});
+(cargo:eval {task: (app), dataset: (regression), scorers: [(correct)]});
+"#,
+        )
+        .unwrap();
+        for lang in [ScorerLang::Python, ScorerLang::Typescript] {
+            let files = assemble(&model, lang, "test", 42).unwrap();
+            let rows = &files
+                .iter()
+                .find(|file| file.name.contains("datasets/cargo"))
+                .unwrap()
+                .contents;
+            assert!(rows.contains("short-bed") && rows.contains("long-bed"), "{rows}");
+            assert_eq!(rows.matches("fixed").count(), 2);
+        }
+    }
+
+    #[test]
     fn selected_scorers_reject_output_collisions_with_unselected_definitions() {
         let model = crate::providers::braintrust::mocking::compile(
             r#"(task_root:task{name: "task"} {input: task.input, output: self.input});
