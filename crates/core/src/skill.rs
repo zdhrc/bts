@@ -363,7 +363,8 @@ mod tests {
         assert!(!reference(&DSL_SPEC).contains("## Authoring realistic Braintrust data"));
         assert!(skill.contains("### `llm` (vertex)"));
         assert!(skill.contains("computed from `{"));
-        assert!(skill.contains("Field `cases` (array, required)"));
+        assert!(skill.contains("Field `cases` (array)"));
+        assert!(skill.contains("Field `flows` (array)"));
         for concept in DSL_SPEC.surface.concepts {
             assert!(skill.contains(&inline_code(concept.spelling).replace('|', "\\|")));
             assert!(skill.contains(concept.result));

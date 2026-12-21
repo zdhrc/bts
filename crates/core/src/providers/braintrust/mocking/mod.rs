@@ -95,6 +95,7 @@ pub struct Dataset {
     pub description: Option<String>,
     /// Dataset cases in declaration order.
     pub cases: Vec<execution::Case>,
+    flows: Vec<Flow>,
 }
 
 /// A dataset evaluation definition linking a task, scorers, and optional baseline.
@@ -124,6 +125,72 @@ pub struct Resources {
     pub experiments: Vec<Experiment>,
     pub facets: Vec<Facet>,
     pub automations: Vec<Automation>,
+}
+
+#[derive(Debug, Clone)]
+struct Flow {
+    name: String,
+    plan: graph::walking::Plan,
+    outputs: std::collections::HashMap<graph::VertexId, String>,
+}
+
+impl Dataset {
+    #[cfg(feature = "native")]
+    pub(crate) fn has_flows(&self) -> bool {
+        !self.flows.is_empty()
+    }
+
+    /// Run each selected root once and keep only cases actually reached.
+    pub fn materialize<'a>(&'a self, model: &execution::Model) -> Result<std::borrow::Cow<'a, [execution::Case]>, String> {
+        if self.flows.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(&self.cases));
+        }
+        let mut cases = self.cases.clone();
+        let mut names = cases.iter().map(|case| case.name.clone()).collect::<BTreeSet<_>>();
+        for flow in &self.flows {
+            let identity = serde_json::json!([self.name, flow.name]).to_string();
+            let seed = u64::from_le_bytes(execution::data::stable_uuid(&identity).as_bytes()[..8].try_into().unwrap());
+            let mut failure = None;
+            execution::data::generation::capture_steps(
+                model,
+                &flow.plan,
+                seed,
+                &["key", "input", "expected", "metadata", "tags", "origin"],
+                |id| flow.outputs.contains_key(&id),
+                |vertex, mut fields, attachments| {
+                    let output = &flow.outputs[&vertex];
+                    let key = fields.remove("key");
+                    let key = match key.as_ref().or_else(|| fields.get("origin")) {
+                        Some(execution::data::Value::String(s)) if !s.is_empty() => Some(s),
+                        None => None,
+                        _ => {
+                            failure = Some(format!("case {output} needs a nonempty string key"));
+                            return;
+                        }
+                    };
+                    let name = serde_json::json!([flow.name, output, key]).to_string();
+                    if !fields.contains_key("input") {
+                        failure = Some(format!("missing input for {output}"));
+                        return;
+                    }
+                    if !names.insert(name.clone()) {
+                        failure = Some(format!("repeated case {output} in {} needs a distinct key", flow.name));
+                        return;
+                    }
+                    cases.push(execution::Case {
+                        vertex,
+                        name,
+                        source: execution::CaseSource::Captured(fields, attachments),
+                    });
+                },
+            )
+            .map_err(|e| format!("dataset {:?}, flow {:?}: {e}", self.name, flow.name))?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+        }
+        Ok(std::borrow::Cow::Owned(cases))
+    }
 }
 
 /// The Braintrust resources of a lowered model, which are none when it was lowered without Braintrust.
@@ -286,9 +353,56 @@ fn resource(
     } else if *resource == Resource::Dataset {
         let mut cases = Vec::new();
         let mut names = BTreeSet::new();
-        for case in vertex_refs(graph, required("cases")?, |value| vertex_of(graph, value, Resource::Case))? {
+        let mut flows = vec![];
+        if let Some(value) = field(graph, id, "flows") {
+            let mut roots = BTreeSet::new();
+            for root in vertex_refs(graph, value, |v| vertex_ref(graph, v))? {
+                if !roots.insert(root) {
+                    continue;
+                }
+                let root_name = graph.vertices[root.0].name.clone().ok_or("dataset flows need named roots")?;
+                let plan = graph::walking::unfold(graph, graph::ElementId::Vertex(root))
+                    .map_err(|errors| format!("flow {root_name}: {}", errors[0].what))?;
+                let mut outputs = std::collections::HashMap::new();
+                for step in plan.steps() {
+                    let graph::ElementId::Vertex(v) = step.element else { continue };
+                    if graph.vertices[v.0].def.detail::<Resource>() != Some(&Resource::Case) {
+                        continue;
+                    }
+                    if field(graph, v, "input").is_none()
+                        || field(graph, v, "source").is_some()
+                        || field(graph, v, "traces").is_some()
+                    {
+                        return Err(located(
+                            graph.vertices[v.0].range,
+                            "flow cases require input and cannot generate another source",
+                        ));
+                    }
+                    outputs.insert(v, vertex_name(graph, v)?);
+                }
+                if outputs.is_empty() {
+                    return Err(format!("flow {root_name} has no case steps").into());
+                }
+                flows.push(Flow {
+                    name: root_name,
+                    plan,
+                    outputs,
+                });
+            }
+        }
+        if flows.is_empty() && field(graph, id, "cases").is_none() {
+            return Err(format!("{name} needs cases or matching flows").into());
+        }
+        let explicit = field(graph, id, "cases")
+            .map(|v| vertex_refs(graph, v, |value| vertex_of(graph, value, Resource::Case)))
+            .transpose()?
+            .unwrap_or_default();
+        for case in explicit {
             let range = graph.vertices[case.0].range;
             let stated = |name: &str| field(graph, case, name).is_some();
+            if stated("key") {
+                return Err(located(range, "case key is only used in dataset flows"));
+            }
             let case_name = vertex_name(graph, case)?;
             let mut add = |name: String, source| -> Result<(), Error> {
                 if !names.insert(name.clone()) {
@@ -354,6 +468,7 @@ fn resource(
             }
         }
         result.datasets.push(Dataset {
+            flows,
             name,
             description,
             cases,

@@ -204,6 +204,8 @@ pub struct Case {
 /// The authored source from which a consumer creates a case.
 #[derive(Debug, Clone)]
 pub enum CaseSource {
+    /// Values captured together at one step of a graph walk.
+    Captured(std::collections::BTreeMap<String, super::Value>, Vec<Attachment>),
     /// Input supplied directly by the case, in the `input` field of its vertex.
     Inline,
     /// An entire trace, named by the step its agent enters.

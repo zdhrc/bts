@@ -36,12 +36,16 @@ static DATASET: LazyLock<VertexKind> = LazyLock::new(|| {
         .describes(Resource::Dataset)
         .field("description", T::String)
         .field("cases", T::Array)
-        .required()
+        .field("flows", T::Array)
         .build()
 });
 static CASE: LazyLock<VertexKind> = LazyLock::new(|| {
-    named("case")
+    ext::vertex("case")
+        .extends(kinds::Vars)
+        .closed()
+        .property("name", T::String)
         .describes(Resource::Case)
+        .field("key", T::String)
         .field("input", T::Any)
         .field("source", T::Any)
         .field("traces", T::Array)

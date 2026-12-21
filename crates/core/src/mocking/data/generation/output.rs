@@ -1235,6 +1235,53 @@ fn reads(graph: &bts_lang::Model, vertex: VertexId, name: &str) -> Option<Value>
     field(graph, vertex, name).map(|id| Value::BindingRef(id, graph.bindings[id.0].range))
 }
 
+/// Read selected step occurrences without re-evaluating the fields feeding them.
+pub(crate) fn capture_steps(
+    model: &Model,
+    plan: &Walk,
+    seed: u64,
+    fields: &[&str],
+    mut capture: impl FnMut(VertexId) -> bool,
+    mut emit: impl FnMut(VertexId, JsonMap<String, JsonValue>, Vec<Attachment>),
+) -> Result<(), Error> {
+    let walked = walked(model);
+    let graph = &walked.graph;
+    let environment = Mocking::new(graph, plan, model.functions, &walked.supplied, seed);
+    let outcome = ran(model, plan, &environment, 0)?;
+    let filter = WriteFilter::default();
+    let (mut events, mut attachments, mut epochs) = (vec![], vec![], vec![]);
+    let mut reader = Reader::new(
+        graph,
+        plan,
+        &outcome,
+        &filter,
+        0,
+        &[],
+        (&mut events, &mut attachments, &mut epochs),
+    );
+    for (index, occurrence) in outcome.steps() {
+        let Occurred::Step {
+            element: ElementId::Vertex(vertex),
+            ..
+        } = occurrence.what
+        else {
+            continue;
+        };
+        if !capture(vertex) {
+            continue;
+        }
+        if let Some((_, failure)) = occurrence.failed.first() {
+            return Err(failed(graph, plan, &outcome.failures[*failure]));
+        }
+        let values = fields
+            .iter()
+            .filter_map(|&name| outcome.yielded(index, name).map(|v| (name.to_owned(), reader.json(v))))
+            .collect();
+        emit(vertex, values, std::mem::take(reader.attachments));
+    }
+    Ok(())
+}
+
 /// The fields of a dataset case as one object: its input, and what is expected, its metadata and its tags when it has them.
 ///
 /// A case that takes its input from a trace or a span reads that step's input, and
@@ -1247,6 +1294,10 @@ pub(super) fn case_fields(
     sources: bool,
     seed: u64,
 ) -> Result<(JsonMap<String, JsonValue>, Vec<Attachment>), Error> {
+    if let CaseSource::Captured(fields, attachments) = &case.source {
+        let values = fields.clone();
+        return Ok((values, attachments.clone()));
+    }
     let walked = walked(model);
     let graph = &walked.graph;
     let plan = unfold(graph, ElementId::Vertex(case.vertex)).map_err(|diags| Error {
@@ -1273,6 +1324,7 @@ pub(super) fn case_fields(
     };
     let source = match &case.source {
         CaseSource::Inline => None,
+        CaseSource::Captured(..) => unreachable!(),
         CaseSource::Trace(id) | CaseSource::Span(id) => Some(("source", step(id))),
         CaseSource::Group(ids) => Some((
             "traces",

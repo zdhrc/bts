@@ -123,7 +123,8 @@ pub(super) fn assemble(model: &Model, lang: ScorerLang, project: &str, seed: u64
     let exports = target.exports.into_inner();
     let mut files = Vec::new();
     for plan in &plans {
-        let rows = lowering::cases(model, &plan.dataset.name, &plan.dataset.cases, seed, lang).map_err(Error::Agent)?;
+        let cases = plan.dataset.materialize(model).map_err(Error::Agent)?;
+        let rows = lowering::cases(model, &plan.dataset.name, &cases, seed, lang).map_err(Error::Agent)?;
         files.extend(evaluation(plan, &rows, lang, project, &exports));
     }
     // keep the eval entrypoint but skip a second run of its defaults
@@ -429,6 +430,29 @@ mod tests {
     use super::*;
     use bts_lang::{Number, Value};
     use code::Item;
+
+    #[test]
+    fn conditional_cases_read_an_agent_occurrence() {
+        let source = r#"
+(router:agent {input: {text:"Lost my password",label:"access"},output:predict.output});
+(router)-|:control|->(predict:task {input:router.input,output:"billing"});
+(predict)-|:calls{guard:predict.output != predict.input.label}|->(capture:case {
+    input:predict.input.text,expected:predict.input.label,metadata:{observed:predict.output},
+});
+(misroutes:dataset {flows:[(router)]});
+(quality:scorer {score: 1});
+(routing:eval {task:(router),dataset:(misroutes),scorers:[(quality)]});
+"#;
+        let model = crate::providers::braintrust::mocking::compile(source).unwrap();
+        for lang in [ScorerLang::Python, ScorerLang::Typescript] {
+            let files = assemble(&model, lang, "test", 42).unwrap();
+            let cases = &files.iter().find(|f| f.name.contains("datasets/routing")).unwrap().contents;
+            assert!(cases.contains("Lost my password") && cases.contains("access") && cases.contains("billing"));
+        }
+        let fixed =
+            crate::providers::braintrust::mocking::compile(&source.replace("output:\"billing\"", "output:\"access\"")).unwrap();
+        assert!(resources(&fixed).datasets[0].materialize(&fixed).unwrap().is_empty());
+    }
 
     #[test]
     fn standalone_evals_embed_each_matching_source_in_both_languages() {

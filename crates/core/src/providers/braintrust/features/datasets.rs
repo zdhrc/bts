@@ -144,7 +144,14 @@ fn seed(key: &str) -> u64 {
     u64::from_le_bytes(data::stable_uuid(key).as_bytes()[..8].try_into().unwrap())
 }
 fn prepare(dataset: &Dataset, model: &Model, config: &Braintrust, path: &Path, now: SystemTime) -> Result<Vec<Case>, Error> {
-    prepare_for_project(dataset, model, &config.project_id.to_string(), path, now)
+    let cases = prepare_for_project(dataset, model, &config.project_id.to_string(), path, now)?;
+    if dataset.has_flows() && cases.is_empty() {
+        return Err(invalid(format!(
+            "dataset {:?} produced no rows, refusing to clear it from an empty flow",
+            dataset.name
+        )));
+    }
+    Ok(cases)
 }
 fn prepare_for_project(
     dataset: &Dataset,
@@ -154,7 +161,8 @@ fn prepare_for_project(
     now: SystemTime,
 ) -> Result<Vec<Case>, Error> {
     dataset
-        .cases
+        .materialize(model)
+        .map_err(invalid)?
         .iter()
         .map(|case| {
             let row_id = row_id(project_id, &dataset.name, &case.name);
@@ -179,7 +187,7 @@ fn prepare_for_project(
                 )));
             }
             let steps = match &case.source {
-                CaseSource::Inline => Vec::new(),
+                CaseSource::Inline | CaseSource::Captured(..) => Vec::new(),
                 CaseSource::Trace(step) | CaseSource::Span(step) => vec![*step],
                 CaseSource::Group(steps) => steps.clone(),
             };
