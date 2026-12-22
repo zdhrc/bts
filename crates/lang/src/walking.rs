@@ -3201,6 +3201,9 @@ async fn execute(model: &Model, plan: &Plan, environment: &dyn Environment, inde
         failures: Vec::new(),
         values: HashMap::new(),
         items: HashMap::new(),
+        collecting: Vec::new(),
+        folding: Vec::new(),
+        repeating: Vec::new(),
         exited: BTreeSet::new(),
         continuations: Vec::new(),
         again: HashMap::new(),
@@ -3308,6 +3311,9 @@ struct Runner<'a> {
     values: HashMap<(usize, BindingId), Slot>,
     // the collection of each instances part that has one, by its occurrence
     items: HashMap<usize, Vec<Datum>>,
+    collecting: Vec<(ElementId, Datum, usize, usize)>,
+    folding: Vec<(ElementId, Datum, Datum)>,
+    repeating: Vec<(ElementId, Vec<Datum>, Datum)>,
     // the back edges traversed in each iteration of a loop
     exited: BTreeSet<usize>,
     continuations: Vec<(usize, usize, &'a Split)>,
@@ -5327,7 +5333,31 @@ impl<'a> Runner<'a> {
             draw: 0,
         };
         let mut rest = &path[1..];
-        let value = if let Some(answer) = self.environment.context(&position, owner, key) {
+        let value = if let Some((_, prior, current)) = self.repeating.iter().rev().find(|(id, ..)| *id == owner)
+            && matches!(key.as_str(), "prior_occurrences" | "current_value")
+        {
+            if key == "current_value" {
+                current.clone()
+            } else {
+                Datum::Array(prior.clone())
+            }
+        } else if let Some((_, acc, item)) = self.folding.iter().rev().find(|(id, ..)| *id == owner) {
+            match key.as_str() {
+                "accumulator" => acc.clone(),
+                "arrival" if rest.first().is_some_and(|k| k == "value") => {
+                    rest = &rest[1..];
+                    item.clone()
+                }
+                _ => return Err(self.failure(FailureKind::Unsupplied, at)),
+            }
+        } else if let Some((_, item, index, count)) = self.collecting.iter().rev().find(|(scope, ..)| *scope == owner) {
+            match key.as_str() {
+                "item" => item.clone(),
+                "index" => Datum::Int(*index as i64),
+                "count" => Datum::Int(*count as i64),
+                _ => return Err(self.failure(FailureKind::Unsupplied, at)),
+            }
+        } else if let Some(answer) = self.environment.context(&position, owner, key) {
             match answer {
                 Answer::Is(value) => value,
                 Answer::Reads(expression) => self.eval(&expression)?,
@@ -5816,6 +5846,87 @@ impl<'a> Runner<'a> {
     fn func(&mut self, func: &Func, range: SrcRange) -> Computed {
         let shape = |this: &Self| this.failure(FailureKind::Shape, range);
         Ok(match func {
+            Func::Repeat {
+                scope,
+                body,
+                guard,
+                limit,
+            } => {
+                let Datum::Int(bound) = self.eval(limit)? else {
+                    return Err(shape(self));
+                };
+                let mut values = Vec::new();
+                self.repeating.push((ElementId::Edge(*scope), Vec::new(), Datum::Null));
+                let outcome = (|| {
+                    loop {
+                        let value = self.eval(body)?;
+                        self.repeating.last_mut().unwrap().2 = value.clone();
+                        let Datum::Bool(again) = self.eval(guard)? else {
+                            return Err(shape(self));
+                        };
+                        self.repeating
+                            .last_mut()
+                            .unwrap()
+                            .1
+                            .push(Datum::Object(vec![("gives".into(), value.clone())]));
+                        values.push(value);
+                        if !again {
+                            return Ok(Datum::Array(values));
+                        }
+                        if values.len() as i64 > bound {
+                            return Err(self.failure(FailureKind::LoopLimit, range));
+                        }
+                    }
+                })();
+                self.repeating.pop();
+                outcome?
+            }
+            Func::Fold {
+                scope,
+                items,
+                initial,
+                combine,
+            } => {
+                let Datum::Array(mut values) = self.eval(items)? else {
+                    return Err(shape(self));
+                };
+                let mut acc = self.eval(initial)?;
+                for item in &values {
+                    self.folding.push((ElementId::Join(*scope), acc, item.clone()));
+                    let result = self.eval(combine);
+                    self.folding.pop();
+                    acc = result?;
+                }
+                values.push(acc);
+                Datum::Array(values)
+            }
+            Func::Collect {
+                scope,
+                items,
+                body,
+                violation,
+            } => {
+                let Datum::Array(items) = self.eval(items)? else {
+                    return Err(shape(self));
+                };
+                if !items.is_empty()
+                    && let Some(reason) = violation
+                {
+                    return Err(self.refused(reason.clone(), range));
+                }
+                let count = items.len();
+                let mut collected = Vec::new();
+                for (index, item) in items.into_iter().enumerate() {
+                    self.collecting.push((ElementId::Split(*scope), item, index, count));
+                    let result = self.eval(body);
+                    self.collecting.pop();
+                    let Datum::Array(values) = result? else {
+                        return Err(shape(self));
+                    };
+                    collected.extend(values);
+                }
+                Datum::Array(collected)
+            }
             Func::Call { function, args, .. } => {
                 let mut values = Vec::with_capacity(args.len());
                 for arg in args {

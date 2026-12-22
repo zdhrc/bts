@@ -1315,7 +1315,12 @@ impl<'a> ExpressionModeler<'a> {
                 | Func::Sample { array, count: separator } => {
                     self.value_reaches_context(array) || self.value_reaches_context(separator)
                 }
-                Func::Sequence {
+                Func::Collect {
+                    items: target,
+                    body: needle,
+                    ..
+                }
+                | Func::Sequence {
                     start: target,
                     end: needle,
                 }
@@ -1324,7 +1329,19 @@ impl<'a> ExpressionModeler<'a> {
                 Func::EndsWith { text, suffix } => self.value_reaches_context(text) || self.value_reaches_context(suffix),
                 Func::Len { target } => self.value_reaches_context(target),
                 Func::Format { args, .. } | Func::Call { args, .. } => any(args),
-                Func::Clamp { value, min, max } => {
+                Func::Repeat {
+                    body: value,
+                    guard: min,
+                    limit: max,
+                    ..
+                }
+                | Func::Fold {
+                    items: value,
+                    initial: min,
+                    combine: max,
+                    ..
+                }
+                | Func::Clamp { value, min, max } => {
                     self.value_reaches_context(value) || self.value_reaches_context(min) || self.value_reaches_context(max)
                 }
                 Func::Round { value } | Func::Floor { value } | Func::Ceil { value } | Func::Abs { value } => {
@@ -2298,7 +2315,12 @@ impl<'a> ExpressionModeler<'a> {
             | Func::Uuid
             | Func::Hex { .. }
             | Func::Alphanum { .. } => Some(StaticType::String),
-            Func::Sequence { .. } | Func::Split { .. } | Func::Sample { .. } => Some(StaticType::Array),
+            Func::Repeat { .. }
+            | Func::Fold { .. }
+            | Func::Collect { .. }
+            | Func::Sequence { .. }
+            | Func::Split { .. }
+            | Func::Sample { .. } => Some(StaticType::Array),
             Func::Call { returns, .. } => schema_static_type(*returns),
         }
     }
@@ -3118,7 +3140,12 @@ fn collect_func_refs(func: &Func, found: &mut Vec<BindingId>) {
             collect_refs(array, found);
             collect_refs(separator, found);
         }
-        Func::Sequence {
+        Func::Collect {
+            items: target,
+            body: needle,
+            ..
+        }
+        | Func::Sequence {
             start: target,
             end: needle,
         }
@@ -3136,7 +3163,19 @@ fn collect_func_refs(func: &Func, found: &mut Vec<BindingId>) {
         }
         Func::Len { target } => collect_refs(target, found),
         Func::Format { args, .. } | Func::Call { args, .. } => all(args),
-        Func::Clamp { value, min, max } => {
+        Func::Repeat {
+            body: value,
+            guard: min,
+            limit: max,
+            ..
+        }
+        | Func::Fold {
+            items: value,
+            initial: min,
+            combine: max,
+            ..
+        }
+        | Func::Clamp { value, min, max } => {
             collect_refs(value, found);
             collect_refs(min, found);
             collect_refs(max, found);
