@@ -266,7 +266,9 @@ fn resource(
 ) -> Result<(), Error> {
     let vertex = &graph.vertices[id.0];
     // a case is read with the dataset that holds it
-    let Some(resource) = (vertex.def.detail::<Resource>()).filter(|resource| **resource != Resource::Case) else {
+    let Some(resource) =
+        (vertex.def.detail::<Resource>()).filter(|resource| !matches!(**resource, Resource::Case | Resource::Configuration))
+    else {
         return Ok(());
     };
     let name = vertex_name(graph, id)?;
@@ -627,37 +629,125 @@ fn resource(
             id
         };
         let required = |key| field(graph, definition, key).ok_or_else(|| format!("{name} needs {key}"));
-        let dataset = vertex_name(graph, vertex_of(graph, required("dataset")?, Resource::Dataset)?)?;
+        let default_dataset = vertex_name(graph, vertex_of(graph, required("dataset")?, Resource::Dataset)?)?;
+        let family = |owner| {
+            field(graph, owner, "datasets")
+                .map(|v| vertex_refs(graph, v, |v| vertex_of(graph, v, Resource::Dataset)))
+                .transpose()
+        };
+        let datasets = family(id)?;
+        if datasets.is_some() && (definition == id || datasets.as_ref().is_some_and(Vec::is_empty)) {
+            return Err("datasets requires an eval and at least one selected dataset".into());
+        }
+        let baseline_ref = field(graph, id, "baseline")
+            .map(|value| vertex_of(graph, value, Resource::Experiment))
+            .transpose()?;
+        // Check references before expanding names, so neither CLI selection
+        // nor an SDK runner can see a cycle or a missing family member.
+        let mut seen = std::collections::BTreeSet::from([id]);
+        let mut prior = baseline_ref;
+        while let Some(base) = prior {
+            if !seen.insert(base) {
+                return Err(format!("cyclic baseline for {name}").into());
+            }
+            prior = field(graph, base, "baseline")
+                .map(|value| vertex_of(graph, value, Resource::Experiment))
+                .transpose()?;
+        }
+        if let Some(base) = baseline_ref {
+            let members = family(base)?;
+            if members.is_some() != datasets.is_some()
+                || members
+                    .as_ref()
+                    .zip(datasets.as_ref())
+                    .is_some_and(|(base, candidates)| candidates.iter().any(|v| !base.contains(v)))
+            {
+                return Err("baseline datasets must cover the same experiment family".into());
+            }
+        }
+        let selected = match &datasets {
+            Some(vertices) => vertices
+                .iter()
+                .map(|v| vertex_name(graph, *v))
+                .collect::<Result<Vec<_>, _>>()?,
+            None => vec![default_dataset],
+        };
         let (task, _) = task(graph, vertex_ref(graph, required("task")?)?, agents)?;
-        let scorers = vertex_refs(graph, required("scorers")?, |value| vertex_of(graph, value, Role::Scorer))?
+        let scorers: Vec<String> = vertex_refs(graph, required("scorers")?, |value| vertex_of(graph, value, Role::Scorer))?
             .into_iter()
             .map(|id| vertex_name(graph, id))
             .collect::<Result<_, _>>()?;
         let baseline = field(graph, id, "baseline")
-            .map(|value| vertex_of(graph, value, Resource::Experiment).and_then(|id| vertex_name(graph, id)))
+            .map(|value| {
+                vertex_of(graph, value, Resource::Experiment).and_then(|id| {
+                    if field(graph, id, "configurations").is_some() {
+                        return Err("baseline must identify one experiment, not a configuration family".into());
+                    }
+                    vertex_name(graph, id)
+                })
+            })
             .transpose()?;
         let definitions = if *resource == Resource::Eval {
             &mut result.evals
         } else {
             &mut result.experiments
         };
-        let (parameters, choices) = if let Some(agent) = agents.iter().find(|agent| agent.entry == task) {
-            let layers = [definition, id];
-            crate::providers::agent::lowering::parameters(graph, agent.vertex, &layers[usize::from(id == definition)..])?
-        } else {
-            (serde_json::json!({}), serde_json::json!({}))
-        };
-        definitions.push(Experiment {
-            parameters,
-            choices,
-            eval: (definition != id).then(|| vertex_name(graph, definition)).transpose()?,
-            name,
-            description,
-            dataset,
-            task,
-            scorers,
-            baseline,
-        });
+        let owner = agents.iter().find(|agent| agent.entry == task);
+        let configurations = field(graph, id, "configurations")
+            .map(|v| vertex_refs(graph, v, |v| vertex_of(graph, v, Resource::Configuration)))
+            .transpose()?;
+        if configurations.as_ref().is_some_and(Vec::is_empty) {
+            return Err("empty experiment configurations".into());
+        }
+        if configurations.is_some() && field(graph, id, "parameters").is_some() {
+            return Err("use configurations or parameters, not both".into());
+        }
+        let runs = configurations.unwrap_or_else(|| vec![id]);
+        for dataset in selected {
+            let member = |stem: &str| {
+                if datasets.is_some() {
+                    format!("{stem}_{dataset}")
+                } else {
+                    stem.to_owned()
+                }
+            };
+            let baseline = baseline.as_deref().map(member);
+            for &config in &runs {
+                let run = if config == id {
+                    name.clone()
+                } else {
+                    format!("{name}_{}", vertex_name(graph, config)?)
+                };
+                let run = member(&run);
+                if definitions.iter().any(|d| d.name == run) {
+                    return Err(format!("duplicate experiment or eval {run}").into());
+                }
+                let (parameters, choices) = if let Some(agent) = owner {
+                    let layers = [definition, config];
+                    crate::providers::agent::lowering::parameters(
+                        graph,
+                        agent.vertex,
+                        &layers[usize::from(config == definition)..],
+                    )?
+                } else {
+                    if field(graph, config, "parameters").is_some() || field(graph, definition, "parameters").is_some() {
+                        return Err("parameter overrides require an agent entry".into());
+                    }
+                    (serde_json::json!({}), serde_json::json!({}))
+                };
+                definitions.push(Experiment {
+                    parameters,
+                    choices,
+                    eval: (definition != id).then(|| vertex_name(graph, definition)).transpose()?,
+                    name: run,
+                    description: description.clone(),
+                    dataset: dataset.clone(),
+                    task,
+                    scorers: scorers.clone(),
+                    baseline: baseline.clone(),
+                });
+            }
+        }
     }
     Ok(())
 }

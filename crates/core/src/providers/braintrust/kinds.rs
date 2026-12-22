@@ -17,6 +17,7 @@ pub(crate) enum Resource {
     View,
     Review,
     Feedback,
+    Configuration,
 }
 
 impl Named for Resource {
@@ -27,6 +28,7 @@ impl Named for Resource {
             Self::Eval => "eval",
             Self::Experiment => "experiment",
             Self::Facet => "facet",
+            Self::Configuration => "configuration",
             Self::Feedback => "feedback",
             Self::Review => "review",
             Self::View => "view",
@@ -69,6 +71,13 @@ static CASE: LazyLock<VertexKind> = LazyLock::new(|| {
         .field("tags", T::Array)
         .build()
 });
+static CONFIGURATION: LazyLock<VertexKind> = LazyLock::new(|| {
+    named("configuration")
+        .describes(Resource::Configuration)
+        .field("parameters", T::Object)
+        .required()
+        .build()
+});
 static EVAL: LazyLock<VertexKind> = LazyLock::new(|| {
     named("eval")
         .describes(Resource::Eval)
@@ -85,6 +94,8 @@ static EVAL: LazyLock<VertexKind> = LazyLock::new(|| {
 static EXPERIMENT: LazyLock<VertexKind> = LazyLock::new(|| {
     named("experiment")
         .describes(Resource::Experiment)
+        .field("configurations", T::Array)
+        .field("datasets", T::Array)
         .field("parameters", T::Object)
         .field("description", T::String)
         .field("eval", T::Any)
@@ -195,6 +206,7 @@ pub(crate) const KINDS: &[fn() -> KindDef] = &[
     || DATASET.clone().into(),
     || CASE.clone().into(),
     || EVAL.clone().into(),
+    || CONFIGURATION.clone().into(),
     || EXPERIMENT.clone().into(),
     || FACET.clone().into(),
     || AUTOMATION.clone().into(),
