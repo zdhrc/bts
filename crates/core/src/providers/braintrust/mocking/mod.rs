@@ -13,7 +13,7 @@ use super::kinds::Resource;
 use crate::mocking as execution;
 use crate::providers::agent::kinds::Role;
 use crate::providers::agent::lowering::{
-    At, Called, Error, field, located, resolved, task, vertex_name, vertex_of, vertex_ref, vertex_refs,
+    At, Called, Error, Named, field, located, resolved, task, vertex_name, vertex_of, vertex_ref, vertex_refs,
 };
 use crate::selection;
 use bts_lang as graph;
@@ -315,6 +315,85 @@ fn resource(
             })
             .collect()
     };
+    if *resource == Resource::RemoteSource || *resource == Resource::Playground {
+        if result
+            .project
+            .iter()
+            .any(|item| item.kind == resource.name() && item.name == name)
+        {
+            return Err(format!("duplicate {} {name}", resource.name()).into());
+        }
+        let endpoint = |source| -> Result<String, Error> {
+            let Some(graph::Value::Str(url)) = field(graph, source, "url").map(|v| resolved(graph, v)) else {
+                return Err("remote_source needs a constant URL".into());
+            };
+            let url = url.trim_end_matches('/');
+            let (protocol, authority) = url.split_once("://").ok_or("invalid remote source URL")?;
+            let host = authority.split('/').next().unwrap_or_default();
+            let local = matches!(host.split(':').next(), Some("localhost" | "127.0.0.1"));
+            if !(protocol == "https" || protocol == "http" && local)
+                || host.is_empty()
+                || authority.contains(['@', '?', '#', '\\'])
+                || url.chars().any(char::is_whitespace)
+            {
+                return Err("remote source requires HTTPS or a local HTTP server".into());
+            }
+            #[cfg(feature = "native")]
+            reqwest::Url::parse(url).map_err(|_| "invalid remote source URL")?;
+            Ok(url.into())
+        };
+        let body = if *resource == Resource::RemoteSource {
+            let mut body = serde_json::json!({"url":endpoint(id)?,"name":name});
+            if let Some(description) = description {
+                body["description"] = description.into();
+            }
+            body
+        } else {
+            let source = vertex_of(graph, required("source")?, Resource::RemoteSource)?;
+            let definition = vertex_of(graph, required("eval")?, Resource::Eval)?;
+            let get = |key| field(graph, definition, key).ok_or("missing eval field");
+            let dataset_id = vertex_of(graph, get("dataset")?, Resource::Dataset)?;
+            let dataset = vertex_name(graph, dataset_id)?;
+            if field(graph, dataset_id, "version").is_some() {
+                return Err("playground sessions cannot pin a dataset version".into());
+            }
+            let external = field(graph, dataset_id, "external_id").and_then(|v| match resolved(graph, v) {
+                graph::Value::Str(id) => Some(id),
+                _ => None,
+            });
+            let (entry, _) = task(graph, vertex_ref(graph, get("task")?)?, agents)?;
+            let agent = agents
+                .iter()
+                .find(|agent| agent.entry == entry)
+                .ok_or("playground requires an agent entry")?;
+            let mut tasks = Vec::new();
+            for config in vertex_refs(graph, required("configurations")?, |v| {
+                vertex_of(graph, v, Resource::Configuration)
+            })? {
+                let (parameters, _) =
+                    crate::providers::agent::lowering::parameters(graph, agent.vertex, &[definition, config])?;
+                let label = vertex_name(graph, config)?;
+                if tasks.iter().any(|t: &serde_json::Value| t["name"] == label) {
+                    return Err("duplicate playground configuration".into());
+                }
+                tasks.push(serde_json::json!({"name":label,"parameters":parameters}));
+            }
+            if tasks.is_empty() {
+                return Err("playground needs configurations".into());
+            }
+            let session = string("session_id")?;
+            if let Some(id) = &session {
+                uuid::Uuid::parse_str(id).map_err(|_| "invalid playground session_id")?;
+            }
+            serde_json::json!({"tasks":tasks,"external_id":external,"source":vertex_name(graph,source)?,"endpoint":endpoint(source)?,"dataset":dataset,"eval":vertex_name(graph,definition)?,"eval_name":string("eval_name")?,"session_id":session})
+        };
+        result.project.push(project::Item {
+            name,
+            kind: resource.name(),
+            body,
+        });
+        return Ok(());
+    }
     if *resource == Resource::Feedback {
         let review = vertex_of(graph, required("review")?, Resource::Review)?;
         if let Some(flow) = vertex

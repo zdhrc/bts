@@ -18,6 +18,8 @@ pub(crate) enum Resource {
     Review,
     Feedback,
     Configuration,
+    RemoteSource,
+    Playground,
 }
 
 impl Named for Resource {
@@ -29,6 +31,8 @@ impl Named for Resource {
             Self::Experiment => "experiment",
             Self::Facet => "facet",
             Self::Configuration => "configuration",
+            Self::RemoteSource => "remote_source",
+            Self::Playground => "playground",
             Self::Feedback => "feedback",
             Self::Review => "review",
             Self::View => "view",
@@ -78,6 +82,28 @@ static CONFIGURATION: LazyLock<VertexKind> = LazyLock::new(|| {
         .required()
         .build()
 });
+static SOURCE: LazyLock<VertexKind> = LazyLock::new(|| {
+    named("remote_source")
+        .describes(Resource::RemoteSource)
+        .field("url", T::String)
+        .required()
+        .field("description", T::String)
+        .build()
+});
+static PLAYGROUND: LazyLock<VertexKind> = LazyLock::new(|| {
+    named("playground")
+        .describes(Resource::Playground)
+        .field("source", T::Any)
+        .required()
+        .field("eval", T::Any)
+        .required()
+        .field("configurations", T::Array)
+        .required()
+        .field("session_id", T::String)
+        .field("eval_name", T::String)
+        .build()
+});
+
 static EVAL: LazyLock<VertexKind> = LazyLock::new(|| {
     named("eval")
         .describes(Resource::Eval)
@@ -207,6 +233,8 @@ pub(crate) const KINDS: &[fn() -> KindDef] = &[
     || CASE.clone().into(),
     || EVAL.clone().into(),
     || CONFIGURATION.clone().into(),
+    || SOURCE.clone().into(),
+    || PLAYGROUND.clone().into(),
     || EXPERIMENT.clone().into(),
     || FACET.clone().into(),
     || AUTOMATION.clone().into(),

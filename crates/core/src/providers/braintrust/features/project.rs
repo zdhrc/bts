@@ -1,4 +1,5 @@
 //! Reconcile project review fields, searches, prompts and custom renderers.
+mod playgrounds;
 use super::super::{
     client::{self, Client},
     mocking::project::Item,
@@ -129,14 +130,18 @@ pub fn sync(
             return Err(format!("unknown project resource {}.{}", selector.kind, selector.name));
         }
     }
-    let plans = items
+    let (interactive, ordinary): (Vec<_>, Vec<_>) = items
         .iter()
         .filter(|item| selectors.is_empty() || selectors.iter().any(|s| matches(item, s)))
+        .partition(|item| matches!(item.kind, "remote_source" | "playground"));
+    let plans = ordinary
+        .into_iter()
         .map(|item| plan(item, client))
         .collect::<Result<Vec<_>, _>>()?;
     if !dry_run && !update && plans.iter().any(|p| p.action == "update") {
         return Err("existing resources differ, inspect --dry-run and select the resources to change with --update".into());
     }
+    playgrounds::sync(&interactive, client, dry_run, update, &mut report)?;
     for p in plans {
         let label = format!("{} {:?} {}", p.item.kind, p.item.name, p.action);
         if !dry_run && p.action != "unchanged" {
