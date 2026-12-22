@@ -23,6 +23,9 @@ use std::{
 /// A dataset change reported during reconciliation.
 #[derive(Debug)]
 pub enum Progress {
+    External {
+        name: String,
+    },
     Created {
         name: String,
         dry_run: bool,
@@ -89,7 +92,7 @@ pub fn sync(request: Request<'_>, client: &Client, report: &mut dyn FnMut(Progre
         now,
     } = request;
     let mut state = SyncState::load(root, path, &client.config().project_id.to_string(), dry_run).map_err(Error::from)?;
-    let (datasets, selected) = state.datasets(model, selectors).map_err(|error| match error {
+    let (mut datasets, selected) = state.datasets(model, selectors).map_err(|error| match error {
         crate::providers::braintrust::state::Error::Selection(message) => Error::Selection(message),
         other_error => Error::State(other_error),
     })?;
@@ -97,11 +100,58 @@ pub fn sync(request: Request<'_>, client: &Client, report: &mut dyn FnMut(Progre
     if datasets.is_empty() && removals.is_empty() {
         return Err(invalid("the shape declares no dataset"));
     }
+    for dataset in &datasets {
+        if let Some(id) = &dataset.external_id {
+            let row = client::checked(client.get(format!("/v1/dataset/{id}")).send()?, "resolve external dataset")
+                .map_err(Error::from)?;
+            if row["project_id"] != client.config().project_id.to_string() || row["name"] != dataset.name || row["id"] != *id {
+                return Err(invalid("external dataset identity does not match this project"));
+            }
+            report(Progress::External {
+                name: dataset.name.clone(),
+            });
+        }
+    }
+    datasets.retain(|d| d.external_id.is_none());
     // prepare every local case before accessing remote state
     let mut prepared = datasets
         .iter()
         .map(|dataset| prepare(dataset, model, client.config(), path, now))
         .collect::<Result<Vec<_>, _>>()?;
+    for (dataset, plans) in datasets.iter().zip(&mut prepared) {
+        if let Some(review) = &dataset.approval {
+            let ids = plans
+                .iter()
+                .map(|case| {
+                    case.row["origin"]["id"]
+                        .as_str()
+                        .ok_or_else(|| invalid("approval requires a project log origin on every case"))
+                })
+                .collect::<Result<_, _>>()?;
+            let observed = super::project::observations(client, &ids).map_err(invalid)?;
+            plans.retain(|case| observed[case.row["origin"]["id"].as_str().unwrap()]["scores"][review].as_f64() == Some(1.));
+            for case in plans.iter_mut() {
+                let source = &observed[case.row["origin"]["id"].as_str().unwrap()];
+                if source["expected"].is_null() || source["input"] != case.row["input"] {
+                    return Err(invalid(format!(
+                        "case {:?} needs matching input and an approved correction",
+                        case.name
+                    )));
+                }
+                case.row["expected"] = source["expected"].clone();
+                if !case.row["metadata"]["bts_review"].is_null() {
+                    return Err(invalid("metadata.bts_review is reserved"));
+                }
+                case.row["metadata"]["bts_review"] = json!({"field":review,"score":1,"observed":source["output"],"root_span_id":source["root_span_id"],"span_id":source["span_id"]});
+            }
+            if plans.is_empty() {
+                return Err(invalid(format!(
+                    "no approved rows for {:?}, leaving dataset unchanged",
+                    dataset.name
+                )));
+            }
+        }
+    }
     let mut comparison = Comparison::default();
     for (dataset, plans) in datasets.iter().zip(&mut prepared) {
         reconcile(dataset, plans, client, &mut comparison, dry_run, Some(&mut state), report)?;
@@ -394,7 +444,8 @@ fn reconcile(
     let desired_ids: HashSet<&str> = plans.iter().map(|case| case.row["id"].as_str().unwrap()).collect();
     let stale: Vec<Value> = rows
         .keys()
-        .filter(|id| !desired_ids.contains(id.as_str()))
+        // A guarded flow observes a subset. Absence is not evidence for deletion.
+        .filter(|id| !dataset.has_flows() && dataset.approval.is_none() && !desired_ids.contains(id.as_str()))
         .map(|id| json!({"id":id, "_object_delete":true}))
         .collect();
     let description_changed =
@@ -526,9 +577,30 @@ fn reconcile(
     let dataset_url = format!(
         "{}/v1/dataset/{}/insert",
         client.config().api_url.trim_end_matches('/'),
-        dataset_id.unwrap()
+        dataset_id.as_deref().unwrap()
     );
     writer::insert_events(client, &dataset_url, &writes).map_err(Error::from)?;
+    if (dataset.has_flows() || dataset.approval.is_some()) && !writes.is_empty() {
+        let mut confirmed = false;
+        for delay in [0, 100, 300, 700, 1500, 3000, 5000] {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            let visible = fetch_rows(client, dataset_id.as_deref().unwrap())?;
+            if writes.iter().all(|row| {
+                visible
+                    .get(row["id"].as_str().unwrap())
+                    .is_some_and(|current| row_equal(current, row))
+            }) {
+                confirmed = true;
+                break;
+            }
+        }
+        if !confirmed {
+            return Err(invalid(format!(
+                "dataset {:?} did not confirm all rows, inspect --dry-run before retrying",
+                dataset.name
+            )));
+        }
+    }
     for row in &writes {
         report(Progress::CaseSynced {
             dataset: dataset.name.clone(),
@@ -662,9 +734,15 @@ pub fn fetch_rows(client: &Client, id: &str) -> Result<HashMap<String, Value>, E
 }
 /// Reads paginated dataset rows, pinning subsequent requests to the discovered version.
 pub fn fetch_snapshot(client: &Client, id: &str) -> Result<(Option<String>, HashMap<String, Value>), Error> {
+    fetch_version(client, id, None)
+}
+pub(super) fn fetch_version(
+    client: &Client,
+    id: &str,
+    mut version: Option<String>,
+) -> Result<(Option<String>, HashMap<String, Value>), Error> {
     let mut rows = HashMap::new();
     let mut cursor: Option<String> = None;
-    let mut version: Option<String> = None;
     let mut seen = HashSet::new();
     loop {
         let mut query = vec![("limit", "1000")];
@@ -708,6 +786,14 @@ pub fn fetch_snapshot(client: &Client, id: &str) -> Result<(Option<String>, Hash
 /// `dataset` must belong to the compiled `model`. Relative attachment paths are
 /// resolved against `path`, and source traces use the supplied clock value.
 pub fn preview_rows(dataset: &Dataset, model: &Model, path: &Path, now: SystemTime) -> Result<Vec<Value>, Error> {
+    if dataset.external_id.is_some() {
+        return Err(invalid("external datasets have no local rows"));
+    }
+    if dataset.approval.is_some() {
+        return Err(invalid(
+            "approval requires remote review, use sync datasets --dry-run without --local",
+        ));
+    }
     let mut cases = prepare_for_project(dataset, model, PREVIEW_PROJECT, path, now)?;
     for case in &mut cases {
         finish_row_for_project(case, PREVIEW_PROJECT)?;
@@ -717,6 +803,12 @@ pub fn preview_rows(dataset: &Dataset, model: &Model, path: &Path, now: SystemTi
 
 // only authored origins can identify existing rows for feedback
 pub(super) fn correction_rows(dataset: &Dataset, model: &Model, path: &Path) -> Result<Vec<Value>, Error> {
+    if dataset.external_id.is_some() {
+        return Err(invalid("external datasets have no local rows"));
+    }
+    if dataset.approval.is_some() {
+        return Err(invalid("a reviewed dataset cannot supply synthetic feedback"));
+    }
     let cases = prepare_for_project(dataset, model, PREVIEW_PROJECT, path, SystemTime::now())?;
     if cases
         .iter()

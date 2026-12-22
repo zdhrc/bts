@@ -412,13 +412,44 @@ fn dependencies(client: &Client, model: &Model, selected: &[&Experiment]) -> Res
         }
         let dataset = lookup(client, "dataset", &experiment.dataset, "dataset_name", &experiment.dataset)?;
         let id = dataset["id"].as_str().unwrap().to_owned();
-        let (version, rows) = datasets::fetch_snapshot(client, &id).map_err(Error::from)?;
+        let source = crate::providers::braintrust::resources(model)
+            .datasets
+            .iter()
+            .find(|d| d.name == experiment.dataset)
+            .ok_or_else(|| invalid("missing dataset definition"))?;
+        if source.external_id.as_ref().is_some_and(|expected| *expected != id) {
+            return Err(invalid("external dataset identity mismatch"));
+        }
+        let (version, rows) = datasets::fetch_version(client, &id, source.version.clone()).map_err(Error::from)?;
         let rows = rows
             .into_values()
             .filter(|row| row["_object_delete"] != true)
             .collect::<Vec<_>>();
         if rows.is_empty() {
             return Err(invalid(format!("dataset {:?} has no rows", experiment.dataset)));
+        }
+        if let Some(review) = &source.approval {
+            let ids = rows
+                .iter()
+                .map(|row| {
+                    row["origin"]["id"]
+                        .as_str()
+                        .ok_or_else(|| invalid("reviewed case lacks log origin"))
+                })
+                .collect::<Result<_, _>>()?;
+            let observations = super::project::observations(client, &ids).map_err(invalid)?;
+            for row in &rows {
+                let original = &observations[row["origin"]["id"].as_str().unwrap()];
+                if original["scores"][review].as_f64() != Some(1.)
+                    || original["expected"].is_null()
+                    || original["expected"] != row["expected"]
+                    || original["input"] != row["input"]
+                {
+                    return Err(invalid(
+                        "review changed or case no longer approved, reconcile the dataset before running",
+                    ));
+                }
+            }
         }
         if version.is_none() {
             return Err(invalid(format!(
@@ -982,6 +1013,82 @@ mod tests {
         assert_eq!(event["metadata"]["bts_occurrence"]["iterations"], json!([1]));
         assert!(compile(&source.replace("task:(replay)", "task:(lookup)")).is_err());
         assert!(compile(&source.replace("key:lookup.input.id,", "")).is_err());
+    }
+
+    #[test]
+    fn approved_delays_compare_the_same_parcels_after_reordering() {
+        let source = r#"
+(app:agent {parameters:{policy:"check"},choices:{policy:["promise","check"]},input:{id:"A",days:2},output:root.output});
+(app)-|:control|->(root:task {input:app.input,output:app.parameters.policy == "check" && app.input.days > 0 ? "delayed" : "tomorrow"});
+(batch:vertex {rows:[{id:"A",days:2,verified:true},{id:"B",days:1,verified:false},{id:"C",days:0,verified:true}]});
+(batch)=|:each{items:batch.rows}|=>[-|:control|->(check:vertex {item:context.item})];
+(check)-|:control{guard:check.item.days > 0}|->(decision:feedback{flow:(batch)} {
+    review:(approval),row:check.item.id,category:check.item.verified ? "approve" : "reject",
+    comment:format("verify delay on {}",check.item.id)
+});
+(approval:review {type:"categorical",categories:{reject:0,approve:1}});
+(decision)-|:control{guard:decision.category == "approve"}|->(accepted:case {
+    origin:decision.row,key:decision.row,input:check.item,expected:check.item.days > 0 ? "delayed" : "tomorrow"
+});
+(approved:dataset {flows:[(batch)]});
+(checkscore:scorer {score:context.output == context.expected ? 1 : 0});
+(compare:eval {task:(app),dataset:(approved),scorers:[(checkscore)],parameters:{policy:"promise"}});
+(first:experiment {eval:(compare)});
+(second:experiment {eval:(compare),baseline:(first),parameters:{policy:"check"}});
+"#;
+        let compare = |source: &str| {
+            let model = crate::providers::braintrust::mocking::compile(source).unwrap();
+            let result = preview(
+                Request {
+                    model: &model,
+                    path: Path::new("."),
+                    selectors: &[],
+                    seed: 7,
+                    now: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7200),
+                },
+                None,
+            )
+            .unwrap();
+            let mut ids = std::collections::BTreeMap::new();
+            let experiments = &result["experiments"];
+            let first = experiments[0]["results"].as_array().unwrap();
+            let second = experiments[1]["results"].as_array().unwrap();
+            assert_eq!(first.len(), second.len());
+            for (a, b) in first.iter().zip(second) {
+                assert_eq!(a["case_id"], b["case_id"]);
+                let before = &a["events"][0];
+                let after = &b["events"][0];
+                assert_eq!(before["input"], after["input"]);
+                assert_eq!(before["output"], "tomorrow");
+                assert_eq!(after["output"], "delayed");
+                assert_eq!(after["output"], after["expected"]);
+                ids.insert(before["input"]["id"].as_str().unwrap().to_owned(), a["case_id"].clone());
+            }
+            ids
+        };
+        let first = compare(source);
+        assert_eq!(first.len(), 1);
+        let more = source.replace("days:0", "days:3");
+        let both = compare(&more);
+        assert_eq!(both.len(), 2);
+        assert_eq!(first["A"], both["A"]);
+        let reordered = more.replace(
+            r#"[{id:"A",days:2,verified:true},{id:"B",days:1,verified:false},{id:"C",days:3,verified:true}]"#,
+            r#"[{id:"C",days:3,verified:true},{id:"B",days:1,verified:false},{id:"A",days:2,verified:true}]"#,
+        );
+        assert_ne!(more, reordered);
+        assert_eq!(both, compare(&reordered));
+        // New customers inherit the same path. No review, case or eval changes.
+        let family=source.replace(r#"(batch:vertex {rows:[{id:"A",days:2,verified:true},{id:"B",days:1,verified:false},{id:"C",days:0,verified:true}]});"#,r#"
++(customer:vertex {id:{type:"string"},days:{type:"number"},verified:{type:"boolean"}});
++(member:vertex)-|:extends|->(customer);
+(existing:customer {id:"A",days:2,verified:true});
+(batch:vertex {rows:/:all {select:{id:c.id,days:c.days,verified:c.verified}} (c:customer)/});"#);
+        assert_eq!(compare(&family), first);
+        let with_member = compare(&format!(r#"{family} (newcomer:member {{id:"D",days:1,verified:true}});"#));
+        assert_eq!(with_member.len(), 2);
+        assert_eq!(with_member["A"], first["A"]);
+        assert!(with_member.contains_key("D"));
     }
 
     #[test]

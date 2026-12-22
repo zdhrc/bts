@@ -173,6 +173,16 @@ pub fn feedback_rows(
         if !selectors.is_empty() && !selectors.iter().any(|s| s.name == action.name) {
             continue;
         }
+        if action.flow.is_some() {
+            for row in action.decisions(model)? {
+                let id = row["id"].as_str().ok_or("missing feedback row")?;
+                if !seen.insert((id.to_owned(), &action.review)) {
+                    return Err(format!("duplicate feedback for {id} and {}", action.review));
+                }
+                rows.push(row);
+            }
+            continue;
+        }
         let mut add = |id: &str, expected: Option<&Value>| -> Result<(), String> {
             if !seen.insert((id.to_owned(), &action.review)) {
                 return Err(format!("duplicate feedback for {id} and {}", action.review));
@@ -208,21 +218,105 @@ pub fn feedback_rows(
             }
         }
     }
-    if rows.is_empty() {
+    if resources.feedback.is_empty() {
         return Err("no feedback selected".into());
     }
     Ok(rows)
 }
 
-pub fn write_feedback(client: &Client, rows: &[Value]) -> Result<(), String> {
+/// Read only the current fields of explicitly selected log rows. A score
+/// alone cannot establish who supplied it.
+pub(super) fn observations(
+    client: &Client,
+    ids: &std::collections::BTreeSet<&str>,
+) -> Result<std::collections::HashMap<String, Value>, String> {
+    if ids
+        .iter()
+        .any(|id| id.is_empty() || id.chars().any(|c| c.is_control() || matches!(c, '\\' | '\'')))
+    {
+        return Err("invalid feedback row identifier".into());
+    }
+    let mut found = std::collections::HashMap::new();
+    for chunk in ids.iter().copied().collect::<Vec<_>>().chunks(64) {
+        let keys = chunk.iter().map(|id| format!("'{id}'")).collect::<Vec<_>>().join(",");
+        let query = format!(
+            "SELECT id, input, output, expected, scores, root_span_id, span_id FROM project_logs('{}') WHERE id IN ({keys}) LIMIT 65",
+            client.config().project_id
+        );
+        let page = client::checked(
+            client
+                .post("/btql")
+                .json(&json!({"query":query,"brainstore_realtime":true}))
+                .retryable()
+                .send()
+                .map_err(|e| e.to_string())?,
+            "read feedback targets",
+        )
+        .map_err(|e| e.to_string())?;
+        for row in page["data"].as_array().ok_or("missing feedback targets")? {
+            let id = row["id"].as_str().ok_or("missing target id")?;
+            if !chunk.contains(&id) || found.insert(id.to_owned(), row.clone()).is_some() {
+                return Err("ambiguous feedback target".into());
+            }
+        }
+    }
+    if let Some(id) = ids.iter().find(|id| !found.contains_key(**id)) {
+        return Err(format!("project log row {id:?} is missing"));
+    }
+    Ok(found)
+}
+
+pub fn write_feedback(client: &Client, rows: &[Value]) -> Result<usize, String> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let ids = rows
+        .iter()
+        .map(|r| r["id"].as_str().ok_or("feedback needs a row"))
+        .collect::<Result<_, _>>()?;
+    let current = observations(client, &ids)?;
+    let mut pending = vec![];
+    let mut corrections = std::collections::HashMap::new();
+    for row in rows {
+        let id = row["id"].as_str().unwrap();
+        let saved = &current[id];
+        let mut patch = row.clone();
+        if let Some(expected) = row.get("expected") {
+            if corrections.insert(id, expected).is_some_and(|prior| prior != expected) {
+                return Err(format!("conflicting corrections for {id}"));
+            }
+            if !saved["expected"].is_null() {
+                if saved["expected"] != *expected {
+                    return Err(format!("preserving existing correction on {id}"));
+                }
+                patch.as_object_mut().unwrap().remove("expected");
+            }
+        }
+        if let Some(scores) = row["scores"].as_object() {
+            for (key, value) in scores {
+                if let Some(old) = saved["scores"].get(key).filter(|v| !v.is_null()) {
+                    if !matches_fields(old, value) {
+                        return Err(format!("preserving existing review {key:?} on {id}"));
+                    }
+                    patch["scores"].as_object_mut().unwrap().remove(key);
+                }
+            }
+        }
+        if patch.get("expected").is_some() || patch["scores"].as_object().is_some_and(|s| !s.is_empty()) {
+            pending.push(patch);
+        }
+    }
+    if pending.is_empty() {
+        return Ok(0);
+    }
     let path = format!("/v1/project_logs/{}/feedback", client.config().project_id);
     let response = client
         .post(path)
-        .json(&json!({"feedback":rows}))
+        .json(&json!({"feedback":pending}))
         .send()
         .map_err(|e| e.to_string())?;
     client::checked(response, "write feedback").map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(pending.len())
 }
 
 #[cfg(test)]
@@ -294,6 +388,50 @@ mod tests {
     }
 
     #[test]
+    fn review_decisions_follow_reached_rows() {
+        let source = r#"
+(batch:vertex {rows:[{id:"a",ok:true},{id:"b",ok:false},{id:"skip",ok:false}]});
+(batch)=|:each{items:batch.rows}|=>[-|:control|->(check:vertex {item:context.item})];
+(check)-|:control{guard:check.item.id != "skip"}|->(decision:feedback{flow:(batch)} {
+    review:(approval),row:check.item.id,category:check.item.ok ? "approve" : "reject",
+    comment:format("review {}",check.item.id)
+});
+(approval:review {type:"categorical",categories:{reject:0,approve:1}});
+(decision)-|:control{guard:decision.category == "approve"}|->(accepted:case {
+    origin:decision.row,input:check.item.id,expected:decision.comment
+});
+(approved:dataset {flows:[(batch)]});
+"#;
+        let model = compile(source).unwrap();
+        let cases = super::super::datasets::preview_rows(
+            &resources(&model).datasets[0],
+            &model,
+            std::path::Path::new("."),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0]["origin"]["id"], "a");
+        assert_eq!(cases[0]["expected"], "review a");
+        let preview = |source: &str| feedback_rows(&compile(source).unwrap(), std::path::Path::new("."), &[]);
+        let rows = preview(source).unwrap();
+        assert!(
+            preview(&source.replace("check.item.id != \"skip\"", "false"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["scores"]["approval"], 1.0);
+        assert_eq!(rows[1]["scores"]["approval"], 0.0);
+        assert_eq!(rows[1]["comment"], "review b");
+        assert!(
+            preview(&source.replace("reject:0", "deny:0"))
+                .unwrap_err()
+                .contains("unknown category")
+        );
+    }
+
+    #[test]
     fn feedback_resolves_categories_and_corrections_without_syncing_them() {
         let source = r#"
 (incident:vars {id:"observed",correct:{box:"short",fits:false}});
@@ -309,11 +447,54 @@ mod tests {
         assert_eq!(rows[0]["expected"]["fits"], false);
         assert_eq!(rows[0]["metadata"]["synthetic"], true);
         assert!(compile(&source.replace("approve:1", "accept:1")).is_err());
-        let (client, requests) = serve(vec![Reply::json(json!({"status":"success"}))]);
+        let (client, requests) = serve(vec![
+            Reply::json(json!({"data":[{"id":"observed"}]})),
+            Reply::json(json!({"status":"success"})),
+        ]);
         write_feedback(&client, &rows).unwrap();
+        assert!(requests.recv().unwrap().starts_with("POST /btql"));
         let request = requests.recv().unwrap();
         assert!(request.starts_with("POST /v1/project_logs/00000000-0000-0000-0000-000000000000/feedback "));
         assert!(request.contains("observed"));
+    }
+
+    #[test]
+    fn retry_never_overwrites_a_review() {
+        for saved in [0, 1] {
+            let (client, requests) = serve(vec![Reply::json(
+                json!({"data":[{"id":"a","scores":{"approval":saved},"expected":"fixed"}]}),
+            )]);
+            let result = write_feedback(&client, &[json!({"id":"a","scores":{"approval":1},"expected":"fixed"})]);
+            if saved == 0 {
+                assert!(result.unwrap_err().contains("preserving existing review"))
+            } else {
+                assert_eq!(result.unwrap(), 0)
+            }
+            assert_eq!(requests.into_iter().count(), 1);
+        }
+    }
+
+    #[test]
+    fn reviewer_disagreement_routes_to_escalation() {
+        let source = r#"
+(review:review {type:"categorical",categories:{accept:1,escalate:0}});
++(panel:vertex {id:{type:"string"},primary:{type:"string"},second:{type:"string"}});
+(first:panel {id:"a",primary:"yes",second:"no"});
+(second:panel {id:"b",primary:"yes",second:"yes"});
+(batch:vertex {votes:/:all {select:{id:v.id,left:v.primary,right:v.second}} (v:panel)/});
+(batch)=|:each{items:batch.votes}|=>[-|:control|->(vote:vertex {ticket:context.item})];
+(vote)-|:control|->(outcome:feedback{flow:(batch)} {review:(review),row:vote.ticket.id,category:vote.ticket.left==vote.ticket.right ? "accept" : "escalate"});
+(outcome)-|:control{guard:outcome.category=="escalate"}|->(pending:case {key:outcome.row,origin:outcome.row,input:vote.ticket});
+(queue:dataset {flows:[(batch)]});
+"#;
+        for (text, count) in [
+            (source.to_owned(), 1),
+            (format!(r#"{source} (third:panel {{id:"c",primary:"no",second:"yes"}});"#), 2),
+        ] {
+            let model = compile(&text).unwrap();
+            let r = resources(&model);
+            assert_eq!(r.datasets[0].materialize(&model).unwrap().len(), count);
+        }
     }
 
     #[test]

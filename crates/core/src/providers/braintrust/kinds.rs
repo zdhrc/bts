@@ -44,6 +44,9 @@ fn named(name: &str) -> ext::VertexBuilder {
 static DATASET: LazyLock<VertexKind> = LazyLock::new(|| {
     named("dataset")
         .describes(Resource::Dataset)
+        .field("approval", T::Any)
+        .field("external_id", T::String)
+        .field("version", T::String)
         .field("description", T::String)
         .field("cases", T::Array)
         .field("flows", T::Array)
@@ -118,6 +121,8 @@ static AUTOMATION: LazyLock<VertexKind> = LazyLock::new(|| {
 static FEEDBACK: LazyLock<VertexKind> = LazyLock::new(|| {
     named("feedback")
         .describes(Resource::Feedback)
+        .property("flow", T::Any)
+        .field("row", T::String)
         .field("rows", T::Array)
         .field("dataset", T::Any)
         .field("review", T::Any)

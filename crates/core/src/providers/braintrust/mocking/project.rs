@@ -134,15 +134,85 @@ pub(super) fn lower(
     })
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ReviewFlow {
+    pub root: String,
+    pub vertex: graph::VertexId,
+    pub plan: graph::walking::Plan,
+    pub seed: u64,
+}
+
 /// An explicit feedback action over a set of project log row identities.
 #[derive(Debug, Clone)]
 pub struct Feedback {
     pub name: String,
     pub review: String,
     pub rows: Vec<String>,
+    pub(crate) flow: Option<ReviewFlow>,
     pub dataset: Option<String>,
     pub(crate) category: Option<String>,
     pub(crate) body: Value,
+}
+
+impl Feedback {
+    /// Preview the decisions made by a review flow without writing feedback.
+    pub fn decisions(&self, model: &crate::mocking::Model) -> Result<Vec<Value>, String> {
+        use crate::mocking::data;
+        let flow = self.flow.as_ref().ok_or("feedback has no flow")?;
+        let review = super::resources(model)
+            .project
+            .iter()
+            .find(|item| item.kind == "review" && item.name == self.review)
+            .ok_or("missing review")?;
+        let mut rows = Vec::new();
+        let mut decisions = Vec::new();
+        data::generation::capture_steps(
+            model,
+            &flow.plan,
+            flow.seed,
+            &["row", "category", "score", "comment", "expected"],
+            |id| (id == flow.vertex).then_some(data::generation::Capture::Fields),
+            |_, fields, attachments| decisions.push((fields, attachments)),
+        )
+        .map_err(|e| e.to_string())?;
+        for (fields, attachments) in decisions {
+            if !attachments.is_empty() {
+                return Err("feedback requires inline values".into());
+            }
+            let values = fields
+                .into_iter()
+                .map(|(key, value)| value.project(&()).map(|v| (key, v)).map_err(|e| e.to_string()))
+                .collect::<Result<serde_json::Map<_, _>, _>>()?;
+            let string = |key: &str| {
+                values
+                    .get(key)
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| format!("feedback {} needs a nonempty {key}", self.name))
+                    })
+                    .transpose()
+            };
+            let id = string("row")?.ok_or("missing feedback row")?;
+            let mut body = self.body.clone();
+            body["id"] = json!(id);
+            if let Some(comment) = string("comment")? {
+                body["comment"] = json!(comment);
+            }
+            if let Some(expected) = values.get("expected") {
+                body["expected"] = expected.clone();
+            }
+            if let Some(score) = values.get("score") {
+                if !score.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)) {
+                    return Err("feedback score must be between zero and one".into());
+                }
+                body["scores"] = json!({(self.review.clone()):score});
+            }
+            validate_decision(review, &self.name, string("category")?, false, &mut body)?;
+            rows.push(body);
+        }
+        Ok(rows)
+    }
 }
 
 fn literal(graph: &graph::Model, value: &graph::Value, depth: usize) -> Result<Value, Error> {
@@ -203,6 +273,7 @@ pub(super) fn feedback(
         body["scores"] = json!({(review.clone()):score});
     }
     Ok(Feedback {
+        flow: None,
         name,
         review,
         rows,
@@ -212,7 +283,7 @@ pub(super) fn feedback(
     })
 }
 
-pub(super) fn validate_feedback(resources: &mut super::Resources) -> Result<(), Error> {
+pub(super) fn validate_feedback(graph: &graph::Model, resources: &mut super::Resources) -> Result<(), Error> {
     let mut seen = std::collections::BTreeSet::new();
     for action in &mut resources.feedback {
         let review = resources
@@ -225,21 +296,58 @@ pub(super) fn validate_feedback(resources: &mut super::Resources) -> Result<(), 
                 return Err(format!("duplicate feedback on {row} for {}", action.review).into());
             }
         }
-        let score = action.body.get("scores").is_some();
-        match (review.body["score_type"].as_str(), action.category.as_ref(), score) {
-            (Some("categorical"), Some(category), false) => {
-                let selected = review.body["categories"]
-                    .as_array()
-                    .and_then(|items| items.iter().find(|c| c["name"] == *category))
-                    .ok_or_else(|| format!("unknown category {category:?} for {}", action.review))?;
-                action.body["scores"] = json!({(action.review.clone()):selected["value"]});
+        if let Some(flow) = &mut action.flow {
+            let present = |key| field(graph, flow.vertex, key).is_some();
+            let matches = match review.body["score_type"].as_str() {
+                Some("categorical") => present("category") && !present("score"),
+                Some("slider") => !present("category") && present("score"),
+                Some("free-form") => {
+                    !present("category")
+                        && !present("score")
+                        && present("expected")
+                        && review.body["config"]["destination"] == "expected"
+                }
+                _ => false,
+            };
+            if !matches {
+                return Err(format!("feedback {:?} does not match review {:?}", action.name, review.name).into());
             }
-            (Some("slider"), None, true) => {}
-            (Some("free-form"), None, false)
-                if (action.dataset.is_some() || action.body.get("expected").is_some())
-                    && review.body["config"]["destination"] == "expected" => {}
-            _ => return Err(format!("feedback {:?} does not match review {:?}", action.name, action.review).into()),
+            let mut datasets = resources
+                .datasets
+                .iter()
+                .filter(|dataset| dataset.flows.iter().any(|f| f.name == flow.root));
+            let dataset = datasets.next().map(|d| d.name.as_str());
+            if datasets.next().is_some() {
+                return Err(format!("review flow {} belongs to multiple datasets with different seeds", flow.root).into());
+            }
+            flow.seed = super::flow_seed(dataset, &flow.root);
+        } else {
+            validate_decision(
+                review,
+                &action.name,
+                action.category.as_deref(),
+                action.dataset.is_some(),
+                &mut action.body,
+            )?;
         }
+    }
+    Ok(())
+}
+
+fn validate_decision(review: &Item, name: &str, category: Option<&str>, dataset: bool, body: &mut Value) -> Result<(), String> {
+    let score = body.get("scores").is_some();
+    match (review.body["score_type"].as_str(), category, score) {
+        (Some("categorical"), Some(category), false) => {
+            let selected = review.body["categories"]
+                .as_array()
+                .and_then(|items| items.iter().find(|c| c["name"] == category))
+                .ok_or_else(|| format!("unknown category {category:?} for {}", review.name))?;
+            body["scores"] = json!({(review.name.clone()):selected["value"]});
+        }
+        (Some("slider"), None, true) => {}
+        (Some("free-form"), None, false)
+            if (dataset || body.get("expected").is_some()) && review.body["config"]["destination"] == "expected" => {}
+        _ => return Err(format!("feedback {:?} does not match review {:?}", name, review.name)),
     }
     Ok(())
 }

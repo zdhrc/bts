@@ -108,6 +108,7 @@ impl From<crate::config::Error> for Error {
 fn render_progress(event: bts_core::providers::braintrust::features::datasets::Progress) -> String {
     use bts_core::providers::braintrust::features::datasets::{CaseAction, Progress};
     match event {
+        Progress::External { name } => format!("verified external dataset {name:?}"),
         Progress::Created { name, dry_run } => format!("{} dataset {name:?}", if dry_run { "would create" } else { "created" }),
         Progress::DescriptionUpdated { name, dry_run } => format!(
             "{} dataset description {name:?}",

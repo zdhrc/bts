@@ -97,6 +97,9 @@ pub struct Dataset {
     /// Dataset cases in declaration order.
     pub cases: Vec<execution::Case>,
     flows: Vec<Flow>,
+    pub(crate) approval: Option<String>,
+    pub(crate) external_id: Option<String>,
+    pub(crate) version: Option<String>,
 }
 
 /// A dataset evaluation definition linking a task, scorers, and optional baseline.
@@ -248,7 +251,7 @@ pub fn extend(functions: &[execution::Function], lowered: &mut execution::Model)
     {
         return Err(located(model.vertices[0].range, "the graph declares no agent or resource to lower").diag());
     }
-    project::validate_feedback(&mut result).map_err(Error::diag)?;
+    project::validate_feedback(model, &mut result).map_err(Error::diag)?;
     lowered.add(result);
     Ok(())
 }
@@ -312,6 +315,43 @@ fn resource(
     };
     if *resource == Resource::Feedback {
         let review = vertex_of(graph, required("review")?, Resource::Review)?;
+        if let Some(flow) = vertex
+            .props
+            .iter()
+            .map(|id| &graph.bindings[id.0])
+            .find(|b| b.path == ["flow"])
+            .map(|b| &b.value)
+        {
+            if field(graph, id, "rows").is_some() || field(graph, id, "dataset").is_some() {
+                return Err("flow feedback takes a row at each occurrence".into());
+            }
+            required("row")?;
+            let root = vertex_ref(graph, flow)?;
+            let plan = graph::walking::unfold(graph, graph::ElementId::Vertex(root))
+                .map_err(|errors| format!("feedback {name}: {}", errors[0].what))?;
+            if !plan.steps().iter().any(|step| step.element == graph::ElementId::Vertex(id)) {
+                return Err(format!("feedback {name} is unreachable from its flow").into());
+            }
+            let root_name = graph.vertices[root.0].name.clone().ok_or("feedback flows need named roots")?;
+            result.feedback.push(project::Feedback {
+                body: serde_json::json!({"source":"api","metadata":{"synthetic":true,"bts_feedback":name}}),
+                name,
+                review: vertex_name(graph, review)?,
+                category: None,
+                rows: vec![],
+                dataset: None,
+                flow: Some(project::ReviewFlow {
+                    root: root_name,
+                    vertex: id,
+                    plan,
+                    seed: 0,
+                }),
+            });
+            return Ok(());
+        }
+        if field(graph, id, "row").is_some() {
+            return Err("feedback row requires a flow".into());
+        }
         let dataset = field(graph, id, "dataset")
             .map(|value| vertex_of(graph, value, Resource::Dataset).and_then(|v| vertex_name(graph, v)))
             .transpose()?;
@@ -460,7 +500,23 @@ fn resource(
                 });
             }
         }
-        if flows.is_empty() && field(graph, id, "cases").is_none() {
+        let external_id = string("external_id")?;
+        let version = string("version")?;
+        if let Some(external) = &external_id {
+            uuid::Uuid::parse_str(external).map_err(|_| "invalid external dataset id")?;
+            if ["cases", "flows", "approval", "description"]
+                .iter()
+                .any(|key| field(graph, id, key).is_some())
+            {
+                return Err("external datasets cannot declare managed fields".into());
+            }
+            if version.as_ref().is_some_and(|v| v.parse::<u64>().is_err()) {
+                return Err("dataset version must be a transaction id".into());
+            }
+        } else if version.is_some() {
+            return Err("pin a version on an external dataset".into());
+        }
+        if external_id.is_none() && flows.is_empty() && field(graph, id, "cases").is_none() {
             return Err(format!("{name} needs cases or matching flows").into());
         }
         let explicit = field(graph, id, "cases")
@@ -543,7 +599,17 @@ fn resource(
                 }
             }
         }
+        let approval=field(graph,id,"approval").map(|v| {
+            let review=vertex_of(graph,v,Resource::Review)?;
+            if !matches!(field(graph,review,"type").map(|v|resolved(graph,v)),Some(graph::Value::Str(ty)) if ty=="categorical" || ty=="slider"){
+                return Err(Error::from("approval requires a numeric review"));
+            }
+            vertex_name(graph,review)
+        }).transpose()?;
         result.datasets.push(Dataset {
+            external_id,
+            version,
+            approval,
             flows,
             name,
             description,
@@ -932,6 +998,53 @@ mod tests {
                 .unwrap()
                 .contains("expected a facet")
         );
+    }
+
+    #[test]
+    fn matched_tools_scorers_and_reviewers_share_one_scope() {
+        let source = r#"
++(lookup:vertex)-|:extends|->(tool);
++(risk:vertex)-|:extends|->(scorer);
++(reviewer:vertex {uid:{type:"string"},specialty:{type:"string"}});
+(analyst:reviewer {uid:"a",specialty:"finance"});
+(inbox:review_queue {assignees:/:all {select:r.uid} (r:reviewer)/});
+(pending:view {type:"for_review_project_log",tags:/:all {select:r.specialty} (r:reviewer)/});
+(app:agent {input:"hi",output:root.output});
+(app)-|:control|->(root:task {input:app.input,output:"ok",metadata:inbox.metadata});
+(root)-|:calls|->(account:lookup {input:"a",output:"b"});
+(issues:case {source:/:all {select:t} (t:lookup)/,expected:"c"});
+(tickets:dataset {cases:[(issues)]});
+(audit:risk {score:1});
+(safety:eval {task:(app),dataset:(tickets),scorers:/:all {select:s} (s:risk)/});
+(online:automation {type:"scorer",scorers:/:all {select:s} (s:risk)/});
+"#;
+        for n in [1, 2] {
+            let extra = if n == 2 {
+                r#"
++(specialist:vertex)-|:extends|->(reviewer);
+(next:specialist {uid:"b",specialty:"benefits"});
+(account)-|:control|->(policy:lookup {input:"x",output:"y"});
+(compliance:risk {score:0});
+"#
+            } else {
+                ""
+            };
+            let model = compile(&format!("{source}{extra}")).unwrap();
+            let project = resources(&model);
+            assert_eq!(project.datasets[0].cases.len(), n);
+            assert_eq!(project.evals[0].scorers.len(), n);
+            let AutomationKind::Scorer { scorers, .. } = &project.automations[0].kind else {
+                panic!()
+            };
+            assert_eq!(scorers, &project.evals[0].scorers);
+            assert_eq!(
+                project.project[0].body["view_data"]["search"]["tag"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                n
+            );
+        }
     }
 
     #[test]
