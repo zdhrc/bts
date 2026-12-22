@@ -27,11 +27,15 @@ impl Args {
             println!("{}", serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?);
             return Ok(());
         }
+        if rows.is_empty() {
+            println!("no feedback rows reached");
+            return Ok(());
+        }
         let settings = Settings::load().map_err(|e| e.to_string())?;
         let config = crate::providers::braintrust::config(&settings).map_err(|e| e.to_string())?;
         let client = crate::providers::SELECTED.client(&config).map_err(|e| e.to_string())?;
-        braintrust::features::project::write_feedback(&client, &rows)?;
-        println!("submitted {} feedback rows", rows.len());
+        let sent = braintrust::features::project::write_feedback(&client, &rows)?;
+        println!("submitted {sent} feedback rows");
         Ok(())
     }
 }

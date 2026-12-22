@@ -46,6 +46,10 @@ impl FromStr for ResourceSelector {
                 | "review"
                 | "view"
                 | "custom_view"
+                | "discovery"
+                | "monitor"
+                | "remote_source"
+                | "playground"
                 | "prompt"
                 | "dataset"
                 | "eval"
@@ -53,7 +57,7 @@ impl FromStr for ResourceSelector {
         ) || name.is_empty()
         {
             return Err(ParseError::Expected(
-                "a named agent, scorer, facet, automation, dataset, eval, experiment, feedback, review, view, custom_view, or prompt",
+                "a named agent, scorer, facet, automation, dataset, eval, experiment, feedback, review, view, custom_view, discovery, monitor, remote_source, playground, or prompt",
             ));
         }
         Ok(Self { kind, name })

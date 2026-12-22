@@ -14,7 +14,7 @@ pub struct Args {
     /// Allow updates to existing resources with matching names and identities.
     #[arg(long)]
     update: bool,
-    /// Select review.NAME, view.NAME, custom_view.NAME or prompt.NAME.
+    /// Select review.NAME, view.NAME, custom_view.NAME, prompt.NAME, discovery.NAME, remote_source.NAME or playground.NAME.
     #[arg(long,value_parser=crate::cmd::parse_selector)]
     select: Vec<selection::ResourceSelector>,
 }

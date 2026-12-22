@@ -139,6 +139,14 @@ pub(crate) static SPEC: Spec = Spec {
         },
         CommandDesc {
             tags: &[],
+            path: &["check", "monitoring"],
+            guidance: &[
+                "Read a trailing window of matching spans. Use --at with Unix seconds to repeat the same window. A full page requires a shorter window. Review candidates are read-only.",
+            ],
+            examples: &["bts check monitoring --from shape.bt --select monitor.sla"],
+        },
+        CommandDesc {
+            tags: &[],
             path: &["check", "perf"],
             guidance: &["Measure local generation and payload size without writing traces."],
             examples: &["bts check perf shape.bt --count 100 --over 1h"],

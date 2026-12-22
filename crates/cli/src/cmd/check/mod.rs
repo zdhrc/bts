@@ -1,5 +1,6 @@
 //! The `check` commands: a shape before it is generated from, and runs after they finish.
 mod logs;
+mod monitoring;
 mod perf;
 mod syntax;
 
@@ -14,6 +15,7 @@ pub struct Args {
 
 #[derive(Debug, clap::Subcommand)]
 enum Cmd {
+    Monitoring(monitoring::Args),
     Syntax(syntax::Args),
     Perf(perf::Args),
     Logs(logs::Args),
@@ -22,6 +24,7 @@ enum Cmd {
 impl Args {
     pub fn run(self) -> Result<(), Error> {
         match self.command {
+            Cmd::Monitoring(args) => args.run().map_err(Error::Monitoring)?,
             Cmd::Syntax(args) => args.run()?,
             Cmd::Perf(args) => args.run()?,
             Cmd::Logs(args) => args.run()?,
@@ -33,6 +36,7 @@ impl Args {
 
 #[derive(Debug)]
 pub enum Error {
+    Monitoring(String),
     Syntax(syntax::Error),
     Perf(perf::Error),
     Logs(logs::Error),
@@ -41,6 +45,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Monitoring(message) => formatter.write_str(message),
             Self::Syntax(source) => source.fmt(formatter),
             Self::Perf(source) => source.fmt(formatter),
             Self::Logs(source) => source.fmt(formatter),
@@ -51,6 +56,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Monitoring(_) => None,
             Self::Syntax(source) => Some(source),
             Self::Perf(source) => Some(source),
             Self::Logs(source) => Some(source),
