@@ -3009,6 +3009,10 @@ impl<'a> AgentCheck<'a> {
                 }
             }
             G::Context {
+                owner: graph::ElementId::Split(_),
+                path,
+            } if matches!(path.first().map(String::as_str), Some("item" | "index" | "count")) => Written::Computed,
+            G::Context {
                 owner: graph::ElementId::Join(join),
                 path,
             } if path
@@ -3048,7 +3052,11 @@ impl<'a> AgentCheck<'a> {
                 let Some(first) = path.first() else {
                     return Err("scorer context needs a field".into());
                 };
-                if path == &["trace_index"] || first == "actions" || first == super::kinds::SERVED {
+                if (path == &["prior_occurrences"] || path == &["current_value"])
+                    || path == &["trace_index"]
+                    || first == "actions"
+                    || first == super::kinds::SERVED
+                {
                     return Ok(Written::Computed);
                 }
                 if (owner.vertex())

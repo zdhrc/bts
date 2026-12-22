@@ -1270,6 +1270,28 @@ def _split_pick(branches, random_source):
     return pick
 
 
+def _collect_items(items, body, violation):
+    items = _value(items)
+    if not isinstance(items, list): raise TypeError("each needs a list")
+    if items and violation: raise ValueError(violation)
+    return [value for i, item in enumerate(items) for value in _value(body(item, i, len(items)))]
+
+
+def _repeat_items(limit, body, guard):
+    history = []
+    for _ in range(limit + 1):
+        value = _value(body(history, None))
+        again = _value(guard(history, value))
+        if type(again) is not bool: raise TypeError("loop guard must be boolean")
+        history.append({"gives": value})
+        if not again: return [entry["gives"] for entry in history]
+    raise ValueError("loop exceeded max_traversals")
+
+def _fold_items(items, initial, combine):
+    values = _value(items)
+    return [*values, _fold(values, initial, combine)]
+
+
 def _fold(items, initial, combine):
     value = _value(initial)
     for item in _value(items):
@@ -1926,6 +1948,30 @@ function _split_pick(branches: unknown[][], randomSource: () => number): number 
     return pick
 }
 
+function _collect_items(items: unknown, body: (item: any, index: number, count: number) => unknown, violation: string): unknown[] {
+    const values = _value(items)
+    if (!Array.isArray(values)) throw new TypeError("each needs a list")
+    if (values.length && violation) throw new Error(violation)
+    return values.flatMap((item, index) => _value(body(item, index, values.length)) as unknown[])
+}
+
+function _repeat_items(limit: any, body: (history: any[], current: any) => any, guard: (history: any[], current: any) => any): any[] {
+    const history: any[] = []
+    for (let i = 0; i <= limit; i++) {
+        const value = _value(body(history, null))
+        const again = _value(guard(history, value))
+        if (typeof again !== "boolean") throw new TypeError("loop guard must be boolean")
+        history.push({gives: value})
+        if (!again) return history.map(entry => entry.gives)
+    }
+    throw new Error("loop exceeded max_traversals")
+}
+
+function _fold_items(items: unknown, initial: unknown, combine: (accumulator: any, arrival: any) => unknown): unknown[] {
+    const values = _value(items)
+    return [...values, _fold(values, initial, combine)]
+}
+
 function _fold(items: unknown, initial: unknown, combine: (accumulator: any, arrival: any) => unknown): unknown {
     let value = _value(initial)
     for (const item of _value(items) as unknown[]) value = _value(combine(value, item))
@@ -2471,6 +2517,27 @@ function _uuid(randomSource: () => number): string {
 }
 
 pub(in crate::mocking::code) const PY_LANGUAGE: &str = r#"
+def _language_repeat(limit, body, guard):
+    history = []
+    for _ in range(limit + 1):
+        value = body(history, None)
+        again = guard(history, value)
+        if type(again) is not bool: raise TypeError("loop guard must be boolean")
+        history.append({"gives": value})
+        if not again: return [entry["gives"] for entry in history]
+    raise ValueError("loop exceeded max_traversals")
+
+def _language_fold(items, initial, combine):
+    for item in items:
+        initial = combine(initial, item)
+    return [*items, initial]
+
+def _language_collect(items, body, violation):
+    if not isinstance(items, list): raise TypeError("each needs a list")
+    if items and violation: raise ValueError(violation)
+    return [value for index, item in enumerate(items) for value in body(item, index, len(items))]
+
+
 def _language_sequence(start, end):
     if type(start) is not int or type(end) is not int: raise TypeError("an interval endpoint must be an integer")
     return list(range(start, end + 1))
@@ -2577,6 +2644,29 @@ class _LanguageFloat {
     constructor(value: number) { this.value = value; }
     valueOf(): number { return this.value; }
 }
+function _language_repeat(limit: any, body: (history: any[], current: any) => any, guard: (history: any[], current: any) => any): any[] {
+    const history: any[] = []
+    for (let i = 0; i <= limit; i++) {
+        const value = body(history, null)
+        const again = guard(history, value)
+        if (typeof again !== "boolean") throw new TypeError("loop guard must be boolean")
+        history.push({gives: value})
+        if (!again) return history.map(entry => entry.gives)
+    }
+    throw new Error("loop exceeded max_traversals")
+}
+
+function _language_fold(items: unknown, initial: any, combine: (acc: any, item: any) => any): any {
+    if (!Array.isArray(items)) throw new TypeError("reduce needs a list")
+    return [...items, items.reduce(combine, initial)]
+}
+
+function _language_collect(items: unknown, body: (item: any, index: number, count: number) => any[], violation: string): any[] {
+    if (!Array.isArray(items)) throw new TypeError("each needs a list")
+    if (items.length && violation) throw new Error(violation)
+    return items.flatMap((item, index) => body(item, index, items.length))
+}
+
 function _language_sequence(start: any, end: any): number[] {
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) throw new TypeError("an interval endpoint must be an integer");
     return Array.from({length: end - start + 1}, (_, index) => start + index);
@@ -2829,6 +2919,7 @@ fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'s
             ("_uuid", "new_uuid"),
             ("_range", "sample_range"),
             ("_sequence", "integer_interval"),
+            ("_collect_items", "collect_items"),
             ("_fold", "fold_items"),
             ("_agent_result", "agent_result"),
             ("_slice", "slice_items"),
@@ -2865,6 +2956,7 @@ fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'s
             ("_uuid", "newUuid"),
             ("_range", "sampleRange"),
             ("_sequence", "integerInterval"),
+            ("_collect_items", "collectItems"),
             ("_fold", "foldItems"),
             ("_agent_result", "agentResult"),
             ("_slice", "sliceItems"),

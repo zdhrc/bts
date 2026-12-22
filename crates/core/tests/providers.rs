@@ -381,12 +381,25 @@ fn world_conforms_to_the_provider_contract() {
     // a step is any vertex that gives something, so no step kind is listed
     let schema = world::Bundle.schema();
     assert_eq!(schema.vertices, ["walk", "series", "hyperedge", "subgraph"]);
-    assert_eq!(schema.edges, ["control", "incidence"]);
-    assert_eq!(schema.splits, ["exclusive", "each"]);
-    assert!(schema.joins.is_empty());
+    assert_eq!(schema.edges, ["control", "incidence", "data"]);
+    assert_eq!(schema.splits, ["exclusive", "each", "parallel", "inclusive"]);
+    assert_eq!(schema.joins, ["synchronize", "reduce"]);
     assert_eq!(
         schema.context,
-        ["steps", "trace_index", "place", "identity", "draws", "related", "members"]
+        [
+            "steps",
+            "accumulator",
+            "arrival",
+            "item",
+            "index",
+            "count",
+            "trace_index",
+            "place",
+            "identity",
+            "draws",
+            "related",
+            "members"
+        ]
     );
     // the three functions its kinds word a sentence with, the three that format, merge, conversation, paragraph, mentioned, reference,
     // person and company are declared, and what a split, a series, a population and a draw in a walk lower to is internal

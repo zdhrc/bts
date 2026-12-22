@@ -2536,6 +2536,7 @@ fn every_piece_of_a_world_agrees_in_data_and_code() {
         assert_eq!(output["said"], json!([output["ask"]]));
         assert_eq!(output["ask"], "can i change my flight?");
         assert_eq!(output["reasons"].as_array().unwrap().len(), 3);
+        assert_eq!(output["tickets"][1], json!({"seat":"8A", "position":1, "total":2}));
     }
     let distinct = |key: &str| {
         outputs

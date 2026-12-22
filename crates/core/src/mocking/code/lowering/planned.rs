@@ -2288,6 +2288,23 @@ impl Emitter<'_> {
             }
             value
         };
+        if let Value::Context {
+            owner: ElementId::Edge(scope),
+            path,
+        } = value
+            && (path == &["prior_occurrences"] || path == &["current_value"])
+        {
+            return Ok(Expr::Name(format!("{}_{}", path[0], scope.0)));
+        }
+        if let Value::Context {
+            owner: ElementId::Split(scope),
+            path,
+        } = value
+            && let Some((key, rest)) = path.split_first()
+            && matches!(key.as_str(), "item" | "index" | "count")
+        {
+            return Ok(index(Expr::Name(format!("each_{}_{key}", scope.0)), rest));
+        }
         // inside a system's function, what the tool is asked with is the request it is handed
         if let (Some((_, Some(tool))), Value::BindingRef(id, _)) = (self.serving.get(), value) {
             let binding = &self.graph.bindings[id.0];
@@ -2727,6 +2744,67 @@ impl Emitter<'_> {
                 let mut args = all(&[array, count])?;
                 args.push(random());
                 Expr::op(Op::SampleItems, args)
+            }
+            Func::Repeat {
+                scope,
+                body,
+                guard,
+                limit,
+            } => {
+                let callback = |expr| Expr::Lambda {
+                    parameters: ["prior_occurrences", "current_value"]
+                        .iter()
+                        .map(|key| code::Parameter::new(format!("{key}_{}", scope.0)))
+                        .collect(),
+                    value: Box::new(expr),
+                };
+                Expr::op(
+                    Op::RepeatItems,
+                    vec![
+                        self.value(limit, at, building)?,
+                        callback(self.value(body, at, building)?),
+                        callback(self.value(guard, at, building)?),
+                    ],
+                )
+            }
+            Func::Fold {
+                items, initial, combine, ..
+            } => {
+                let mut within = at.clone();
+                within.bare = Some(Expr::string(""));
+                Expr::op(
+                    Op::FoldItems,
+                    vec![
+                        self.value(items, at, building)?,
+                        self.value(initial, at, building)?,
+                        Expr::Lambda {
+                            parameters: vec![code::Parameter::new("accumulator"), code::Parameter::new("arrival")],
+                            value: Box::new(self.value(combine, &within, building)?),
+                        },
+                    ],
+                )
+            }
+            Func::Collect {
+                scope,
+                items,
+                body,
+                violation,
+            } => {
+                let parameters = ["item", "index", "count"]
+                    .iter()
+                    .map(|key| code::Parameter::new(format!("each_{}_{key}", scope.0)))
+                    .collect();
+                Expr::op(
+                    Op::Collect,
+                    vec![
+                        self.value(items, at, building)?,
+                        Expr::Lambda {
+                            parameters,
+                            value: Box::new(self.value(body, at, building)?),
+                        },
+                        Expr::string(violation.as_deref().unwrap_or("")),
+                    ],
+                )
             }
             Func::Sequence { start, end } => Expr::op(Op::Sequence, all(&[start, end])?),
             Func::Contains { target, needle } => Expr::op(Op::Contains, all(&[target, needle])?),

@@ -2,13 +2,13 @@
 //!
 //! A vertex whose kind derives from `walk` is built by the steps it leads to. The walk
 //! visits what leaves each vertex in the order written, depth first, along `control`
-//! edges. A `weighted` split takes one branch by a draw and an `exclusive` split takes
-//! the branch whose guard holds. Each visited step gives one value, its `gives`
+//! edges. An exclusive split takes one eligible branch. Parallel and inclusive
+//! splits gather all eligible branches. Each visited step gives one value, its `gives`
 //! field, and the walk reads them in order as `context.steps`.
 //!
 //! Nothing interprets a graph when a trace is generated. [`supply`] turns each walk
 //! into a value in the language's own model: an array where a step is what it gives
-//! and a split is a call that picks one branch. The provider that lowers the model
+//! and splits supply the values of participating branches. The provider that lowers the model
 //! lowers that value like any other.
 //!
 //! A draw is addressed, not sequenced. It is a function of the seed, the trace index
@@ -239,7 +239,7 @@ fn settings(model: &Model) -> impl Iterator<Item = &bts_lang::Subgraph> {
 
 /// The elements the world provider walks: every walk, and the steps, edges and splits it leads to.
 ///
-/// A join that joins any of them is included, so it is reported as unsupported.
+/// Include joins so their routing and context requirements are checked too.
 pub fn elements(model: &Model) -> Vec<ElementId> {
     let mut vertices = BTreeSet::new();
     let mut pending: Vec<VertexId> = roots(model).chain(each_series(model)).collect();
@@ -522,7 +522,19 @@ fn visit(value: &mut Graph, on: &mut impl FnMut(&mut Graph)) {
             | Func::Ceil { value }
             | Func::Abs { value } => each([value], on),
             Func::Replace { text, from, to } => each([text, from, to], on),
-            Func::Clamp { value, min, max } => each([value, min, max], on),
+            Func::Repeat {
+                body: value,
+                guard: min,
+                limit: max,
+                ..
+            }
+            | Func::Fold {
+                items: value,
+                initial: min,
+                combine: max,
+                ..
+            }
+            | Func::Clamp { value, min, max } => each([value, min, max], on),
             Func::Split {
                 text: first,
                 separator: second,
@@ -542,6 +554,11 @@ fn visit(value: &mut Graph, on: &mut impl FnMut(&mut Graph)) {
             | Func::Sample {
                 array: first,
                 count: second,
+            }
+            | Func::Collect {
+                items: first,
+                body: second,
+                ..
             }
             | Func::Sequence {
                 start: first,
@@ -648,11 +665,12 @@ struct Walker<'a> {
     // each split's place in the walk, so a split reached along two paths draws once
     splits: Vec<SplitId>,
     // the iteration of each repeat split being walked, outermost first
-    rounds: Vec<usize>,
+    members: BTreeSet<VertexId>,
     // the walks that are steps of this one
     inner: Vec<VertexId>,
     // how many functions that sample the walk has drawn for what it is drawn for
     drawn: usize,
+    violations: &'a BTreeMap<SplitId, String>,
     // the field of a step the walk takes: what it gives, or its grammar for a walk that joins sentences
     takes: &'static str,
 }
@@ -669,7 +687,7 @@ impl Walker<'_> {
     // What a step of a walk drawn `per` something gives, where each function that samples is a draw
     // addressed like a split's. The step is then the same whenever the walk is, in data and in a generated agent.
     fn keyed(&mut self, mut value: Graph, step: VertexId, per: &Graph) -> Graph {
-        let (model, round) = (self.model, self.round());
+        let model = self.model;
         let mut drawn = self.drawn;
         visit(&mut value, &mut |value| {
             // a draw the step wrote in a property is read where the step gives it
@@ -685,7 +703,7 @@ impl Walker<'_> {
             };
             drawn += 1;
             let mut call = vec![
-                Graph::Str(format!("{}:{drawn}{round}", self.name)),
+                Graph::Str(format!("{}:{drawn}", self.name)),
                 per.clone(),
                 Graph::Str(kind.to_owned()),
             ];
@@ -743,19 +761,166 @@ impl Walker<'_> {
             match part {
                 Part::Step(step) => {
                     let target = step.element.vertex_end();
+                    self.members.insert(target);
                     let gives = self.gives(target)?;
                     if !matches!(gives, Graph::Null) {
                         steps.push(ArrayElem::Item(gives));
                     }
                     if self.model.vertices[target.0].def.detail::<Build>() == Some(&Build::Steps) {
-                        if !self.rounds.is_empty() {
-                            return Err(fail(
-                                self.model.vertices[target.0].range,
-                                "a walk inside an each split is built once for all iterations. Put an `either` with a split under it in the each branch",
-                            ));
-                        }
                         self.inner.push(target);
                     }
+                }
+                Part::Loop(group) => {
+                    let header = group.header.vertex_end();
+                    let vertex = &self.model.vertices[header.0];
+                    let bad = || {
+                        fail(
+                            vertex.range,
+                            "a world loop requires a named step with one guarded self-return and max_traversals",
+                        )
+                    };
+                    let [back] = group.back.as_slice() else { return Err(bad()) };
+                    let edge = &self.model.edges[back.edge.0];
+                    if edge.source != group.header
+                        || edge.split.is_some()
+                        || group
+                            .parts
+                            .iter()
+                            .skip(1)
+                            .any(|part| !matches!(part,Part::Split(s) if s.branches.iter().all(|b|b.edges==[back.edge])))
+                    {
+                        return Err(bad());
+                    }
+                    let name = vertex.name.as_ref().ok_or_else(bad)?;
+                    let limit = &self.model.bindings[back.bound.ok_or_else(bad)?.0].value;
+                    if !matches!(limit, Graph::Num(bts_lang::Number::Int(0..=10000))) {
+                        return Err(bad());
+                    }
+                    let mut guard = edge
+                        .props
+                        .iter()
+                        .map(|id| &self.model.bindings[id.0])
+                        .find(|b| b.path == ["guard"])
+                        .ok_or_else(bad)?
+                        .value
+                        .clone();
+                    self.members.insert(header);
+                    let value = self.gives(header)?;
+                    let mut body = self.resolved(&value).clone();
+                    let mut invalid = false;
+                    for (is_guard, expr) in [(false, &mut body), (true, &mut guard)] {
+                        visit(expr, &mut |v| {
+                            if let Graph::BindingRef(id, _) = v
+                                && self.model.bindings[id.0].owner == group.header
+                            {
+                                if is_guard && self.model.bindings[id.0].path == [self.takes] {
+                                    *v = Graph::Context {
+                                        owner: ElementId::Edge(back.edge),
+                                        path: vec!["current_value".into()],
+                                    };
+                                } else {
+                                    // Following another field may close a circular read.
+                                    invalid = true;
+                                }
+                            }
+                            if let Graph::Context { owner, path } = v
+                                && path.first().is_some_and(|k| k == "history")
+                            {
+                                if path.get(1) != Some(name) || path.len() != 2 {
+                                    invalid = true
+                                }
+                                *owner = ElementId::Edge(back.edge);
+                                path.truncate(1);
+                                path[0] = "prior_occurrences".into();
+                            }
+                        });
+                    }
+                    if invalid {
+                        return Err(bad());
+                    }
+                    steps.push(ArrayElem::Spread(Graph::Func {
+                        func: Func::Repeat {
+                            scope: back.edge,
+                            limit: Box::new(limit.clone()),
+                            body: Box::new(body),
+                            guard: Box::new(guard),
+                        },
+                        range: edge.range,
+                    }));
+                }
+                Part::Join(join) => {
+                    let definition = &self.model.joins[join.join.0];
+                    if let walking::Enabling::Fold { initial, combine, .. } = join.enabled.rule {
+                        let bad = || {
+                            fail(
+                                definition.range,
+                                "a world reduce takes results of one each branch and gives its accumulator",
+                            )
+                        };
+                        let [edge] = definition.inputs.as_slice() else {
+                            return Err(bad());
+                        };
+                        let edge = &self.model.edges[edge.0];
+                        let Some(ArrayElem::Spread(
+                            items @ Graph::Func {
+                                func: Func::Collect { scope, body, .. },
+                                ..
+                            },
+                        )) = steps.last()
+                        else {
+                            return Err(bad());
+                        };
+                        let [Part::Step(target)] = join.parts.as_slice() else {
+                            return Err(bad());
+                        };
+                        if !matches!(body.as_ref(),Graph::Array(a) if matches!(a.elem.as_slice(),[ArrayElem::Item(_)]))
+                            || self.model.splits[scope.0].branches.len() != 1
+                            || edge.split != Some(*scope)
+                            || join.enabled.correlate.is_some()
+                            || !matches!(join.enabled.observe, walking::Observe::Result)
+                        {
+                            return Err(bad());
+                        }
+                        let vertex = target.element.vertex_end();
+                        self.members.insert(vertex);
+                        let output = self.gives(vertex)?;
+                        if !matches!(self.resolved(&output),Graph::Context{path,..} if path==&["accumulator"]) {
+                            return Err(bad());
+                        }
+                        let mut combine = self.model.bindings[combine.0].value.clone();
+                        let mut invalid = false;
+                        visit(&mut combine, &mut |value| {
+                            if let Graph::Context { path, .. } = value {
+                                invalid |= !matches!(path.first().map(String::as_str), Some("accumulator"))
+                                    && !(path.first().is_some_and(|k| k == "arrival")
+                                        && path.get(1).is_some_and(|k| k == "value"));
+                            }
+                        });
+                        if invalid {
+                            return Err(bad());
+                        }
+                        let value = Graph::Func {
+                            func: Func::Fold {
+                                scope: join.join,
+                                items: Box::new(items.clone()),
+                                initial: Box::new(self.model.bindings[initial.0].value.clone()),
+                                combine: Box::new(combine),
+                            },
+                            range: definition.range,
+                        };
+                        *steps.last_mut().unwrap() = ArrayElem::Spread(value);
+                        continue;
+                    }
+                    if !matches!(join.enabled.rule, walking::Enabling::Every)
+                        || join.enabled.correlate.is_some()
+                        || definition.inputs.iter().any(|id| {
+                            let edge = &self.model.edges[id.0];
+                            edge.split.is_none_or(|split| self.model.splits[split.0].kind != "parallel")
+                        })
+                    {
+                        return Err(fail(definition.range, "world synchronize requires parallel inputs"));
+                    }
+                    steps.extend(self.parts(&join.parts)?);
                 }
                 Part::Instances(group) => {
                     let ElementId::Split(id) = group.by else { unreachable!() };
@@ -770,17 +935,18 @@ impl Walker<'_> {
                         .props
                         .first()
                         .ok_or_else(|| fail(split.range, "an each split needs items"))?;
-                    let rounds = group.expanded.as_ref().ok_or_else(|| {
-                        fail(
-                            self.model.bindings[count.0].range,
-                            "an each split in a walk needs a fixed collection with at most 64 items",
-                        )
-                    })?;
-                    for round in rounds {
-                        self.rounds.push(round.index);
-                        steps.extend(self.parts(&round.parts)?);
-                        self.rounds.pop();
-                    }
+                    let body = Graph::Array(Array {
+                        elem: self.parts(&group.parts)?,
+                    });
+                    steps.push(ArrayElem::Spread(Graph::Func {
+                        func: Func::Collect {
+                            scope: id,
+                            violation: self.violations.get(&id).cloned(),
+                            items: Box::new(self.model.bindings[count.0].value.clone()),
+                            body: Box::new(body),
+                        },
+                        range: split.range,
+                    }));
                 }
                 Part::Split(split) if matches!(split.routing, Routing::All) => {
                     for branch in &split.branches {
@@ -794,57 +960,66 @@ impl Walker<'_> {
         Ok(steps)
     }
 
-    // the iterations a split sits in, so each iteration draws for itself
-    fn round(&self) -> String {
-        self.rounds.iter().map(|round| format!("#{round}")).collect()
-    }
-
     fn split(&mut self, split: &Split) -> Result<Graph, Diag> {
-        let ElementId::Split(id) = split.by else { unreachable!() };
-        let definition = &self.model.splits[id.0];
-        if let Some(prop) = definition.props.first() {
-            return Err(fail(
-                self.model.bindings[prop.0].range,
-                "a split in a walk takes no properties",
-            ));
-        }
-        let place = match self.splits.iter().position(|known| *known == id) {
-            Some(place) => place,
-            None => {
-                self.splits.push(id);
-                self.splits.len() - 1
-            }
+        let definition = match split.by {
+            ElementId::Split(id) => Some((id, &self.model.splits[id.0])),
+            _ => None,
         };
+        let range = definition.map_or_else(|| self.model.vertices[split.by.vertex_end().0].range, |(_, d)| d.range);
+        let mut place = None;
+        if let Some((id, definition)) = definition {
+            if let Some(prop) = definition.props.first() {
+                return Err(fail(
+                    self.model.bindings[prop.0].range,
+                    "a split in a walk takes no properties",
+                ));
+            }
+            place = Some(match self.splits.iter().position(|known| *known == id) {
+                Some(place) => place,
+                None => {
+                    self.splits.push(id);
+                    self.splits.len() - 1
+                }
+            });
+        }
         let mut branches = Vec::new();
         for branch in &split.branches {
             let steps = self.parts(&branch.parts)?;
-            let first = *branch
-                .edges
-                .first()
-                .ok_or_else(|| fail(definition.range, "a branch needs a step"))?;
+            let first = *branch.edges.first().ok_or_else(|| fail(range, "a branch needs a step"))?;
             branches.push((first, Graph::Array(Array { elem: steps })));
         }
         let value = |binding: BindingId| self.model.bindings[binding.0].value.clone();
+        let eligible = |guards: &[BindingId], edge: EdgeId| {
+            guards.iter().map(|id| value(*id)).reduce(|lhs, rhs| Graph::Binary {
+                op: bts_lang::BinOp::And,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                range: self.model.edges[edge.0].range,
+            })
+        };
         match &split.routing {
             Routing::OneOf(routes) => {
+                let place = place.ok_or_else(|| fail(range, "weighted choices need an explicit split"))?;
                 let mut weights = Vec::new();
                 for (route, (edge, _)) in routes.iter().zip(&branches) {
-                    if let Some(guard) = route.guard.first() {
-                        return Err(fail(
-                            self.model.bindings[guard.0].range,
-                            "a weighted split in a walk chooses by weight alone, guards are not supported yet",
-                        ));
-                    }
                     let weight = route
                         .weights
                         .first()
                         .copied()
                         .ok_or_else(|| fail(self.model.edges[edge.0].range, "a weighted branch needs a weight"))?;
-                    weights.push(ArrayElem::Item(value(weight)));
+                    let mut weight = value(weight);
+                    if let Some(guard) = eligible(&route.guard, *edge) {
+                        weight = Graph::Cond {
+                            cond: Box::new(guard),
+                            then: Box::new(weight),
+                            otherwise: Box::new(Graph::Num(bts_lang::Number::Int(0))),
+                        };
+                    }
+                    weights.push(ArrayElem::Item(weight));
                 }
                 let options = branches.into_iter().map(|(_, steps)| ArrayElem::Item(steps)).collect();
                 let mut args = vec![
-                    Graph::Str(format!("{}.{}{}", self.name, place + 1, self.round())),
+                    Graph::Str(format!("{}.{}", self.name, place + 1)),
                     Graph::Array(Array { elem: weights }),
                     Graph::Array(Array { elem: options }),
                 ];
@@ -856,7 +1031,7 @@ impl Walker<'_> {
                         returns: FieldType::Array,
                         shape: None,
                     },
-                    range: definition.range,
+                    range,
                 })
             }
             Routing::Where {
@@ -866,21 +1041,12 @@ impl Walker<'_> {
                 // the language proves the guards disjoint, so their order decides nothing
                 let mut taken = Graph::Array(Array { elem: vec![] });
                 for ((edge, steps), guards) in branches.into_iter().zip(conditions).rev() {
-                    let guard = guards
-                        .iter()
-                        .map(|id| value(*id))
-                        .reduce(|lhs, rhs| Graph::Binary {
-                            op: bts_lang::BinOp::And,
-                            lhs: Box::new(lhs),
-                            rhs: Box::new(rhs),
-                            range: self.model.edges[edge.0].range,
-                        })
-                        .ok_or_else(|| {
-                            fail(
-                                self.model.edges[edge.0].range,
-                                "a branch of an exclusive split in a walk needs a `guard`",
-                            )
-                        })?;
+                    let guard = eligible(guards, edge).ok_or_else(|| {
+                        fail(
+                            self.model.edges[edge.0].range,
+                            "a branch of an exclusive split in a walk needs a `guard`",
+                        )
+                    })?;
                     taken = Graph::Cond {
                         cond: Box::new(guard),
                         then: Box::new(steps),
@@ -889,13 +1055,25 @@ impl Walker<'_> {
                 }
                 Ok(taken)
             }
-            _ => Err(fail(
-                definition.range,
-                format!(
-                    "a walk takes one branch at a split, so `{}` is not supported in it",
-                    definition.kind
-                ),
-            )),
+            Routing::Where {
+                conditions,
+                disjoint: false,
+            } => {
+                let mut elem = Vec::new();
+                for ((edge, steps), guards) in branches.into_iter().zip(conditions) {
+                    let taken = match eligible(guards, edge) {
+                        Some(cond) => Graph::Cond {
+                            cond: Box::new(cond),
+                            then: Box::new(steps),
+                            otherwise: Box::new(Graph::Array(Array { elem: vec![] })),
+                        },
+                        None => steps,
+                    };
+                    elem.push(ArrayElem::Spread(taken));
+                }
+                Ok(Graph::Array(Array { elem }))
+            }
+            _ => Err(fail(range, "unsupported walk split")),
         }
     }
 }
@@ -994,22 +1172,89 @@ fn related(model: &Model, walk: VertexId) -> Result<Graph, Diag> {
 /// A step's own fields do not depend on the walk, so they are read by name whether or
 /// not a walk visits the step. What was built is read from the walk.
 pub fn supply(model: &Model) -> Result<Supplied, Diag> {
-    if let Some(selection) = settings(model).find(|s| s.validate != bts_lang::ValidationStage::Definition) {
-        return Err(fail(
-            model.vertices[selection.vertex.0].range,
-            "world settings cannot enforce materialized graph constraints",
-        ));
+    // a setting gathers one value per named walk even when the walk has no steps
+    let mut checked = std::borrow::Cow::Borrowed(model);
+    for selection in settings(model).filter(|s| s.validate != bts_lang::ValidationStage::Definition) {
+        if !selection.edges.is_empty()
+            || selection
+                .vertices
+                .iter()
+                .any(|v| model.vertices[v.0].def.detail::<Build>() != Some(&Build::Steps))
+        {
+            return Err(fail(
+                model.vertices[selection.vertex.0].range,
+                "materialized settings require named walks without selected edges",
+            ));
+        }
+        model
+            .check_fixed_membership(selection.vertex)
+            .map_err(|errors| errors.into_iter().next().unwrap())?;
+        if let Some(done) = checked.to_mut().subgraphs.iter_mut().find(|s| s.vertex == selection.vertex) {
+            done.validate = bts_lang::ValidationStage::Definition;
+        }
     }
+    // Prove that each selected member is visited once per item, through a
+    // unique unconditional chain. Then all instances have isomorphic topology.
+    // A failed check is observable only if that group actually materializes.
+    let mut violations = BTreeMap::new();
+    let owned = elements(model);
+    for selection in model.subgraphs.iter().filter(|s| {
+        s.validate != bts_lang::ValidationStage::Definition
+            && !s.vertices.is_empty()
+            && s.vertices.iter().all(|v| owned.contains(&ElementId::Vertex(*v)))
+    }) {
+        let group_of = |mut v: VertexId| -> Option<SplitId> {
+            for _ in 0..model.vertices.len() {
+                let mut incoming = model
+                    .edges
+                    .iter()
+                    .filter(|e| e.target == ElementId::Vertex(v) && e.def.control().is_some());
+                let edge = incoming.next()?;
+                if incoming.next().is_some() || !edge.props.is_empty() || !Build::accepts_step(edge) {
+                    return None;
+                }
+                if let Some(id) = edge.split {
+                    return (model.splits[id.0].kind == "each").then_some(id);
+                }
+                v = edge.source.vertex()?;
+            }
+            None
+        };
+        let Some(group) = group_of(selection.vertices[0]) else {
+            continue;
+        };
+        if !selection.vertices.iter().all(|v| group_of(*v) == Some(group))
+            || !selection.edges.iter().all(|e| Build::accepts_step(&model.edges[e.0]))
+        {
+            continue;
+        }
+        if let Err(errors) = model.check_fixed_membership(selection.vertex) {
+            violations
+                .entry(group)
+                .or_insert_with(|| format!("{} item 0: {}", model.label(selection.vertex), errors[0].what));
+        }
+        if let Some(done) = checked.to_mut().subgraphs.iter_mut().find(|s| s.vertex == selection.vertex) {
+            done.validate = bts_lang::ValidationStage::Definition;
+        }
+    }
+    // Resolve single-source field ports before binding repeated steps. A reference
+    // inside Collect will then resolve against its own occurrence.
+    let mut taken = BTreeSet::new();
+    for element in elements(model) {
+        let ElementId::Edge(id) = element else { continue };
+        let edge = &model.edges[id.0];
+        if let Some(wire) = &edge.wire {
+            if !taken.insert(wire.take) || !edge.props.is_empty() {
+                return Err(fail(edge.range, "a world field needs one unconditional giver"));
+            }
+            checked.to_mut().bindings[wire.take.0].value = Graph::BindingRef(wire.give, edge.range);
+        }
+    }
+    let model = checked.as_ref();
     let mut supplied = Supplied {
         elements: elements(model),
         ..Supplied::default()
     };
-    if let Some(join) = (supplied.elements.iter()).find_map(|element| match element {
-        ElementId::Join(id) => Some(&model.joins[id.0]),
-        _ => None,
-    }) {
-        return Err(fail(join.range, "a walk takes one path, so nothing in it is joined"));
-    }
     for element in &supplied.elements {
         let ElementId::Edge(id) = element else { continue };
         let edge = &model.edges[id.0];
@@ -1020,6 +1265,9 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             continue;
         }
         if model.vertices[source.0].def.detail::<Build>() == Some(&Build::Series) {
+            continue;
+        }
+        if edge.wire.is_some() {
             continue;
         }
         if !Build::accepts_step(edge) {
@@ -1033,11 +1281,14 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         }
 
         if edge.split.is_none()
-            && let Some(id) = edge.props.first()
+            && let Some(id) = edge
+                .props
+                .iter()
+                .find(|id| model.bindings[id.0].path != ["guard"] && model.bindings[id.0].path != ["max_traversals"])
         {
             return Err(fail(
                 model.bindings[id.0].range,
-                "a step outside a split is always taken, so its edge takes no properties",
+                "a control edge outside a walk split takes only guard",
             ));
         }
     }
@@ -1097,6 +1348,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             },
         });
     }
+    let mut members = BTreeMap::new();
     let mut within: BTreeMap<VertexId, Vec<VertexId>> = BTreeMap::new();
     let mut drawn = drawn_per(model)?;
     for root in roots(model) {
@@ -1136,9 +1388,10 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
             name: name.clone(),
             per,
             splits: Vec::new(),
-            rounds: Vec::new(),
+            members: BTreeSet::new(),
             inner: Vec::new(),
             drawn: 0,
+            violations: &violations,
             takes: match vertex.def.detail::<Takes>() {
                 Some(Takes::Clauses) => CLAUSE,
                 None => GIVES,
@@ -1155,15 +1408,6 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
                 diag
             }
         })?;
-        if let Some((_, edge)) = model
-            .edges
-            .iter()
-            .enumerate()
-            .find(|(index, _)| plan.is_back(model, bts_lang::EdgeId(*index)))
-        {
-            return Err(fail(edge.range, "a walk cannot return to a step it has visited yet"));
-        }
-        let plan = walking::unroll(model, plan, 64);
         let steps = walker.parts(&plan.root.parts)?;
         supplied.context.push(Supply {
             vertex: root,
@@ -1213,6 +1457,7 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
                 });
             }
         }
+        members.insert(root, walker.members);
         within.insert(root, walker.inner);
     }
     // a walk is built before the walk it is a step of, so none is a step of itself
@@ -1230,6 +1475,31 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
                 pending.extend(within.get(&inner).into_iter().flatten().copied());
             }
         }
+    }
+    // Resolve repeated steps inside the collection body. References to other
+    // walks remain shared, even when read from many iterations.
+    let mut replacements = Vec::new();
+    for (index, entry) in supplied.context.iter().enumerate() {
+        if entry.key != STEPS {
+            continue;
+        }
+        let mut value = entry.value.clone();
+        let mut local = members[&entry.vertex].clone();
+        let mut pending = within[&entry.vertex].clone();
+        while let Some(child) = pending.pop() {
+            if let Some(children) = members.get(&child) {
+                for member in children {
+                    if local.insert(*member) {
+                        pending.push(*member);
+                    }
+                }
+            }
+        }
+        bind_iterations(model, &supplied, &local, &mut value, &mut Vec::new(), &mut BTreeSet::new())?;
+        replacements.push((index, value));
+    }
+    for (index, value) in replacements {
+        supplied.context[index].value = value;
     }
     // a subgraph gathers walks under one name, and reads what each of them gives
     for subgraph in settings(model) {
@@ -1257,6 +1527,95 @@ pub fn supply(model: &Model) -> Result<Supplied, Diag> {
         });
     }
     Ok(supplied)
+}
+
+fn bind_iterations(
+    model: &Model,
+    supplied: &Supplied,
+    local: &BTreeSet<VertexId>,
+    value: &mut Graph,
+    scopes: &mut Vec<SplitId>,
+    active: &mut BTreeSet<BindingId>,
+) -> Result<(), Diag> {
+    if let Graph::Func {
+        func: Func::Collect { scope, items, body, .. },
+        ..
+    } = value
+    {
+        bind_iterations(model, supplied, local, items, scopes, active)?;
+        scopes.push(*scope);
+        bind_iterations(model, supplied, local, body, scopes, active)?;
+        scopes.pop();
+        return Ok(());
+    }
+    if let Some(scope) = scopes.last() {
+        match value {
+            Graph::BindingRef(id, range) => {
+                let id = *id;
+                let binding = &model.bindings[id.0];
+                if matches!(binding.owner, ElementId::Vertex(v) if local.contains(&v)) {
+                    if !active.insert(id) {
+                        return Err(fail(*range, "a repeated step cannot read itself"));
+                    }
+                    *value = binding.value.clone();
+                    bind_iterations(model, supplied, local, value, scopes, active)?;
+                    active.remove(&id);
+                    return Ok(());
+                }
+            }
+            Graph::Context { owner, path } => {
+                if matches!(path.first().map(String::as_str), Some("item" | "index" | "count")) {
+                    *owner = ElementId::Split(*scope);
+                } else if let ElementId::Vertex(v) = owner
+                    && local.contains(v)
+                    && path.len() == 1
+                    && let Some(source) = supplied.value(*v, &path[0])
+                {
+                    *value = source.clone();
+                    return bind_iterations(model, supplied, local, value, scopes, active);
+                }
+            }
+            Graph::Template(template) => {
+                for part in &mut template.parts {
+                    if let bts_lang::Part::BindingRef(id) = part {
+                        *part = bts_lang::Part::Dynamic(Graph::BindingRef(*id, model.bindings[id.0].range));
+                    }
+                }
+            }
+            Graph::Func {
+                func: Func::Call { function, args, .. },
+                range,
+            } if matches!(function.as_str(), PICK | SAMPLE | DRAWS) => {
+                if let Graph::Str(label) = &args[0] {
+                    let mut pieces = vec![format!("{label}#")];
+                    pieces.extend((1..scopes.len()).map(|_| "#".to_owned()));
+                    pieces.push(String::new());
+                    args[0] = Graph::Func {
+                        func: Func::Format {
+                            pieces,
+                            args: scopes
+                                .iter()
+                                .map(|id| Graph::Context {
+                                    owner: ElementId::Split(*id),
+                                    path: vec!["index".into()],
+                                })
+                                .collect(),
+                        },
+                        range: *range,
+                    };
+                }
+                for arg in &mut args[1..] {
+                    bind_iterations(model, supplied, local, arg, scopes, active)?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    for child in value.operands_mut() {
+        bind_iterations(model, supplied, local, child, scopes, active)?;
+    }
+    Ok(())
 }
 
 /// A number from zero up to one for an address, the same in Rust, Python and TypeScript.

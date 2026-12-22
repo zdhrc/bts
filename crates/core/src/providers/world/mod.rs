@@ -34,16 +34,21 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     // a relation says which walks belong together
     // a subgraph gathers walks under one name
     vertices: &["walk", "series", "hyperedge", "subgraph"],
-    edges: &["control", "incidence"],
-    // a walk takes one branch at a split, or every branch of a repeat split once for each iteration
-    splits: &["exclusive", "each"],
-    joins: &[],
+    edges: &["control", "incidence", "data"],
+    // walks gather participating branches in declaration order
+    splits: &["exclusive", "each", "parallel", "inclusive"],
+    joins: &["synchronize", "reduce"],
     transitions: &[],
     // a walk reads its steps, and may be drawn for something computed from the trace index
     // a series reads its place in the run and its identifier
     // a walk reads its draws and what it is related to
     context: &[
         walk::STEPS,
+        "accumulator",
+        "arrival",
+        "item",
+        "index",
+        "count",
         "trace_index",
         walk::PLACE,
         walk::IDENTITY,
