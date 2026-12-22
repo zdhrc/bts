@@ -339,99 +339,6 @@ pub fn write_feedback(client: &Client, rows: &[Value]) -> Result<usize, String> 
     Ok(pending.len())
 }
 
-fn summarize(m: &super::super::mocking::Monitor, rows: &[Value]) -> Value {
-    let mut measures = json!({});
-    let mut breaches = vec![];
-    let mut candidates = std::collections::BTreeSet::new();
-    let mut incomplete = false;
-    for (metric, limit) in [("quality", m.quality_min), ("latency", m.latency_max), ("cost", m.cost_max)] {
-        let Some(limit) = limit else { continue };
-        let below = metric == "quality";
-        let violates = |x: f64| if below { x < limit } else { x > limit };
-        let mut values = Vec::new();
-        for row in rows {
-            let value = match metric {
-                "quality" => row["scores"][m.score.as_deref().unwrap()].as_f64(),
-                "cost" => row["metrics"]["cost"].as_f64(),
-                _ => row["metrics"]["end"]
-                    .as_f64()
-                    .zip(row["metrics"]["start"].as_f64())
-                    .map(|(end, start)| end - start),
-            };
-            if let Some(v) = value.filter(|v| *v >= 0.0) {
-                values.push((row, v));
-            }
-        }
-        let mean = (!values.is_empty()).then(|| values.iter().map(|(_, v)| v).sum::<f64>() / values.len() as f64);
-        incomplete |= values.is_empty() || values.len() != rows.len();
-        if mean.is_some_and(violates) {
-            breaches.push(metric);
-            candidates.extend(
-                values
-                    .iter()
-                    .filter(|(_, v)| violates(*v))
-                    .filter_map(|(r, _)| r["id"].as_str()),
-            );
-        }
-        measures[metric] = json!({"mean":mean,"limit":limit,"measured":values.len(),"missing":rows.len()-values.len()});
-    }
-    json!({"name":m.name,"span":m.span,"rows":rows.len(),"incomplete":incomplete,"measures":measures,"breaches":breaches,"review":m.review,"candidates":candidates})
-}
-
-/// Read one half-open monitoring window, leaving review and notification writes explicit.
-pub fn monitoring(
-    client: &Client,
-    model: &crate::mocking::Model,
-    selectors: &[ResourceSelector],
-    at: i64,
-) -> Result<Vec<Value>, String> {
-    let monitors = &super::super::resources(model).monitors;
-    for s in selectors {
-        if s.kind != "monitor" || !monitors.iter().any(|m| m.name == s.name) {
-            return Err(format!("unknown monitor {}", s.name));
-        }
-    }
-    let timestamp = |t| {
-        chrono::DateTime::from_timestamp(t, 0)
-            .map(|v| v.to_rfc3339())
-            .ok_or("invalid window")
-    };
-    let end = timestamp(at)?;
-    let mut reports = vec![];
-    for m in monitors
-        .iter()
-        .filter(|m| selectors.is_empty() || selectors.iter().any(|s| s.name == m.name))
-    {
-        let start = timestamp(at.checked_sub(m.window).ok_or("invalid window")?)?;
-        let query = format!(
-            "SELECT id, scores, metrics FROM project_logs('{}') WHERE span_attributes.name = '{}' AND created >= '{}' AND created < '{}' LIMIT 1000",
-            client.config().project_id,
-            m.span,
-            start,
-            end
-        );
-        let page = client::checked(
-            client
-                .post("/btql")
-                .json(&json!({"query":query,"brainstore_realtime":true}))
-                .retryable()
-                .send()
-                .map_err(|e| e.to_string())?,
-            "read monitor window",
-        )
-        .map_err(|e| e.to_string())?;
-        let rows = page["data"].as_array().ok_or("missing monitor rows")?;
-        if rows.len() > 999 {
-            return Err("monitor exceeds 999 spans, narrow the window".into());
-        }
-        let mut report = summarize(m, rows);
-        report["start"] = json!(start);
-        report["end"] = json!(end);
-        reports.push(report);
-    }
-    Ok(reports)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,16 +496,29 @@ mod tests {
 
     #[test]
     fn discovery_defaults_to_paused_and_preserves_other_automations() {
-        let model = compile(
-            r#"
-(sla:monitor {span:"booking",window_seconds:3600,latency_max:2});
-(trends:discovery {monitor:(sla),interval_seconds:7200,instructions:"Check cancellations."});
-"#,
-        )
-        .unwrap();
+        assert!(compile(r#"(sla:monitor {span:"booking",window_seconds:60,latency_max:2});"#).is_err());
+        let source = r#"(trends:discovery {window_seconds:3600,interval_seconds:7200,instructions:"Check cancellations."});"#;
+        let model = compile(source).unwrap();
+        for bad in [
+            source.replace("3600", "0"),
+            source.replace("7200", "1.5"),
+            source.replace("Check cancellations.", " "),
+            source.replace("window_seconds:3600", "monitor:(sla)"),
+        ] {
+            assert!(compile(&bad).is_err());
+        }
+        assert!("monitor.sla".parse::<ResourceSelector>().is_err());
         let item = &resources(&model).project[0];
         assert_eq!(item.body["config"]["status"], "paused");
+        assert_eq!(item.body["config"]["loop"]["prompt"], "Check cancellations.");
+        assert_eq!(item.body["config"]["window"]["schedule"]["evaluation_interval_seconds"], 7200);
+        assert_eq!(item.body["config"]["product_origin"], "patterns");
         assert_eq!(item.body["config"]["window"]["window_seconds"], 3600);
+        let mut existing = item.body.clone();
+        existing["project_id"] = json!("$PROJECT");
+        let (client, requests) = serve(vec![Reply::json(json!({"objects":[existing]}))]);
+        assert_eq!(plan(item, &client).unwrap().action, "unchanged");
+        assert_eq!(requests.into_iter().count(), 1);
         let (client, requests) = serve(vec![Reply::json(
             json!({"objects":[{"name":"trends","project_id":"$PROJECT","config":{"event_type":"logs"}}]}),
         )]);
@@ -721,22 +641,5 @@ mod tests {
         ] {
             assert!(compile(&bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn monitor_identifies_slow_spans_without_imputing_missing_cost() {
-        let model = compile(r#"(sla:monitor {span:"booking",window_seconds:60,latency_max:2,cost_max:0.1});"#).unwrap();
-        let report = summarize(
-            &resources(&model).monitors[0],
-            &[
-                json!({"id":"slow","metrics":{"start":1,"end":5}}),
-                json!({"id":"fast","metrics":{"start":0,"end":1,"cost":0.02}}),
-            ],
-        );
-        assert_eq!(report["breaches"], json!(["latency"]));
-        assert_eq!(report["candidates"], json!(["slow"]));
-        assert_eq!(report["measures"]["cost"]["mean"], 0.02);
-        assert_eq!(report["incomplete"], true);
-        assert!(compile(r#"(sla:monitor {span:"booking",window_seconds:0,quality_min:0.2});"#).is_err());
     }
 }

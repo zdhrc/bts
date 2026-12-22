@@ -19,7 +19,6 @@ pub(crate) enum Resource {
     Feedback,
     Configuration,
     Discovery,
-    Monitor,
     RemoteSource,
     Playground,
 }
@@ -34,7 +33,6 @@ impl Named for Resource {
             Self::Facet => "facet",
             Self::Configuration => "configuration",
             Self::Discovery => "discovery",
-            Self::Monitor => "monitor",
             Self::RemoteSource => "remote_source",
             Self::Playground => "playground",
             Self::Feedback => "feedback",
@@ -238,7 +236,6 @@ pub(crate) const KINDS: &[fn() -> KindDef] = &[
     || EVAL.clone().into(),
     || CONFIGURATION.clone().into(),
     || DISCOVERY.clone().into(),
-    || MONITOR.clone().into(),
     || SOURCE.clone().into(),
     || PLAYGROUND.clone().into(),
     || EXPERIMENT.clone().into(),
@@ -252,25 +249,10 @@ pub(crate) const KINDS: &[fn() -> KindDef] = &[
     || REVIEW.clone().into(),
 ];
 
-static MONITOR: LazyLock<VertexKind> = LazyLock::new(|| {
-    named("monitor")
-        .describes(Resource::Monitor)
-        .field("window_seconds", T::Number)
-        .required()
-        .field("span", T::String)
-        .required()
-        .field("score", T::Any)
-        .field("quality_min", T::Number)
-        .field("latency_max", T::Number)
-        .field("cost_max", T::Number)
-        .field("review", T::Any)
-        .build()
-});
-
 static DISCOVERY: LazyLock<VertexKind> = LazyLock::new(|| {
     named("discovery")
         .describes(Resource::Discovery)
-        .field("monitor", T::Any)
+        .field("window_seconds", T::Number)
         .required()
         .field("instructions", T::String)
         .required()

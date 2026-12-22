@@ -66,9 +66,12 @@ pub(crate) static SPEC: Spec = Spec {
             tags: &["preview"],
             path: &["sync", "project"],
             guidance: &[
-                "Sync review fields, saved views, custom browser renderers and chat prompts. Select by resource kind and name. A dry run reads existing objects. Use --update to apply changes to matching resources. Removed declarations leave remote resources in place.",
+                "Sync review fields, saved views, custom browser renderers, chat prompts, remote sources, Playgrounds and Patterns automations. Select by resource kind and name. A dry run reads existing objects. Use --update to apply changes to matching resources. Removed declarations leave remote resources in place.",
             ],
-            examples: &["bts sync project --from shape.bt --select review.approval --dry-run"],
+            examples: &[
+                "bts sync project --from shape.bt --select review.approval --dry-run",
+                "bts sync project --from shape.bt --select discovery.investigate --dry-run",
+            ],
         },
         CommandDesc {
             tags: &["preview"],
@@ -136,14 +139,6 @@ pub(crate) static SPEC: Spec = Spec {
                 "A dataset accepts cases, flows, or both. Flows reference graph roots and collect reached case steps. Use --dry-run --local to preview rows offline. Cases can capture a vertex with `source: (request)` or supply inline input and expected fields. Sync reconciles all rows, including deleting cases absent locally, and writes changed source traces before their rows. Use `--dry-run` to review changes. --select accepts a dataset traversal, such as dataset.regressions or dataset[\"Regression cases\"]; repeat it to select multiple datasets. Only selected datasets and their required source traces are reconciled.",
             ],
             examples: &["bts sync datasets --from shape.bt --select 'dataset.regressions' --dry-run"],
-        },
-        CommandDesc {
-            tags: &[],
-            path: &["check", "monitoring"],
-            guidance: &[
-                "Read a trailing window of matching spans. Use --at with Unix seconds to repeat the same window. A full page requires a shorter window. Review candidates are read-only.",
-            ],
-            examples: &["bts check monitoring --from shape.bt --select monitor.sla"],
         },
         CommandDesc {
             tags: &[],
