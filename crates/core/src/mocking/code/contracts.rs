@@ -5,6 +5,8 @@ use bts_lang::{Model as Graph, Value, VertexId};
 
 /// The inputs for one scorer function.
 pub struct Item<'m> {
+    /// The source vertex for reason and evidence, absent for standalone expressions.
+    pub vertex: Option<VertexId>,
     pub name: &'m str,
     /// The provider's identifier, which may differ from the emitted function name.
     /// It must satisfy the selected emitter's requirements.

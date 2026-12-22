@@ -577,6 +577,7 @@ mod tests {
         let score = Value::Num(Number::Int(1));
         let graph = bts_lang::Model::default();
         let items = [Item {
+            vertex: None,
             name: "quality",
             slug: "quality",
             score: &score,

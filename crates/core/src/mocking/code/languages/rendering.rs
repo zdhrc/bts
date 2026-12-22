@@ -1399,13 +1399,14 @@ def _require_arrivals(ready):
     return 1
 
 
-def _score_span(span, parent, name, score, reason):
+def _score_span(span, parent, name, score, reason, evidence):
     score = _num(score)
     if not 0 <= score <= 1: raise ValueError("score must be between zero and one")
     if reason is not None and not isinstance(reason, str): raise TypeError("scorer reason must be a string")
     values = {key: _value(parent.fields[key]) for key in ("input", "output", "expected", "metadata") if key in parent.fields}
     fields = {"input": values, "output": {"score": score}, "scores": {name: score}}
     if reason is not None: fields["metadata"] = {"reason": reason}
+    if evidence is not None: fields.setdefault("metadata", {})["evidence"] = _value(evidence)
     span.log(**fields)
     parent.log(scores={**parent.fields.get("scores", {}), name: score})
 
@@ -2120,7 +2121,7 @@ function _require_arrivals(ready: unknown): number {
     return 1
 }
 
-function _score_span(span: Span, parent: Span, name: string, score: unknown, reason: unknown): void {
+function _score_span(span: Span, parent: Span, name: string, score: unknown, reason: unknown, evidence: unknown): void {
     const value = _num(score)
     if (value < 0 || value > 1) throw new RangeError("score must be between zero and one")
     if (reason !== null && typeof reason !== "string") throw new TypeError("scorer reason must be a string")
@@ -2129,7 +2130,7 @@ function _score_span(span: Span, parent: Span, name: string, score: unknown, rea
         if (key in parent.fields) input[key] = _value(parent.fields[key])
     }
     const fields: Record<string, unknown> = {input, output: {score: value}, scores: {[name]: value}}
-    if (reason !== null) fields.metadata = {reason}
+    if (reason !== null || evidence !== null) fields.metadata = {...(reason !== null ? {reason} : {}), ...(evidence !== null ? {evidence: _value(evidence)} : {})}
     span.log(fields)
     parent.log({scores: {...(parent.fields.scores as Record<string, unknown> ?? {}), [name]: value}})
 }

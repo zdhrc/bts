@@ -18,7 +18,7 @@ pub(in crate::mocking::code) fn source(items: &[Item]) -> Result<String, Error> 
     let mut emitter = Compiler::new(ScorerLang::Typescript);
     let mut functions = Vec::with_capacity(items.len());
     for item in items {
-        emitter.scorer(item);
+        emitter.scorer(item)?;
         let name = escape(item.name);
 
         let body = emitter.steps(item.steps, item.name)?;
@@ -29,8 +29,13 @@ pub(in crate::mocking::code) fn source(items: &[Item]) -> Result<String, Error> 
                 what: "a provider function",
             });
         }
-        let function =
-            crate::mocking::code::lowering::scoring::function(item, body, fallback, crate::mocking::ScorerLang::Typescript);
+        let function = crate::mocking::code::lowering::scoring::function(
+            item,
+            body,
+            fallback,
+            emitter.metadata.clone(),
+            crate::mocking::ScorerLang::Typescript,
+        );
         functions.push(format!(
             "// scorer \"{name}\"\n{}",
             super::rendering::function(&function, crate::mocking::ScorerLang::Typescript, 2)
@@ -121,6 +126,7 @@ mod tests {
                     panic!("expected a code scorer");
                 };
                 Item {
+                    vertex: Some(scorer.vertex),
                     name: &scorer.name,
                     slug,
                     score,

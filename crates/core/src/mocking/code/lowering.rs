@@ -9618,6 +9618,7 @@ pub(crate) mod scoring {
         item: &Item<'_>,
         body: Vec<Statement>,
         fallback: Expr,
+        metadata: Expr,
         lang: ScorerLang,
     ) -> super::code::Function {
         use super::code::{Function, Parameter};
@@ -9639,14 +9640,14 @@ pub(crate) mod scoring {
             function.returns = Some("{ name: string; score: number; metadata: Record<string, unknown> }".into());
         }
         function.body = body;
-        function.body.push(Statement::Return(result(item.name, fallback)));
+        function.body.push(Statement::Return(result(item.name, fallback, metadata)));
         function
     }
-    fn result(name: &str, score: Expr) -> Expr {
+    fn result(name: &str, score: Expr, metadata: Expr) -> Expr {
         Expr::Object(vec![
             ("name".into(), Expr::string(name)),
             ("score".into(), score),
-            ("metadata".into(), Expr::Object(vec![])),
+            ("metadata".into(), metadata),
         ])
     }
     pub(in crate::mocking::code) struct Compiler<'m> {
@@ -9654,6 +9655,7 @@ pub(crate) mod scoring {
         pub imports: BTreeSet<&'static str>,
         pub helpers: BTreeSet<Helper>,
         pub next_loop: usize,
+        pub metadata: Expr,
         // calls to provider functions, none of which scorer code can run
         pub unsupported: bts_lang::Diags,
         loops: Vec<(String, String)>,
@@ -9671,6 +9673,7 @@ pub(crate) mod scoring {
                 imports: BTreeSet::new(),
                 helpers: BTreeSet::new(),
                 next_loop: 0,
+                metadata: Expr::Object(vec![]),
                 unsupported: vec![],
                 loops: vec![],
                 graph: None,
@@ -9679,10 +9682,21 @@ pub(crate) mod scoring {
             }
         }
         // starts on one scorer, whose expressions are read where it was written
-        pub fn scorer(&mut self, item: &Item<'m>) {
+        pub fn scorer(&mut self, item: &Item<'m>) -> Result<(), Error> {
             self.next_loop = 0;
             self.graph = Some(item.graph);
             self.functions = item.functions;
+            let mut fields = Vec::new();
+            for id in item.vertex.into_iter().flat_map(|id| &item.graph.vertices[id.0].fields) {
+                let binding = &item.graph.bindings[id.0];
+                if let [key] = binding.path.as_slice()
+                    && matches!(key.as_str(), "reason" | "evidence")
+                {
+                    fields.push((key.clone(), self.lower(&binding.value)?));
+                }
+            }
+            self.metadata = Expr::Object(fields);
+            Ok(())
         }
         fn need(&mut self, helper: Helper) {
             match helper {
@@ -9700,7 +9714,7 @@ pub(crate) mod scoring {
                         let condition = self.lower(&guarded.cond)?;
                         let mut then_body = self.steps(&guarded.steps, name)?;
                         if let Some(score) = &guarded.score {
-                            then_body.push(Statement::Return(result(name, self.lower(score)?)));
+                            then_body.push(Statement::Return(result(name, self.lower(score)?, self.metadata.clone())));
                         }
                         body.push(Statement::If {
                             condition,
@@ -10583,7 +10597,7 @@ pub(crate) mod scoring {
     // Every provider function call the scorer would emit, which scorer code cannot run.
     pub(crate) fn unsupported(item: &Item<'_>) -> bts_lang::Diags {
         let mut compiler = Compiler::new(ScorerLang::Python);
-        compiler.scorer(item);
+        let _ = compiler.scorer(item);
         // a failure for another reason is reported when the module is emitted
         let _ = compiler.steps(item.steps, item.name);
         let _ = compiler.lower(item.score);

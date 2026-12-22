@@ -75,6 +75,7 @@ pub fn assemble<E: Emitter + ?Sized, T: Target + ?Sized>(
                     unreachable!("judges were filtered out")
                 };
                 Item {
+                    vertex: Some(scorers[member].vertex),
                     name: &scorers[member].name,
                     slug: &slugs[member],
                     score,

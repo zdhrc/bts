@@ -5950,6 +5950,10 @@ impl Emitter<'_> {
                     Expr::string(&name),
                     self.binding(score, &within, &mut Vec::new())?,
                     reason,
+                    match self.field(*vertex, "evidence") {
+                        Some(id) => self.binding(id, &within, &mut Vec::new())?,
+                        None => Expr::Null,
+                    },
                 ],
             )));
         }

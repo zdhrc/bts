@@ -476,6 +476,12 @@ impl<'a> Reader<'a> {
             ..EventFields::default()
         };
         (self.events[target].scores.get_or_insert_with(JsonMap::new)).insert(name.to_owned(), score);
+        if let Some(evidence) = self.outcome.yielded(occurrence, "evidence") {
+            fields
+                .metadata
+                .get_or_insert_with(JsonMap::new)
+                .insert("evidence".into(), self.json(evidence));
+        }
         match self.outcome.yielded(occurrence, "reason") {
             None => {}
             Some(reason @ Datum::Str(_)) => {
@@ -713,7 +719,7 @@ impl<'a> Reader<'a> {
                         }
                         // a field of the span that could not be computed fails the trace, any other field is not read
                         let read: &[&str] = match kind {
-                            EventKind::Scorer => &["score", "reason", "duration"],
+                            EventKind::Scorer => &["score", "reason", "evidence", "duration"],
                             _ => &[
                                 "input", "output", "expected", "error", "metadata", "metrics", "tags", "duration",
                             ],

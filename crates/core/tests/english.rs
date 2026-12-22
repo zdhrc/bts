@@ -1477,6 +1477,7 @@ mod parity {
                     panic!("code scorer")
                 };
                 Item {
+                    vertex: Some(scorer.vertex),
                     name,
                     slug: name,
                     score,

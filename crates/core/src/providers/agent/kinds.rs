@@ -335,6 +335,7 @@ static SCORER: LazyLock<VertexKind> = LazyLock::new(|| {
         .field("steps", T::Array)
         .field("judge", T::Object)
         .field("reason", T::String)
+        .field("evidence", T::Object)
         .requires("input", T::Any)
         .requires("output", T::Any)
         .requires("expected", T::Any)
