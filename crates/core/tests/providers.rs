@@ -1026,6 +1026,53 @@ fn the_examples_of_a_provider_function_compile_against_the_provider() {
 }
 
 #[test]
+fn eligible_world_items_feed_repeated_case_occurrences() {
+    let source = r#"
++(correction:vertex)-|:extends|->(case);
+(delayed:list)
+    =|:inclusive|=>[
+        -|:control{guard: desk.input.days > 0}|->(:given{value: "north"}),
+        -|:control{guard: desk.input.days > 1}|->(:given{value: "south"}),
+    ];
+(desk:agent {input: {days: 2}, output: root.output});
+(desk)-|:control|->(root:task {input: desk.input, output: delayed.items});
+(root)=|:each{items: root.output}|=>[
+    -|:calls|->(check:tool {input: context.item, output: ~|:data {self.input}|~>}),
+];
+(check)-|:control|->(save:correction {
+    key: check.input, input: <~|(check).output|~, expected: desk.input.days,
+});
+(delays:dataset {flows: [(desk)]});
+"#;
+    let keys = |days: usize| {
+        let joined = With(braintrust::PROVIDER, world::Bundle);
+        let model = joined.compile(&source.replace("days: 2", &format!("days: {days}"))).unwrap();
+        let dataset = &braintrust::mocking::resources(&model).datasets[0];
+        dataset
+            .materialize(&model)
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(index, case)| {
+                let bts_core::mocking::CaseSource::Captured(fields, _) = &case.source else {
+                    panic!("missing capture")
+                };
+                assert_eq!(fields["input"].project(&()).unwrap(), ["north", "south"][index]);
+                assert_eq!(fields["expected"].project(&()).unwrap(), days);
+                case.name.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(keys(0).is_empty());
+    let one = keys(1);
+    let both = keys(2);
+    assert_eq!(one.len(), 1);
+    assert_eq!(both.len(), 2);
+    assert_eq!(one[0], both[0]);
+    assert_ne!(both[0], both[1]);
+}
+
+#[test]
 fn timed_arrival_process_delivers_workloads_to_both_agents() {
     use bts_core::providers::time;
     let joined = With(With(braintrust::PROVIDER, world::Bundle), time::Bundle);

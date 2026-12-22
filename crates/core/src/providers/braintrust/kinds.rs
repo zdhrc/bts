@@ -55,6 +55,7 @@ static CASE: LazyLock<VertexKind> = LazyLock::new(|| {
         .closed()
         .property("name", T::String)
         .describes(Resource::Case)
+        .property("capture", T::Any)
         .field("key", T::String)
         .field("origin", T::String)
         .field("input", T::Any)

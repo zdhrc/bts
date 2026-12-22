@@ -139,6 +139,12 @@ struct Flow {
     name: String,
     plan: graph::walking::Plan,
     outputs: std::collections::HashMap<graph::VertexId, String>,
+    captures: std::collections::HashMap<graph::VertexId, graph::VertexId>,
+}
+
+fn flow_seed(dataset: Option<&str>, root: &str) -> u64 {
+    let identity = serde_json::json!([dataset, root]).to_string();
+    u64::from_le_bytes(execution::data::stable_uuid(&identity).as_bytes()[..8].try_into().unwrap())
 }
 
 impl Dataset {
@@ -155,15 +161,18 @@ impl Dataset {
         let mut cases = self.cases.clone();
         let mut names = cases.iter().map(|case| case.name.clone()).collect::<BTreeSet<_>>();
         for flow in &self.flows {
-            let identity = serde_json::json!([self.name, flow.name]).to_string();
-            let seed = u64::from_le_bytes(execution::data::stable_uuid(&identity).as_bytes()[..8].try_into().unwrap());
+            let seed = flow_seed(Some(&self.name), &flow.name);
             let mut failure = None;
             execution::data::generation::capture_steps(
                 model,
                 &flow.plan,
                 seed,
                 &["key", "input", "expected", "metadata", "tags", "origin"],
-                |id| flow.outputs.contains_key(&id),
+                |id| {
+                    use execution::data::generation::Capture;
+                    flow.outputs.get(&id)?;
+                    Some(flow.captures.get(&id).copied().map_or(Capture::Fields, Capture::WithSource))
+                },
                 |vertex, mut fields, attachments| {
                     let output = &flow.outputs[&vertex];
                     let key = fields.remove("key");
@@ -391,6 +400,13 @@ fn resource(
         let mut cases = Vec::new();
         let mut names = BTreeSet::new();
         let mut flows = vec![];
+        let capture = |case: graph::VertexId| {
+            graph.vertices[case.0]
+                .props
+                .iter()
+                .map(|id| &graph.bindings[id.0])
+                .find(|b| b.path == ["capture"])
+        };
         if let Some(value) = field(graph, id, "flows") {
             let mut roots = BTreeSet::new();
             for root in vertex_refs(graph, value, |v| vertex_ref(graph, v))? {
@@ -401,12 +417,28 @@ fn resource(
                 let plan = graph::walking::unfold(graph, graph::ElementId::Vertex(root))
                     .map_err(|errors| format!("flow {root_name}: {}", errors[0].what))?;
                 let mut outputs = std::collections::HashMap::new();
+                let mut captures = std::collections::HashMap::new();
                 for step in plan.steps() {
                     let graph::ElementId::Vertex(v) = step.element else { continue };
                     if graph.vertices[v.0].def.detail::<Resource>() != Some(&Resource::Case) {
                         continue;
                     }
-                    if field(graph, v, "input").is_none()
+                    if let Some(binding) = capture(v) {
+                        let span = vertex_ref(graph, &binding.value)?;
+                        if execution::data::span_kind(graph, span).is_none()
+                            || !plan.steps().iter().any(|s| s.element == graph::ElementId::Vertex(span))
+                        {
+                            return Err(located(binding.range, "capture needs a span in the same flow"));
+                        }
+                        if field(graph, v, "input").is_some() || field(graph, v, "key").is_none() {
+                            return Err(located(
+                                binding.range,
+                                "capture supplies the input and requires a stable case key",
+                            ));
+                        }
+                        captures.insert(v, span);
+                    }
+                    if (!captures.contains_key(&v) && field(graph, v, "input").is_none())
                         || field(graph, v, "source").is_some()
                         || field(graph, v, "traces").is_some()
                     {
@@ -424,6 +456,7 @@ fn resource(
                     name: root_name,
                     plan,
                     outputs,
+                    captures,
                 });
             }
         }
@@ -439,6 +472,9 @@ fn resource(
             let stated = |name: &str| field(graph, case, name).is_some();
             if stated("origin") && !stated("input") {
                 return Err(located(range, "an explicit log origin requires an inline input"));
+            }
+            if let Some(b) = capture(case) {
+                return Err(located(b.range, "capture requires a dataset flow"));
             }
             if stated("key") {
                 return Err(located(range, "case key is only used in dataset flows"));

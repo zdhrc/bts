@@ -1,7 +1,7 @@
 //! Generates events from a model: traces over a window, the rows of a dataset and the results of an experiment.
 mod materialization;
 mod output;
-pub(crate) use output::capture_steps;
+pub(crate) use output::{Capture, capture_steps};
 pub mod walk;
 
 pub use materialization::{

@@ -1277,13 +1277,19 @@ fn reads(graph: &bts_lang::Model, vertex: VertexId, name: &str) -> Option<Value>
     field(graph, vertex, name).map(|id| Value::BindingRef(id, graph.bindings[id.0].range))
 }
 
+/// Evidence requested for a reached step.
+pub(crate) enum Capture {
+    Fields,
+    WithSource(VertexId),
+}
+
 /// Read selected step occurrences without re-evaluating the fields feeding them.
 pub(crate) fn capture_steps(
     model: &Model,
     plan: &Walk,
     seed: u64,
     fields: &[&str],
-    mut capture: impl FnMut(VertexId) -> bool,
+    mut capture: impl FnMut(VertexId) -> Option<Capture>,
     mut emit: impl FnMut(VertexId, JsonMap<String, JsonValue>, Vec<Attachment>),
 ) -> Result<(), Error> {
     let walked = walked(model);
@@ -1309,16 +1315,79 @@ pub(crate) fn capture_steps(
         else {
             continue;
         };
-        if !capture(vertex) {
+        let Some(source) = capture(vertex) else {
             continue;
-        }
+        };
         if let Some((_, failure)) = occurrence.failed.first() {
             return Err(failed(graph, plan, &outcome.failures[*failure]));
         }
-        let values = fields
+        let mut values: JsonMap<_, _> = fields
             .iter()
             .filter_map(|&name| outcome.yielded(index, name).map(|v| (name.to_owned(), reader.json(v))))
             .collect();
+        if let Capture::WithSource(source) = source {
+            let invalid = |message: &str| Error {
+                kind: ErrorKind::Unsupported,
+                range: graph.vertices[vertex.0].range,
+                detail: Some(message.into()),
+            };
+            // Match the same runtime iterations, never a sibling retry or a later visit.
+            let rounds = |i: usize| {
+                std::iter::successors(outcome.occurrences[i].parent, |p| outcome.occurrences[*p].parent)
+                    .filter(|p| matches!(outcome.occurrences[*p].what, Occurred::Round { .. } | Occurred::Move { .. }))
+                    .collect::<Vec<_>>()
+            };
+            let scope = rounds(index);
+            let mut matches = outcome.steps().filter(|(i, step)| {
+                *i < index
+                    && matches!(step.what,Occurred::Step{element,..} if element==ElementId::Vertex(source))
+                    && rounds(*i).iter().all(|p| scope.contains(p))
+            });
+            let (at, step) = matches
+                .next()
+                .ok_or_else(|| invalid("no preceding span in this occurrence scope"))?;
+            if matches.next().is_some() {
+                return Err(invalid("ambiguous span capture in this occurrence scope"));
+            }
+            let input = outcome
+                .yielded(at, "input")
+                .ok_or_else(|| invalid("captured span needs input for replay"))?;
+            values.insert("input".into(), reader.json(input));
+            let JsonValue::Object(metadata) = values
+                .entry("metadata".to_owned())
+                .or_insert_with(|| JsonValue::Object(JsonMap::new()))
+            else {
+                return Err(invalid("capture metadata must be an object"));
+            };
+            let positions = rounds(at)
+                .into_iter()
+                .rev()
+                .filter_map(|i| match outcome.occurrences[i].what {
+                    Occurred::Round { index, .. } | Occurred::Move { index, .. } => Some(index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let mut evidence = JsonMap::from_iter([
+                (
+                    "span".to_owned(),
+                    JsonValue::from(serde_json::json!(graph.vertices[source.0].name)),
+                ),
+                (
+                    "address".to_owned(),
+                    JsonValue::from(serde_json::json!(step.address.indexes())),
+                ),
+                ("iterations".to_owned(), JsonValue::from(serde_json::json!(positions))),
+            ]);
+            if let Some(output) = outcome.yielded(at, "output") {
+                evidence.insert("output".into(), reader.json(output));
+            }
+            if metadata
+                .insert("bts_occurrence".into(), JsonValue::Object(evidence))
+                .is_some()
+            {
+                return Err(invalid("capture reserves metadata.bts_occurrence"));
+            }
+        }
         emit(vertex, values, std::mem::take(reader.attachments));
     }
     Ok(())

@@ -457,17 +457,20 @@ fn prepare<'a>(
                 return Err(invalid(format!("dataset {:?} has no cases", experiment.dataset)));
             }
             // a row is the case that syncs to its id, and a row no case syncs to was added to the dataset by hand
-            let declared = (crate::providers::braintrust::resources(model).datasets.iter())
+            let dataset = crate::providers::braintrust::resources(model)
+                .datasets
+                .iter()
                 .find(|dataset| dataset.name == experiment.dataset)
-                .map(|dataset| {
-                    (dataset.cases.iter().enumerate())
-                        .map(|(position, case)| {
-                            let id = datasets::row_id(&snapshot.project, &dataset.name, &case.name);
-                            (id, (position, case.name.as_str()))
-                        })
-                        .collect::<HashMap<_, _>>()
+                .ok_or_else(|| invalid(format!("unknown dataset {:?}", experiment.dataset)))?;
+            let cases = dataset.materialize(model).map_err(invalid)?;
+            let declared = cases
+                .iter()
+                .enumerate()
+                .map(|(position, case)| {
+                    let id = datasets::row_id(&snapshot.project, &dataset.name, &case.name);
+                    (id, (position, case.name.as_str()))
                 })
-                .unwrap_or_default();
+                .collect::<HashMap<_, _>>();
             // cases come in the order declared and other rows after them by id, so a preview and a write place a row alike
             let mut rows = (snapshot.rows.iter())
                 .map(|row| (declared.get(row["id"].as_str().unwrap_or("")).copied(), row))
@@ -944,6 +947,44 @@ mod tests {
     }
 
     #[test]
+    fn retry_capture_replays_only_the_reached_input() {
+        let source = r#"
+(service:agent {input:[{id:"initial",attempt:1},{id:"retry",attempt:2}],output:main.output});
+(service)-|:control|->(main:task {input:service.input,output:"done"});
+(main)=|:each{items:main.input}|=>[
+    -|:calls|->(lookup:tool {input:context.item,output:self.input.attempt}),
+];
+(lookup)-|:control{guard:lookup.output > 1}|->(save:case{capture:(lookup)} {key:lookup.input.id,expected:2});
+(retries:dataset {flows:[(service)]});
+(replay:agent {input:{attempt:0},output:answer.output});
+(replay)-|:control|->(answer:task {input:replay.input,output:self.input.attempt});
+(match_score:scorer {score:context.output == context.expected ? 1:0});
+(run_retry:experiment {task:(replay),dataset:(retries),scorers:[(match_score)]});
+"#;
+        let compile = crate::providers::braintrust::mocking::compile;
+        let model = compile(source).unwrap();
+        let result = preview(
+            Request {
+                model: &model,
+                path: Path::new("."),
+                selectors: &[],
+                seed: 1,
+                now: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7200),
+            },
+            None,
+        )
+        .unwrap();
+        let rows = result["experiments"][0]["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let event = &rows[0]["events"][0];
+        assert_eq!(event["input"]["id"], "retry");
+        assert_eq!(event["output"], 2);
+        assert_eq!(event["metadata"]["bts_occurrence"]["iterations"], json!([1]));
+        assert!(compile(&source.replace("task:(replay)", "task:(lookup)")).is_err());
+        assert!(compile(&source.replace("key:lookup.input.id,", "")).is_err());
+    }
+
+    #[test]
     fn configurations_are_scoped_to_each_experiment() {
         let source = r#"
 (app:agent {parameters:{mode:"plain"},choices:{mode:["plain","short","long"]},input:"hello",output:root.output});
@@ -984,8 +1025,8 @@ mod tests {
 (answer)-|:control|->(root);
 (first:case{name: "first"} {input: hex(6)});
 (second:case{name: "second"} {input: hex(6)});
-(third:case{name: "third"} {input: hex(6)});
-(cases:dataset{name: "cases"} {cases: [(first), (second), (third)]});
+(batch:vertex)-|:control|->(third:case {input: hex(6)});
+(cases:dataset{name: "cases"} {cases: [(first), (second)],flows:[(batch)]});
 ("quality":scorer {score: 1});
 (run:experiment{name: "run"} {dataset: (cases), task: (root), scorers: [("quality")]});"#;
         let model = crate::providers::braintrust::mocking::compile(source).unwrap();
@@ -1006,7 +1047,7 @@ mod tests {
         // the rows as a project holds them: under its own ids, in the order of those ids, with one added by hand
         let dataset = &crate::providers::braintrust::resources(&model).datasets[0];
         let mut rows = datasets::preview_rows(dataset, &model, path, now).unwrap();
-        for (row, case) in rows.iter_mut().zip(&dataset.cases) {
+        for (row, case) in rows.iter_mut().zip(dataset.materialize(&model).unwrap().iter()) {
             row["id"] = json!(datasets::row_id("project-1", &dataset.name, &case.name));
         }
         rows.push(json!({"id": "added-by-hand", "input": "typed in"}));
