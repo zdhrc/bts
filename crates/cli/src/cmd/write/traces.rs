@@ -141,34 +141,6 @@ impl Args {
             .map_err(|diags| TraceError::InvalidShape {
                 details: SourceDiags::module(&source, diags),
             })?;
-        // a run that states no volume takes each agent's from the shape
-        let streams = match count {
-            Some(_) => Vec::new(),
-            None => {
-                let stated = bts_core::providers::time::starts(&model.walked.graph).unwrap_or_default();
-                let missing: Vec<String> = (model.walked.agents.iter())
-                    .filter(|agent| !stated.iter().any(|starts| starts.agent == agent.vertex))
-                    .map(|agent| agent.name.clone())
-                    .collect();
-                if !missing.is_empty() {
-                    return Err(TraceError::NoVolume { agents: missing });
-                }
-                let streams = (stated.into_iter())
-                    .map(|starts| {
-                        Ok(data::Stream {
-                            agent: starts.agent,
-                            count: data::request::count(starts.rate, over)?,
-                            distribution: self.dist.clone().unwrap_or(starts.distribution),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, data::request::Error>>()
-                    .map_err(TraceError::Request)?;
-                if streams.iter().all(|stream| stream.count == 0) {
-                    return Err(TraceError::NoTracesAtRate);
-                }
-                streams
-            }
-        };
         let seed = match self.seed {
             Some(seed) => seed,
             None => {
@@ -178,6 +150,28 @@ impl Args {
             }
         };
         tracing::info!(seed, "seed resolved");
+        // a run that states no volume takes each agent's from the shape
+        let streams = match count {
+            Some(_) => Vec::new(),
+            None => {
+                let streams = bts_core::providers::time::streams(&model.walked.graph, over, seed, self.dist.as_ref()).map_err(
+                    |diag| TraceError::InvalidShape {
+                        details: SourceDiags::module(&source, vec![diag]),
+                    },
+                )?;
+                let missing: Vec<String> = (model.walked.agents.iter())
+                    .filter(|agent| !streams.iter().any(|starts| starts.agent == agent.vertex))
+                    .map(|agent| agent.name.clone())
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(TraceError::NoVolume { agents: missing });
+                }
+                if streams.iter().all(|stream| stream.count == 0) {
+                    return Err(TraceError::NoTracesAtRate);
+                }
+                streams
+            }
+        };
         let default_filter = bts_core::selection::filter::WriteFilter::default();
         let provider = adapter.provider();
         let format = provider.format();

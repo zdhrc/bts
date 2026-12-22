@@ -212,6 +212,7 @@ fn built_in_emitters_validate_slugs_for_direct_callers() {
     for lang in [ScorerLang::Python, ScorerLang::Typescript] {
         for slug in ["", "foo_bar", "foo bar", "Upper", "café"] {
             let items = [Item {
+                vertex: None,
                 name: "quality",
                 slug,
                 score: &score,
@@ -225,6 +226,7 @@ fn built_in_emitters_validate_slugs_for_direct_callers() {
         let items: Vec<_> = ["same", "same"]
             .into_iter()
             .map(|slug| Item {
+                vertex: None,
                 name: "quality",
                 slug,
                 score: &score,
@@ -245,6 +247,7 @@ fn built_in_emitters_preserve_existing_function_names() {
     let items: Vec<_> = ["response-quality", "a-1", "a1", "2fast-2furious"]
         .into_iter()
         .map(|slug| Item {
+            vertex: None,
             name: slug,
             slug,
             score: &score,
@@ -695,6 +698,7 @@ fn language_numeric_contract_matches_native_agents_and_scorers() {
                 panic!("code scorer")
             };
             Item {
+                vertex: Some(scorer.vertex),
                 name: &scorer.name,
                 slug: &scorer.name,
                 score,

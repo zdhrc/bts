@@ -994,6 +994,21 @@ class ExecutionContext:
         self.explicit = now is not None
         self.began = _instant(now)
 
+    def configure(self, defaults, choices, supplied):
+        import math
+        def matches(default, value):
+            if isinstance(default, dict):
+                return isinstance(value, dict) and value.keys() == default.keys() and all(matches(d, value[k]) for k, d in default.items())
+            if type(default) in (int, float):
+                return type(value) in (int, float) and math.isfinite(value)
+            return type(default) is type(value)
+        if supplied is None: supplied = {}
+        if not isinstance(supplied, dict): raise TypeError("parameters must be an object")
+        for key, value in supplied.items():
+            if key not in defaults or not matches(defaults[key], value) or (key in choices and value not in choices[key]):
+                raise ValueError(f"invalid parameter {key}")
+        self.parameters = {**defaults, **supplied}
+
     def system(self, name, default): return default if self.systems is None else self.systems.get(name, default)
     def parallel(self, lanes=None): return Parallel(self, lanes)
     # the time of day where the run has got to, in UTC
@@ -1270,6 +1285,28 @@ def _split_pick(branches, random_source):
     return pick
 
 
+def _collect_items(items, body, violation):
+    items = _value(items)
+    if not isinstance(items, list): raise TypeError("each needs a list")
+    if items and violation: raise ValueError(violation)
+    return [value for i, item in enumerate(items) for value in _value(body(item, i, len(items)))]
+
+
+def _repeat_items(limit, body, guard):
+    history = []
+    for _ in range(limit + 1):
+        value = _value(body(history, None))
+        again = _value(guard(history, value))
+        if type(again) is not bool: raise TypeError("loop guard must be boolean")
+        history.append({"gives": value})
+        if not again: return [entry["gives"] for entry in history]
+    raise ValueError("loop exceeded max_traversals")
+
+def _fold_items(items, initial, combine):
+    values = _value(items)
+    return [*values, _fold(values, initial, combine)]
+
+
 def _fold(items, initial, combine):
     value = _value(initial)
     for item in _value(items):
@@ -1377,13 +1414,14 @@ def _require_arrivals(ready):
     return 1
 
 
-def _score_span(span, parent, name, score, reason):
+def _score_span(span, parent, name, score, reason, evidence):
     score = _num(score)
     if not 0 <= score <= 1: raise ValueError("score must be between zero and one")
     if reason is not None and not isinstance(reason, str): raise TypeError("scorer reason must be a string")
     values = {key: _value(parent.fields[key]) for key in ("input", "output", "expected", "metadata") if key in parent.fields}
     fields = {"input": values, "output": {"score": score}, "scores": {name: score}}
     if reason is not None: fields["metadata"] = {"reason": reason}
+    if evidence is not None: fields.setdefault("metadata", {})["evidence"] = _value(evidence)
     span.log(**fields)
     parent.log(scores={**parent.fields.get("scores", {}), name: score})
 
@@ -1636,6 +1674,22 @@ function _standing(graphs: TimingGraph[], clock: Clock, context: ExecutionContex
 }
 
 class ExecutionContext {
+    parameters: Record<string, unknown> = {};
+    configure(defaults: Record<string, unknown>, choices: Record<string, string[]>, supplied: Record<string, unknown> | null): void {
+        function matches(expected: unknown, value: unknown): boolean {
+            if (typeof expected === "number") return Number.isFinite(value);
+            if (expected === null || typeof expected !== "object") return typeof expected === typeof value;
+            if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+            return Object.keys(expected).length === Object.keys(value).length && Object.entries(expected).every(([key, item]) =>
+                Object.hasOwn(value, key) && matches(item, (value as Record<string, unknown>)[key]));
+        }
+        if (typeof supplied !== "object" || Array.isArray(supplied)) throw new TypeError("parameters must be an object");
+        for (const [key, value] of Object.entries(supplied ?? {})) {
+            if (!Object.hasOwn(defaults, key) || !matches(defaults[key], value) ||
+                (Object.hasOwn(choices, key) && !choices[key].includes(value as string))) throw new Error("invalid parameter " + key);
+        }
+        this.parameters = {...defaults, ...supplied};
+    }
     systems: Record<string, unknown> = {};
     system<T>(name: string, fallback: T): T { return Object.hasOwn(this.systems, name) ? this.systems[name] as T : fallback; }
     explicit: boolean;
@@ -1926,6 +1980,30 @@ function _split_pick(branches: unknown[][], randomSource: () => number): number 
     return pick
 }
 
+function _collect_items(items: unknown, body: (item: any, index: number, count: number) => unknown, violation: string): unknown[] {
+    const values = _value(items)
+    if (!Array.isArray(values)) throw new TypeError("each needs a list")
+    if (values.length && violation) throw new Error(violation)
+    return values.flatMap((item, index) => _value(body(item, index, values.length)) as unknown[])
+}
+
+function _repeat_items(limit: any, body: (history: any[], current: any) => any, guard: (history: any[], current: any) => any): any[] {
+    const history: any[] = []
+    for (let i = 0; i <= limit; i++) {
+        const value = _value(body(history, null))
+        const again = _value(guard(history, value))
+        if (typeof again !== "boolean") throw new TypeError("loop guard must be boolean")
+        history.push({gives: value})
+        if (!again) return history.map(entry => entry.gives)
+    }
+    throw new Error("loop exceeded max_traversals")
+}
+
+function _fold_items(items: unknown, initial: unknown, combine: (accumulator: any, arrival: any) => unknown): unknown[] {
+    const values = _value(items)
+    return [...values, _fold(values, initial, combine)]
+}
+
 function _fold(items: unknown, initial: unknown, combine: (accumulator: any, arrival: any) => unknown): unknown {
     let value = _value(initial)
     for (const item of _value(items) as unknown[]) value = _value(combine(value, item))
@@ -2074,7 +2152,7 @@ function _require_arrivals(ready: unknown): number {
     return 1
 }
 
-function _score_span(span: Span, parent: Span, name: string, score: unknown, reason: unknown): void {
+function _score_span(span: Span, parent: Span, name: string, score: unknown, reason: unknown, evidence: unknown): void {
     const value = _num(score)
     if (value < 0 || value > 1) throw new RangeError("score must be between zero and one")
     if (reason !== null && typeof reason !== "string") throw new TypeError("scorer reason must be a string")
@@ -2083,7 +2161,7 @@ function _score_span(span: Span, parent: Span, name: string, score: unknown, rea
         if (key in parent.fields) input[key] = _value(parent.fields[key])
     }
     const fields: Record<string, unknown> = {input, output: {score: value}, scores: {[name]: value}}
-    if (reason !== null) fields.metadata = {reason}
+    if (reason !== null || evidence !== null) fields.metadata = {...(reason !== null ? {reason} : {}), ...(evidence !== null ? {evidence: _value(evidence)} : {})}
     span.log(fields)
     parent.log({scores: {...(parent.fields.scores as Record<string, unknown> ?? {}), [name]: value}})
 }
@@ -2471,6 +2549,27 @@ function _uuid(randomSource: () => number): string {
 }
 
 pub(in crate::mocking::code) const PY_LANGUAGE: &str = r#"
+def _language_repeat(limit, body, guard):
+    history = []
+    for _ in range(limit + 1):
+        value = body(history, None)
+        again = guard(history, value)
+        if type(again) is not bool: raise TypeError("loop guard must be boolean")
+        history.append({"gives": value})
+        if not again: return [entry["gives"] for entry in history]
+    raise ValueError("loop exceeded max_traversals")
+
+def _language_fold(items, initial, combine):
+    for item in items:
+        initial = combine(initial, item)
+    return [*items, initial]
+
+def _language_collect(items, body, violation):
+    if not isinstance(items, list): raise TypeError("each needs a list")
+    if items and violation: raise ValueError(violation)
+    return [value for index, item in enumerate(items) for value in body(item, index, len(items))]
+
+
 def _language_sequence(start, end):
     if type(start) is not int or type(end) is not int: raise TypeError("an interval endpoint must be an integer")
     return list(range(start, end + 1))
@@ -2577,6 +2676,29 @@ class _LanguageFloat {
     constructor(value: number) { this.value = value; }
     valueOf(): number { return this.value; }
 }
+function _language_repeat(limit: any, body: (history: any[], current: any) => any, guard: (history: any[], current: any) => any): any[] {
+    const history: any[] = []
+    for (let i = 0; i <= limit; i++) {
+        const value = body(history, null)
+        const again = guard(history, value)
+        if (typeof again !== "boolean") throw new TypeError("loop guard must be boolean")
+        history.push({gives: value})
+        if (!again) return history.map(entry => entry.gives)
+    }
+    throw new Error("loop exceeded max_traversals")
+}
+
+function _language_fold(items: unknown, initial: any, combine: (acc: any, item: any) => any): any {
+    if (!Array.isArray(items)) throw new TypeError("reduce needs a list")
+    return [...items, items.reduce(combine, initial)]
+}
+
+function _language_collect(items: unknown, body: (item: any, index: number, count: number) => any[], violation: string): any[] {
+    if (!Array.isArray(items)) throw new TypeError("each needs a list")
+    if (items.length && violation) throw new Error(violation)
+    return items.flatMap((item, index) => body(item, index, items.length))
+}
+
 function _language_sequence(start: any, end: any): number[] {
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) throw new TypeError("an interval endpoint must be an integer");
     return Array.from({length: end - start + 1}, (_, index) => start + index);
@@ -2829,6 +2951,7 @@ fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'s
             ("_uuid", "new_uuid"),
             ("_range", "sample_range"),
             ("_sequence", "integer_interval"),
+            ("_collect_items", "collect_items"),
             ("_fold", "fold_items"),
             ("_agent_result", "agent_result"),
             ("_slice", "slice_items"),
@@ -2865,6 +2988,7 @@ fn library_names(lang: ScorerLang, helpers: &[Helper]) -> Vec<(&'static str, &'s
             ("_uuid", "newUuid"),
             ("_range", "sampleRange"),
             ("_sequence", "integerInterval"),
+            ("_collect_items", "collectItems"),
             ("_fold", "foldItems"),
             ("_agent_result", "agentResult"),
             ("_slice", "sliceItems"),

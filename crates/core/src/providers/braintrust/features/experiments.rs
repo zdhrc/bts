@@ -188,6 +188,9 @@ pub fn preview(request: Request<'_>, client: Option<&Client>) -> Result<Value, E
                 "scorers": plan.definition.scorers,
                 "results": plan.results.iter().map(|result| json!({"case_id": result.row["id"], "events": result.events})).collect::<Vec<_>>(),
             });
+            if plan.definition.parameters.as_object().is_some_and(|values|!values.is_empty()) {
+                experiment["parameters"]=plan.definition.parameters.clone();
+            }
             // a synced dataset is named by the snapshot the rows were read from
             if client.is_some() {
                 experiment["dataset_id"] = json!(plan.dataset_id);
@@ -409,13 +412,44 @@ fn dependencies(client: &Client, model: &Model, selected: &[&Experiment]) -> Res
         }
         let dataset = lookup(client, "dataset", &experiment.dataset, "dataset_name", &experiment.dataset)?;
         let id = dataset["id"].as_str().unwrap().to_owned();
-        let (version, rows) = datasets::fetch_snapshot(client, &id).map_err(Error::from)?;
+        let source = crate::providers::braintrust::resources(model)
+            .datasets
+            .iter()
+            .find(|d| d.name == experiment.dataset)
+            .ok_or_else(|| invalid("missing dataset definition"))?;
+        if source.external_id.as_ref().is_some_and(|expected| *expected != id) {
+            return Err(invalid("external dataset identity mismatch"));
+        }
+        let (version, rows) = datasets::fetch_version(client, &id, source.version.clone()).map_err(Error::from)?;
         let rows = rows
             .into_values()
             .filter(|row| row["_object_delete"] != true)
             .collect::<Vec<_>>();
         if rows.is_empty() {
             return Err(invalid(format!("dataset {:?} has no rows", experiment.dataset)));
+        }
+        if let Some(review) = &source.approval {
+            let ids = rows
+                .iter()
+                .map(|row| {
+                    row["origin"]["id"]
+                        .as_str()
+                        .ok_or_else(|| invalid("reviewed case lacks log origin"))
+                })
+                .collect::<Result<_, _>>()?;
+            let observations = super::project::observations(client, &ids).map_err(invalid)?;
+            for row in &rows {
+                let original = &observations[row["origin"]["id"].as_str().unwrap()];
+                if original["scores"][review].as_f64() != Some(1.)
+                    || original["expected"].is_null()
+                    || original["expected"] != row["expected"]
+                    || original["input"] != row["input"]
+                {
+                    return Err(invalid(
+                        "review changed or case no longer approved, reconcile the dataset before running",
+                    ));
+                }
+            }
         }
         if version.is_none() {
             return Err(invalid(format!(
@@ -454,17 +488,20 @@ fn prepare<'a>(
                 return Err(invalid(format!("dataset {:?} has no cases", experiment.dataset)));
             }
             // a row is the case that syncs to its id, and a row no case syncs to was added to the dataset by hand
-            let declared = (crate::providers::braintrust::resources(model).datasets.iter())
+            let dataset = crate::providers::braintrust::resources(model)
+                .datasets
+                .iter()
                 .find(|dataset| dataset.name == experiment.dataset)
-                .map(|dataset| {
-                    (dataset.cases.iter().enumerate())
-                        .map(|(position, case)| {
-                            let id = datasets::row_id(&snapshot.project, &dataset.name, &case.name);
-                            (id, (position, case.name.as_str()))
-                        })
-                        .collect::<HashMap<_, _>>()
+                .ok_or_else(|| invalid(format!("unknown dataset {:?}", experiment.dataset)))?;
+            let cases = dataset.materialize(model).map_err(invalid)?;
+            let declared = cases
+                .iter()
+                .enumerate()
+                .map(|(position, case)| {
+                    let id = datasets::row_id(&snapshot.project, &dataset.name, &case.name);
+                    (id, (position, case.name.as_str()))
                 })
-                .unwrap_or_default();
+                .collect::<HashMap<_, _>>();
             // cases come in the order declared and other rows after them by id, so a preview and a write place a row alike
             let mut rows = (snapshot.rows.iter())
                 .map(|row| (declared.get(row["id"].as_str().unwrap_or("")).copied(), row))
@@ -493,13 +530,19 @@ fn prepare<'a>(
                     None => format!("{}/{}", experiment.dataset, row["id"].as_str().unwrap_or("")),
                 };
                 let row_seed = seed ^ u64::from_le_bytes(data::stable_uuid(&identity).as_bytes()[..8].try_into().unwrap());
-                let mut batch =
-                    data::experiment_result(model, experiment.task, row, index, row_seed, now).map_err(|error| {
-                        Error::Context {
-                            context: format!("experiment {:?}, row {}", experiment.name, row["id"]),
-                            source: Box::new(error.into()),
-                        }
-                    })?;
+                let mut batch = data::generation::configured_result(
+                    model,
+                    experiment.task,
+                    row,
+                    index,
+                    row_seed,
+                    now,
+                    &experiment.parameters,
+                )
+                .map_err(|error| Error::Context {
+                    context: format!("experiment {:?}, row {}", experiment.name, row["id"]),
+                    source: Box::new(error.into()),
+                })?;
                 batch.resolve_attachment_paths(path).map_err(Error::from)?;
                 let mut reuse = HashMap::new();
                 for attachment in &batch.attachments {
@@ -632,6 +675,17 @@ fn upload(
         let name = format!("{}-{}", plan.definition.name, &run[..8]);
         let context = format!("experiment {:?}, run {name:?}", plan.definition.name);
         let mut payload = json!({"project_id":client.config().project_id.to_string(),"name":name,"dataset_id":plan.dataset_id,"dataset_version":plan.dataset_version,"ensure_new":true,"metadata":{"synthetic":true,"bts_seed":seed,"bts_experiment":plan.definition.name,"bts_run":run}});
+        if let Some(name) = &plan.definition.eval {
+            payload["metadata"]["bts_eval"] = json!(name);
+        }
+        if plan
+            .definition
+            .parameters
+            .as_object()
+            .is_some_and(|values| !values.is_empty())
+        {
+            payload["metadata"]["bts_parameters"] = plan.definition.parameters.clone();
+        }
         if let Some(description) = &plan.definition.description {
             payload["description"] = json!(description);
         }
@@ -924,6 +978,153 @@ mod tests {
     }
 
     #[test]
+    fn retry_capture_replays_only_the_reached_input() {
+        let source = r#"
+(service:agent {input:[{id:"initial",attempt:1},{id:"retry",attempt:2}],output:main.output});
+(service)-|:control|->(main:task {input:service.input,output:"done"});
+(main)=|:each{items:main.input}|=>[
+    -|:calls|->(lookup:tool {input:context.item,output:self.input.attempt}),
+];
+(lookup)-|:control{guard:lookup.output > 1}|->(save:case{capture:(lookup)} {key:lookup.input.id,expected:2});
+(retries:dataset {flows:[(service)]});
+(replay:agent {input:{attempt:0},output:answer.output});
+(replay)-|:control|->(answer:task {input:replay.input,output:self.input.attempt});
+(match_score:scorer {score:context.output == context.expected ? 1:0});
+(run_retry:experiment {task:(replay),dataset:(retries),scorers:[(match_score)]});
+"#;
+        let compile = crate::providers::braintrust::mocking::compile;
+        let model = compile(source).unwrap();
+        let result = preview(
+            Request {
+                model: &model,
+                path: Path::new("."),
+                selectors: &[],
+                seed: 1,
+                now: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7200),
+            },
+            None,
+        )
+        .unwrap();
+        let rows = result["experiments"][0]["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let event = &rows[0]["events"][0];
+        assert_eq!(event["input"]["id"], "retry");
+        assert_eq!(event["output"], 2);
+        assert_eq!(event["metadata"]["bts_occurrence"]["iterations"], json!([1]));
+        assert!(compile(&source.replace("task:(replay)", "task:(lookup)")).is_err());
+        assert!(compile(&source.replace("key:lookup.input.id,", "")).is_err());
+    }
+
+    #[test]
+    fn approved_delays_compare_the_same_parcels_after_reordering() {
+        let source = r#"
+(app:agent {parameters:{policy:"check"},choices:{policy:["promise","check"]},input:{id:"A",days:2},output:root.output});
+(app)-|:control|->(root:task {input:app.input,output:app.parameters.policy == "check" && app.input.days > 0 ? "delayed" : "tomorrow"});
+(batch:vertex {rows:[{id:"A",days:2,verified:true},{id:"B",days:1,verified:false},{id:"C",days:0,verified:true}]});
+(batch)=|:each{items:batch.rows}|=>[-|:control|->(check:vertex {item:context.item})];
+(check)-|:control{guard:check.item.days > 0}|->(decision:feedback{flow:(batch)} {
+    review:(approval),row:check.item.id,category:check.item.verified ? "approve" : "reject",
+    comment:format("verify delay on {}",check.item.id)
+});
+(approval:review {type:"categorical",categories:{reject:0,approve:1}});
+(decision)-|:control{guard:decision.category == "approve"}|->(accepted:case {
+    origin:decision.row,key:decision.row,input:check.item,expected:check.item.days > 0 ? "delayed" : "tomorrow"
+});
+(approved:dataset {flows:[(batch)]});
+(checkscore:scorer {score:context.output == context.expected ? 1 : 0});
+(compare:eval {task:(app),dataset:(approved),scorers:[(checkscore)],parameters:{policy:"promise"}});
+(first:experiment {eval:(compare)});
+(second:experiment {eval:(compare),baseline:(first),parameters:{policy:"check"}});
+"#;
+        let compare = |source: &str| {
+            let model = crate::providers::braintrust::mocking::compile(source).unwrap();
+            let result = preview(
+                Request {
+                    model: &model,
+                    path: Path::new("."),
+                    selectors: &[],
+                    seed: 7,
+                    now: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7200),
+                },
+                None,
+            )
+            .unwrap();
+            let mut ids = std::collections::BTreeMap::new();
+            let experiments = &result["experiments"];
+            let first = experiments[0]["results"].as_array().unwrap();
+            let second = experiments[1]["results"].as_array().unwrap();
+            assert_eq!(first.len(), second.len());
+            for (a, b) in first.iter().zip(second) {
+                assert_eq!(a["case_id"], b["case_id"]);
+                let before = &a["events"][0];
+                let after = &b["events"][0];
+                assert_eq!(before["input"], after["input"]);
+                assert_eq!(before["output"], "tomorrow");
+                assert_eq!(after["output"], "delayed");
+                assert_eq!(after["output"], after["expected"]);
+                ids.insert(before["input"]["id"].as_str().unwrap().to_owned(), a["case_id"].clone());
+            }
+            ids
+        };
+        let first = compare(source);
+        assert_eq!(first.len(), 1);
+        let more = source.replace("days:0", "days:3");
+        let both = compare(&more);
+        assert_eq!(both.len(), 2);
+        assert_eq!(first["A"], both["A"]);
+        let reordered = more.replace(
+            r#"[{id:"A",days:2,verified:true},{id:"B",days:1,verified:false},{id:"C",days:3,verified:true}]"#,
+            r#"[{id:"C",days:3,verified:true},{id:"B",days:1,verified:false},{id:"A",days:2,verified:true}]"#,
+        );
+        assert_ne!(more, reordered);
+        assert_eq!(both, compare(&reordered));
+        // New customers inherit the same path. No review, case or eval changes.
+        let family=source.replace(r#"(batch:vertex {rows:[{id:"A",days:2,verified:true},{id:"B",days:1,verified:false},{id:"C",days:0,verified:true}]});"#,r#"
++(customer:vertex {id:{type:"string"},days:{type:"number"},verified:{type:"boolean"}});
++(member:vertex)-|:extends|->(customer);
+(existing:customer {id:"A",days:2,verified:true});
+(batch:vertex {rows:/:all {select:{id:c.id,days:c.days,verified:c.verified}} (c:customer)/});"#);
+        assert_eq!(compare(&family), first);
+        let with_member = compare(&format!(r#"{family} (newcomer:member {{id:"D",days:1,verified:true}});"#));
+        assert_eq!(with_member.len(), 2);
+        assert_eq!(with_member["A"], first["A"]);
+        assert!(with_member.contains_key("D"));
+    }
+
+    #[test]
+    fn configurations_are_scoped_to_each_experiment() {
+        let source = r#"
+(app:agent {parameters:{mode:"plain"},choices:{mode:["plain","short","long"]},input:"hello",output:root.output});
+(app)-|:control|->(root:task {input:app.input,output:app.parameters.mode});
+(example:case {input:"question"});
+(samples:dataset {cases:[(example)]});
+(check:scorer {score:1});
+(compare:eval {task:(app),dataset:(samples),scorers:[(check)],parameters:{mode:"short"}});
+(first:experiment {eval:(compare)});
+(second:experiment {eval:(compare),parameters:{mode:"long"}});
+"#;
+        let compile = crate::providers::braintrust::mocking::compile;
+        let model = compile(source).unwrap();
+        let result = preview(
+            Request {
+                model: &model,
+                path: Path::new("."),
+                selectors: &[],
+                seed: 1,
+                now: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7200),
+            },
+            None,
+        )
+        .unwrap();
+        for (index, mode) in ["short", "long"].iter().enumerate() {
+            let experiment = &result["experiments"][index];
+            assert_eq!(experiment["parameters"]["mode"], *mode);
+            assert_eq!(experiment["results"][0]["events"][0]["output"], *mode);
+        }
+        assert!(compile(&source.replace("mode:\"long\"", "mode:\"invalid\"")).is_err());
+    }
+
+    #[test]
     fn a_preview_draws_what_a_write_draws_from_the_synced_rows() {
         // the task samples and reads its place in the run, so a row drawn or placed differently would show
         let source = r#"(root:task{name: "answer"} {input: answer.input, output: {code: hex(8), place: context.trace_index, said: root.input}});
@@ -931,8 +1132,8 @@ mod tests {
 (answer)-|:control|->(root);
 (first:case{name: "first"} {input: hex(6)});
 (second:case{name: "second"} {input: hex(6)});
-(third:case{name: "third"} {input: hex(6)});
-(cases:dataset{name: "cases"} {cases: [(first), (second), (third)]});
+(batch:vertex)-|:control|->(third:case {input: hex(6)});
+(cases:dataset{name: "cases"} {cases: [(first), (second)],flows:[(batch)]});
 ("quality":scorer {score: 1});
 (run:experiment{name: "run"} {dataset: (cases), task: (root), scorers: [("quality")]});"#;
         let model = crate::providers::braintrust::mocking::compile(source).unwrap();
@@ -953,7 +1154,7 @@ mod tests {
         // the rows as a project holds them: under its own ids, in the order of those ids, with one added by hand
         let dataset = &crate::providers::braintrust::resources(&model).datasets[0];
         let mut rows = datasets::preview_rows(dataset, &model, path, now).unwrap();
-        for (row, case) in rows.iter_mut().zip(&dataset.cases) {
+        for (row, case) in rows.iter_mut().zip(dataset.materialize(&model).unwrap().iter()) {
             row["id"] = json!(datasets::row_id("project-1", &dataset.name, &case.name));
         }
         rows.push(json!({"id": "added-by-hand", "input": "typed in"}));

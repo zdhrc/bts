@@ -68,6 +68,9 @@ pub(crate) mod code {
         Firings,
         Float,
         Floor,
+        RepeatItems,
+        FoldItems,
+        Collect,
         Fold,
         Index,
         Join,
@@ -127,6 +130,9 @@ pub(crate) mod code {
                 Self::Firings => "_firings",
                 Self::Float => "_float",
                 Self::Floor => "_floor",
+                Self::RepeatItems => "_repeat_items",
+                Self::FoldItems => "_fold_items",
+                Self::Collect => "_collect_items",
                 Self::Fold => "_fold",
                 Self::Index => "_index",
                 Self::Join => "_join",
@@ -813,9 +819,14 @@ pub(crate) fn agent(
     traced: bool,
     unsupported: &Unsupported,
 ) -> Result<Agent, String> {
+    let (defaults, choices) =
+        crate::providers::agent::lowering::parameters(&model.walked.graph, agent.vertex, &[]).map_err(|e| e.diag().what)?;
     let mut agent = assemble(model, lang, false, &|told| {
         planned::body(model, agent, lang, told, unsupported)
     })?;
+    if defaults.as_object().is_some_and(|values| !values.is_empty()) {
+        inject_parameters(&mut agent, lang, &defaults, &choices)?;
+    }
     if !traced {
         untraced(&mut agent.functions);
     }
@@ -823,6 +834,67 @@ pub(crate) fn agent(
         inject_systems(&mut agent, lang)?;
     }
     Ok(agent)
+}
+
+fn context_start(function: &code::Function) -> Result<usize, String> {
+    function
+        .body
+        .iter()
+        .position(|statement| {
+            matches!(statement,Statement::Variable(Variable::Declare {
+            value:Expr::New{class,..},..
+        }) if class=="ExecutionContext")
+        })
+        .map(|i| i + 1)
+        .ok_or_else(|| "agent needs a run context".to_owned())
+}
+
+fn inject_parameters(agent: &mut Agent, lang: ScorerLang, defaults: &Json, choices: &Json) -> Result<(), String> {
+    fn literal(value: &Json) -> Expr {
+        match value {
+            Json::Null => Expr::Null,
+            Json::Number(n) => Expr::number(n),
+            Json::String(s) => Expr::string(s),
+            Json::Bool(b) => Expr::Bool(*b),
+            Json::Array(items) => Expr::Array(items.iter().map(literal).collect()),
+            Json::Object(fields) => Expr::Object(fields.iter().map(|(k, v)| (k.clone(), literal(v))).collect()),
+        }
+    }
+    let mut parameter = code::Parameter::new("parameters").with_default(Expr::Null);
+    if lang == ScorerLang::Typescript {
+        parameter = parameter.typed("Record<string, unknown> | null");
+    }
+    for function in &mut agent.functions {
+        let details = function.name == details_name(lang);
+        if !details && !matches!(function.name.as_str(), "run" | "run_traced" | "runTraced") {
+            continue;
+        }
+        let input = function
+            .parameters
+            .iter()
+            .position(|p| p.name == "input")
+            .ok_or("agent has no input")?;
+        function.parameters.insert(input + 1, parameter.clone());
+        if details {
+            let at = context_start(function)?;
+            function.body.insert(
+                at,
+                Statement::Evaluate(Expr::call(
+                    Expr::from("context").member("configure"),
+                    vec![literal(defaults), literal(choices), "parameters".into()],
+                )),
+            );
+        } else {
+            code::rewrite(&mut function.body, &mut |expr| {
+                if let Expr::Call { function, args, .. } = expr
+                    && matches!(&**function,Expr::Name(name) if name==details_name(lang))
+                {
+                    args.insert(1, "parameters".into());
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 // overrides last so positional calls still work
@@ -871,17 +943,9 @@ fn inject_systems(agent: &mut Agent, lang: ScorerLang) -> Result<(), String> {
         });
         if function.name == details_name(lang) {
             function.parameters.push(parameter.clone());
-            let at = function
-                .body
-                .iter()
-                .position(|statement| {
-                    matches!(statement, Statement::Variable(Variable::Declare {
-                        value: Expr::New { class, .. }, ..
-                    }) if class == "ExecutionContext")
-                })
-                .ok_or("a system needs a run context")?;
+            let at = context_start(function)?;
             function.body.insert(
-                at + 1,
+                at,
                 Statement::Variable(Variable::Assign {
                     name: Expr::from("context").member("systems"),
                     value: "systems".into(),
@@ -9612,6 +9676,7 @@ pub(crate) mod scoring {
         item: &Item<'_>,
         body: Vec<Statement>,
         fallback: Expr,
+        metadata: Expr,
         lang: ScorerLang,
     ) -> super::code::Function {
         use super::code::{Function, Parameter};
@@ -9633,14 +9698,14 @@ pub(crate) mod scoring {
             function.returns = Some("{ name: string; score: number; metadata: Record<string, unknown> }".into());
         }
         function.body = body;
-        function.body.push(Statement::Return(result(item.name, fallback)));
+        function.body.push(Statement::Return(result(item.name, fallback, metadata)));
         function
     }
-    fn result(name: &str, score: Expr) -> Expr {
+    fn result(name: &str, score: Expr, metadata: Expr) -> Expr {
         Expr::Object(vec![
             ("name".into(), Expr::string(name)),
             ("score".into(), score),
-            ("metadata".into(), Expr::Object(vec![])),
+            ("metadata".into(), metadata),
         ])
     }
     pub(in crate::mocking::code) struct Compiler<'m> {
@@ -9648,6 +9713,7 @@ pub(crate) mod scoring {
         pub imports: BTreeSet<&'static str>,
         pub helpers: BTreeSet<Helper>,
         pub next_loop: usize,
+        pub metadata: Expr,
         // calls to provider functions, none of which scorer code can run
         pub unsupported: bts_lang::Diags,
         loops: Vec<(String, String)>,
@@ -9665,6 +9731,7 @@ pub(crate) mod scoring {
                 imports: BTreeSet::new(),
                 helpers: BTreeSet::new(),
                 next_loop: 0,
+                metadata: Expr::Object(vec![]),
                 unsupported: vec![],
                 loops: vec![],
                 graph: None,
@@ -9673,10 +9740,21 @@ pub(crate) mod scoring {
             }
         }
         // starts on one scorer, whose expressions are read where it was written
-        pub fn scorer(&mut self, item: &Item<'m>) {
+        pub fn scorer(&mut self, item: &Item<'m>) -> Result<(), Error> {
             self.next_loop = 0;
             self.graph = Some(item.graph);
             self.functions = item.functions;
+            let mut fields = Vec::new();
+            for id in item.vertex.into_iter().flat_map(|id| &item.graph.vertices[id.0].fields) {
+                let binding = &item.graph.bindings[id.0];
+                if let [key] = binding.path.as_slice()
+                    && matches!(key.as_str(), "reason" | "evidence")
+                {
+                    fields.push((key.clone(), self.lower(&binding.value)?));
+                }
+            }
+            self.metadata = Expr::Object(fields);
+            Ok(())
         }
         fn need(&mut self, helper: Helper) {
             match helper {
@@ -9694,7 +9772,7 @@ pub(crate) mod scoring {
                         let condition = self.lower(&guarded.cond)?;
                         let mut then_body = self.steps(&guarded.steps, name)?;
                         if let Some(score) = &guarded.score {
-                            then_body.push(Statement::Return(result(name, self.lower(score)?)));
+                            then_body.push(Statement::Return(result(name, self.lower(score)?, self.metadata.clone())));
                         }
                         body.push(Statement::If {
                             condition,
@@ -9787,6 +9865,30 @@ pub(crate) mod scoring {
                 Value::Bool(value) => Expr::Bool(*value),
                 Value::Null => Expr::Null,
                 Value::BindingRef(id, _) => self.read(*id, Self::lower)?,
+                Value::Context {
+                    owner: bts_lang::ElementId::Edge(scope),
+                    path,
+                } if (path == &["prior_occurrences"] || path == &["current_value"]) => {
+                    Expr::Name(format!("{}_{}", path[0], scope.0))
+                }
+                Value::Context {
+                    owner: bts_lang::ElementId::Join(scope),
+                    path,
+                } if matches!(path.first().map(String::as_str), Some("accumulator" | "arrival")) => path
+                    .iter()
+                    .skip(if path[0] == "arrival" { 2 } else { 1 })
+                    .fold(Expr::Name(format!("fold_{}_{}", scope.0, path[0])), |v, k| {
+                        v.index(Expr::string(k))
+                    }),
+                Value::Context {
+                    owner: bts_lang::ElementId::Split(scope),
+                    path,
+                } if matches!(path.first().map(String::as_str), Some("item" | "index" | "count")) => path
+                    .iter()
+                    .skip(1)
+                    .fold(Expr::Name(format!("each_{}_{}", scope.0, path[0])), |value, key| {
+                        value.index(Expr::string(key))
+                    }),
                 Value::Context { path, .. } => {
                     let Some(first) = path.first() else {
                         return Err(Error::Unsupported {
@@ -10311,6 +10413,70 @@ pub(crate) mod scoring {
                         vec![self.lower(array)?, self.language_value(count)?, random],
                     )
                 }
+                Func::Repeat {
+                    scope,
+                    body,
+                    guard,
+                    limit,
+                } => {
+                    self.need(Helper::Language);
+                    let callback = |expr| Expr::Lambda {
+                        parameters: ["prior_occurrences", "current_value"]
+                            .iter()
+                            .map(|key| super::code::Parameter::new(format!("{key}_{}", scope.0)))
+                            .collect(),
+                        value: Box::new(expr),
+                    };
+                    Expr::call(
+                        "_language_repeat",
+                        vec![self.lower(limit)?, callback(self.lower(body)?), callback(self.lower(guard)?)],
+                    )
+                }
+                Func::Fold {
+                    scope,
+                    items,
+                    initial,
+                    combine,
+                } => {
+                    self.need(Helper::Language);
+                    Expr::call(
+                        "_language_fold",
+                        vec![
+                            self.lower(items)?,
+                            self.lower(initial)?,
+                            Expr::Lambda {
+                                parameters: ["accumulator", "arrival"]
+                                    .iter()
+                                    .map(|key| super::code::Parameter::new(format!("fold_{}_{key}", scope.0)))
+                                    .collect(),
+                                value: Box::new(self.lower(combine)?),
+                            },
+                        ],
+                    )
+                }
+                Func::Collect {
+                    scope,
+                    items,
+                    body,
+                    violation,
+                } => {
+                    self.need(Helper::Language);
+                    let parameters = ["item", "index", "count"]
+                        .iter()
+                        .map(|key| super::code::Parameter::new(format!("each_{}_{key}", scope.0)))
+                        .collect();
+                    Expr::call(
+                        "_language_collect",
+                        vec![
+                            self.lower(items)?,
+                            Expr::Lambda {
+                                parameters,
+                                value: Box::new(self.lower(body)?),
+                            },
+                            Expr::string(violation.as_deref().unwrap_or("")),
+                        ],
+                    )
+                }
                 Func::Sequence { start, end } => {
                     self.need(Helper::Language);
                     Expr::call(
@@ -10489,7 +10655,7 @@ pub(crate) mod scoring {
     // Every provider function call the scorer would emit, which scorer code cannot run.
     pub(crate) fn unsupported(item: &Item<'_>) -> bts_lang::Diags {
         let mut compiler = Compiler::new(ScorerLang::Python);
-        compiler.scorer(item);
+        let _ = compiler.scorer(item);
         // a failure for another reason is reported when the module is emitted
         let _ = compiler.steps(item.steps, item.name);
         let _ = compiler.lower(item.score);

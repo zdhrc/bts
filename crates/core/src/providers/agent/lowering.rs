@@ -233,6 +233,7 @@ fn lower_model(
             continue;
         }
         let agent = graph::VertexId(index);
+        parameters(model, agent, &[]).at(vertex.range)?;
         let check = AgentCheck::new(model, agent, supplied, &mut result).at(vertex.range)?;
         agents.push(check.check().at(vertex.range)?);
     }
@@ -300,8 +301,12 @@ fn scored(model: &graph::Model, functions: &[crate::mocking::Function], supplied
             scorer: graph::VertexId(index),
             reading: Vec::new(),
         };
-        for id in vertex.fields.iter().chain(&vertex.props) {
-            let binding = &mut scored.bindings[id.0];
+        // Object children have their own bindings, including nested evidence.
+        for binding in scored
+            .bindings
+            .iter_mut()
+            .filter(|b| b.owner == graph::ElementId::Vertex(graph::VertexId(index)))
+        {
             written.value(&mut binding.value, false).at(binding.range)?;
         }
     }
@@ -361,6 +366,16 @@ impl Inlined<'_> {
                 owner: graph::ElementId::Vertex(vertex),
                 path,
             } if inside => {
+                if self.model.vertices[vertex.0].def.derives(graph::kinds::Vars)
+                    && !self.supplied.walks(*vertex)
+                    && matches!(
+                        path.first().map(String::as_str),
+                        Some("input" | "output" | "expected" | "metadata")
+                    )
+                {
+                    *vertex = self.scorer;
+                    return Ok(());
+                }
                 let Some(supplied) = path.first().and_then(|key| self.supplied.value(*vertex, key)) else {
                     return Err(fixed.into());
                 };
@@ -377,7 +392,25 @@ impl Inlined<'_> {
                 *value = written;
                 return Ok(());
             }
-            G::Input { .. } if inside => return Err(fixed.into()),
+            G::Input { binding, .. } if inside => {
+                let mut sources = self.model.edges.iter().filter_map(|edge| {
+                    edge.wire
+                        .as_ref()
+                        .filter(|wire| wire.take == *binding)
+                        .map(|wire| (edge, wire))
+                });
+                let Some((edge, wire)) = sources.next() else {
+                    return Err("scorer preprocessing needs a connected input".into());
+                };
+                if sources.next().is_some() || !wire.arrivals.is_empty() || !edge.props.is_empty() {
+                    return Err(located(
+                        edge.range,
+                        "scorer preprocessing needs one unconditional source per input",
+                    ));
+                }
+                *value = self.field(wire.give)?.ok_or_else(|| located(edge.range, fixed))?;
+                return Ok(());
+            }
             // a condition that is already decided leaves only the branch it takes
             G::Cond { cond, then, otherwise } if inside => {
                 self.value(cond, true)?;
@@ -397,6 +430,8 @@ impl Inlined<'_> {
                     *value = taken;
                     return Ok(());
                 }
+                self.value(then, true)?;
+                return self.value(otherwise, true);
             }
             G::Func { func, .. } if inside => {
                 let draws = match func {
@@ -444,8 +479,101 @@ pub(crate) fn field<'a>(graph: &'a graph::Model, vertex: graph::VertexId, name: 
     })
 }
 
+/// Resolve invocation defaults without changing the agent or its callers.
+pub(crate) fn parameters(
+    model: &graph::Model,
+    agent: graph::VertexId,
+    overrides: &[graph::VertexId],
+) -> Result<(serde_json::Value, serde_json::Value), Error> {
+    use serde_json::Value as Json;
+    fn valid_key(key: &str) -> bool {
+        !key.is_empty() && !matches!(key, "__proto__" | "constructor" | "prototype")
+    }
+    fn same_type(a: &Json, b: &Json) -> bool {
+        match (a, b) {
+            (Json::Number(_), Json::Number(_)) | (Json::String(_), Json::String(_)) | (Json::Bool(_), Json::Bool(_)) => true,
+            (Json::Object(a), Json::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(key, item)| valid_key(key) && b.get(key).is_some_and(|other| same_type(item, other)))
+            }
+            _ => false,
+        }
+    }
+    // Resolve ordinary field references at every level. Prompt and model
+    // ownership stays with the defining provider. Only constant data crosses.
+    fn constant(model: &graph::Model, value: &graph::Value, remaining: usize) -> Option<Json> {
+        let next = remaining.checked_sub(1)?;
+        match resolved(model, value) {
+            graph::Value::Object(obj) => Some(Json::Object(
+                obj.elem
+                    .iter()
+                    .map(|f| Some((f.key.clone(), constant(model, &f.value, next)?)))
+                    .collect::<Option<_>>()?,
+            )),
+            graph::Value::Array(array) => Some(Json::Array(
+                array
+                    .elem
+                    .iter()
+                    .map(|v| match v {
+                        graph::ArrayElem::Item(v) => constant(model, v, next),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?,
+            )),
+            scalar => written(scalar),
+        }
+    }
+    let object = |id, key: &str| -> Result<serde_json::Map<String, Json>, Error> {
+        match field(model, id, key) {
+            None => Ok(Default::default()),
+            Some(value) => match constant(model, value, 128) {
+                Some(Json::Object(values)) => Ok(values),
+                _ => Err(format!("{key} needs a constant object").into()),
+            },
+        }
+    };
+    let mut values = object(agent, "parameters")?;
+    let choices = object(agent, "choices")?;
+    if values.is_empty() && field(model, agent, "parameters").is_some() {
+        return Err("agent parameters need at least one default".into());
+    }
+    for (key, options) in &choices {
+        let Some(default) = values.get(key) else {
+            return Err(format!("unknown parameter {key}").into());
+        };
+        let Some(items) = options.as_array() else {
+            return Err(format!("{key} choices need an array").into());
+        };
+        if !default.is_string()
+            || !items.contains(default)
+            || items
+                .iter()
+                .enumerate()
+                .any(|(i, v)| !same_type(default, v) || items[..i].contains(v))
+        {
+            return Err(format!("{key} needs distinct string choices including its default").into());
+        }
+    }
+    for (key, value) in &values {
+        if !same_type(value, value) || !valid_key(key) {
+            return Err(format!("invalid parameter {key}, use a named string, boolean, number or structured object").into());
+        }
+    }
+    for id in overrides {
+        for (key, value) in object(*id, "parameters")? {
+            let default = values.get_mut(&key).ok_or_else(|| format!("unknown parameter {key}"))?;
+            if !same_type(default, &value) || choices.get(&key).is_some_and(|c| !c.as_array().unwrap().contains(&value)) {
+                return Err(format!("invalid value for parameter {key}").into());
+            }
+            *default = value;
+        }
+    }
+    Ok((Json::Object(values), Json::Object(choices)))
+}
+
 // A value written out in full, with nothing in it to read or work out.
-fn written(value: &graph::Value) -> Option<serde_json::Value> {
+pub(crate) fn written(value: &graph::Value) -> Option<serde_json::Value> {
     use graph::Value;
     Some(match value {
         Value::Str(text) => text.clone().into(),
@@ -798,6 +926,13 @@ fn scorer(
             .ok_or("scorer needs a score or judge field")
             .at(vertex.range)?;
         called.binding(score)?;
+        // Inline metadata may refer to the surrounding trace. AgentCheck validates it
+        // in that scope. Standalone scorers have only the invocation context.
+        if !model.edges.iter().any(|edge| edge.target == graph::ElementId::Vertex(id)) {
+            for field in ["reason", "evidence"].into_iter().filter_map(binding) {
+                called.binding(field)?;
+            }
+        }
         let steps = binding("steps");
         if let Some(steps) = steps {
             called.binding(steps)?;
@@ -963,6 +1098,14 @@ impl<'a> Called<'a> {
     pub(crate) fn value(&mut self, value: &graph::Value) -> Result<(), Error> {
         use graph::Value as G;
         match value {
+            G::Context {
+                owner: graph::ElementId::Join(_),
+                path,
+            } if matches!(path.first().map(String::as_str), Some("accumulator" | "arrival")) => return Ok(()),
+            G::Context {
+                owner: graph::ElementId::Edge(_),
+                path,
+            } if (path == &["prior_occurrences"] || path == &["current_value"]) => return Ok(()),
             G::Context { owner, path } => {
                 // what a system holds and what it told a tool are kept by the run
                 let kept =
@@ -2612,8 +2755,10 @@ impl<'a> AgentCheck<'a> {
                     return Err(located(range, "scorer spans cannot contain child spans yet"));
                 }
                 let score = self.binding(vertex, "score").ok_or("scorer needs a score field").at(range)?;
-                if let Some(reason) = self.binding(vertex, "reason") {
-                    self.binding_value(reason)?;
+                for name in ["reason", "evidence"] {
+                    if let Some(id) = self.binding(vertex, name) {
+                        self.binding_value(id)?;
+                    }
                 }
                 self.name(vertex)?;
                 self.binding_value(score)?;
@@ -2763,6 +2908,9 @@ impl<'a> AgentCheck<'a> {
             return Ok(Written::Computed);
         };
         if vertex == self.agent {
+            if binding.path.first().is_some_and(|key| key == "parameters") {
+                return Ok(Written::Computed);
+            }
             // the input or a key of it, which the entry span holds
             if binding.path.first().is_none_or(|key| key != "input") {
                 return Err("only agent input can be read by its steps".into());
@@ -3009,6 +3157,10 @@ impl<'a> AgentCheck<'a> {
                 }
             }
             G::Context {
+                owner: graph::ElementId::Split(_),
+                path,
+            } if matches!(path.first().map(String::as_str), Some("item" | "index" | "count")) => Written::Computed,
+            G::Context {
                 owner: graph::ElementId::Join(join),
                 path,
             } if path
@@ -3048,7 +3200,11 @@ impl<'a> AgentCheck<'a> {
                 let Some(first) = path.first() else {
                     return Err("scorer context needs a field".into());
                 };
-                if path == &["trace_index"] || first == "actions" || first == super::kinds::SERVED {
+                if (path == &["prior_occurrences"] || path == &["current_value"])
+                    || path == &["trace_index"]
+                    || first == "actions"
+                    || first == super::kinds::SERVED
+                {
                     return Ok(Written::Computed);
                 }
                 if (owner.vertex())

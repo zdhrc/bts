@@ -14,6 +14,9 @@ pub struct Args {
     /// Show the planned changes without writing to Braintrust.
     #[arg(long)]
     dry_run: bool,
+    /// Render dataset rows as JSON without credentials or network access.
+    #[arg(long, requires = "dry_run")]
+    local: bool,
     /// Select a dataset. Repeat to select more.
     #[arg(long, value_name = "TRAVERSAL", value_parser = crate::cmd::parse_selector)]
     select: Vec<selection::ResourceSelector>,
@@ -24,6 +27,18 @@ impl Args {
         let model = crate::providers::SELECTED
             .compile_declared(&source.files(), true)
             .map_err(|diags| Error::Invalid(SourceDiags::module(&source, diags)))?;
+        if self.local {
+            use bts_core::providers::braintrust::{features::datasets, mocking::select_datasets};
+            let selected = select_datasets(&model, &self.select).map_err(|e| Error::Core(datasets::Error::Selection(e)))?;
+            let now = std::time::SystemTime::now();
+            let mut preview = vec![];
+            for dataset in selected {
+                let rows = datasets::preview_rows(dataset, &model, &self.from, now).map_err(Error::Core)?;
+                preview.push(serde_json::json!({"dataset":dataset.name,"rows":rows}));
+            }
+            println!("{}", serde_json::Value::Array(preview));
+            return Ok(());
+        }
         let client = crate::providers::SELECTED
             .client(&crate::providers::braintrust::config(&Settings::load()?)?)
             .map_err(Error::Client)?;
@@ -93,6 +108,7 @@ impl From<crate::config::Error> for Error {
 fn render_progress(event: bts_core::providers::braintrust::features::datasets::Progress) -> String {
     use bts_core::providers::braintrust::features::datasets::{CaseAction, Progress};
     match event {
+        Progress::External { name } => format!("verified external dataset {name:?}"),
         Progress::Created { name, dry_run } => format!("{} dataset {name:?}", if dry_run { "would create" } else { "created" }),
         Progress::DescriptionUpdated { name, dry_run } => format!(
             "{} dataset description {name:?}",

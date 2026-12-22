@@ -2,6 +2,8 @@
 
 pub const WORKFLOW: &str = r#"## Timers
 
+Use multiple timer states for changing traffic. Put workload on the source timer to supply the input when its start transition fires. Use a silent control transition for a closed period. Use guards, reset and weights for clock-dependent routing. Keep the single rate loop for stationary traffic.
+
 Declare the provider with `(time:provider);`. A `timer` vertex is a stretch of time. It states how long it takes in one of two ways:
 
 - `rate` is a number over a unit, as in `rate: "2/m"`, with `ms`, `s`, `m`, `h` or `d`. The time varies around that pace and is drawn on each visit, short more often than long.
@@ -195,7 +197,7 @@ pub const DEFINITIONS: &str = r#"## Time graph definitions
 
 A `timer` vertex states a `rate` or a `duration`, and not both. It emits no span. A length of time is an object of an `amount` and a `unit`. A timer that is a state of a timing graph a `system` holds may also state `after`, a length of time from the start of the clock, and a body of fields that hold while the system stands in it.
 
-A graph that times actions states each with `-|:times|->`. The `start` action is the time provider's own. A graph whose timer loops through `start` is no step of an agent. It leads to one agent with one `control` edge, and an agent is started by one such graph at most.
+A graph that times actions states each with `-|:times|->`. The `start` action is the time provider's own. A graph whose timer loops through `start` is no step of an agent. Use one `control` edge per target agent. Each receives its own stream at the full stated rate. Several graphs can start the same agent. Their volumes add, each with its own distribution.
 
 A `clock` vertex is written in a composition. It is no component and takes no action. It holds `now` and `elapsed`, which are read by name as `clock.now` and `clock.elapsed`.
 "#;

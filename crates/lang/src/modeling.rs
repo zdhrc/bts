@@ -8688,6 +8688,26 @@ impl Composer<'_> {
 }
 
 impl Model {
+    /// Check the structural contract of a selection whose members and edges
+    /// each occur exactly once in every group. The consumer establishes that
+    /// correspondence before reusing the definition as its materialization.
+    pub fn check_fixed_membership(&self, vertex: VertexId) -> Result<()> {
+        let range = self.vertices[vertex.0].range;
+        let selection = self
+            .subgraphs
+            .iter()
+            .find(|s| s.vertex == vertex)
+            .ok_or_else(|| error(range, "expected a subgraph selection"))?;
+        let scope = Scope::new(self, HashSet::new(), HashSet::new());
+        let check = Check {
+            model: self,
+            owner: ElementId::Vertex(vertex),
+            range,
+            scope: &scope,
+        };
+        kinds::structure(&check, selection)
+    }
+
     /// Lays a composition out as its members. A member that is a composition is replaced by its own members.
     pub fn composition(&self, composition: VertexId) -> Result<Layout> {
         let mut composer = Composer {
@@ -8791,6 +8811,11 @@ fn check_composition(model: &Model, composition: VertexId) -> Result<()> {
 /// rest about itself as data. A kind is extended by its type, and reads as a
 /// [`KindDef`](crate::KindDef) through `into`.
 pub mod kinds {
+    /// An action whose provider validates and advances its own clock domain.
+    /// Ordinary actions leave clock resets to the surrounding keeper.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ClockTransition;
+
     use crate::ext::{JoinBuilder, edge, join, split, vertex};
     use crate::model::{
         Acyclic, Connectivity, Construct, Direction, EdgeId, EdgeKind, ElementId, FieldType, Flow, JoinKind, KindDef,
@@ -9374,6 +9399,7 @@ pub mod kinds {
             };
             if let Some(reset) = cx.binding("reset")
                 && cx.kind().derives(Control)
+                && cx.kind().detail::<ClockTransition>().is_none()
             {
                 let model = cx.model();
                 let holders = std::iter::successors(Some(cx.element()), |at| {
@@ -10023,7 +10049,7 @@ pub mod kinds {
         true
     }
 
-    fn structure(cx: &Check<'_>, subgraph: &crate::Subgraph) -> Result<(), Diags> {
+    pub(super) fn structure(cx: &Check<'_>, subgraph: &crate::Subgraph) -> Result<(), Diags> {
         let positions: HashMap<_, _> = subgraph.vertices.iter().enumerate().map(|(i, id)| (*id, i)).collect();
         let n = positions.len();
         let class = |class| subgraph.classes.contains(&class);

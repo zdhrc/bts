@@ -1,4 +1,4 @@
-//! The eval entrypoints of a built agent, one for each experiment.
+//! The eval entrypoints of a built agent, for declared evals and experiments.
 use super::{CodeTarget, Error, registrations};
 use crate::mocking::code::{
     self, Assembly, CodeGroup, CodebaseContext, CodebasePlan, Judge, Module, SourceFile, Target, languages::Languages,
@@ -24,7 +24,7 @@ fn evals(model: &Model) -> Result<Vec<Evaluation<'_>>, String> {
     let mut plans = Vec::new();
     let mut names = HashSet::new();
     let resources = resources(model);
-    for experiment in &resources.experiments {
+    for experiment in resources.experiments.iter().chain(&resources.evals) {
         let matches = (model.agents.iter())
             .filter(|agent| agent.entry == experiment.task)
             .collect::<Vec<_>>();
@@ -123,9 +123,27 @@ pub(super) fn assemble(model: &Model, lang: ScorerLang, project: &str, seed: u64
     let exports = target.exports.into_inner();
     let mut files = Vec::new();
     for plan in &plans {
-        let rows = lowering::cases(model, &plan.dataset.name, &plan.dataset.cases, seed, lang).map_err(Error::Agent)?;
+        if plan.dataset.approval.is_some() {
+            return Err(Error::Agent(
+                "cannot embed an unverified review selection, use a synced dataset".into(),
+            ));
+        }
+        let rows = if plan.dataset.external_id.is_some() {
+            Vec::new()
+        } else {
+            let cases = plan.dataset.materialize(model).map_err(Error::Agent)?;
+            lowering::cases(model, &plan.dataset.name, &cases, seed, lang).map_err(Error::Agent)?
+        };
         files.extend(evaluation(plan, &rows, lang, project, &exports));
     }
+    // keep the eval entrypoint but skip a second run of its defaults
+    let bound = resources(model)
+        .experiments
+        .iter()
+        .filter_map(|plan| plan.eval.as_deref())
+        .collect::<HashSet<_>>();
+    let mut plans = plans;
+    plans.retain(|plan| !bound.contains(plan.experiment.name.as_str()));
     files.push(runner(&plans, lang, project));
     files.extend(scorers.files.into_iter().map(|mut file| {
         file.name = format!("src/evals/scorers/{}", file.name);
@@ -208,6 +226,70 @@ impl Target for EvaluationTarget {
     }
 }
 
+// The SDKs expose one schema per parameter. Python unwraps a model with a single value field.
+fn parameter_source(experiment: &Experiment, lang: ScorerLang) -> String {
+    use serde_json::Value;
+    let python = lang == ScorerLang::Python;
+    fn schema(value: &Value, python: bool) -> String {
+        match value {
+            Value::Object(fields) => {
+                let entries = fields
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", serde_json::to_string(k).unwrap(), schema(v, python)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if python {
+                    format!("TypedDict(\"Options\", {{{entries}}})")
+                } else {
+                    format!("z.object({{{entries}}}).strict()")
+                }
+            }
+            Value::Bool(_) => if python { "StrictBool" } else { "z.boolean()" }.into(),
+            Value::String(_) => if python { "StrictStr" } else { "z.string()" }.into(),
+            Value::Number(_) => if python { "StrictFloat" } else { "z.number().finite()" }.into(),
+            _ => unreachable!("checked agent parameter"),
+        }
+    }
+    let mut entries = Vec::new();
+    for (index, (name, value)) in experiment.parameters.as_object().unwrap().iter().enumerate() {
+        let key = serde_json::to_string(name).unwrap();
+        let ty = if let Some(options) = experiment.choices.get(name) {
+            if python {
+                format!(
+                    "Literal[{}]",
+                    options
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(Value::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else {
+                format!("z.enum({options})")
+            }
+        } else {
+            schema(value, python)
+        };
+        entries.push(if python {
+            format!("    {key}: create_model(\"Parameter{index}\", value=({ty}, DEFAULTS[{key}])),")
+        } else {
+            format!("    {key}: {ty}.default({value}),")
+        });
+    }
+    let fields = entries.join("\n");
+    if python {
+        let defaults = experiment.parameters.to_string();
+        format!(
+            "from typing import Literal\nfrom typing_extensions import TypedDict\nfrom pydantic import StrictBool, StrictFloat, StrictStr, create_model\n\nDEFAULTS = json.loads({defaults:?})\nPARAMETERS = {{\n{fields}\n}}\n"
+        )
+    } else {
+        format!(
+            "import {{ z }} from \"zod/v3\";\nexport const parameters = {{\n{fields}\n}};\nconst options = z.object(parameters).strict();\n"
+        )
+    }
+}
+
 fn evaluation(
     plan: &Evaluation<'_>,
     rows: &[serde_json::Value],
@@ -246,12 +328,32 @@ fn evaluation(
         .as_ref()
         .map(|value| serde_json::to_string(value).unwrap())
         .unwrap_or_else(|| "undefined".into());
+    let configured = experiment.parameters.as_object().is_some_and(|v| !v.is_empty());
+    let (schema, arguments, registration_params, hook_type) = if configured {
+        let schema = parameter_source(experiment, lang);
+        match lang {
+            ScorerLang::Python => (
+                schema,
+                ", parameters={**DEFAULTS, **(getattr(hooks, 'parameters', None) or {})}",
+                " parameters=PARAMETERS,",
+                "",
+            ),
+            ScorerLang::Typescript => (
+                schema,
+                ", options.parse(hooks.parameters ?? {})",
+                " parameters,",
+                ", parameters?: Record<string, unknown>",
+            ),
+        }
+    } else {
+        (String::new(), "", "", "")
+    };
     let (entrypoint, definition, contents, registration) = match lang {
         ScorerLang::Python => (
             format!("src/evals/{eval_stem}_eval.py"),
             format!("src/evals/{eval_stem}_definition.py"),
             format!(
-                "# generated by bts; edits will be overwritten.\nimport json\nfrom agents.{stem}.agent import run_traced\n{imports}\n\nfrom evals.datasets.{eval_stem}_cases import CASES\nSCORERS = [{scores}]\n\ndef task(input, hooks):\n    return run_traced(hooks.span, input)\n\ndef evaluate(project={project}, *, no_send_logs=False, base_experiment_id=None):\n    from braintrust import Eval\n    return Eval(project, experiment_name={experiment_name}, description=json.loads({description:?}), data=CASES, task=task, scores=SCORERS, no_send_logs=no_send_logs, base_experiment_name=None if no_send_logs or base_experiment_id else json.loads({baseline:?}), base_experiment_id=None if no_send_logs else base_experiment_id)\n"
+                "# generated by bts; edits will be overwritten.\nimport json\nfrom agents.{stem}.agent import run_traced\n{imports}\n\nfrom evals.datasets.{eval_stem}_cases import CASES\nSCORERS = [{scores}]\n{schema}\ndef task(input, hooks):\n    return run_traced(hooks.span, input{arguments})\n\ndef evaluate(project={project}, *, no_send_logs=False, base_experiment_id=None):\n    from braintrust import Eval\n    return Eval(project, experiment_name={experiment_name}, description=json.loads({description:?}), data=CASES, task=task, scores=SCORERS,{registration_params} no_send_logs=no_send_logs, base_experiment_name=None if no_send_logs or base_experiment_id else json.loads({baseline:?}), base_experiment_id=None if no_send_logs else base_experiment_id)\n"
             ),
             "\n# the SDK defers execution while the CLI discovers evals\nevaluate()\n",
         ),
@@ -259,7 +361,7 @@ fn evaluation(
             format!("src/evals/{eval_stem}.eval.ts"),
             format!("src/evals/{eval_stem}.definition.ts"),
             format!(
-                "// generated by bts; edits will be overwritten.\nimport {{Eval}} from \"braintrust\";\nimport {{runTraced}} from \"../agents/{stem}/agent.mts\";\n{imports}\n\nimport {{cases}} from \"./datasets/{eval_stem}.cases.ts\";\nexport {{cases}};\nexport const scorers = [{scores}];\nexport function task(input: unknown, hooks: {{span: Parameters<typeof runTraced>[0]}}): any {{\n    return runTraced(hooks.span, input);\n}}\nexport function evaluate(project={project}, noSendLogs=false, baseExperimentId?: string) {{\n    return Eval(project, {{experimentName: {experiment_name}, description: {ts_description}, data: cases, task, scores: scorers, baseExperimentName: noSendLogs || baseExperimentId ? undefined : {ts_baseline}, baseExperimentId: noSendLogs ? undefined : baseExperimentId}} , {{noSendLogs}});\n}}\n"
+                "// generated by bts; edits will be overwritten.\nimport {{Eval}} from \"braintrust\";\nimport {{runTraced}} from \"../agents/{stem}/agent.mts\";\n{imports}\n\nimport {{cases}} from \"./datasets/{eval_stem}.cases.ts\";\nexport {{cases}};\nexport const scorers = [{scores}];\n{schema}export function task(input: unknown, hooks: {{span: Parameters<typeof runTraced>[0]{hook_type}}}): any {{\n    return runTraced(hooks.span, input{arguments});\n}}\nexport function evaluate(project={project}, noSendLogs=false, baseExperimentId?: string) {{\n    return Eval(project, {{experimentName: {experiment_name}, description: {ts_description}, data: cases, task, scores: scorers,{registration_params} baseExperimentName: noSendLogs || baseExperimentId ? undefined : {ts_baseline}, baseExperimentId: noSendLogs ? undefined : baseExperimentId}} , {{noSendLogs}});\n}}\n"
             ),
             "\n// the SDK defers execution while the CLI discovers evals\nevaluate();\n",
         ),
@@ -281,6 +383,25 @@ fn evaluation(
             format!("src/evals/datasets/{eval_stem}.cases.ts"),
             format!("// generated by bts; edits will be overwritten.\nexport const cases = {data};\n"),
         ),
+    };
+    let snapshot = if let Some(id) = &plan.dataset.external_id {
+        let version = plan.dataset.version.as_deref();
+        match lang {
+            ScorerLang::Python => {
+                let pin = version.map_or(String::new(), |v| format!(", version={v:?}"));
+                format!(
+                    "from braintrust import init_dataset\n\ndef CASES():\n    return init_dataset(dataset_id={id:?}{pin})\n"
+                )
+            }
+            ScorerLang::Typescript => {
+                let pin = version.map_or(String::new(), |v| format!(", version: {v:?}"));
+                format!(
+                    "import {{initDataset}} from \"braintrust\";\nexport const cases = initDataset({{datasetId:{id:?}{pin}}});\n"
+                )
+            }
+        }
+    } else {
+        snapshot
     };
     vec![
         SourceFile {
@@ -423,6 +544,106 @@ mod tests {
     use code::Item;
 
     #[test]
+    fn shared_prompt_fields_and_external_dataset_reach_both_sdks() {
+        let model = crate::providers::braintrust::mocking::compile(
+            r#"
+(instructions:prompt {model:"model-a",system:"be specific",user:"{{question}}"});
+(app:agent {parameters:{engine:instructions.model,message:{text:instructions.system}},input:"hello",output:root.output});
+(app)-|:control|->(root:task {input:app.input,output:app.parameters.message.text});
+(remote:dataset {external_id:"aa7831a8-0e76-4907-b6d2-9b31884d295f"});
+(check:scorer {score:1});
+(compare:eval {task:(app),dataset:(remote),scorers:[(check)]});
+"#,
+        )
+        .unwrap();
+        for lang in [ScorerLang::Python, ScorerLang::Typescript] {
+            let files = assemble(&model, lang, "test", 42).unwrap();
+            let source = files.iter().map(|f| f.contents.as_str()).collect::<String>();
+            assert!(source.contains("model-a") && source.contains("be specific"));
+            assert!(source.contains("aa7831a8-0e76-4907-b6d2-9b31884d295f"));
+        }
+    }
+
+    #[test]
+    fn generated_eval_schemas_use_experiment_defaults_and_invocation_hooks() {
+        let model=crate::providers::braintrust::mocking::compile(r#"
+(app:agent {parameters:{mode:"plain",detail:{limit:12},flag:true},choices:{mode:["plain","short","long"]},input:"hello",output:root.output});
+(app)-|:control|->(root:task {input:app.input,output:app.parameters.mode});
+(example:case {input:"question"});
+(samples:dataset {cases:[(example)]});
+(check:scorer {score:1});
+(compare:eval {task:(app),dataset:(samples),scorers:[(check)],parameters:{mode:"short"}});
+(candidate:experiment {eval:(compare),parameters:{mode:"long"}});
+"#).unwrap();
+        for lang in [ScorerLang::Python, ScorerLang::Typescript] {
+            let files = assemble(&model, lang, "test", 42).unwrap();
+            let source = &files
+                .iter()
+                .find(|f| f.name.contains("candidate") && f.name.contains("definition"))
+                .unwrap()
+                .contents;
+            if lang == ScorerLang::Python {
+                assert!(source.contains("parameters=PARAMETERS") && source.contains("getattr(hooks, 'parameters'"));
+                assert!(source.contains("Literal[") && source.contains("TypedDict("));
+            } else {
+                assert!(source.contains("options.parse(hooks.parameters") && source.contains("z.enum("));
+                assert!(source.contains(r#".default("long")"#));
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_cases_read_an_agent_occurrence() {
+        let source = r#"
+(router:agent {input: {text:"Lost my password",label:"access"},output:predict.output});
+(router)-|:control|->(predict:task {input:router.input,output:"billing"});
+(predict)-|:calls{guard:predict.output != predict.input.label}|->(capture:case {
+    input:predict.input.text,expected:predict.input.label,metadata:{observed:predict.output},
+});
+(misroutes:dataset {flows:[(router)]});
+(quality:scorer {score: 1});
+(routing:eval {task:(router),dataset:(misroutes),scorers:[(quality)]});
+"#;
+        let model = crate::providers::braintrust::mocking::compile(source).unwrap();
+        for lang in [ScorerLang::Python, ScorerLang::Typescript] {
+            let files = assemble(&model, lang, "test", 42).unwrap();
+            let cases = &files.iter().find(|f| f.name.contains("datasets/routing")).unwrap().contents;
+            assert!(cases.contains("Lost my password") && cases.contains("access") && cases.contains("billing"));
+        }
+        let fixed =
+            crate::providers::braintrust::mocking::compile(&source.replace("output:\"billing\"", "output:\"access\"")).unwrap();
+        assert!(resources(&fixed).datasets[0].materialize(&fixed).unwrap().is_empty());
+    }
+
+    #[test]
+    fn standalone_evals_embed_each_matching_source_in_both_languages() {
+        let model = crate::providers::braintrust::mocking::compile(
+            r#"
++(incident:vertex)-|:extends|->(task);
+(app:agent {input: "test", output: root.output});
+(app)-|:control|->(root:task {input: app.input, output: self.input});
+(root)-|:calls|->(first:incident {input: "short-bed", output: "bad"});
+(first)-|:control|->(second:incident {input: "long-bed", output: "bad"});
+(errors:case {source: /:all {select: f} (f:incident)/, expected: "fixed"});
+(regression:dataset {cases: [(errors)]});
+(correct:scorer {score: 1});
+(cargo:eval {task: (app), dataset: (regression), scorers: [(correct)]});
+"#,
+        )
+        .unwrap();
+        for lang in [ScorerLang::Python, ScorerLang::Typescript] {
+            let files = assemble(&model, lang, "test", 42).unwrap();
+            let rows = &files
+                .iter()
+                .find(|file| file.name.contains("datasets/cargo"))
+                .unwrap()
+                .contents;
+            assert!(rows.contains("short-bed") && rows.contains("long-bed"), "{rows}");
+            assert_eq!(rows.matches("fixed").count(), 2);
+        }
+    }
+
+    #[test]
     fn selected_scorers_reject_output_collisions_with_unselected_definitions() {
         let model = crate::providers::braintrust::mocking::compile(
             r#"(task_root:task{name: "task"} {input: task.input, output: self.input});
@@ -517,6 +738,7 @@ mod tests {
         let score = Value::Num(Number::Int(1));
         let graph = bts_lang::Model::default();
         let items = [Item {
+            vertex: None,
             name: "quality",
             slug: "quality",
             score: &score,

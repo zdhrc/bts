@@ -16,7 +16,7 @@
 # a fact with a value, and an entity whose attributes add up
 (fare:fact)
     =|:exclusive|=>[
-        -|:control{weight: 1}|->(:given{value: 1240.5}),
+        -|:control{guard: desk.input.name == "Maya", weight: 1}|->(:given{value: 1240.5}),
         -|:control{weight: 1}|->(:given{value: 980}),
     ];
 (flight:entity)
@@ -48,8 +48,14 @@
         -|:control{weight: 1}|->(:policy{subject: "the flight", verb: "change"}),
     ];
 
-(desk:agent {input: {name: "Maya"}, output: t.output});
+(tickets:list)
+    =|:each{items: desk.input.seats}|=>[
+        -|:control|->(ticket:fact),
+    ];
+(ticket)-|:control|->(:given{value: {seat: context.item, position: context.index, total: context.count}});
+
+(desk:agent {input: {name: "Maya", seats: ["3D", "8A"]}, output: t.output});
 (desk)-|:control|->(t:task{name: "t"} {
     input: desk.input,
-    output: {policies: policies.text, fee: fee.text, fare: fare.value, flight: flight.attributes, holds: traveler.related.holds, who: traveler.attributes.name, ask: ask.text, said: maya.said, reasons: reasons.items},
+    output: {tickets: tickets.items, policies: policies.text, fee: fee.text, fare: fare.value, flight: flight.attributes, holds: traveler.related.holds, who: traveler.attributes.name, ask: ask.text, said: maya.said, reasons: reasons.items},
 });

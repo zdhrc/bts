@@ -476,6 +476,12 @@ impl<'a> Reader<'a> {
             ..EventFields::default()
         };
         (self.events[target].scores.get_or_insert_with(JsonMap::new)).insert(name.to_owned(), score);
+        if let Some(evidence) = self.outcome.yielded(occurrence, "evidence") {
+            fields
+                .metadata
+                .get_or_insert_with(JsonMap::new)
+                .insert("evidence".into(), self.json(evidence));
+        }
         match self.outcome.yielded(occurrence, "reason") {
             None => {}
             Some(reason @ Datum::Str(_)) => {
@@ -713,7 +719,7 @@ impl<'a> Reader<'a> {
                         }
                         // a field of the span that could not be computed fails the trace, any other field is not read
                         let read: &[&str] = match kind {
-                            EventKind::Scorer => &["score", "reason", "duration"],
+                            EventKind::Scorer => &["score", "reason", "evidence", "duration"],
                             _ => &[
                                 "input", "output", "expected", "error", "metadata", "metrics", "tags", "duration",
                             ],
@@ -1038,6 +1044,12 @@ pub(super) fn plan_streams(
     planned(model, order, groups.into(), seed, filter, when)
 }
 
+pub(super) struct Arrival<'a> {
+    pub seed: u64,
+    pub index: usize,
+    pub input: Option<&'a serde_json::Value>,
+}
+
 // only the systems and clock are shared across traces
 fn interleave(
     model: &Model,
@@ -1046,6 +1058,7 @@ fn interleave(
     filter: &WriteFilter,
     seed: u64,
     kept: Kept,
+    arrivals: &[Option<Arrival<'_>>],
 ) -> Result<Vec<Option<Completed>>, Error> {
     use bts_lang::walking::Execution;
     let walked = walked(model);
@@ -1060,7 +1073,8 @@ fn interleave(
         let plan = &agent.plan;
         let (mut walk, schedule) = walk.unwrap_or_else(|| {
             let schedule = Schedule::new(agent, filter, index, now, None);
-            let mut env = Mocking::with_systems(graph, plan, model.functions, &walked.supplied, seed, kept.clone());
+            let mut env = Mocking::with_systems(graph, plan, model.functions, &walked.supplied, seed, kept.clone())
+                .arrival(agent.vertex, arrivals.get(index).and_then(Option::as_ref));
             env.schedule = Some(schedule.clone());
             (Execution::new(graph, plan, env, index), schedule)
         });
@@ -1119,6 +1133,30 @@ fn planned(
     let keeping = keeping(graph);
     let kept = Kept::new(graph, seed);
     let whole = [order.len()];
+    let mut arrivals = Vec::new();
+    if let Some(when) = when
+        && when
+            .distributions
+            .iter()
+            .any(|d| matches!(d, super::super::Distribution::Scheduled { .. }))
+    {
+        for (group, &count) in groups.iter().enumerate() {
+            if let Some(super::super::Distribution::Scheduled { events, seed }) = when.distributions.get(group) {
+                if count != 0 && count != events.len() {
+                    return Err(Error::new(ErrorKind::Unsupported, graph.vertices[order[0].vertex.0].range));
+                }
+                arrivals.extend(events.iter().take(count).enumerate().map(|(index, (_, input))| {
+                    Some(Arrival {
+                        seed: *seed,
+                        index,
+                        input: input.as_ref(),
+                    })
+                }));
+            } else {
+                arrivals.resize_with(arrivals.len() + count, || None);
+            }
+        }
+    }
     let starts = when
         .filter(|_| kept.any())
         .and_then(|when| clocks(if groups.is_empty() { &whole } else { &groups }, when, when.over));
@@ -1131,7 +1169,7 @@ fn planned(
                 &fallback
             }
         };
-        interleave(model, &order, times, filter, seed, kept)?
+        interleave(model, &order, times, filter, seed, kept, &arrivals)?
     } else {
         Vec::new()
     };
@@ -1142,7 +1180,8 @@ fn planned(
         let (outcome, calls) = match ahead.get_mut(index).and_then(Option::take) {
             Some(outcome) => outcome,
             None => {
-                let mut environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed);
+                let mut environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed)
+                    .arrival(agent.vertex, arrivals.get(index).and_then(Option::as_ref));
                 if shared {
                     environment.schedule = Some(Schedule::new(agent, filter, index, Duration::ZERO, None));
                 }
@@ -1180,6 +1219,7 @@ pub(super) fn plan_experiment(
     row: &serde_json::Value,
     index: usize,
     seed: u64,
+    parameters: &serde_json::Value,
 ) -> Result<Plan, Error> {
     let walked = walked(model);
     let graph = &walked.graph;
@@ -1187,7 +1227,9 @@ pub(super) fn plan_experiment(
         .find(|agent| agent.plan.steps().iter().any(|step| step.element == ElementId::Vertex(task)))
         .expect("a validated experiment task belongs to an agent");
     let filter = "part.kind != \"scorer\"".parse().expect("valid scorer filter");
-    let mut environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed).fed(task, row);
+    let mut environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed)
+        .fed(task, row)
+        .configured(agent.vertex, parameters);
     if shared_windows(graph) {
         environment.schedule = Some(Schedule::new(agent, &filter, 0, Duration::ZERO, Some(task)));
     }
@@ -1235,6 +1277,122 @@ fn reads(graph: &bts_lang::Model, vertex: VertexId, name: &str) -> Option<Value>
     field(graph, vertex, name).map(|id| Value::BindingRef(id, graph.bindings[id.0].range))
 }
 
+/// Evidence requested for a reached step.
+pub(crate) enum Capture {
+    Fields,
+    WithSource(VertexId),
+}
+
+/// Read selected step occurrences without re-evaluating the fields feeding them.
+pub(crate) fn capture_steps(
+    model: &Model,
+    plan: &Walk,
+    seed: u64,
+    fields: &[&str],
+    mut capture: impl FnMut(VertexId) -> Option<Capture>,
+    mut emit: impl FnMut(VertexId, JsonMap<String, JsonValue>, Vec<Attachment>),
+) -> Result<(), Error> {
+    let walked = walked(model);
+    let graph = &walked.graph;
+    let environment = Mocking::new(graph, plan, model.functions, &walked.supplied, seed);
+    let outcome = ran(model, plan, &environment, 0)?;
+    let filter = WriteFilter::default();
+    let (mut events, mut attachments, mut epochs) = (vec![], vec![], vec![]);
+    let mut reader = Reader::new(
+        graph,
+        plan,
+        &outcome,
+        &filter,
+        0,
+        &[],
+        (&mut events, &mut attachments, &mut epochs),
+    );
+    for (index, occurrence) in outcome.steps() {
+        let Occurred::Step {
+            element: ElementId::Vertex(vertex),
+            ..
+        } = occurrence.what
+        else {
+            continue;
+        };
+        let Some(source) = capture(vertex) else {
+            continue;
+        };
+        if let Some((_, failure)) = occurrence.failed.first() {
+            return Err(failed(graph, plan, &outcome.failures[*failure]));
+        }
+        let mut values: JsonMap<_, _> = fields
+            .iter()
+            .filter_map(|&name| outcome.yielded(index, name).map(|v| (name.to_owned(), reader.json(v))))
+            .collect();
+        if let Capture::WithSource(source) = source {
+            let invalid = |message: &str| Error {
+                kind: ErrorKind::Unsupported,
+                range: graph.vertices[vertex.0].range,
+                detail: Some(message.into()),
+            };
+            // Match the same runtime iterations, never a sibling retry or a later visit.
+            let rounds = |i: usize| {
+                std::iter::successors(outcome.occurrences[i].parent, |p| outcome.occurrences[*p].parent)
+                    .filter(|p| matches!(outcome.occurrences[*p].what, Occurred::Round { .. } | Occurred::Move { .. }))
+                    .collect::<Vec<_>>()
+            };
+            let scope = rounds(index);
+            let mut matches = outcome.steps().filter(|(i, step)| {
+                *i < index
+                    && matches!(step.what,Occurred::Step{element,..} if element==ElementId::Vertex(source))
+                    && rounds(*i).iter().all(|p| scope.contains(p))
+            });
+            let (at, step) = matches
+                .next()
+                .ok_or_else(|| invalid("no preceding span in this occurrence scope"))?;
+            if matches.next().is_some() {
+                return Err(invalid("ambiguous span capture in this occurrence scope"));
+            }
+            let input = outcome
+                .yielded(at, "input")
+                .ok_or_else(|| invalid("captured span needs input for replay"))?;
+            values.insert("input".into(), reader.json(input));
+            let JsonValue::Object(metadata) = values
+                .entry("metadata".to_owned())
+                .or_insert_with(|| JsonValue::Object(JsonMap::new()))
+            else {
+                return Err(invalid("capture metadata must be an object"));
+            };
+            let positions = rounds(at)
+                .into_iter()
+                .rev()
+                .filter_map(|i| match outcome.occurrences[i].what {
+                    Occurred::Round { index, .. } | Occurred::Move { index, .. } => Some(index),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let mut evidence = JsonMap::from_iter([
+                (
+                    "span".to_owned(),
+                    JsonValue::from(serde_json::json!(graph.vertices[source.0].name)),
+                ),
+                (
+                    "address".to_owned(),
+                    JsonValue::from(serde_json::json!(step.address.indexes())),
+                ),
+                ("iterations".to_owned(), JsonValue::from(serde_json::json!(positions))),
+            ]);
+            if let Some(output) = outcome.yielded(at, "output") {
+                evidence.insert("output".into(), reader.json(output));
+            }
+            if metadata
+                .insert("bts_occurrence".into(), JsonValue::Object(evidence))
+                .is_some()
+            {
+                return Err(invalid("capture reserves metadata.bts_occurrence"));
+            }
+        }
+        emit(vertex, values, std::mem::take(reader.attachments));
+    }
+    Ok(())
+}
+
 /// The fields of a dataset case as one object: its input, and what is expected, its metadata and its tags when it has them.
 ///
 /// A case that takes its input from a trace or a span reads that step's input, and
@@ -1247,6 +1405,13 @@ pub(super) fn case_fields(
     sources: bool,
     seed: u64,
 ) -> Result<(JsonMap<String, JsonValue>, Vec<Attachment>), Error> {
+    if let CaseSource::Captured(fields, attachments) = &case.source {
+        let mut values = fields.clone();
+        if sources {
+            values.remove("origin");
+        }
+        return Ok((values, attachments.clone()));
+    }
     let walked = walked(model);
     let graph = &walked.graph;
     let plan = unfold(graph, ElementId::Vertex(case.vertex)).map_err(|diags| Error {
@@ -1273,6 +1438,7 @@ pub(super) fn case_fields(
     };
     let source = match &case.source {
         CaseSource::Inline => None,
+        CaseSource::Captured(..) => unreachable!(),
         CaseSource::Trace(id) | CaseSource::Span(id) => Some(("source", step(id))),
         CaseSource::Group(ids) => Some((
             "traces",
@@ -1302,6 +1468,9 @@ pub(super) fn case_fields(
         if let Some(value) = outcome.yielded(0, name) {
             fields.insert(name.to_owned(), reader.json(value));
         }
+    }
+    if !sources && let Some(value) = outcome.yielded(0, "origin") {
+        fields.insert("origin".into(), reader.json(value));
     }
     if sources && let Some((name, _)) = source {
         let read = outcome.yielded(0, name);

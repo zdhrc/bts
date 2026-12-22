@@ -1498,6 +1498,40 @@ pub enum Value {
 /// cause failures such as an invalid index or numeric overflow.
 #[derive(Debug, Clone)]
 pub enum Func {
+    /// Evaluate a step and its back-edge condition against completed occurrences.
+    Repeat {
+        /// Lexical owner of the history snapshot.
+        scope: EdgeId,
+        /// Value produced on each visit.
+        body: Box<Value>,
+        /// Whether to traverse the back edge.
+        guard: Box<Value>,
+        /// Maximum number of back-edge traversals.
+        limit: Box<Value>,
+    },
+    /// Append a reduction to its input sequence, evaluating the sequence once.
+    Fold {
+        /// Lexical owner of accumulator and arrival.
+        scope: JoinId,
+        /// Values in declared order.
+        items: Box<Value>,
+        /// Starting value, including for an empty collection.
+        initial: Box<Value>,
+        /// Next accumulator expression.
+        combine: Box<Value>,
+    },
+    /// Concatenate the arrays yielded by an each body, preserving item order.
+    /// Lowered values use the split as the lexical owner of item, index and count.
+    Collect {
+        /// Identity of the iteration scope.
+        scope: SplitId,
+        /// A structural violation common to every instance, dormant for an empty collection.
+        violation: Option<String>,
+        /// Collection evaluated once at entry.
+        items: Box<Value>,
+        /// Array expression evaluated once per item.
+        body: Box<Value>,
+    },
     /// The integers in an inclusive interval, in ascending order.
     Sequence {
         /// The first integer.
@@ -1769,7 +1803,19 @@ impl Value {
                 | Func::Ceil { value }
                 | Func::Abs { value } => vec![value],
                 Func::Replace { text, from, to } => vec![text, from, to],
-                Func::Clamp { value, min, max } => vec![value, min, max],
+                Func::Repeat {
+                    body: value,
+                    guard: min,
+                    limit: max,
+                    ..
+                }
+                | Func::Fold {
+                    items: value,
+                    initial: min,
+                    combine: max,
+                    ..
+                }
+                | Func::Clamp { value, min, max } => vec![value, min, max],
                 Func::Split {
                     text: first,
                     separator: second,
@@ -1789,6 +1835,11 @@ impl Value {
                 | Func::Sample {
                     array: first,
                     count: second,
+                }
+                | Func::Collect {
+                    items: first,
+                    body: second,
+                    ..
                 }
                 | Func::Sequence {
                     start: first,
@@ -1864,7 +1915,19 @@ impl Value {
                 | Func::Ceil { value }
                 | Func::Abs { value } => vec![value],
                 Func::Replace { text, from, to } => vec![text, from, to],
-                Func::Clamp { value, min, max } => vec![value, min, max],
+                Func::Repeat {
+                    body: value,
+                    guard: min,
+                    limit: max,
+                    ..
+                }
+                | Func::Fold {
+                    items: value,
+                    initial: min,
+                    combine: max,
+                    ..
+                }
+                | Func::Clamp { value, min, max } => vec![value, min, max],
                 Func::Split {
                     text: first,
                     separator: second,
@@ -1884,6 +1947,11 @@ impl Value {
                 | Func::Sample {
                     array: first,
                     count: second,
+                }
+                | Func::Collect {
+                    items: first,
+                    body: second,
+                    ..
                 }
                 | Func::Sequence {
                     start: first,

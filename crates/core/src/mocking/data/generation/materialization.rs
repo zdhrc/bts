@@ -19,6 +19,11 @@ pub enum Distribution {
     Even,
     /// Drawn in proportion to a rate over the clock, so busy stretches get more traces and quiet ones get gaps.
     Rate(Rate),
+    /// Explicit instants from a timed graph and optional invocation inputs.
+    Scheduled {
+        events: Vec<(Duration, Option<serde_json::Value>)>,
+        seed: u64,
+    },
 }
 
 impl FromStr for Distribution {
@@ -742,6 +747,13 @@ pub(super) fn clocks(groups: &[usize], when: &When<'_>, available: Duration) -> 
     let window_start = when.now.checked_sub(when.over).unwrap_or(UNIX_EPOCH);
     for (group, count) in groups.iter().enumerate() {
         let distribution = when.distributions.get(group).or(when.distributions.last());
+        if let Some(Distribution::Scheduled { events, .. }) = distribution {
+            if *count != 0 && *count != events.len() {
+                return None;
+            }
+            clocks.extend(events.iter().take(*count).map(|(at, _)| *at));
+            continue;
+        }
         let positions = match distribution {
             Some(Distribution::Rate(rate)) => Some(rate.positions(
                 *count,

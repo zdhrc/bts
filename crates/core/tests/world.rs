@@ -1067,11 +1067,6 @@ fn a_world_graph_rejects_what_a_walk_cannot_take() {
             "join kind `discriminator` is not supported by World",
         ),
         (
-            format!("(w:list)\n    =|:parallel|=>[\n        -|:control|->{policy},\n    ];"),
-            "w.text",
-            "split kind `parallel` is not supported by World",
-        ),
-        (
             format!("(w:list)-|:calls|->{policy};"),
             "w.text",
             "a walk follows `control` edges, not `calls`",
@@ -1080,13 +1075,6 @@ fn a_world_graph_rejects_what_a_walk_cannot_take() {
             "(w:list)-|:control|->(s:list)-|:control|->(w);".to_owned(),
             "w.text",
             "this walk is a step of a walk that is a step of it, and a walk cannot build itself",
-        ),
-        (
-            format!(
-                "(w:list)\n    =|:each{{items: 0..other.value - 1}}|=>[\n        -|:control|->{policy},\n    ];\n(other:fact)-|:control|->(:given{{value: 2}});"
-            ),
-            "w.text",
-            "an each split in a walk needs a fixed collection with at most 64 items",
         ),
         (
             format!(
@@ -1106,20 +1094,9 @@ fn a_world_graph_rejects_what_a_walk_cannot_take() {
             "this step gives nothing to `w`, its kind needs a `gives` field",
         ),
         (
-            format!("(w:list)-|:control{{guard: true}}|->{policy};"),
+            format!("(w:list)-|:control{{after: 1}}|->{policy};"),
             "w.text",
-            "a step outside a split is always taken, so its edge takes no properties",
-        ),
-        (
-            format!("(w:list)\n    =|:exclusive|=>[\n        -|:control{{weight: 1, guard: true}}|->{policy},\n    ];"),
-            "w.text",
-            "a weighted split in a walk chooses by weight alone",
-        ),
-        // one walk is built once, so it cannot be what a repeat repeats
-        (
-            "(w:list)\n    =|:each{items: 0..1}|=>[\n        -|:control|->(s:sentence),\n    ];\n(s)-|:control|->(:part{subject: \"a\", verb: \"be\"});".to_owned(),
-            "w.text",
-            "a walk inside an each split is built once for all iterations. Put an `either` with a split under it in the each branch",
+            "a control edge outside a walk split takes only guard",
         ),
         (
             "(w:entity)-|:control|->(:given{value: {a: 1}});\n(all:setting (w), (p));\n(p:vars {x: 1});".to_owned(),
@@ -1169,12 +1146,160 @@ fn world_gathers_its_settings_alongside_ordinary_constrained_graphs() {
             text: &source,
         }];
         let model = SELECTED.validate_files(&files, false).unwrap();
+        if minimum == 0 {
+            assert_eq!(outputs(&source, 0..1), [json!({"w":"hello"})]);
+            continue;
+        }
         let errors = SELECTED.prepare(&model).unwrap_err();
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].what, "world settings cannot enforce materialized graph constraints");
+        assert_eq!(errors[0].what, "subgraph violates degree bounds");
         assert_eq!(
             errors[0].r#where,
             model.vertices[model.names["gather"].vertex().unwrap().0].range
         );
     }
+}
+
+#[test]
+fn weighted_walks_skip_ineligible_weights_and_preserve_draws() {
+    let world = r#"(w:list)
+        =|:exclusive|=>[
+            -|:control{guard: a.input == "hi", weight: 2}|->(:given{value: "a"}),
+            -|:control{guard: true, weight: 1}|->(:given{value: "b"}),
+        ];"#;
+    let plain = world.replace("guard: a.input == \"hi\", ", "").replace("guard: true, ", "");
+    let source = shape(world, "w.items");
+    assert_eq!(outputs(&source, 0..32), outputs(&shape(&plain, "w.items"), 0..32));
+    let excluded = source
+        .replace("==", "!=")
+        .replace("weight: 2", "weight: 1 / ${len(a.input) - 2}");
+    assert_eq!(outputs(&excluded, 0..2), [json!(["b"]), json!(["b"])]);
+    assert_eq!(outputs(&excluded.replace("guard: true", "guard: false"), 0..1), [json!([])]);
+}
+
+#[test]
+fn walks_gather_participating_branches_in_order() {
+    let world = r#"(w:list)
+        =|:parallel|=>[
+            -|:control|->(:given{value: "first"}),
+            -|:control|->(:given{value: "second"}),
+        ]
+        =|:inclusive|=>[
+            -|:control{guard: a.input == "hi"}|->(:given{value: "third"}),
+            -|:control{guard: false}|->(:given{value: "skip"}),
+            -|:control{guard: true}|->(:given{value: "last"}),
+        ];"#;
+    assert_eq!(
+        outputs(&shape(world, "w.items"), 0..1),
+        [json!(["first", "second", "third", "last"])]
+    );
+}
+
+#[test]
+fn a_guard_skips_the_entire_world_path() {
+    let world = r#"(w:list)
+        -|:control{guard:a.input == "hi"}|->(:given{value:"first"})
+            -|:control|->(:given{value:"second"});
+(w)-|:control|->(:given{value:"always"});"#;
+    assert_eq!(
+        outputs(&shape(world, "w.items"), 0..1),
+        [json!(["first", "second", "always"])]
+    );
+    assert_eq!(
+        outputs(&shape(&world.replace("==", "!="), "w.items"), 0..1),
+        [json!(["always"])]
+    );
+}
+
+#[test]
+fn runtime_world_items() {
+    let world = r#"(size:fact)-|:control|->(:given{value: 70});
+    (rows:list) =|:each{items: 1..size.value}|=>[
+        -|:control|->(record:fact),
+    ];
+    (record)-|:control|->(:given{value: {id: context.item, index: context.index, total: context.count}});"#;
+    let rows = outputs(&shape(world, "rows.items"), 0..1);
+    assert_eq!(rows[0][69], json!({"id":70,"index":69,"total":70}));
+}
+
+#[test]
+fn nested_world_items_keep_empty_groups_and_rebind_the_inner_item() {
+    let world = r#"+(bucket:vertex {gives:{type:"array",value:context.steps}})-|:extends|->(walk);
+    (groups:fact)-|:control|->(:given{value: [[12, 19], [], [7]]});
+    (rows:list) =|:each{items: groups.value}|=>[
+        -|:control|->(group:bucket),
+    ];
+    (group) =|:each{items: context.item}|=>[
+        -|:control|->(:given{value: context.item + context.index}),
+    ];"#;
+    assert_eq!(outputs(&shape(world, "rows.items"), 0..1), [json!([[12, 20], [], [7]])]);
+}
+
+#[test]
+fn world_fields_follow_each_occurrence() {
+    let world = r#"(book:list)=|:each{items:[2,5]}|=>[-|:control|->(base:vertex {gives:null,n:~|:data {context.item}|~>})];
+    (base)-|:control|->(row:vertex {n:<~|(base).n|~,gives:self.n * 2});"#;
+    assert_eq!(outputs(&shape(world, "book.items"), 0..1), [json!([4, 10])]);
+}
+
+#[test]
+fn parallel_world_steps_synchronize_once() {
+    let world = r#"(book:list)=|:parallel|=>[-|debit:control|->(:given{value:2}),-|credit:control|->(:given{value:5})]
+    [|debit|,|credit|]=|:synchronize|=>(total:given{value:7});"#;
+    assert_eq!(outputs(&shape(world, "book.items"), 0..1), [json!([2, 5, 7])]);
+}
+
+#[test]
+fn reduce_world_occurrences_including_empty_collections() {
+    let world = r#"(book:list)=|:each{items:[2,5]}|=>[-|charges:control|->(:given{value:context.item * 2})]
+ [|charges|]=|:reduce{observe:"result",initial:0,combine:context.accumulator + context.arrival.value}|=>(total:vertex {gives:context.accumulator});"#;
+    assert_eq!(outputs(&shape(world, "book.items"), 0..1), [json!([4, 10, 14])]);
+    assert_eq!(
+        outputs(&shape(&world.replace("[2,5]", "[]"), "book.items"), 0..1),
+        [json!([0])]
+    );
+}
+
+#[test]
+fn bounded_world_loop_reads_prior_visits() {
+    let world = r#"(book:list)-|:control|->(attempt:vertex {gives:len(context.history.attempt)+1});
+ (attempt)-|:control{guard:source.gives < 3,max_traversals:2}|->(attempt);"#;
+    assert_eq!(outputs(&shape(world, "book.items"), 0..1), [json!([1, 2, 3])]);
+    let runaway = SELECTED.compile(&shape(&world.replace("< 3", "< 4"), "book.items")).unwrap();
+    let error = data::generate(
+        runaway,
+        1,
+        Duration::from_secs(60),
+        data::Distribution::Even,
+        UNIX_EPOCH + Duration::from_secs(90),
+        42,
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("max_traversals"), "{error}");
+    assert!(rejected(&shape(&world.replace(",max_traversals:2", ""), "book.items")).contains("max_traversals"));
+}
+
+#[test]
+fn materialized_degree_applies_only_to_reached_accounts() {
+    let source = shape(
+        r#"(book:list)=|:each{items:[2,5]}|=>[-|:control|->(entry:vertex {gives:context.item})];
+ (entry)-|next:control|->(debit:vertex {gives:context.item+1});
+ (account:subgraph{validate:"materialized",degree:{min:1}} (entry),(debit),|next|);"#,
+        "book.items",
+    );
+    assert_eq!(outputs(&source, 0..1), [json!([2, 3, 5, 6])]);
+    let invalid = source.replace("min:1", "min:2");
+    assert_eq!(outputs(&invalid.replace("[2,5]", "[]"), 0..1), [json!([])]);
+    let model = SELECTED.compile(&invalid).unwrap();
+    let result = data::generate(
+        model,
+        1,
+        Duration::from_secs(60),
+        data::Distribution::Even,
+        UNIX_EPOCH + Duration::from_secs(90),
+        42,
+    );
+    let message = result.err().unwrap().to_string();
+    assert!(message.contains("account item 0") && message.contains("degree"), "{message}");
 }

@@ -524,11 +524,20 @@ fn scorer_vertex_supports_span_and_callable_behaviors() {
     use bts_core::mocking::ScorerKind;
     use code::Emitter;
     let source = r#"
++(comparison:vertex{open:true})
+    -|:extends|->(vars)
+    -|:requires{output:{type:"any"}, expected:{type:"any"}}|->(context);
+(values:comparison {actual: ~|:data {context.output}|~>, target: context.expected});
+(result:vars {actual: <~|(values).actual|~, matches: self.actual == values.target});
+(checks:list)=|:each{items:[values.actual, values.target]}|=>[
+    -|:control|->(:given{value:context.item == "yes"}),
+];
 (checker:agent {input: "yes", output: root.output});
 (checker)-|:control|->(root:task {input: checker.input, output: self.input, expected: "yes"});
 (root)-|:calls{guard: source.input != "skip"}|->(quality:scorer{file: "checks"} {
-    score: context.output == context.expected ? 1: 0,
+    score: result.matches && !contains(checks.items, false) ? 1: 0,
     reason: "compared output to expected",
+    evidence: {checks:checks.items},
 });
 "#;
     let model = lower(source).unwrap();
@@ -557,6 +566,7 @@ fn scorer_vertex_supports_span_and_callable_behaviors() {
             .emit(
                 lang,
                 &[code::Item {
+                    vertex: Some(model.scorers[0].vertex),
                     name: "quality",
                     slug: "quality",
                     score,
@@ -588,6 +598,7 @@ fn scorer_vertex_supports_span_and_callable_behaviors() {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["score"], 1);
+        assert_eq!(value["metadata"]["evidence"]["checks"], json!([true, true]));
         let (program, file, runner) = match lang {
             ScorerLang::Python => (
                 "python3",
@@ -605,6 +616,7 @@ fn scorer_vertex_supports_span_and_callable_behaviors() {
         assert_eq!(value["spans"][0]["scores"]["quality"], 1);
         assert_eq!(value["spans"][1]["output"]["score"], 1);
         assert_eq!(value["spans"][1]["metadata"]["reason"], "compared output to expected");
+        assert_eq!(value["spans"][1]["metadata"]["evidence"]["checks"], json!([true, true]));
     }
     let standalone = lower("(quality:scorer {score: context.output == context.expected ? 1 : 0});").unwrap();
     assert!(standalone.agents.is_empty());
@@ -2536,6 +2548,7 @@ fn every_piece_of_a_world_agrees_in_data_and_code() {
         assert_eq!(output["said"], json!([output["ask"]]));
         assert_eq!(output["ask"], "can i change my flight?");
         assert_eq!(output["reasons"].as_array().unwrap().len(), 3);
+        assert_eq!(output["tickets"][1], json!({"seat":"8A", "position":1, "total":2}));
     }
     let distinct = |key: &str| {
         outputs
@@ -3746,6 +3759,7 @@ fn a_scorer_divides_two_integers_as_the_data_does() {
                 .emit(
                     lang,
                     &[code::Item {
+                        vertex: Some(scorer.vertex),
                         name,
                         slug: name,
                         score: value,
@@ -8131,5 +8145,200 @@ fn a_system_tool_in_a_graph_used_twice_is_one_function_keyed_by_its_request() {
             [[json!(1), json!(2)], [json!(1), json!(2)], [json!(3), json!(4)]],
             "{lang:?}"
         );
+    }
+}
+
+#[test]
+fn generated_agents_take_parameters_per_call() {
+    let model = lower(
+        r#"
+(app:agent {parameters:{mode:"plain"},choices:{mode:["plain","short"]},input:"question",output:root.output});
+(app)-|:control|->(root:task {input:app.input,output:app.parameters.mode});
+"#,
+    )
+    .unwrap();
+    for (lang, program, file, runner) in [
+        (
+            ScorerLang::Python,
+            "python3",
+            "check.py",
+            r#"from agents.app.agent import run
+import json
+try:
+    run(parameters={"mode":"bad"})
+    raise AssertionError("bad mode")
+except ValueError: pass
+print(json.dumps([run(),run(parameters={"mode":"short"}),run()]))"#,
+        ),
+        (
+            ScorerLang::Typescript,
+            "node",
+            "check.mts",
+            r#"import {run} from './agents/app/agent.mts'
+import assert from "node:assert/strict"
+assert.throws(() => run("question",{mode:"bad"}))
+console.log(JSON.stringify([run(),run("question",{mode:"short"}),run()]))"#,
+        ),
+    ] {
+        let values = execute_generated(&model, lang, program, file, runner);
+        assert_eq!(values, json!(["plain", "short", "plain"]));
+    }
+}
+
+#[test]
+fn world_keys_select_shared_records_across_agent_streams() {
+    let source = r#"
++(cancel_order:edge {id:{type:"string"}})-|:extends|->(action);
++(read_order:edge {id:{type:"string"}})-|:extends|->(action);
++(orders:graph
+    -|:entry|->(ready:vertex)
+        -|:cancel_order{guard:status[cancel_order.id] == "open"} {
+            status[cancel_order.id]:"cancelled",reply:"done",error:"already cancelled"
+        }|->(ready),
+    (ready)-|:read_order {reply:status[read_order.id]}|->(ready),
+)
+    -|:accepts|->(cancel_order)
+    -|:accepts|->(read_order);
+(store:system {status:{north:"open",south:"open"}} (records:orders),);
+(order:fact)-|:control|->(:given{value:"north"});
+(cancel:agent {input:order.value,output:change.output});
+(cancel)-|:control|->(change:task {input:cancel.input,output:update.error == null ? update.output : update.error})
+    -|:calls|->(update:tool{name:"cancel_order",system:store} {input:{id:change.input}});
+(track:agent {input:order.value,output:lookup.output});
+(track)-|:control|->(lookup:task {input:track.input,output:read.output})
+    -|:calls|->(read:tool{name:"read_order",system:store} {input:{id:lookup.input}});
+"#;
+    let run = |source: &str| {
+        let model = lower(source).unwrap();
+        let streams = model
+            .walked
+            .agents
+            .iter()
+            .map(|a| data::Stream {
+                agent: a.vertex,
+                count: 2,
+                distribution: data::Distribution::Even,
+            })
+            .collect::<Vec<_>>();
+        let batch = data::generate_streams(
+            model,
+            &streams,
+            Duration::from_secs(60),
+            UNIX_EPOCH + Duration::from_secs(120),
+            42,
+            &Default::default(),
+        )
+        .unwrap();
+        batch
+            .events
+            .iter()
+            .filter(|e| e.span_parents.is_empty())
+            .map(|e| e.output.as_ref().unwrap().project(&()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![
+        json!("done"),
+        json!("already cancelled"),
+        json!("cancelled"),
+        json!("cancelled"),
+    ];
+    assert_eq!(run(source), expected);
+    assert_eq!(run(source), expected);
+    assert_eq!(
+        run(&source.replace("track:agent {input:order.value", "track:agent {input:\"south\""))[2..],
+        [json!("open"), json!("open")]
+    );
+}
+
+#[test]
+fn claim_checks_share_reached_items_without_an_expected_value() {
+    let source = r#"
++(claims:vertex{open:true})
+    -|:extends|->(vars)
+    -|:requires{output:{type:"any"}}|->(context);
+(extract:claims {items:context.output});
+(checks:list)=|:each{items:extract.items}|=>[
+    -|:control|->(inspect:either),
+];
+(inspect)-|:control{guard: context.item.active}|->(:given{value:context.item.verified});
+(checker:agent {input: CLAIMS,output:root.output});
+(checker)-|:control|->(root:task {input:checker.input,output:self.input});
+(root)-|:calls|->(complete:scorer {evidence:{verified:checks.items},score: len(checks.items) > 0 && !contains(checks.items,false) ? 1 : 0});
+(complete)-|:control|->(supported:scorer {score: contains(checks.items,true) ? 1 : 0});
+"#;
+    for (input, scores) in [
+        ("[{active:true,verified:true},{active:true,verified:false}]", [0, 1]),
+        ("[]", [0, 0]),
+        ("[{active:true,verified:true},{active:false}]", [1, 1]),
+    ] {
+        let model = lower(&source.replace("CLAIMS", input)).unwrap();
+        let batch = data::generate(
+            model.clone(),
+            1,
+            Duration::from_secs(60),
+            data::Distribution::Even,
+            UNIX_EPOCH + Duration::from_secs(3600),
+            42,
+        )
+        .unwrap();
+        for (index, score) in scores.iter().enumerate() {
+            assert_eq!(
+                batch.events[index + 1].output.as_ref().unwrap().project(&()).unwrap()["score"],
+                *score as f64
+            );
+        }
+        for (lang, program, file, runner) in [
+            (
+                ScorerLang::Python,
+                "python3",
+                "check.py",
+                "from agents.checker.agent import run_details\nimport json\nprint(json.dumps([s['output']['score'] for s in run_details()['spans'][1:]]))",
+            ),
+            (
+                ScorerLang::Typescript,
+                "node",
+                "check.mts",
+                "import {runDetails} from './agents/checker/agent.mts'; console.log(JSON.stringify(runDetails().spans.slice(1).map(s=>s.output.score)))",
+            ),
+        ] {
+            let result = execute_generated(&model, lang, program, file, runner);
+            for (index, score) in scores.iter().enumerate() {
+                assert_eq!(result[index].as_f64(), Some(*score as f64));
+            }
+        }
+    }
+}
+
+#[test]
+fn world_reduction_is_shared_by_trace_and_generated_scorer() {
+    let source = r#"
++(claims:vertex{open:true})
+    -|:extends|->(vars)
+    -|:requires{output:{type:"any"}}|->(context);
+(extract:claims {items:context.output});
+(checks:list)=|:each{items:extract.items}|=>[-|seen:control|->(:given{value:context.item.ok ? 1 : 0})]
+ [|seen|]=|:reduce{observe:"result",initial:0,combine:context.accumulator + context.arrival.value}|=>(sum:vertex {gives:context.accumulator});
+(checker:agent {input:[{ok:true},{ok:false}],output:root.output});
+(checker)-|:control|->(root:task {input:checker.input,output:self.input});
+(root)-|:calls|->(ratio:scorer {evidence:{checks:checks.items},score:len(extract.items)==0 ? 0 : 1.0 * checks.items[len(extract.items)] / len(extract.items)});
+"#;
+    let model = lower(source).unwrap();
+    let batch = one_trace(source);
+    assert_eq!(batch.events[1].output.as_ref().unwrap().project(&()).unwrap()["score"], 0.5);
+    for (lang, program, file, runner) in [
+        (
+            ScorerLang::Python,
+            "python3",
+            "ratio.py",
+            "from agents.checker.agent import run_details\nimport json\nprint(json.dumps(run_details()['spans'][1]['output']['score']))",
+        ),
+        (
+            ScorerLang::Typescript,
+            "node",
+            "ratio.mts",
+            "import {runDetails} from './agents/checker/agent.mts'; console.log(JSON.stringify(runDetails().spans[1].output.score))",
+        ),
+    ] {
+        assert_eq!(execute_generated(&model, lang, program, file, runner).as_f64(), Some(0.5));
     }
 }
