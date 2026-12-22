@@ -1186,6 +1186,7 @@ pub(super) fn plan_experiment(
     row: &serde_json::Value,
     index: usize,
     seed: u64,
+    parameters: &serde_json::Value,
 ) -> Result<Plan, Error> {
     let walked = walked(model);
     let graph = &walked.graph;
@@ -1193,7 +1194,9 @@ pub(super) fn plan_experiment(
         .find(|agent| agent.plan.steps().iter().any(|step| step.element == ElementId::Vertex(task)))
         .expect("a validated experiment task belongs to an agent");
     let filter = "part.kind != \"scorer\"".parse().expect("valid scorer filter");
-    let mut environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed).fed(task, row);
+    let mut environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed)
+        .fed(task, row)
+        .configured(agent.vertex, parameters);
     if shared_windows(graph) {
         environment.schedule = Some(Schedule::new(agent, &filter, 0, Duration::ZERO, Some(task)));
     }

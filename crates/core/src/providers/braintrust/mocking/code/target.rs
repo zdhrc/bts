@@ -115,7 +115,7 @@ impl AgentTarget for CodeTarget {
         match lang {
             ScorerLang::Python => {
                 dependencies.push(("braintrust", "braintrust>=0.39,<1"));
-                if has("_scorer.py") {
+                if has("_scorer.py") || has("_definition.py") {
                     dependencies.push(("pydantic", "pydantic>=2,<3"));
                 }
                 if has("_judge.py") {
@@ -124,7 +124,7 @@ impl AgentTarget for CodeTarget {
             }
             ScorerLang::Typescript => {
                 dependencies.push(("braintrust", "^3.30.0"));
-                if has(".scorer.ts") {
+                if has(".scorer.ts") || has(".definition.ts") {
                     dependencies.push(("zod", "^4.0.0"));
                 }
                 if has(".judge.ts") {

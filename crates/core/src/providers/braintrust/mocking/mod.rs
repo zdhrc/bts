@@ -102,6 +102,10 @@ pub struct Dataset {
 /// A dataset evaluation definition linking a task, scorers, and optional baseline.
 #[derive(Debug, Clone)]
 pub struct Experiment {
+    /// Resolved agent defaults with eval and experiment overrides applied.
+    pub parameters: serde_json::Value,
+    /// Enumerated parameter values declared by the agent.
+    pub choices: serde_json::Value,
     /// The reusable eval behind this experiment, when referenced by name.
     pub eval: Option<String>,
     /// The name written in source.
@@ -535,7 +539,15 @@ fn resource(
         } else {
             &mut result.experiments
         };
+        let (parameters, choices) = if let Some(agent) = agents.iter().find(|agent| agent.entry == task) {
+            let layers = [definition, id];
+            crate::providers::agent::lowering::parameters(graph, agent.vertex, &layers[usize::from(id == definition)..])?
+        } else {
+            (serde_json::json!({}), serde_json::json!({}))
+        };
         definitions.push(Experiment {
+            parameters,
+            choices,
             eval: (definition != id).then(|| vertex_name(graph, definition)).transpose()?,
             name,
             description,

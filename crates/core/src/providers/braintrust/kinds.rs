@@ -68,6 +68,7 @@ static CASE: LazyLock<VertexKind> = LazyLock::new(|| {
 static EVAL: LazyLock<VertexKind> = LazyLock::new(|| {
     named("eval")
         .describes(Resource::Eval)
+        .field("parameters", T::Object)
         .field("description", T::String)
         .field("dataset", T::Any)
         .required()
@@ -80,6 +81,7 @@ static EVAL: LazyLock<VertexKind> = LazyLock::new(|| {
 static EXPERIMENT: LazyLock<VertexKind> = LazyLock::new(|| {
     named("experiment")
         .describes(Resource::Experiment)
+        .field("parameters", T::Object)
         .field("description", T::String)
         .field("eval", T::Any)
         .field("dataset", T::Any)

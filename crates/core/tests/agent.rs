@@ -8149,6 +8149,43 @@ fn a_system_tool_in_a_graph_used_twice_is_one_function_keyed_by_its_request() {
 }
 
 #[test]
+fn generated_agents_take_parameters_per_call() {
+    let model = lower(
+        r#"
+(app:agent {parameters:{mode:"plain"},choices:{mode:["plain","short"]},input:"question",output:root.output});
+(app)-|:control|->(root:task {input:app.input,output:app.parameters.mode});
+"#,
+    )
+    .unwrap();
+    for (lang, program, file, runner) in [
+        (
+            ScorerLang::Python,
+            "python3",
+            "check.py",
+            r#"from agents.app.agent import run
+import json
+try:
+    run(parameters={"mode":"bad"})
+    raise AssertionError("bad mode")
+except ValueError: pass
+print(json.dumps([run(),run(parameters={"mode":"short"}),run()]))"#,
+        ),
+        (
+            ScorerLang::Typescript,
+            "node",
+            "check.mts",
+            r#"import {run} from './agents/app/agent.mts'
+import assert from "node:assert/strict"
+assert.throws(() => run("question",{mode:"bad"}))
+console.log(JSON.stringify([run(),run("question",{mode:"short"}),run()]))"#,
+        ),
+    ] {
+        let values = execute_generated(&model, lang, program, file, runner);
+        assert_eq!(values, json!(["plain", "short", "plain"]));
+    }
+}
+
+#[test]
 fn claim_checks_share_reached_items_without_an_expected_value() {
     let source = r#"
 +(claims:vertex{open:true})

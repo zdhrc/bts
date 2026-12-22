@@ -2090,6 +2090,13 @@ impl Emitter<'_> {
         let binding = &self.graph.bindings[id.0];
         // the input of the agent, or a key of it, is held by the step it enters
         let target = if vertex == self.agent {
+            if binding.path.first().is_some_and(|key| key == "parameters") {
+                let mut result = Expr::from("context").member("parameters");
+                for key in &binding.path[1..] {
+                    result = Expr::op(Op::Index, vec![result, Expr::string(key)]);
+                }
+                return Ok(result);
+            }
             if binding.path.first().is_none_or(|key| key != "input") {
                 return Err("only agent input can be read by its steps".into());
             }

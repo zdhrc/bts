@@ -189,7 +189,19 @@ pub fn experiment_result(
     seed: u64,
     now: SystemTime,
 ) -> Result<EventBatch, Error> {
-    let plan = output::plan_experiment(model, task, row, index, seed).map_err(Error::Plan)?;
+    configured_result(model, task, row, index, seed, now, &serde_json::Value::Null)
+}
+
+pub(crate) fn configured_result(
+    model: &Model,
+    task: bts_lang::VertexId,
+    row: &serde_json::Value,
+    index: usize,
+    seed: u64,
+    now: SystemTime,
+    parameters: &serde_json::Value,
+) -> Result<EventBatch, Error> {
+    let plan = output::plan_experiment(model, task, row, index, seed, parameters).map_err(Error::Plan)?;
     // one trace is placed so that it ends now, whatever the window, and the window only has to hold it
     materialization::materialize(plan, Duration::from_secs(86_400), &Distribution::Even, now, None).map_err(Error::Materialize)
 }

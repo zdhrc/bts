@@ -233,6 +233,7 @@ fn lower_model(
             continue;
         }
         let agent = graph::VertexId(index);
+        parameters(model, agent, &[]).at(vertex.range)?;
         let check = AgentCheck::new(model, agent, supplied, &mut result).at(vertex.range)?;
         agents.push(check.check().at(vertex.range)?);
     }
@@ -478,8 +479,101 @@ pub(crate) fn field<'a>(graph: &'a graph::Model, vertex: graph::VertexId, name: 
     })
 }
 
+/// Resolve invocation defaults without changing the agent or its callers.
+pub(crate) fn parameters(
+    model: &graph::Model,
+    agent: graph::VertexId,
+    overrides: &[graph::VertexId],
+) -> Result<(serde_json::Value, serde_json::Value), Error> {
+    use serde_json::Value as Json;
+    fn valid_key(key: &str) -> bool {
+        !key.is_empty() && !matches!(key, "__proto__" | "constructor" | "prototype")
+    }
+    fn same_type(a: &Json, b: &Json) -> bool {
+        match (a, b) {
+            (Json::Number(_), Json::Number(_)) | (Json::String(_), Json::String(_)) | (Json::Bool(_), Json::Bool(_)) => true,
+            (Json::Object(a), Json::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(key, item)| valid_key(key) && b.get(key).is_some_and(|other| same_type(item, other)))
+            }
+            _ => false,
+        }
+    }
+    // Resolve ordinary field references at every level. Prompt and model
+    // ownership stays with the defining provider. Only constant data crosses.
+    fn constant(model: &graph::Model, value: &graph::Value, remaining: usize) -> Option<Json> {
+        let next = remaining.checked_sub(1)?;
+        match resolved(model, value) {
+            graph::Value::Object(obj) => Some(Json::Object(
+                obj.elem
+                    .iter()
+                    .map(|f| Some((f.key.clone(), constant(model, &f.value, next)?)))
+                    .collect::<Option<_>>()?,
+            )),
+            graph::Value::Array(array) => Some(Json::Array(
+                array
+                    .elem
+                    .iter()
+                    .map(|v| match v {
+                        graph::ArrayElem::Item(v) => constant(model, v, next),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()?,
+            )),
+            scalar => written(scalar),
+        }
+    }
+    let object = |id, key: &str| -> Result<serde_json::Map<String, Json>, Error> {
+        match field(model, id, key) {
+            None => Ok(Default::default()),
+            Some(value) => match constant(model, value, 128) {
+                Some(Json::Object(values)) => Ok(values),
+                _ => Err(format!("{key} needs a constant object").into()),
+            },
+        }
+    };
+    let mut values = object(agent, "parameters")?;
+    let choices = object(agent, "choices")?;
+    if values.is_empty() && field(model, agent, "parameters").is_some() {
+        return Err("agent parameters need at least one default".into());
+    }
+    for (key, options) in &choices {
+        let Some(default) = values.get(key) else {
+            return Err(format!("unknown parameter {key}").into());
+        };
+        let Some(items) = options.as_array() else {
+            return Err(format!("{key} choices need an array").into());
+        };
+        if !default.is_string()
+            || !items.contains(default)
+            || items
+                .iter()
+                .enumerate()
+                .any(|(i, v)| !same_type(default, v) || items[..i].contains(v))
+        {
+            return Err(format!("{key} needs distinct string choices including its default").into());
+        }
+    }
+    for (key, value) in &values {
+        if !same_type(value, value) || !valid_key(key) {
+            return Err(format!("invalid parameter {key}, use a named string, boolean, number or structured object").into());
+        }
+    }
+    for id in overrides {
+        for (key, value) in object(*id, "parameters")? {
+            let default = values.get_mut(&key).ok_or_else(|| format!("unknown parameter {key}"))?;
+            if !same_type(default, &value) || choices.get(&key).is_some_and(|c| !c.as_array().unwrap().contains(&value)) {
+                return Err(format!("invalid value for parameter {key}").into());
+            }
+            *default = value;
+        }
+    }
+    Ok((Json::Object(values), Json::Object(choices)))
+}
+
 // A value written out in full, with nothing in it to read or work out.
-fn written(value: &graph::Value) -> Option<serde_json::Value> {
+pub(crate) fn written(value: &graph::Value) -> Option<serde_json::Value> {
     use graph::Value;
     Some(match value {
         Value::Str(text) => text.clone().into(),
@@ -2814,6 +2908,9 @@ impl<'a> AgentCheck<'a> {
             return Ok(Written::Computed);
         };
         if vertex == self.agent {
+            if binding.path.first().is_some_and(|key| key == "parameters") {
+                return Ok(Written::Computed);
+            }
             // the input or a key of it, which the entry span holds
             if binding.path.first().is_none_or(|key| key != "input") {
                 return Err("only agent input can be read by its steps".into());

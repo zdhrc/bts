@@ -819,9 +819,14 @@ pub(crate) fn agent(
     traced: bool,
     unsupported: &Unsupported,
 ) -> Result<Agent, String> {
+    let (defaults, choices) =
+        crate::providers::agent::lowering::parameters(&model.walked.graph, agent.vertex, &[]).map_err(|e| e.diag().what)?;
     let mut agent = assemble(model, lang, false, &|told| {
         planned::body(model, agent, lang, told, unsupported)
     })?;
+    if defaults.as_object().is_some_and(|values| !values.is_empty()) {
+        inject_parameters(&mut agent, lang, &defaults, &choices)?;
+    }
     if !traced {
         untraced(&mut agent.functions);
     }
@@ -829,6 +834,67 @@ pub(crate) fn agent(
         inject_systems(&mut agent, lang)?;
     }
     Ok(agent)
+}
+
+fn context_start(function: &code::Function) -> Result<usize, String> {
+    function
+        .body
+        .iter()
+        .position(|statement| {
+            matches!(statement,Statement::Variable(Variable::Declare {
+            value:Expr::New{class,..},..
+        }) if class=="ExecutionContext")
+        })
+        .map(|i| i + 1)
+        .ok_or_else(|| "agent needs a run context".to_owned())
+}
+
+fn inject_parameters(agent: &mut Agent, lang: ScorerLang, defaults: &Json, choices: &Json) -> Result<(), String> {
+    fn literal(value: &Json) -> Expr {
+        match value {
+            Json::Null => Expr::Null,
+            Json::Number(n) => Expr::number(n),
+            Json::String(s) => Expr::string(s),
+            Json::Bool(b) => Expr::Bool(*b),
+            Json::Array(items) => Expr::Array(items.iter().map(literal).collect()),
+            Json::Object(fields) => Expr::Object(fields.iter().map(|(k, v)| (k.clone(), literal(v))).collect()),
+        }
+    }
+    let mut parameter = code::Parameter::new("parameters").with_default(Expr::Null);
+    if lang == ScorerLang::Typescript {
+        parameter = parameter.typed("Record<string, unknown> | null");
+    }
+    for function in &mut agent.functions {
+        let details = function.name == details_name(lang);
+        if !details && !matches!(function.name.as_str(), "run" | "run_traced" | "runTraced") {
+            continue;
+        }
+        let input = function
+            .parameters
+            .iter()
+            .position(|p| p.name == "input")
+            .ok_or("agent has no input")?;
+        function.parameters.insert(input + 1, parameter.clone());
+        if details {
+            let at = context_start(function)?;
+            function.body.insert(
+                at,
+                Statement::Evaluate(Expr::call(
+                    Expr::from("context").member("configure"),
+                    vec![literal(defaults), literal(choices), "parameters".into()],
+                )),
+            );
+        } else {
+            code::rewrite(&mut function.body, &mut |expr| {
+                if let Expr::Call { function, args, .. } = expr
+                    && matches!(&**function,Expr::Name(name) if name==details_name(lang))
+                {
+                    args.insert(1, "parameters".into());
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 // overrides last so positional calls still work
@@ -877,17 +943,9 @@ fn inject_systems(agent: &mut Agent, lang: ScorerLang) -> Result<(), String> {
         });
         if function.name == details_name(lang) {
             function.parameters.push(parameter.clone());
-            let at = function
-                .body
-                .iter()
-                .position(|statement| {
-                    matches!(statement, Statement::Variable(Variable::Declare {
-                        value: Expr::New { class, .. }, ..
-                    }) if class == "ExecutionContext")
-                })
-                .ok_or("a system needs a run context")?;
+            let at = context_start(function)?;
             function.body.insert(
-                at + 1,
+                at,
                 Statement::Variable(Variable::Assign {
                     name: Expr::from("context").member("systems"),
                     value: "systems".into(),

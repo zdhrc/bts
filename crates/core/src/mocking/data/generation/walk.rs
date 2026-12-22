@@ -784,6 +784,21 @@ impl<'a> Mocking<'a> {
         self
     }
 
+    pub(super) fn configured(mut self, agent: VertexId, parameters: &serde_json::Value) -> Self {
+        if parameters.as_object().is_some_and(|values| !values.is_empty()) {
+            for (index, binding) in self.model.bindings.iter().enumerate() {
+                if binding.owner == ElementId::Vertex(agent)
+                    && !binding.property
+                    && binding.path.first().is_some_and(|key| key == "parameters")
+                    && let Some(value) = binding.path[1..].iter().try_fold(parameters, |obj, key| obj.get(key))
+                {
+                    self.row.push((BindingId(index), Answer::Is(plain(value))));
+                }
+            }
+        }
+        self
+    }
+
     /// Gives one value in place of what is written, as an expression computed where the value is.
     pub fn supplying(mut self, binding: BindingId, value: Value) -> Self {
         self.row.push((binding, Answer::Reads(value)));

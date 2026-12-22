@@ -188,6 +188,9 @@ pub fn preview(request: Request<'_>, client: Option<&Client>) -> Result<Value, E
                 "scorers": plan.definition.scorers,
                 "results": plan.results.iter().map(|result| json!({"case_id": result.row["id"], "events": result.events})).collect::<Vec<_>>(),
             });
+            if plan.definition.parameters.as_object().is_some_and(|values|!values.is_empty()) {
+                experiment["parameters"]=plan.definition.parameters.clone();
+            }
             // a synced dataset is named by the snapshot the rows were read from
             if client.is_some() {
                 experiment["dataset_id"] = json!(plan.dataset_id);
@@ -493,13 +496,19 @@ fn prepare<'a>(
                     None => format!("{}/{}", experiment.dataset, row["id"].as_str().unwrap_or("")),
                 };
                 let row_seed = seed ^ u64::from_le_bytes(data::stable_uuid(&identity).as_bytes()[..8].try_into().unwrap());
-                let mut batch =
-                    data::experiment_result(model, experiment.task, row, index, row_seed, now).map_err(|error| {
-                        Error::Context {
-                            context: format!("experiment {:?}, row {}", experiment.name, row["id"]),
-                            source: Box::new(error.into()),
-                        }
-                    })?;
+                let mut batch = data::generation::configured_result(
+                    model,
+                    experiment.task,
+                    row,
+                    index,
+                    row_seed,
+                    now,
+                    &experiment.parameters,
+                )
+                .map_err(|error| Error::Context {
+                    context: format!("experiment {:?}, row {}", experiment.name, row["id"]),
+                    source: Box::new(error.into()),
+                })?;
                 batch.resolve_attachment_paths(path).map_err(Error::from)?;
                 let mut reuse = HashMap::new();
                 for attachment in &batch.attachments {
@@ -632,6 +641,17 @@ fn upload(
         let name = format!("{}-{}", plan.definition.name, &run[..8]);
         let context = format!("experiment {:?}, run {name:?}", plan.definition.name);
         let mut payload = json!({"project_id":client.config().project_id.to_string(),"name":name,"dataset_id":plan.dataset_id,"dataset_version":plan.dataset_version,"ensure_new":true,"metadata":{"synthetic":true,"bts_seed":seed,"bts_experiment":plan.definition.name,"bts_run":run}});
+        if let Some(name) = &plan.definition.eval {
+            payload["metadata"]["bts_eval"] = json!(name);
+        }
+        if plan
+            .definition
+            .parameters
+            .as_object()
+            .is_some_and(|values| !values.is_empty())
+        {
+            payload["metadata"]["bts_parameters"] = plan.definition.parameters.clone();
+        }
         if let Some(description) = &plan.definition.description {
             payload["description"] = json!(description);
         }
@@ -921,6 +941,39 @@ mod tests {
         assert_eq!(results["events"][1]["span_attributes"]["purpose"], "scorer");
         assert_eq!(results["events"][1]["output"]["metadata"]["reason"], "matched");
         assert_eq!(results["events"][1]["span_parents"], json!([results["events"][0]["span_id"]]));
+    }
+
+    #[test]
+    fn configurations_are_scoped_to_each_experiment() {
+        let source = r#"
+(app:agent {parameters:{mode:"plain"},choices:{mode:["plain","short","long"]},input:"hello",output:root.output});
+(app)-|:control|->(root:task {input:app.input,output:app.parameters.mode});
+(example:case {input:"question"});
+(samples:dataset {cases:[(example)]});
+(check:scorer {score:1});
+(compare:eval {task:(app),dataset:(samples),scorers:[(check)],parameters:{mode:"short"}});
+(first:experiment {eval:(compare)});
+(second:experiment {eval:(compare),parameters:{mode:"long"}});
+"#;
+        let compile = crate::providers::braintrust::mocking::compile;
+        let model = compile(source).unwrap();
+        let result = preview(
+            Request {
+                model: &model,
+                path: Path::new("."),
+                selectors: &[],
+                seed: 1,
+                now: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7200),
+            },
+            None,
+        )
+        .unwrap();
+        for (index, mode) in ["short", "long"].iter().enumerate() {
+            let experiment = &result["experiments"][index];
+            assert_eq!(experiment["parameters"]["mode"], *mode);
+            assert_eq!(experiment["results"][0]["events"][0]["output"], *mode);
+        }
+        assert!(compile(&source.replace("mode:\"long\"", "mode:\"invalid\"")).is_err());
     }
 
     #[test]

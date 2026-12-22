@@ -994,6 +994,21 @@ class ExecutionContext:
         self.explicit = now is not None
         self.began = _instant(now)
 
+    def configure(self, defaults, choices, supplied):
+        import math
+        def matches(default, value):
+            if isinstance(default, dict):
+                return isinstance(value, dict) and value.keys() == default.keys() and all(matches(d, value[k]) for k, d in default.items())
+            if type(default) in (int, float):
+                return type(value) in (int, float) and math.isfinite(value)
+            return type(default) is type(value)
+        if supplied is None: supplied = {}
+        if not isinstance(supplied, dict): raise TypeError("parameters must be an object")
+        for key, value in supplied.items():
+            if key not in defaults or not matches(defaults[key], value) or (key in choices and value not in choices[key]):
+                raise ValueError(f"invalid parameter {key}")
+        self.parameters = {**defaults, **supplied}
+
     def system(self, name, default): return default if self.systems is None else self.systems.get(name, default)
     def parallel(self, lanes=None): return Parallel(self, lanes)
     # the time of day where the run has got to, in UTC
@@ -1659,6 +1674,22 @@ function _standing(graphs: TimingGraph[], clock: Clock, context: ExecutionContex
 }
 
 class ExecutionContext {
+    parameters: Record<string, unknown> = {};
+    configure(defaults: Record<string, unknown>, choices: Record<string, string[]>, supplied: Record<string, unknown> | null): void {
+        function matches(expected: unknown, value: unknown): boolean {
+            if (typeof expected === "number") return Number.isFinite(value);
+            if (expected === null || typeof expected !== "object") return typeof expected === typeof value;
+            if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+            return Object.keys(expected).length === Object.keys(value).length && Object.entries(expected).every(([key, item]) =>
+                Object.hasOwn(value, key) && matches(item, (value as Record<string, unknown>)[key]));
+        }
+        if (typeof supplied !== "object" || Array.isArray(supplied)) throw new TypeError("parameters must be an object");
+        for (const [key, value] of Object.entries(supplied ?? {})) {
+            if (!Object.hasOwn(defaults, key) || !matches(defaults[key], value) ||
+                (Object.hasOwn(choices, key) && !choices[key].includes(value as string))) throw new Error("invalid parameter " + key);
+        }
+        this.parameters = {...defaults, ...supplied};
+    }
     systems: Record<string, unknown> = {};
     system<T>(name: string, fallback: T): T { return Object.hasOwn(this.systems, name) ? this.systems[name] as T : fallback; }
     explicit: boolean;

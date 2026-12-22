@@ -42,6 +42,9 @@ fn named(name: &str) -> ext::VertexBuilder {
 static AGENT: LazyLock<VertexKind> = LazyLock::new(|| {
     named("agent")
         .describes(Role::Agent)
+        .field("parameters", T::Object)
+        .role("input")
+        .field("choices", T::Object)
         .property("description", T::String)
         .field("input", T::Any)
         .role("input")
