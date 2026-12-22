@@ -53,20 +53,30 @@ fn plan<'a>(item: &'a Item, client: &Client) -> Result<Plan<'a>, String> {
     } else {
         body["project_id"] = json!(project);
         query.push(("project_id", project.as_str()));
-        if item.kind == "review" {
+        if item.kind == "discovery" {
+            query.push(("limit", "100"));
+        } else if item.kind == "review" {
             query.push(("project_score_name", item.name.as_str()));
         } else {
             query.push(("slug", item.body["slug"].as_str().unwrap()));
         }
     }
     let path = match item.kind {
+        "discovery" => "/v1/project_automation",
         "review" => "/v1/project_score",
         "view" => "/v1/view",
         "custom_view" => "/v1/function",
         "prompt" => "/v1/prompt",
         _ => return Err("unknown project resource".into()),
     };
-    let rows = client::get_objects(client, path, &query).map_err(|e| e.to_string())?;
+    let mut rows = client::get_objects(client, path, &query).map_err(|e| e.to_string())?;
+    if item.kind == "discovery" {
+        // The server accepts project_id but rejects the SDK's name filter.
+        if rows.len() >= 100 {
+            return Err("incomplete project automation list, cannot verify uniqueness".into());
+        }
+        rows.retain(|r| r["name"] == item.name);
+    }
     let Some(remote) = client::single(rows, item.kind, &item.name).map_err(|e| e.to_string())? else {
         return Ok(Plan {
             item,
@@ -75,6 +85,11 @@ fn plan<'a>(item: &'a Item, client: &Client) -> Result<Plan<'a>, String> {
             action: "create",
         });
     };
+    if item.kind == "discovery"
+        && (remote["config"]["product_origin"] != "patterns" || remote["config"]["event_type"] != "windowed")
+    {
+        return Err("name belongs to another automation".into());
+    }
     for key in [
         "project_id",
         "object_id",
@@ -324,6 +339,99 @@ pub fn write_feedback(client: &Client, rows: &[Value]) -> Result<usize, String> 
     Ok(pending.len())
 }
 
+fn summarize(m: &super::super::mocking::Monitor, rows: &[Value]) -> Value {
+    let mut measures = json!({});
+    let mut breaches = vec![];
+    let mut candidates = std::collections::BTreeSet::new();
+    let mut incomplete = false;
+    for (metric, limit) in [("quality", m.quality_min), ("latency", m.latency_max), ("cost", m.cost_max)] {
+        let Some(limit) = limit else { continue };
+        let below = metric == "quality";
+        let violates = |x: f64| if below { x < limit } else { x > limit };
+        let mut values = Vec::new();
+        for row in rows {
+            let value = match metric {
+                "quality" => row["scores"][m.score.as_deref().unwrap()].as_f64(),
+                "cost" => row["metrics"]["cost"].as_f64(),
+                _ => row["metrics"]["end"]
+                    .as_f64()
+                    .zip(row["metrics"]["start"].as_f64())
+                    .map(|(end, start)| end - start),
+            };
+            if let Some(v) = value.filter(|v| *v >= 0.0) {
+                values.push((row, v));
+            }
+        }
+        let mean = (!values.is_empty()).then(|| values.iter().map(|(_, v)| v).sum::<f64>() / values.len() as f64);
+        incomplete |= values.is_empty() || values.len() != rows.len();
+        if mean.is_some_and(violates) {
+            breaches.push(metric);
+            candidates.extend(
+                values
+                    .iter()
+                    .filter(|(_, v)| violates(*v))
+                    .filter_map(|(r, _)| r["id"].as_str()),
+            );
+        }
+        measures[metric] = json!({"mean":mean,"limit":limit,"measured":values.len(),"missing":rows.len()-values.len()});
+    }
+    json!({"name":m.name,"span":m.span,"rows":rows.len(),"incomplete":incomplete,"measures":measures,"breaches":breaches,"review":m.review,"candidates":candidates})
+}
+
+/// Read one half-open monitoring window, leaving review and notification writes explicit.
+pub fn monitoring(
+    client: &Client,
+    model: &crate::mocking::Model,
+    selectors: &[ResourceSelector],
+    at: i64,
+) -> Result<Vec<Value>, String> {
+    let monitors = &super::super::resources(model).monitors;
+    for s in selectors {
+        if s.kind != "monitor" || !monitors.iter().any(|m| m.name == s.name) {
+            return Err(format!("unknown monitor {}", s.name));
+        }
+    }
+    let timestamp = |t| {
+        chrono::DateTime::from_timestamp(t, 0)
+            .map(|v| v.to_rfc3339())
+            .ok_or("invalid window")
+    };
+    let end = timestamp(at)?;
+    let mut reports = vec![];
+    for m in monitors
+        .iter()
+        .filter(|m| selectors.is_empty() || selectors.iter().any(|s| s.name == m.name))
+    {
+        let start = timestamp(at.checked_sub(m.window).ok_or("invalid window")?)?;
+        let query = format!(
+            "SELECT id, scores, metrics FROM project_logs('{}') WHERE span_attributes.name = '{}' AND created >= '{}' AND created < '{}' LIMIT 1000",
+            client.config().project_id,
+            m.span,
+            start,
+            end
+        );
+        let page = client::checked(
+            client
+                .post("/btql")
+                .json(&json!({"query":query,"brainstore_realtime":true}))
+                .retryable()
+                .send()
+                .map_err(|e| e.to_string())?,
+            "read monitor window",
+        )
+        .map_err(|e| e.to_string())?;
+        let rows = page["data"].as_array().ok_or("missing monitor rows")?;
+        if rows.len() > 999 {
+            return Err("monitor exceeds 999 spans, narrow the window".into());
+        }
+        let mut report = summarize(m, rows);
+        report["start"] = json!(start);
+        report["end"] = json!(end);
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,6 +588,25 @@ mod tests {
     }
 
     #[test]
+    fn discovery_defaults_to_paused_and_preserves_other_automations() {
+        let model = compile(
+            r#"
+(sla:monitor {span:"booking",window_seconds:3600,latency_max:2});
+(trends:discovery {monitor:(sla),interval_seconds:7200,instructions:"Check cancellations."});
+"#,
+        )
+        .unwrap();
+        let item = &resources(&model).project[0];
+        assert_eq!(item.body["config"]["status"], "paused");
+        assert_eq!(item.body["config"]["window"]["window_seconds"], 3600);
+        let (client, requests) = serve(vec![Reply::json(
+            json!({"objects":[{"name":"trends","project_id":"$PROJECT","config":{"event_type":"logs"}}]}),
+        )]);
+        assert!(plan(item, &client).err().unwrap().contains("another automation"));
+        assert_eq!(requests.into_iter().count(), 1);
+    }
+
+    #[test]
     fn reviewer_disagreement_routes_to_escalation() {
         let source = r#"
 (review:review {type:"categorical",categories:{accept:1,escalate:0}});
@@ -594,5 +721,22 @@ mod tests {
         ] {
             assert!(compile(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn monitor_identifies_slow_spans_without_imputing_missing_cost() {
+        let model = compile(r#"(sla:monitor {span:"booking",window_seconds:60,latency_max:2,cost_max:0.1});"#).unwrap();
+        let report = summarize(
+            &resources(&model).monitors[0],
+            &[
+                json!({"id":"slow","metrics":{"start":1,"end":5}}),
+                json!({"id":"fast","metrics":{"start":0,"end":1,"cost":0.02}}),
+            ],
+        );
+        assert_eq!(report["breaches"], json!(["latency"]));
+        assert_eq!(report["candidates"], json!(["slow"]));
+        assert_eq!(report["measures"]["cost"]["mean"], 0.02);
+        assert_eq!(report["incomplete"], true);
+        assert!(compile(r#"(sla:monitor {span:"booking",window_seconds:0,quality_min:0.2});"#).is_err());
     }
 }

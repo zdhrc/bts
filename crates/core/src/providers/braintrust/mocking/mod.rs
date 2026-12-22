@@ -128,6 +128,7 @@ pub struct Experiment {
 /// The resources of a Braintrust project that a graph declares, each in declaration order.
 #[derive(Debug, Clone, Default)]
 pub struct Resources {
+    pub monitors: Vec<Monitor>,
     pub feedback: Vec<project::Feedback>,
     pub project: Vec<project::Item>,
     pub datasets: Vec<Dataset>,
@@ -215,6 +216,7 @@ impl Dataset {
 /// The Braintrust resources of a lowered model, which are none when it was lowered without Braintrust.
 pub fn resources(model: &execution::Model) -> &Resources {
     static NONE: Resources = Resources {
+        monitors: vec![],
         feedback: Vec::new(),
         project: Vec::new(),
         datasets: Vec::new(),
@@ -242,6 +244,7 @@ pub fn extend(functions: &[execution::Function], lowered: &mut execution::Model)
     if !model.vertices.is_empty()
         && lowered.agents.is_empty()
         && lowered.scorers.is_empty()
+        && result.monitors.is_empty()
         && result.project.is_empty()
         && result.datasets.is_empty()
         && result.evals.is_empty()
@@ -315,6 +318,99 @@ fn resource(
             })
             .collect()
     };
+    if *resource == Resource::Discovery {
+        let monitor = vertex_of(graph, required("monitor")?, Resource::Monitor)?;
+        let seconds = |value| match resolved(graph, value) {
+            graph::Value::Num(graph::Number::Int(n)) if (1..=31536000).contains(n) => Ok(*n),
+            _ => Err("discovery intervals require whole seconds in 1..31536000"),
+        };
+        let interval = seconds(required("interval_seconds")?)?;
+        let window = seconds(field(graph, monitor, "window_seconds").ok_or("missing monitor window")?)?;
+        let Some(graph::Value::Str(span)) = field(graph, monitor, "span").map(|v| resolved(graph, v)) else {
+            return Err("missing monitor span".into());
+        };
+        let instructions = string("instructions")?
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("missing discovery instructions")?;
+        let score = field(graph, monitor, "score")
+            .map(|v| vertex_name(graph, vertex_ref(graph, v)?))
+            .transpose()?;
+        let evidence = score
+            .map(|s| format!(" Include the {s:?} score when present."))
+            .unwrap_or_default();
+        let prompt = format!(
+            "Investigate patterns in project logs for spans named {span:?} in this window. Cite the supporting trace IDs.{evidence} {instructions}"
+        );
+        let status = if boolean("enabled", false)? { "active" } else { "paused" };
+        if result
+            .project
+            .iter()
+            .any(|item| item.kind == resource.name() && item.name == name)
+        {
+            return Err("duplicate discovery name".into());
+        }
+        let body = serde_json::json!({"name":name,"config":{"event_type":"windowed","product_origin":"patterns","status":status,
+            "window":{"window_seconds":window,"evaluation_delay_seconds":0,"schedule":{"type":"interval","evaluation_interval_seconds":interval}},
+            "loop":{"agent_slug":"loop-chat","prompt":prompt}}});
+        result.project.push(project::Item {
+            name,
+            kind: resource.name(),
+            body,
+        });
+        return Ok(());
+    }
+    if *resource == Resource::Monitor {
+        let number = |key: &str| -> Result<Option<f64>, Error> {
+            let Some(value) = field(graph, id, key) else { return Ok(None) };
+            let n = match resolved(graph, value) {
+                graph::Value::Num(graph::Number::Int(n)) => *n as f64,
+                graph::Value::Num(graph::Number::Float(n)) => *n,
+                _ => return Err(format!("{name}.{key} requires a number").into()),
+            };
+            if !n.is_finite() || n < 0.0 {
+                return Err(format!("invalid {name}.{key}").into());
+            }
+            Ok(Some(n))
+        };
+        let window = number("window_seconds")?.ok_or("monitor needs a window")?;
+        let span = string("span")?.ok_or("monitor needs a span")?;
+        let quality_min = number("quality_min")?;
+        let latency_max = number("latency_max")?;
+        let cost_max = number("cost_max")?;
+        let score = field(graph, id, "score")
+            .map(|v| {
+                vertex_name(
+                    graph,
+                    vertex_of(graph, v, Role::Scorer).or_else(|_| vertex_of(graph, v, Resource::Review))?,
+                )
+            })
+            .transpose()?;
+        let review = field(graph, id, "review")
+            .map(|v| vertex_name(graph, vertex_of(graph, v, Resource::Review)?))
+            .transpose()?;
+        if span.trim().is_empty()
+            || span.chars().any(|c| c.is_control() || matches!(c, '\\' | '\''))
+            || window.fract() != 0.0
+            || !(1.0..=31536000.0).contains(&window)
+            || quality_min.is_some() != score.is_some()
+            || quality_min.is_some_and(|v| v > 1.0)
+            || (quality_min.is_none() && latency_max.is_none() && cost_max.is_none())
+            || result.monitors.iter().any(|m| m.name == name)
+        {
+            return Err("monitor needs a unique name, span, whole window of 1..31536000 seconds and thresholds (pair score with quality_min in [0,1])".into());
+        }
+        result.monitors.push(Monitor {
+            name,
+            span,
+            window: window as i64,
+            score,
+            review,
+            quality_min,
+            latency_max,
+            cost_max,
+        });
+        return Ok(());
+    }
     if *resource == Resource::RemoteSource || *resource == Resource::Playground {
         if result
             .project
@@ -1562,4 +1658,16 @@ mod tests {
         assert!(select_datasets(&model, &["dataset.missing".parse().unwrap()]).is_err());
         assert!(select_datasets(&model, &["automation.shared".parse().unwrap()]).is_err());
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct Monitor {
+    pub name: String,
+    pub span: String,
+    pub window: i64,
+    pub score: Option<String>,
+    pub review: Option<String>,
+    pub quality_min: Option<f64>,
+    pub latency_max: Option<f64>,
+    pub cost_max: Option<f64>,
 }
