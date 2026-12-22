@@ -27,6 +27,7 @@ pub struct Mocking<'a> {
     functions: &'a [Function],
     supplied: &'a Supplied,
     seed: u64,
+    draw_index: Option<usize>,
     // for each step, the step it runs inside
     holders: HashMap<VertexId, VertexId>,
     // the fields a dataset row supplies in place of what a task writes
@@ -711,6 +712,7 @@ impl<'a> Mocking<'a> {
             supplied,
             seed,
             holders,
+            draw_index: None,
             schedule: None,
             row: Vec::new(),
             kept,
@@ -784,6 +786,26 @@ impl<'a> Mocking<'a> {
         self
     }
 
+    pub(super) fn arrival(mut self, agent: VertexId, arrival: Option<&super::output::Arrival<'_>>) -> Self {
+        if let Some(arrival) = arrival {
+            self.seed = arrival.seed;
+            self.draw_index = Some(arrival.index);
+            if let Some(input) = arrival.input {
+                for (i, binding) in self.model.bindings.iter().enumerate() {
+                    if binding.owner == ElementId::Vertex(agent)
+                        && !binding.property
+                        && binding.path.first().is_some_and(|key| key == "input")
+                    {
+                        let value = binding.path[1..].iter().try_fold(input, |value, key| value.get(key));
+                        self.row
+                            .push((BindingId(i), Answer::Is(value.map(plain).unwrap_or(Datum::Null))));
+                    }
+                }
+            }
+        }
+        self
+    }
+
     pub(super) fn configured(mut self, agent: VertexId, parameters: &serde_json::Value) -> Self {
         if parameters.as_object().is_some_and(|values| !values.is_empty()) {
             for (index, binding) in self.model.bindings.iter().enumerate() {
@@ -807,7 +829,7 @@ impl<'a> Mocking<'a> {
 
     // the generator of one position: the seed, the run, and where in the run
     fn generator(&self, at: &Position) -> Xoshiro256PlusPlus {
-        let mut hash = mix(mix(FNV_BASIS, self.seed), at.run as u64);
+        let mut hash = mix(mix(FNV_BASIS, self.seed), self.draw_index.unwrap_or(at.run) as u64);
         hash = mix(hash, at.address.indexes().len() as u64);
         for index in at.address.indexes() {
             hash = mix(hash, *index as u64);
@@ -816,7 +838,29 @@ impl<'a> Mocking<'a> {
         for round in &at.rounds {
             hash = mix(hash, *round as u64);
         }
-        hash = mix(hash, at.binding.map_or(u64::MAX, |binding| binding.0 as u64));
+        // Scheduled sources are independent. A newly instantiated timer can
+        // renumber every binding, even for agents that never see that source.
+        // The plan address above identifies the occurrence. Use a field path
+        // within the occurrence instead of the global allocation index.
+        if let Some(id) = at.binding
+            && self.draw_index.is_some()
+        {
+            let field = &self.model.bindings[id.0];
+            hash = mix(hash, u64::from(field.property));
+            if let Some(owner) = field.owner.vertex() {
+                for byte in self.model.label(owner).bytes() {
+                    hash = mix(hash, byte.into())
+                }
+            }
+            for part in &field.path {
+                hash = mix(hash, part.len() as u64);
+                for byte in part.bytes() {
+                    hash = mix(hash, byte.into())
+                }
+            }
+        } else {
+            hash = mix(hash, at.binding.map_or(u64::MAX, |binding| binding.0 as u64));
+        }
         Xoshiro256PlusPlus::seed_from_u64(mix(hash, at.draw as u64))
     }
 
@@ -1134,7 +1178,7 @@ impl Environment for Mocking<'_> {
         let mut evaluation = Evaluation {
             rng: &mut rng,
             seed: self.seed,
-            trace_index: at.run,
+            trace_index: self.draw_index.unwrap_or(at.run),
         };
         match evaluate(&args, &mut evaluation) {
             Ok(value) => Ok(datum(&value)),
@@ -1145,7 +1189,7 @@ impl Environment for Mocking<'_> {
 
     fn context(&self, at: &Position, owner: ElementId, key: &str) -> Option<Answer> {
         if key == "trace_index" {
-            return Some(Answer::Is(Datum::Int(at.run as i64)));
+            return Some(Answer::Is(Datum::Int(self.draw_index.unwrap_or(at.run) as i64)));
         }
         let ElementId::Vertex(vertex) = owner else { return None };
         // a tool a system answers is told what the system said where the tool was arrived at

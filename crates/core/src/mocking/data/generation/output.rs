@@ -1044,6 +1044,12 @@ pub(super) fn plan_streams(
     planned(model, order, groups.into(), seed, filter, when)
 }
 
+pub(super) struct Arrival<'a> {
+    pub seed: u64,
+    pub index: usize,
+    pub input: Option<&'a serde_json::Value>,
+}
+
 // only the systems and clock are shared across traces
 fn interleave(
     model: &Model,
@@ -1052,6 +1058,7 @@ fn interleave(
     filter: &WriteFilter,
     seed: u64,
     kept: Kept,
+    arrivals: &[Option<Arrival<'_>>],
 ) -> Result<Vec<Option<Completed>>, Error> {
     use bts_lang::walking::Execution;
     let walked = walked(model);
@@ -1066,7 +1073,8 @@ fn interleave(
         let plan = &agent.plan;
         let (mut walk, schedule) = walk.unwrap_or_else(|| {
             let schedule = Schedule::new(agent, filter, index, now, None);
-            let mut env = Mocking::with_systems(graph, plan, model.functions, &walked.supplied, seed, kept.clone());
+            let mut env = Mocking::with_systems(graph, plan, model.functions, &walked.supplied, seed, kept.clone())
+                .arrival(agent.vertex, arrivals.get(index).and_then(Option::as_ref));
             env.schedule = Some(schedule.clone());
             (Execution::new(graph, plan, env, index), schedule)
         });
@@ -1125,6 +1133,30 @@ fn planned(
     let keeping = keeping(graph);
     let kept = Kept::new(graph, seed);
     let whole = [order.len()];
+    let mut arrivals = Vec::new();
+    if let Some(when) = when
+        && when
+            .distributions
+            .iter()
+            .any(|d| matches!(d, super::super::Distribution::Scheduled { .. }))
+    {
+        for (group, &count) in groups.iter().enumerate() {
+            if let Some(super::super::Distribution::Scheduled { events, seed }) = when.distributions.get(group) {
+                if count != 0 && count != events.len() {
+                    return Err(Error::new(ErrorKind::Unsupported, graph.vertices[order[0].vertex.0].range));
+                }
+                arrivals.extend(events.iter().take(count).enumerate().map(|(index, (_, input))| {
+                    Some(Arrival {
+                        seed: *seed,
+                        index,
+                        input: input.as_ref(),
+                    })
+                }));
+            } else {
+                arrivals.resize_with(arrivals.len() + count, || None);
+            }
+        }
+    }
     let starts = when
         .filter(|_| kept.any())
         .and_then(|when| clocks(if groups.is_empty() { &whole } else { &groups }, when, when.over));
@@ -1137,7 +1169,7 @@ fn planned(
                 &fallback
             }
         };
-        interleave(model, &order, times, filter, seed, kept)?
+        interleave(model, &order, times, filter, seed, kept, &arrivals)?
     } else {
         Vec::new()
     };
@@ -1148,7 +1180,8 @@ fn planned(
         let (outcome, calls) = match ahead.get_mut(index).and_then(Option::take) {
             Some(outcome) => outcome,
             None => {
-                let mut environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed);
+                let mut environment = Mocking::new(graph, &agent.plan, model.functions, &walked.supplied, seed)
+                    .arrival(agent.vertex, arrivals.get(index).and_then(Option::as_ref));
                 if shared {
                     environment.schedule = Some(Schedule::new(agent, filter, index, Duration::ZERO, None));
                 }

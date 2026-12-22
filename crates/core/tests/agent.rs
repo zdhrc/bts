@@ -8186,6 +8186,71 @@ console.log(JSON.stringify([run(),run("question",{mode:"short"}),run()]))"#,
 }
 
 #[test]
+fn world_keys_select_shared_records_across_agent_streams() {
+    let source = r#"
++(cancel_order:edge {id:{type:"string"}})-|:extends|->(action);
++(read_order:edge {id:{type:"string"}})-|:extends|->(action);
++(orders:graph
+    -|:entry|->(ready:vertex)
+        -|:cancel_order{guard:status[cancel_order.id] == "open"} {
+            status[cancel_order.id]:"cancelled",reply:"done",error:"already cancelled"
+        }|->(ready),
+    (ready)-|:read_order {reply:status[read_order.id]}|->(ready),
+)
+    -|:accepts|->(cancel_order)
+    -|:accepts|->(read_order);
+(store:system {status:{north:"open",south:"open"}} (records:orders),);
+(order:fact)-|:control|->(:given{value:"north"});
+(cancel:agent {input:order.value,output:change.output});
+(cancel)-|:control|->(change:task {input:cancel.input,output:update.error == null ? update.output : update.error})
+    -|:calls|->(update:tool{name:"cancel_order",system:store} {input:{id:change.input}});
+(track:agent {input:order.value,output:lookup.output});
+(track)-|:control|->(lookup:task {input:track.input,output:read.output})
+    -|:calls|->(read:tool{name:"read_order",system:store} {input:{id:lookup.input}});
+"#;
+    let run = |source: &str| {
+        let model = lower(source).unwrap();
+        let streams = model
+            .walked
+            .agents
+            .iter()
+            .map(|a| data::Stream {
+                agent: a.vertex,
+                count: 2,
+                distribution: data::Distribution::Even,
+            })
+            .collect::<Vec<_>>();
+        let batch = data::generate_streams(
+            model,
+            &streams,
+            Duration::from_secs(60),
+            UNIX_EPOCH + Duration::from_secs(120),
+            42,
+            &Default::default(),
+        )
+        .unwrap();
+        batch
+            .events
+            .iter()
+            .filter(|e| e.span_parents.is_empty())
+            .map(|e| e.output.as_ref().unwrap().project(&()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![
+        json!("done"),
+        json!("already cancelled"),
+        json!("cancelled"),
+        json!("cancelled"),
+    ];
+    assert_eq!(run(source), expected);
+    assert_eq!(run(source), expected);
+    assert_eq!(
+        run(&source.replace("track:agent {input:order.value", "track:agent {input:\"south\""))[2..],
+        [json!("open"), json!("open")]
+    );
+}
+
+#[test]
 fn claim_checks_share_reached_items_without_an_expected_value() {
     let source = r#"
 +(claims:vertex{open:true})

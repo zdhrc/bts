@@ -343,6 +343,33 @@ fn a_shape_states_when_the_traces_of_each_agent_begin() {
     assert_eq!(batch.events.len(), 4);
     assert!(batch.events.iter().all(|event| event.name == "handle"));
 
+    let combined = compile(&format!("{stated}\n(night:opening_hours)\n    -|:control|->(desk);")).unwrap();
+    let streams = time::starts(&combined.walked.graph)
+        .unwrap()
+        .into_iter()
+        .map(|start| data::Stream {
+            agent: start.agent,
+            count: 2,
+            distribution: start.distribution,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(streams.len(), 2);
+    let batch = data::generate_streams(combined, &streams, Duration::from_secs(3600), now, 7, &WriteFilter::default()).unwrap();
+    assert_eq!(batch.events.len(), 4);
+    assert!(batch.events.iter().all(|event| event.name == "handle"));
+
+    let shared = compile(&format!(
+        r#"{stated}
+(shift)-|:control|->(backup);
+(backup:agent {{input: "hi", output: answer.output}})
+    -|:control|->(answer:task {{input: backup.input, output: "ready"}});"#
+    ))
+    .unwrap();
+    let targets = time::starts(&shared.walked.graph).unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_ne!(targets[0].agent, targets[1].agent);
+    assert!(targets.iter().all(|start| start.rate == 0.5));
+
     // a shape that does not declare the provider is told the line to add
     let source = bts_lang::semantics::Source {
         name: "shape.bt",
@@ -351,19 +378,19 @@ fn a_shape_states_when_the_traces_of_each_agent_begin() {
     let errors = joined.compile_declared(&[source], true).unwrap_err();
     assert!(errors[0].what.contains("add `(time:provider);`"), "{errors:?}");
     for (starting, message) in [
+        (
+            format!("{stated}\n(shift)-|:control|->(desk);"),
+            "target each agent only once",
+        ),
         (stated.replace("30/m", "fast"), "rate must end in"),
         (stated.replace("30/m", "0/h"), "greater than zero"),
         (stated.replace("business", "busy +"), ""),
         (stated.replace("rate: \"30/m\", ", ""), "states a `rate`"),
-        (stated.replace("\n    -|:control|->(desk)", ""), "leads to one agent"),
-        (stated.replace("(desk);", "(root);"), "leads to one agent"),
+        (stated.replace("\n    -|:control|->(desk)", ""), "needs a control edge"),
+        (stated.replace("(desk);", "(root);"), "needs a control edge"),
         (
             stated.replace("-|:start|->(between),", "-|:start|->(spent:vertex),"),
             "leads back to itself through `start`",
-        ),
-        (
-            format!("{stated}\n(night:opening_hours)\n    -|:control|->(desk);"),
-            "already started by another graph",
         ),
     ] {
         let errors = compile(&starting).unwrap_err();
@@ -994,6 +1021,84 @@ fn the_examples_of_a_provider_function_compile_against_the_provider() {
             let model = bts_lang::semantics::compile_module_with_provider(source, &schema, false);
             let model = model.unwrap_or_else(|errors| panic!("{example}: {errors:?}"));
             assert_eq!(braintrust::PROVIDER.unsupported(&model), [], "{example}");
+        }
+    }
+}
+
+#[test]
+fn timed_arrival_process_delivers_workloads_to_both_agents() {
+    use bts_core::providers::time;
+    let joined = With(With(braintrust::PROVIDER, world::Bundle), time::Bundle);
+    let source = r#"
++(incident:graph
+    -|:entry|->(normal:timer{duration:{amount:2}, workload:"normal"})
+        -|:start|->(outage:timer{duration:{amount:3},workload:"incident"})
+            -|:start|->(normal),
+    (normal)-|:exit|->,
+)
+    -|:times|->(start);
+(shift:incident)
+    -|:control|->(desk)
+    -|:control|->(backup);
+(desk:agent {input:"idle", output:handle.output})
+    -|:control|->(handle:task {input:desk.input,output:self.input});
+(backup:agent {input:"idle", output:answer.output})
+    -|:control|->(answer:task {input:backup.input,output:self.input});
+"#;
+    // A closed state advances the same clock without emitting an invocation.
+    let closed = source.replace("-|:start|->(normal)", "-|:control|->(normal)");
+    let scheduled = joined.compile(&closed).unwrap();
+    let quiet = time::streams(&scheduled.walked.graph, Duration::from_secs(10), 17, None).unwrap();
+    for stream in quiet {
+        let data::Distribution::Scheduled { events, .. } = stream.distribution else {
+            panic!()
+        };
+        assert_eq!(events.iter().map(|e| e.0.as_secs()).collect::<Vec<_>>(), [2, 7]);
+    }
+    let sampled = |extra: &str| {
+        let text = format!("{extra}{}", source.replace("output:self.input", "output:normal(0,1)"));
+        let model = joined.compile(&text).unwrap();
+        let window = Duration::from_secs(10);
+        let streams = time::streams(&model.walked.graph, window, 17, None).unwrap();
+        let result = data::generate_streams(model, &streams, window, UNIX_EPOCH + window, 17, &WriteFilter::default()).unwrap();
+        result
+            .events
+            .iter()
+            .filter(|e| e.name == "answer")
+            .map(|e| e.output.as_ref().unwrap().project(&()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let alone = sampled("");
+    assert_eq!(alone.len(), 3);
+    assert_eq!(alone, sampled("(other:incident)-|:control|->(desk);"));
+    let guarded = source
+        .replace("(normal)-|:exit", "(elapsed:clock),\n    (normal)-|:exit")
+        .replace(
+            "-|:start|->(outage",
+            "-|:start{guard:elapsed.elapsed >= {amount:3}}|->(outage",
+        )
+        .replace("-|:start|->(normal)", "-|:start{reset:[(elapsed)]}|->(normal)");
+    let timed = joined.compile(&guarded).unwrap();
+    let scheduled = time::streams(&timed.walked.graph, Duration::from_secs(10), 17, None).unwrap();
+    for stream in scheduled {
+        let data::Distribution::Scheduled { events, .. } = stream.distribution else {
+            panic!()
+        };
+        assert_eq!(events.iter().map(|e| e.0.as_secs()).collect::<Vec<_>>(), [3, 6, 9]);
+    }
+    let model = joined.compile(source).unwrap();
+    let over = Duration::from_secs(10);
+    let streams = time::streams(&model.walked.graph, over, 17, None).unwrap();
+    assert_eq!(streams.len(), 2);
+    for stream in &streams {
+        assert_eq!(stream.count, 3);
+    }
+    let batch = data::generate_streams(model, &streams, over, UNIX_EPOCH + over, 17, &WriteFilter::default()).unwrap();
+    assert_eq!(batch.events.len(), 6);
+    for chunk in batch.events.chunks(3) {
+        for (event, (t, cohort)) in chunk.iter().zip([(2, "normal"), (5, "incident"), (7, "normal")]) {
+            assert_eq!(event.start, UNIX_EPOCH + Duration::from_secs(t));
+            assert_eq!(event.output.as_ref().unwrap().project(&()).unwrap(), cohort);
         }
     }
 }

@@ -32,7 +32,7 @@ impl super::Bundle for Bundle {
 pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
     id: "time",
     name: "Time",
-    definitions: &[STARTING],
+    definitions: &[],
     vertices: &["timer", "clock", "graph"],
     // the edge from a graph that starts an agent to the agent, and the action its timer loops through
     edges: &["control", "start"],
@@ -51,10 +51,13 @@ pub const SCHEMA: bts_lang::ProviderSchema<'static> = bts_lang::ProviderSchema {
 /// The action a timer loops through to start the agent its graph leads to.
 pub const START: &str = "start";
 
-const STARTING: bts_lang::semantics::Source = bts_lang::semantics::Source {
-    name: "time.bt",
-    text: "+(start:edge)-|:extends|->(action);",
-};
+static STARTING: LazyLock<bts_lang::EdgeKind> = LazyLock::new(|| {
+    ext::edge(START)
+        .extends(kinds::Action)
+        .describes(kinds::ClockTransition)
+        .summary("Start the agents of this arrival graph when its timer fires. A reset takes effect after the guard.")
+        .build()
+});
 
 // marks the kind, so a kind an author derives from it is found as well
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +74,7 @@ static TIMER: LazyLock<VertexKind> = LazyLock::new(|| {
         .property("invariant", T::Boolean)
         .property("urgent", T::Boolean)
         .property("dist", T::String)
+        .property("workload", T::Any)
         .build()
 });
 
@@ -300,6 +304,20 @@ fn stands(model: &Model, diags: &mut Diags) {
             }
         }
     }
+    for graph in starting(model) {
+        for (i, edge) in model.edges.iter().enumerate() {
+            if within(model, ElementId::Edge(EdgeId(i)), graph)
+                && (model.derives(&edge.kind, START) || edge.def.control().is_some())
+            {
+                conditions.extend(
+                    edge.props
+                        .iter()
+                        .filter(|id| matches!(model.bindings[id.0].path[0].as_str(), "guard" | "reset"))
+                        .map(|id| id.0),
+                );
+            }
+        }
+    }
     for (index, binding) in model.bindings.iter().enumerate() {
         if conditions.contains(&index) {
             continue;
@@ -328,7 +346,7 @@ fn stands(model: &Model, diags: &mut Diags) {
 }
 
 /// The kinds of the time provider.
-pub const KINDS: &[fn() -> KindDef] = &[|| TIMER.clone().into(), || CLOCK.clone().into()];
+pub const KINDS: &[fn() -> KindDef] = &[|| TIMER.clone().into(), || CLOCK.clone().into(), || STARTING.clone().into()];
 
 /// Whether a vertex is a timer.
 pub fn timer(model: &Model, vertex: VertexId) -> bool {
@@ -879,7 +897,7 @@ fn plain<'a>(model: &'a Model, mut value: &'a Value) -> Stated<'a> {
 }
 
 // one graph that starts an agent, read: the agent and how often, or where it is wrong
-fn read(model: &Model, graph: VertexId) -> Result<Starts, Diag> {
+fn rate_loop(model: &Model, graph: VertexId) -> Result<(f64, Distribution), Diag> {
     let declared = &model.vertices[graph.0];
     const LOOP: &str = "a graph that starts an agent has one timer that leads back to itself through `start`, as in `(between:timer{rate: \"20/h\"})-|:start|->(between)`";
     let mut loops = looping(model, graph);
@@ -899,7 +917,7 @@ fn read(model: &Model, graph: VertexId) -> Result<Starts, Diag> {
             ));
         }
     };
-    let distribution = match written(model, timer, "dist") {
+    let distribution: Distribution = match written(model, timer, "dist") {
         // starts come at random moments, evenly likely across the window
         None => "uniform".parse().expect("the uniform preset parses"),
         Some((at, Stated::Text(text))) => text
@@ -907,20 +925,265 @@ fn read(model: &Model, graph: VertexId) -> Result<Starts, Diag> {
             .map_err(|error: crate::mocking::data::RateError| fail(at, error.to_string()))?,
         Some((at, _)) => return Err(fail(at, "`dist` is written as a string that does not change")),
     };
-    const ONE: &str = "a graph that starts an agent leads to one agent with one `control` edge";
-    let mut targets = leads(model, graph);
-    let (Some((_, edge)), None) = (targets.next(), targets.next()) else {
-        return Err(fail(declared.range, ONE));
+    Ok((rate, distribution))
+}
+
+fn targets(model: &Model, graph: VertexId) -> Result<Vec<VertexId>, Diag> {
+    let declared = &model.vertices[graph.0];
+    const TARGET: &str = "a start graph needs a control edge to each agent it starts";
+    let mut streams = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (_, edge) in leads(model, graph) {
+        let agent = edge
+            .target
+            .vertex()
+            .filter(|id| model.vertices[id.0].def.detail::<Role>() == Some(&Role::Agent))
+            .filter(|_| edge.def.control().is_some() && edge.def.call().is_none())
+            .ok_or_else(|| fail(edge.range, TARGET))?;
+        if !seen.insert(agent) {
+            return Err(fail(edge.range, "a start graph can target each agent only once"));
+        }
+        streams.push(agent);
+    }
+    if streams.is_empty() {
+        return Err(fail(declared.range, TARGET));
+    }
+    Ok(streams)
+}
+
+struct Route {
+    to: VertexId,
+    guard: Condition,
+    reset: Vec<VertexId>,
+    weight: f64,
+    emit: bool,
+}
+
+struct Phase {
+    wait: Span,
+    workload: Option<serde_json::Value>,
+    routes: Vec<Route>,
+}
+
+struct Process {
+    entry: VertexId,
+    states: std::collections::BTreeMap<VertexId, Phase>,
+}
+
+fn process(model: &Model, graph: VertexId) -> Result<Option<Process>, Diag> {
+    let Some((first, action)) = looping(model, graph).next() else {
+        return Ok(None);
     };
-    let agent = (edge.target.vertex()).filter(|agent| model.vertices[agent.0].def.detail::<Role>() == Some(&Role::Agent));
-    let (Some(agent), true) = (agent, edge.def.control().is_some() && edge.def.call().is_none()) else {
-        return Err(fail(edge.range, ONE));
-    };
-    Ok(Starts {
-        agent,
-        rate,
-        distribution,
-    })
+    let edge = &model.edges[action.0];
+    let internal = |id: usize| within(model, ElementId::Edge(EdgeId(id)), graph);
+    if looping(model, graph).count() == 1
+        && written(model, first, "duration").is_none()
+        && written(model, first, "workload").is_none()
+        && edge.props.is_empty()
+        && !model.edges.iter().enumerate().any(|(id, e)| {
+            internal(id)
+                && e.def.control().is_some()
+                && !model.derives(&e.kind, START)
+                && e.source.vertex().is_some_and(|id| timer(model, id))
+                && e.target.vertex().is_some_and(|id| timer(model, id))
+        })
+    {
+        return Ok(None);
+    }
+    let mut states = std::collections::BTreeMap::new();
+    let mut entry = None;
+    for (i, edge) in model.edges.iter().enumerate().filter(|(i, _)| internal(*i)) {
+        if model.derives(&edge.kind, "entry") {
+            if entry.replace(edge.target.vertex_end()).is_some() {
+                return Err(fail(edge.range, "an arrival process needs one entry"));
+            }
+            continue;
+        }
+        let emit = model.derives(&edge.kind, START);
+        if !emit && (edge.def.control().is_none() || model.derives(&edge.kind, "exit")) {
+            continue;
+        }
+        let from = edge.source.vertex_end();
+        let to = edge.target.vertex_end();
+        if !timer(model, from) || !timer(model, to) {
+            return Err(fail(edge.range, "arrival transitions connect timers"));
+        }
+        let props = &model.vertices[from.0].props;
+        let wait = stated(model, from)
+            .map_err(|e| fail(edge.range, e))?
+            .0
+            .ok_or_else(|| fail(edge.range, "arrival state needs a timer"))?;
+        if matches!(wait,Span::Fixed(t) if t<=0.0) {
+            return Err(fail(edge.range, "arrival timers must advance time"));
+        }
+        if written(model, from, "dist").is_some() || written(model, from, "after").is_some() {
+            return Err(fail(edge.range, "timed arrivals use duration or rate without dist or after"));
+        }
+        let workload = props
+            .iter()
+            .map(|id| &model.bindings[id.0])
+            .find(|b| b.path == ["workload"])
+            .map(|b| {
+                crate::providers::agent::lowering::written(&b.value)
+                    .ok_or_else(|| fail(b.range, "workload needs a constant input"))
+            })
+            .transpose()?;
+        let guard = condition(model, &edge.props, "guard")
+            .map_err(|e| fail(edge.range, e))?
+            .unwrap_or(Condition::Constant(true));
+        let reset = resets(model, graph, EdgeId(i)).map_err(|e| fail(edge.range, e))?;
+        let mut weight = 1.;
+        for b in edge.props.iter().map(|id| &model.bindings[id.0]) {
+            match b.path[0].as_str() {
+                "guard" | "reset" => {}
+                "weight" => match plain(model, &b.value) {
+                    Stated::Number(n) if n.is_finite() && n >= 0. => weight = n,
+                    _ => return Err(fail(b.range, "arrival weight must be a nonnegative number")),
+                },
+                _ => return Err(fail(b.range, "unsupported arrival transition property")),
+            }
+        }
+        states
+            .entry(from)
+            .or_insert_with(|| Phase {
+                wait,
+                workload,
+                routes: vec![],
+            })
+            .routes
+            .push(Route {
+                to,
+                guard,
+                reset,
+                weight,
+                emit,
+            });
+    }
+    let entry = entry.ok_or_else(|| fail(model.vertices[graph.0].range, "arrival process needs an entry timer"))?;
+    if !states.contains_key(&entry) {
+        return Err(fail(model.vertices[entry.0].range, "arrival entry has no transitions"));
+    }
+    Ok(Some(Process { entry, states }))
+}
+
+impl Process {
+    fn run(&self, over: Duration, seed: u64) -> Result<Vec<(Duration, Option<serde_json::Value>)>, String> {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(seed);
+        let mut now = Duration::ZERO;
+        let mut state = self.entry;
+        let mut origins = std::collections::HashMap::new();
+        let mut events = Vec::new();
+        for _ in 0..1_000_000 {
+            let Some(phase) = self.states.get(&state) else {
+                return Ok(events);
+            };
+            let seconds = match phase.wait {
+                Span::Fixed(t) => t,
+                Span::Rate(r) => -(1. - rng.random::<f64>()).ln() / r,
+            };
+            let delay = Duration::try_from_secs_f64(seconds)
+                .map_err(|_| "arrival time is out of range")?
+                .max(Duration::from_nanos(1));
+            let ready = now.saturating_add(delay);
+            if ready >= over {
+                return Ok(events);
+            }
+            let options = phase
+                .routes
+                .iter()
+                .filter(|r| r.weight > 0.)
+                .filter_map(|route| {
+                    route
+                        .guard
+                        .windows(&origins, &[])
+                        .iter()
+                        .find_map(|range| transition(ready, .., range.clone()).map(|window| (*window.start(), route)))
+                })
+                .collect::<Vec<_>>();
+            let Some(at) = options.iter().map(|(at, _)| *at).min().filter(|at| *at < over) else {
+                return Ok(events);
+            };
+            let mut choices = options.iter().filter(|(due, _)| *due == at).map(|(_, route)| *route);
+            let total = choices.clone().map(|r| r.weight).sum::<f64>();
+            if !total.is_finite() {
+                return Err("arrival weights overflow".into());
+            }
+            let mut draw = rng.random::<f64>() * total;
+            let route = choices
+                .clone()
+                .find(|r| {
+                    draw -= r.weight;
+                    draw < 0.
+                })
+                .or_else(|| choices.next_back())
+                .unwrap();
+            now = at;
+            if route.emit {
+                events.push((now, phase.workload.clone()));
+            }
+            for clock in &route.reset {
+                origins.insert(*clock, now);
+            }
+            state = route.to;
+        }
+        Err("arrival process exceeded one million transitions".into())
+    }
+}
+
+/// Resolve each source once so every target observes the same timed transitions.
+pub fn streams(
+    model: &Model,
+    over: Duration,
+    seed: u64,
+    dist: Option<&Distribution>,
+) -> Result<Vec<crate::mocking::data::Stream>, Diag> {
+    use crate::mocking::data::{Stream, request, stable_uuid};
+    let mut streams = Vec::new();
+    for graph in starting(model) {
+        let at = model.vertices[graph.0].range;
+        let key = |name: &str| seed ^ u64::from_le_bytes(stable_uuid(name).as_bytes()[..8].try_into().unwrap());
+        let agents = targets(model, graph)?;
+        if let Some(process) = process(model, graph)? {
+            if dist.is_some() {
+                return Err(fail(at, "a distribution cannot override a timed arrival process"));
+            }
+            let events = process.run(over, key(model.label(graph))).map_err(|e| fail(at, e))?;
+            for agent in agents {
+                streams.push(Stream {
+                    agent,
+                    count: events.len(),
+                    distribution: Distribution::Scheduled {
+                        events: events.clone(),
+                        seed: key(&format!("{}:{}", model.label(graph), model.label(agent))),
+                    },
+                });
+            }
+        } else {
+            let (rate, distribution) = rate_loop(model, graph)?;
+            let count = request::count(rate, over).map_err(|e| fail(at, e.to_string()))?;
+            for agent in agents {
+                streams.push(Stream {
+                    agent,
+                    count,
+                    distribution: dist.unwrap_or(&distribution).clone(),
+                });
+            }
+        }
+    }
+    Ok(streams)
+}
+
+fn read(model: &Model, graph: VertexId) -> Result<Vec<Starts>, Diag> {
+    let (rate, distribution) = rate_loop(model, graph)?;
+    Ok(targets(model, graph)?
+        .into_iter()
+        .map(|agent| Starts {
+            agent,
+            rate,
+            distribution: distribution.clone(),
+        })
+        .collect())
 }
 
 /// How often each agent is started, as a shape states it, in the order written.
@@ -928,7 +1191,11 @@ fn read(model: &Model, graph: VertexId) -> Result<Starts, Diag> {
 /// Empty when the shape states none. A compiled shape reads without a failure, since
 /// compiling it checks each one.
 pub fn starts(model: &Model) -> Result<Vec<Starts>, Diag> {
-    starting(model).into_iter().map(|graph| read(model, graph)).collect()
+    let mut streams = Vec::new();
+    for graph in starting(model) {
+        streams.extend(read(model, graph)?);
+    }
+    Ok(streams)
 }
 
 impl super::Contributor for Bundle {
@@ -951,19 +1218,19 @@ impl super::Contributor for Bundle {
     }
 
     /// Each timer states how long it takes, a timer in a composition has a clock in reach, each graph
-    /// that starts an agent leads to one, an agent is started by one of them at most, and a read of a
+    /// that starts agents leads to each once, and a read of a
     /// clock outside a timing condition stands by itself.
     fn walked(&self, model: &Model) -> Diags {
         let mut diags = model.unsupported(&SCHEMA, &self.elements(model));
-        let mut started = Vec::new();
         for graph in starting(model) {
-            match read(model, graph) {
-                Err(diag) => diags.push(diag),
-                Ok(read) if started.contains(&read.agent) => diags.push(fail(
-                    model.vertices[graph.0].range,
-                    "this agent is already started by another graph, and an agent is started by one",
-                )),
-                Ok(read) => started.push(read.agent),
+            if let Err(diag) = process(model, graph).and_then(|process| {
+                if process.is_some() {
+                    targets(model, graph).map(|_| ())
+                } else {
+                    read(model, graph).map(|_| ())
+                }
+            }) {
+                diags.push(diag);
             }
         }
         for (index, vertex) in model.vertices.iter().enumerate() {
